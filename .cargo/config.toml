@@ -1,8 +1,10 @@
 [build]
-target = "x86_64-oxideos.json"
+target = "x86_32-oxideos.json"
 
-[target.'cfg(target_os = "none")']
-runner = "bootimage runner"
+[target.x86_32-oxideos]
+rustflags = [
+  "-C", "link-arg=-Tlinker.ld",
+]
 
 [unstable]
 build-std = ["core", "compiler_builtins", "alloc"]
