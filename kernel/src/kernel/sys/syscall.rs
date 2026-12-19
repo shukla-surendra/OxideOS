@@ -780,23 +780,8 @@ impl SyscallRuntime for KernelRuntime {
     }
 
     fn ftruncate_impl(&mut self, fd: i32, length: u64) -> i64 {
-        // Alias to truncate_impl using fd — only FAT16 supported for now
-        unsafe {
-            use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX};
-            use crate::kernel::fs::ramfs::FdBackend;
-            if fd < 0 || fd as usize >= crate::kernel::fs::ramfs::MAX_FD { return -9; }
-            let sched = &raw const SCHED;
-            let idx = CURRENT_TASK_IDX;
-            let entry = match (*sched).tasks[idx].fd_table.entries[fd as usize] {
-                None => return -9,
-                Some(e) => e,
-            };
-            match entry.backend {
-                FdBackend::Fat16 => 0, // FAT16 truncate not yet implemented
-                FdBackend::Ext2  => crate::kernel::ext2::truncate(entry.raw_fd, length),
-                _ => 0,
-            }
-        }
+        // Same operation as the fd-based truncate (RamFS and ext2).
+        self.truncate_impl(fd, length)
     }
 
     fn rmdir_impl(&mut self, path: &[u8]) -> i64 {

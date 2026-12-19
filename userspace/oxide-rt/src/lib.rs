@@ -241,6 +241,7 @@ pub mod sys {
     pub const KILL:     u64 = 62;
     pub const SHMDT:    u64 = 67;
     pub const TRUNCATE: u64 = 76;
+    pub const FTRUNCATE: u64 = 77;
     pub const READDIR:  u64 = 78;
     pub const GETCWD:   u64 = 79;
     pub const CHDIR:    u64 = 80;
@@ -268,6 +269,8 @@ pub mod sys {
     pub const MSGRCV_WAIT:  u64 = 419;
     pub const MSGQ_LEN:     u64 = 420;
     pub const DNS_RESOLVE:  u64 = 435;
+    /// Path-based directory listing (OxideOS-specific; 78 is Linux getdents).
+    pub const READDIR_PATH: u64 = 438;
 }
 
 // ── TTY / termios structs ─────────────────────────────────────────────────────
@@ -392,15 +395,15 @@ pub fn shmdt(addr: usize) -> i64 {
 /// `mode` is a POSIX octal mode, e.g. `0o644`.
 #[inline]
 pub fn chmod(path: &str, mode: u16) -> i64 {
-    let b = path.as_bytes();
-    unsafe { raw::syscall3(sys::CHMOD, b.as_ptr() as u64, b.len() as u64, mode as u64) }
+    // Linux ABI: chmod(const char *path, mode_t mode).
+    with_c_path(path, |p| unsafe { raw::syscall2(sys::CHMOD, p, mode as u64) })
 }
 
 /// Change owner and group of `path`.
 #[inline]
 pub fn chown(path: &str, uid: u32, gid: u32) -> i64 {
-    let b = path.as_bytes();
-    unsafe { raw::syscall4(sys::CHOWN, b.as_ptr() as u64, b.len() as u64, uid as u64, gid as u64) }
+    // Linux ABI: chown(const char *path, uid_t uid, gid_t gid).
+    with_c_path(path, |p| unsafe { raw::syscall3(sys::CHOWN, p, uid as u64, gid as u64) })
 }
 
 /// Read the value of environment variable `key` into `buf`.
@@ -425,26 +428,24 @@ pub fn setenv(key: &str, val: &str) -> i64 {
 /// Remove (unlink) a file at `path`.  Returns 0 on success.
 #[inline]
 pub fn unlink(path: &str) -> i64 {
-    let b = path.as_bytes();
-    unsafe { raw::syscall2(sys::UNLINK, b.as_ptr() as u64, b.len() as u64) }
+    // Linux ABI: unlink(const char *path).
+    with_c_path(path, |p| unsafe { raw::syscall1(sys::UNLINK, p) })
 }
 
 /// Rename/move a file.  Returns 0 on success.
 #[inline]
 pub fn rename(old_path: &str, new_path: &str) -> i64 {
-    let ob = old_path.as_bytes();
-    let nb = new_path.as_bytes();
-    unsafe {
-        raw::syscall4(sys::RENAME,
-            ob.as_ptr() as u64, ob.len() as u64,
-            nb.as_ptr() as u64, nb.len() as u64)
-    }
+    // Linux ABI: rename(const char *old, const char *new).
+    with_c_path(old_path, |o| with_c_path(new_path, |n| unsafe {
+        raw::syscall2(sys::RENAME, o, n)
+    }))
 }
 
 /// Truncate an open file descriptor to `length` bytes.  Returns 0 on success.
+/// (This is POSIX `ftruncate`; the name is kept for existing callers.)
 #[inline]
 pub fn truncate(fd: i32, length: u64) -> i64 {
-    unsafe { raw::syscall2(sys::TRUNCATE, fd as u64, length) }
+    unsafe { raw::syscall2(sys::FTRUNCATE, fd as u64, length) }
 }
 
 // ── High-level wrappers ──────────────────────────────────────────────────────
@@ -613,7 +614,7 @@ pub fn pipe(r: *mut i32, w: *mut i32) -> i64 {
 #[inline]
 pub fn readdir(path: &str, buf: &mut [u8]) -> i64 {
     unsafe {
-        raw::syscall4(sys::READDIR,
+        raw::syscall4(sys::READDIR_PATH,
             path.as_ptr() as u64, path.len() as u64,
             buf.as_mut_ptr() as u64, buf.len() as u64)
     }
@@ -623,7 +624,8 @@ pub fn readdir(path: &str, buf: &mut [u8]) -> i64 {
 /// On success this never returns.
 #[inline]
 pub fn exec(path: &str) -> i64 {
-    unsafe { raw::syscall2(sys::EXEC, path.as_ptr() as u64, path.len() as u64) }
+    // Linux ABI: execve(const char *path, argv, envp); argv/envp unused here.
+    with_c_path(path, |p| unsafe { raw::syscall3(sys::EXEC, p, 0, 0) })
 }
 
 /// Execute the program at `path` with the given argument string.
@@ -678,7 +680,8 @@ pub fn read(fd: i32, buf: &mut [u8]) -> i64 {
 /// Create a directory at `path`. Returns 0 on success.
 #[inline]
 pub fn mkdir(path: &str) -> i64 {
-    unsafe { raw::syscall2(sys::MKDIR, path.as_ptr() as u64, path.len() as u64) }
+    // Linux ABI: mkdir(const char *path, mode_t mode).
+    with_c_path(path, |p| unsafe { raw::syscall2(sys::MKDIR, p, 0o755) })
 }
 
 /// Change the current working directory. Returns 0 on success.
