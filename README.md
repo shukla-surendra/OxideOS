@@ -12,7 +12,7 @@ x86-64 **and ARM64** · Limine bootloader · BIOS + UEFI · Ring 3 userspace · 
 [![Platform](https://img.shields.io/badge/platform-x86--64%20%7C%20aarch64-lightgrey)](#dual-architecture-x86-64--arm64)
 [![Latest Release](https://img.shields.io/github/v/release/shukla-surendra/OxideOS?label=latest%20ISO)](https://github.com/shukla-surendra/OxideOS/releases/latest)
 
-![OxideOS Screenshot](./oxideos.png)
+![OxideOS desktop at 1920x1080: the browser showing Wikipedia over HTTPS with a verified certificate, next to the terminal and System Info](./docs/screenshots/desktop-browser.png)
 
 </div>
 
@@ -62,6 +62,19 @@ design docs: **[docs/arm/](docs/arm/README.md)**.
 
 ---
 
+## Screenshots
+
+All captured in QEMU at 1920×1080.
+
+| | |
+|:---:|:---:|
+| ![Start menu over the terminal and System Info windows](./docs/screenshots/start-menu.png) | ![Terminal running primes, with the System Monitor app](./docs/screenshots/terminal-sysmon.png) |
+| **Start menu** — system apps, utilities and tools | **Terminal** and the **System Monitor** app |
+| ![Browser refusing a site whose certificate expired](./docs/screenshots/certificate-error.png) | ![The original 1280x800 desktop](./oxideos.png) |
+| **Browser** refusing an expired certificate | The earlier 1280×800 desktop, for comparison |
+
+---
+
 ## Quick Start
 
 ### Download and run (no build needed)
@@ -88,6 +101,7 @@ make setup
 source "$HOME/.cargo/env"
 
 # 3. Build and run
+make run               # desktop in a QEMU window (Cocoa on macOS, SDL on Linux)
 make run-bios          # BIOS boot, serial output — best for development
 make run-gui-x86_64    # UEFI boot, SDL window with mouse and GUI
 make run-headless      # no desktop: the shell runs on the serial console in your terminal
@@ -97,6 +111,12 @@ The desktop is an optional Cargo feature (`gui`, on by default). `GUI=0` builds 
 headless kernel without the window manager, compositor or GUI syscalls; the
 userspace shell runs on the serial port instead. It works with any target (e.g.
 `make run-bios GUI=0`), and `export GUI=0` makes it the default for your shell.
+
+**On macOS** `make setup` does not apply (it uses apt). Install QEMU, xorriso
+and a nightly Rust toolchain yourself (for example `brew install qemu xorriso`
+and [rustup](https://rustup.rs)), then `make all && make run`. Click inside the
+window to give the OS the mouse; Ctrl+Option+G releases it. In the desktop, open
+**Activities → browser** (or type `run browser` in the terminal) to browse the web.
 
 Prefer to install manually? See `install_dep.sh` or the [dependency table](#dependencies) below.
 
@@ -148,7 +168,7 @@ A composited desktop environment built on the `oxide-gui-core` widget framework:
 - **Terminal** — runs `sh`, `bash`, coreutils, BusyBox, Lua, and Python 3 (from disk)
 - **File Manager** — browse RamFS, `/disk` (FAT16) and `/ext2`
 - **System Monitor** (`sysmon`) — live memory, uptime and process stats
-- **Browser** (`browser`) — lightweight HTTP text browser
+- **Browser** (`browser`) — text-mode web browser: HTTP/1.1 and HTTPS (TLS 1.3) with certificate verification against Mozilla's trusted roots, redirects, links and DuckDuckGo search
 - **Calendar, notifications and quick settings** — taskbar clock/calendar panel, toast notifications, settings panel
 
 ### Linux-Compatible Syscalls (80+)

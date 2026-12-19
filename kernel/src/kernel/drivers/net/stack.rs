@@ -280,8 +280,12 @@ pub unsafe fn tcp_socket_new() -> Option<SocketHandle> {
         let ptr = core::ptr::addr_of_mut!(NET);
         let state = match &mut *ptr { Some(s) => s, None => return None };
 
-        let rx = tcp::SocketBuffer::new(alloc::vec![0u8; 4096]);
-        let tx = tcp::SocketBuffer::new(alloc::vec![0u8; 4096]);
+        // The stack is only polled once per GUI frame / console tick, so the
+        // receive window bounds throughput: with 4 KB a web page crawled in
+        // one tiny window per poll. 64 KB (smoltcp negotiates window scaling)
+        // lets a whole TLS record or HTML page arrive between polls.
+        let rx = tcp::SocketBuffer::new(alloc::vec![0u8; 64 * 1024]);
+        let tx = tcp::SocketBuffer::new(alloc::vec![0u8; 16 * 1024]);
         Some(state.sockets.add(TcpSocket::new(rx, tx)))
     }
 }

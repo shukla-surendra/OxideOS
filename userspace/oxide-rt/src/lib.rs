@@ -250,6 +250,7 @@ pub mod sys {
     pub const CHMOD:    u64 = 90;
     pub const CHOWN:    u64 = 92;
     pub const GETTIME:  u64 = 96;
+    pub const CLOCK_GETTIME: u64 = 228;
     // OxideOS-specific (≥ 400)
     pub const PRINT:        u64 = 400;
     pub const GETCHAR:      u64 = 401;
@@ -535,6 +536,15 @@ pub fn getchar() -> Option<u8> {
 #[inline]
 pub fn get_time() -> u64 {
     unsafe { raw::syscall0(sys::GETTIME) as u64 }
+}
+
+/// Wall-clock time in seconds since 1970-01-01 UTC, from the hardware clock.
+/// `None` if the kernel has no clock or it reads as before 2024 (unset).
+pub fn unix_time() -> Option<u64> {
+    let mut ts = [0u64; 2];
+    let r = unsafe { raw::syscall2(sys::CLOCK_GETTIME, 0, ts.as_mut_ptr() as u64) };
+    // 1_704_067_200 = 2024-01-01T00:00:00Z.
+    if r < 0 || ts[0] < 1_704_067_200 { None } else { Some(ts[0]) }
 }
 
 /// Return the current process PID.

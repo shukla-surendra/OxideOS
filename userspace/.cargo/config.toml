@@ -7,6 +7,11 @@ rustflags = [
     "-C", "link-arg=--gc-sections",
     "-C", "relocation-model=static",
     "-C", "code-model=kernel",
+    # RustCrypto's AES-NI / CLMUL backends need SSE, which this soft-float
+    # target lacks (LLVM aborts compiling them). Force the portable,
+    # constant-time software implementations used by the browser's TLS.
+    "--cfg", "aes_force_soft",
+    "--cfg", "polyval_force_soft",
 ]
 
 [unstable]

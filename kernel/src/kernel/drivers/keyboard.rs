@@ -283,6 +283,9 @@ unsafe fn dispatch_raw_key(kc: KeyCode) {
                     cb(byte);
                 }
             }
+            if let Some(gui_cb) = GUI_KEY_CALLBACK {
+                gui_cb(byte);
+            }
         }
         return;
     }
@@ -305,6 +308,14 @@ unsafe fn dispatch_raw_key(kc: KeyCode) {
     if let Some(seq) = vt100 {
         for &byte in seq {
             crate::kernel::stdin::push(byte);
+            // Windowed userspace apps (browser, editors) read keys from the
+            // GUI event queue, not stdin: without this they never saw
+            // arrows or PgUp/PgDn.
+            unsafe {
+                if let Some(gui_cb) = GUI_KEY_CALLBACK {
+                    gui_cb(byte);
+                }
+            }
         }
     }
 
