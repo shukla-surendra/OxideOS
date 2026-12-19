@@ -187,7 +187,7 @@ pub static BASH: &[u8] =
 pub static SYSMON: &[u8] =
     include_bytes!("../../../../userspace/bin/sysmon.elf");
 
-/// browser — lightweight HTTP text browser with link navigation.
+/// browser — text web browser (HTTP + HTTPS/TLS 1.3) with link navigation.
 pub static BROWSER: &[u8] =
     include_bytes!("../../../../userspace/bin/browser.elf");
 

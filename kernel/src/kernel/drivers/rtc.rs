@@ -207,3 +207,32 @@ pub fn format_time_ampm(buf: &mut [u8]) -> usize {
     buf[10] = suffix[1];
     11
 }
+
+/// Seconds since 1970-01-01 00:00:00 UTC, read from the hardware clock.
+///
+/// The fields are read until two consecutive reads agree, so a rollover in
+/// the middle (23:59:59 → 00:00:00) cannot produce a time a day off.
+pub fn unix_time() -> u64 {
+    let read = || (read_year(), read_date(), read_time());
+    let mut a = read();
+    loop {
+        let b = read();
+        if a == b { break; }
+        a = b;
+    }
+    let (year, (_, day, month), (h, m, s)) = a;
+    days_from_civil(year as i64, month as i64, day as i64) as u64 * 86_400
+        + h as u64 * 3_600 + m as u64 * 60 + s as u64
+}
+
+/// Days since the Unix epoch for a proleptic Gregorian date (Howard Hinnant's
+/// `days_from_civil`). Dates before 1970 clamp to 0.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    (era * 146_097 + doe - 719_468).max(0)
+}

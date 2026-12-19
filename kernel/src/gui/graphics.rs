@@ -307,6 +307,26 @@ impl Graphics {
         }
     }
 
+    /// Blend opaque `color` over the existing pixel with opacity `alpha`
+    /// (0 = keep background, 255 = replace). The colour's own alpha byte is
+    /// ignored, so plain `0x00RRGGBB` literals work as text colours.
+    #[inline]
+    pub fn blend_pixel(&self, x: u64, y: u64, color: u32, alpha: u8) {
+        if x >= self.width || y >= self.height || alpha == 0 { return; }
+        let off = self.pixel_offset(x, y);
+        unsafe {
+            let p = self.back_buffer.add(off);
+            if alpha == 255 { *p = color | 0xFF00_0000; return; }
+            let bg = *p;
+            let a = alpha as u32;
+            let ia = 255 - a;
+            // Blend R|B and G in parallel lanes (8-bit channels, 16-bit room).
+            let rb = ((color & 0x00FF_00FF) * a + (bg & 0x00FF_00FF) * ia + 0x0080_0080) >> 8;
+            let g  = ((color & 0x0000_FF00) * a + (bg & 0x0000_FF00) * ia + 0x0000_8000) >> 8;
+            *p = 0xFF00_0000 | (rb & 0x00FF_00FF) | (g & 0x0000_FF00);
+        }
+    }
+
     /// Put a pixel with alpha blending.
     pub fn put_pixel_alpha(&self, x: u64, y: u64, color: u32) {
         if x >= self.width || y >= self.height {
@@ -417,12 +437,50 @@ impl Graphics {
         }
     }
 
-    /// Draw a soft shadow for a rectangle.
+    /// Draw a soft, blurred drop shadow under a rounded rectangle.
+    ///
+    /// `radius` is the blur extent in pixels and `strength` the peak opacity.
+    /// The shadow is offset downward by a third of the radius (light from
+    /// above) and falls off quadratically with distance from a rounded-rect
+    /// outline, which reads as a real Gaussian-ish blur. Pixels under the
+    /// rectangle itself are skipped: the caller paints over them anyway.
     pub fn draw_soft_shadow(&self, x: u64, y: u64, w: u64, h: u64, radius: u64, strength: u8) {
-        for i in 1..=radius {
-            let alpha = (strength as u32 * (radius - i + 1) as u32 / radius as u32) as u8;
-            let color = ((alpha as u32) << 24) | 0x000000;
-            self.draw_rounded_rect(x + i, y + i, w, h, 8, color, 1);
+        if w == 0 || h == 0 || radius == 0 || strength == 0 { return; }
+        let r = radius as i64;
+        let corner: i64 = 10;
+        let (x, y, w, h) = (x as i64, y as i64, w as i64, h as i64);
+        let sy = y + r / 3; // shadow rect origin, nudged down
+        // Inner box the corner distance is measured from.
+        let (ix0, iy0) = (x + corner, sy + corner);
+        let (ix1, iy1) = (x + w - corner, sy + h - corner);
+        let rr = r * r;
+        let x0 = (x - r).max(0);
+        let y0 = (sy - r).max(0);
+        let x1 = (x + w + r).min(self.width as i64);
+        let y1 = (sy + h + r).min(self.height as i64);
+        for py in y0..y1 {
+            let inside_y = py >= y && py < y + h;
+            let dy = if py < iy0 { iy0 - py } else if py >= iy1 { py - iy1 + 1 } else { 0 };
+            let mut px = x0;
+            while px < x1 {
+                // Skip the span covered by the rectangle itself.
+                if inside_y && px >= x && px < x + w { px = x + w; continue; }
+                let dx = if px < ix0 { ix0 - px } else if px >= ix1 { px - ix1 + 1 } else { 0 };
+                // Distance outside the rounded outline, squared, in px.
+                let d2 = dx * dx + dy * dy;
+                let c2 = corner * corner;
+                if d2 > c2 {
+                    // Quadratic falloff over `r` px past the rounded outline.
+                    let dist = isqrt(d2 as u64) as i64 - corner;
+                    if dist >= r { px += 1; continue; }
+                    let t = (r - dist) as u32; // 1..=r
+                    let a = strength as u32 * t * t / (rr as u32);
+                    self.blend_pixel(px as u64, py as u64, 0, a as u8);
+                } else {
+                    self.blend_pixel(px as u64, py as u64, 0, strength);
+                }
+                px += 1;
+            }
         }
     }
 
@@ -785,4 +843,15 @@ impl Graphics {
                                       fill, Self::lerp_color(fill, 0xFF00D4FF, 200));
         }
     }
+}
+
+/// Integer square root (floor), for shadow falloff.
+#[inline]
+fn isqrt(n: u64) -> u64 {
+    if n < 2 { return n; }
+    // Newton's method; converges in a handful of steps for screen distances.
+    let mut x = n;
+    let mut y = (x + 1) / 2;
+    while y < x { x = y; y = (x + n / x) / 2; }
+    x
 }
