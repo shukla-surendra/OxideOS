@@ -84,6 +84,23 @@ jobs:
           path: oxide_os-x86_64.iso
           retention-days: 7
 
+      # Everything above only proves the kernel compiles. Boot the headless
+      # build and drive its serial shell so a kernel that panics at boot, or a
+      # console that stops taking input, fails CI too. Runs after the upload
+      # because it rebuilds oxide_os-x86_64.iso with GUI=0.
+      - name: Boot smoke test (headless)
+        run: |
+          sudo apt-get install -y qemu-system-x86
+          make smoke-headless
+
+      - name: Upload smoke test transcript
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-headless.log
+          path: smoke-headless.log
+          retention-days: 7
+
   # Mirror of the port's own rule "x86-64 must stay green": nothing kept the
   # *ARM* build green either, so a broken aarch64 port could land unnoticed.
   #

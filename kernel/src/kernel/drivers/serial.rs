@@ -114,6 +114,30 @@ impl SerialPort {
         }
     }
 
+    /// Write a 64-bit value in hex with a `0x` prefix and no zero padding.
+    pub unsafe fn write_hex64(&self, value: u64) {
+        unsafe {
+            self.write_str("0x");
+            let mut started = false;
+            for shift in (0..16).rev() {
+                let digit = ((value >> (shift * 4)) & 0xF) as u8;
+                if digit == 0 && !started && shift != 0 { continue; }
+                started = true;
+                self.write_byte(if digit < 10 { b'0' + digit } else { b'A' + (digit - 10) });
+            }
+        }
+    }
+
+    /// Write exactly `width` hex digits, zero-padded, with no prefix.
+    pub unsafe fn write_hex_padded(&self, value: u64, width: u32) {
+        unsafe {
+            for shift in (0..width).rev() {
+                let digit = ((value >> (shift * 4)) & 0xF) as u8;
+                self.write_byte(if digit < 10 { b'0' + digit } else { b'A' + (digit - 10) });
+            }
+        }
+    }
+
     /// Write a decimal number
     pub unsafe fn write_decimal(&self, mut value: u32) {
         if value == 0 {
