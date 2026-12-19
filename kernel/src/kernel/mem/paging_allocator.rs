@@ -31,9 +31,17 @@ impl PageTableFlags {
     /// (9-11), architecturally ignored by the MMU for all paging-structure
     /// entries, so it is safe to repurpose for OS bookkeeping.
     const COW:          u64 = 1 << 9;
+    /// Page-level write-through and cache-disable: together they make the
+    /// page strong-uncacheable (UC) under the default PAT, as MMIO requires.
+    const WRITE_THROUGH: u64 = 1 << 3;
+    const CACHE_DISABLE: u64 = 1 << 4;
     const NO_EXECUTE:   u64 = 1 << 63;
 
     fn kernel_flags() -> Self { Self(Self::PRESENT | Self::WRITABLE) }
+
+    fn mmio_flags() -> Self {
+        Self(Self::PRESENT | Self::WRITABLE | Self::WRITE_THROUGH | Self::CACHE_DISABLE)
+    }
 
     fn user_flags(writable: bool, executable: bool) -> Self {
         let mut f = Self(Self::PRESENT | Self::USER);
@@ -125,8 +133,10 @@ impl PhysicalFrameAllocator {
                     // that Limine may have placed below that boundary.
                     let safe  = core::cmp::max(start, 8192); // 8192 * 4096 = 32 MB
 
-                    if safe < 65536 {
-                        let end = core::cmp::min(start + count, 65536);
+                    let end = core::cmp::min(start + count, 65536);
+                    // Regions that lie entirely below the 32 MB guard (or
+                    // above the 256 MB tracking limit) contribute nothing.
+                    if safe < end {
                         for frame in safe..end {
                             self.mark_free(frame);
                             self.total_frames += 1;
@@ -224,6 +234,32 @@ impl PhysicalFrameAllocator {
                 self.next_frame.store((frame + 1) % 65536, Ordering::Relaxed);
                 self.allocated_frames.fetch_add(1, Ordering::Relaxed);
                 return Some((frame * 4096) as u64);
+            }
+        }
+        None
+    }
+
+    /// Allocate `count` physically consecutive frames.  Returns the physical
+    /// address of the first one.  First-fit scan of the bitmap; used for
+    /// device DMA buffers, which must not straddle discontiguous frames.
+    fn allocate_contiguous(&mut self, count: usize) -> Option<u64> {
+        if count == 0 { return None; }
+        let mut run_start = 0usize;
+        let mut run_len   = 0usize;
+        for frame in 0..65536usize {
+            if self.is_free(frame) {
+                if run_len == 0 { run_start = frame; }
+                run_len += 1;
+                if run_len == count {
+                    for f in run_start..run_start + count {
+                        self.mark_used(f);
+                        self.refcount[f] = 1;
+                    }
+                    self.allocated_frames.fetch_add(count, Ordering::Relaxed);
+                    return Some((run_start * 4096) as u64);
+                }
+            } else {
+                run_len = 0;
             }
         }
         None
@@ -455,16 +491,13 @@ impl PagingAllocator {
         inner.next_virt_addr.store(SLAB_START + SLAB_SIZE, Ordering::Relaxed);
 
         unsafe {
-            SERIAL_PORT.write_str("Slab: 0x");
-            SERIAL_PORT.write_hex((SLAB_START >> 32) as u32);
-            SERIAL_PORT.write_hex(SLAB_START as u32);
+            SERIAL_PORT.write_str("Slab: ");
+            SERIAL_PORT.write_hex64(SLAB_START as u64);
             SERIAL_PORT.write_str(" (16 MB, linked_list_allocator)\n");
-            SERIAL_PORT.write_str("Heap: 0x");
-            SERIAL_PORT.write_hex((inner.heap_start >> 32) as u32);
-            SERIAL_PORT.write_hex(inner.heap_start as u32);
-            SERIAL_PORT.write_str(" - 0x");
-            SERIAL_PORT.write_hex((inner.heap_end >> 32) as u32);
-            SERIAL_PORT.write_hex(inner.heap_end as u32);
+            SERIAL_PORT.write_str("Heap: ");
+            SERIAL_PORT.write_hex64(inner.heap_start as u64);
+            SERIAL_PORT.write_str(" - ");
+            SERIAL_PORT.write_hex64(inner.heap_end as u64);
             SERIAL_PORT.write_str("\n");
         }
 
@@ -632,6 +665,44 @@ pub unsafe fn map_kernel_region(
         }
     }
     Ok(())
+}
+
+/// Kernel virtual window for device MMIO: 2 GB into the heap's L4 slot (510).
+///
+/// That L4 entry exists from boot and is copied into every process page table,
+/// so mappings added here later are visible everywhere.  Limine never maps
+/// this range, so there are no huge pages to trip over when walking it.
+const MMIO_WINDOW_START: usize = 0xFFFF_FF00_8000_0000;
+const MMIO_WINDOW_END:   usize = 0xFFFF_FF00_C000_0000; // 1 GB of MMIO space
+static MMIO_NEXT: AtomicUsize = AtomicUsize::new(MMIO_WINDOW_START);
+
+/// Map `size` bytes of device registers at physical `phys` as uncacheable,
+/// kernel-only memory.  Returns the virtual address that corresponds to
+/// `phys` (offset within the page preserved).
+pub unsafe fn map_mmio(phys: u64, size: usize) -> Result<usize, &'static str> {
+    let inner = unsafe { &mut *ALLOCATOR.inner.get() };
+    if !inner.initialized.load(Ordering::Relaxed) {
+        return Err("Paging allocator not initialized");
+    }
+    let page_off  = (phys & 0xFFF) as usize;
+    let phys_base = phys & !0xFFF;
+    let num_pages = (page_off + size + 4095) / 4096;
+    let virt_base = MMIO_NEXT.fetch_add(num_pages * 4096, Ordering::Relaxed);
+    if virt_base + num_pages * 4096 > MMIO_WINDOW_END {
+        return Err("MMIO window exhausted");
+    }
+    let ptm = inner.page_table_manager.as_mut().ok_or("PTM unavailable")?;
+    for i in 0..num_pages {
+        unsafe {
+            ptm.map(
+                (virt_base + i * 4096) as u64,
+                phys_base + (i * 4096) as u64,
+                PageTableFlags::mmio_flags(),
+                &mut inner.frame_allocator,
+            )?;
+        }
+    }
+    Ok(virt_base + page_off)
 }
 
 pub unsafe fn init_paging_heap(memory_map: &MemoryMapRequest) {
@@ -1007,6 +1078,24 @@ pub unsafe fn alloc_phys_frames(num_pages: usize) -> u64 {
                        // because we map each page individually below.
     }
     first
+}
+
+/// Allocate `size` bytes of zeroed, physically contiguous memory for device
+/// DMA.  Returns its kernel virtual address in the HHDM, so `virt - hhdm` is
+/// the physical address a device must be given.
+///
+/// Kernel-heap memory (`Box`, `Vec`) is *not* suitable for DMA: it lives at
+/// 0xFFFFFF00_0000_0000, outside the HHDM, and its pages are not physically
+/// contiguous.  The returned memory is never freed.
+pub unsafe fn alloc_dma(size: usize) -> Option<usize> {
+    let inner = unsafe { &mut *ALLOCATOR.inner.get() };
+    if !inner.initialized.load(Ordering::Relaxed) { return None; }
+    let hho = inner.page_table_manager.as_ref()?.higher_half_offset;
+    let pages = (size + 4095) / 4096;
+    let phys = inner.frame_allocator.allocate_contiguous(pages)?;
+    let virt = (phys + hho) as usize;
+    unsafe { core::ptr::write_bytes(virt as *mut u8, 0, pages * 4096); }
+    Some(virt)
 }
 
 /// Map `num_pages` physical frames (starting at `phys_base`, each `4096` bytes apart

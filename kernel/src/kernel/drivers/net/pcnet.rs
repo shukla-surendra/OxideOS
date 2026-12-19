@@ -12,7 +12,6 @@
 
 extern crate alloc;
 
-use alloc::boxed::Box;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::arch::asm;
 use super::pci;
@@ -105,13 +104,13 @@ struct InitBlock {
 pub struct PCnet {
     io:      u16,
     pub mac: [u8; 6],
-    rx:      Box<[RxDesc; RX_N]>,
-    rx_bufs: Box<[[u8; BUF_SZ]; RX_N]>,
+    rx:      &'static mut [RxDesc; RX_N],
+    rx_bufs: &'static mut [[u8; BUF_SZ]; RX_N],
     rx_idx:  usize,
-    tx:      Box<[TxDesc; TX_N]>,
-    tx_bufs: Box<[[u8; BUF_SZ]; TX_N]>,
+    tx:      &'static mut [TxDesc; TX_N],
+    tx_bufs: &'static mut [[u8; BUF_SZ]; TX_N],
     tx_idx:  usize,
-    _init:   Box<InitBlock>, // kept alive for DMA lifetime
+    _init:   &'static mut InitBlock, // kept alive for DMA lifetime
 }
 
 pub static mut DRIVER:  Option<PCnet> = None;
@@ -142,7 +141,7 @@ pub unsafe fn init() -> bool {
         }
     };
 
-    sp.write_str("[net] PCnet io=0x");
+    sp.write_str("[net] PCnet io=");
     sp.write_hex(io as u32);
     sp.write_str("\n");
 
@@ -167,19 +166,22 @@ pub unsafe fn init() -> bool {
     bcr_write(io, 20, 0x0102);
 
     // 5. Build ring buffers.
-    let mut rx = Box::new([RxDesc::default(); RX_N]);
-    let rx_bufs: Box<[[u8; BUF_SZ]; RX_N]> = Box::new([[0u8; BUF_SZ]; RX_N]);
+    // Rings, buffers and the init block are all read by the card via DMA, so
+    // they must live in physically contiguous HHDM memory (see dma_zeroed).
+    let rx: &'static mut [RxDesc; RX_N] = super::dma_zeroed();
+    let rx_bufs: &'static mut [[u8; BUF_SZ]; RX_N] = super::dma_zeroed();
     for i in 0..RX_N {
         rx[i].addr   = virt_to_phys(rx_bufs[i].as_ptr());
         rx[i].blen   = -(BUF_SZ as i16);
         rx[i].status = OWN; // give to card
     }
 
-    let mut tx = Box::new([TxDesc::default(); TX_N]);
-    let tx_bufs: Box<[[u8; BUF_SZ]; TX_N]> = Box::new([[0u8; BUF_SZ]; TX_N]);
+    let tx: &'static mut [TxDesc; TX_N] = super::dma_zeroed();
+    let tx_bufs: &'static mut [[u8; BUF_SZ]; TX_N] = super::dma_zeroed();
 
     // 6. Build init block.
-    let init = Box::new(InitBlock {
+    let init: &'static mut InitBlock = super::dma_zeroed();
+    *init = InitBlock {
         mode:    0x0000,
         rlen:    RX_LOG2 << 4,
         tlen:    TX_LOG2 << 4,
@@ -188,7 +190,7 @@ pub unsafe fn init() -> bool {
         ladrf:   [0; 2],
         rx_base: virt_to_phys(rx.as_ptr() as *const u8),
         tx_base: virt_to_phys(tx.as_ptr() as *const u8),
-    });
+    };
 
     let init_phys = virt_to_phys(&*init as *const InitBlock as *const u8);
 

@@ -108,9 +108,9 @@ pub unsafe fn handle_keyboard_interrupt() {
         asm!("in al, 0x60", out("al") scancode, options(nostack, nomem));
 
         if KEYBOARD_DEBUG_LOGGING {
-            SERIAL_PORT.write_str("[KBD-IRQ sc=0x");
+            SERIAL_PORT.write_str("[KBD-IRQ sc=");
             SERIAL_PORT.write_hex(scancode as u32);
-            SERIAL_PORT.write_str(" st=0x");
+            SERIAL_PORT.write_str(" st=");
             SERIAL_PORT.write_hex(status as u32);
             SERIAL_PORT.write_str("]\n");
         }
@@ -135,7 +135,7 @@ pub unsafe fn poll() {
             asm!("in al, 0x60", out("al") scancode, options(nostack, nomem));
             if (status & 0x20) == 0 {
                 if KEYBOARD_DEBUG_LOGGING {
-                    SERIAL_PORT.write_str("[KBD-POLL sc=0x");
+                    SERIAL_PORT.write_str("[KBD-POLL sc=");
                     SERIAL_PORT.write_hex(scancode as u32);
                     SERIAL_PORT.write_str("]\n");
                 }
@@ -239,7 +239,7 @@ unsafe fn dispatch_unicode(c: char) {
 
     if KEYBOARD_DEBUG_LOGGING {
         unsafe {
-            SERIAL_PORT.write_str("[CHAR 0x");
+            SERIAL_PORT.write_str("[CHAR ");
             SERIAL_PORT.write_hex(byte as u32);
             SERIAL_PORT.write_str("]\n");
         }

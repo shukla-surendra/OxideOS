@@ -10,7 +10,7 @@ pub unsafe fn init(freq_hz: u32) {
     
     // Validate divisor
     if divisor > 0xFFFF {
-        SERIAL_PORT.write_str("64-bit Timer init - ERROR: Divisor too large: 0x");
+        SERIAL_PORT.write_str("64-bit Timer init - ERROR: Divisor too large: ");
         SERIAL_PORT.write_hex(divisor);
         SERIAL_PORT.write_str("\n");
         return;
@@ -22,7 +22,7 @@ pub unsafe fn init(freq_hz: u32) {
     
     SERIAL_PORT.write_str("64-bit Timer init - Frequency: ");
     SERIAL_PORT.write_decimal(freq_hz);
-    SERIAL_PORT.write_str("Hz, Divisor: 0x");
+    SERIAL_PORT.write_str("Hz, Divisor: ");
     SERIAL_PORT.write_hex(divisor);
     SERIAL_PORT.write_str("\n");
     
@@ -51,9 +51,9 @@ pub unsafe fn init(freq_hz: u32) {
         options(nostack, nomem)
     );
     
-    SERIAL_PORT.write_str("64-bit PIT programmed - Command: 0x34, Divisor Low: 0x");
+    SERIAL_PORT.write_str("64-bit PIT programmed - Command: 0x34, Divisor Low: ");
     SERIAL_PORT.write_hex(divisor_low as u32);
-    SERIAL_PORT.write_str(", High: 0x");
+    SERIAL_PORT.write_str(", High: ");
     SERIAL_PORT.write_hex(divisor_high as u32);
     SERIAL_PORT.write_str("\n");
 }

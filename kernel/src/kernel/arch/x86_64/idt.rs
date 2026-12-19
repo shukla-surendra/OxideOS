@@ -125,7 +125,7 @@ pub fn init() {
         let kernel_selector: u16;
         asm!("mov {0:x}, cs", out(reg) kernel_selector, options(nomem, nostack, preserves_flags));
 
-        SERIAL_PORT.write_str("64-bit IDT: Using kernel selector: 0x");
+        SERIAL_PORT.write_str("64-bit IDT: Using kernel selector: ");
         SERIAL_PORT.write_hex(kernel_selector as u32);
         SERIAL_PORT.write_str("\n");
 
@@ -201,10 +201,9 @@ pub fn init() {
         IDT_DESCRIPTOR.limit = idt_limit;
         IDT_DESCRIPTOR.base = idt_base;
 
-        SERIAL_PORT.write_str("64-bit IDT base: 0x");
-        SERIAL_PORT.write_hex((idt_base >> 32) as u32);
-        SERIAL_PORT.write_hex(idt_base as u32);
-        SERIAL_PORT.write_str(", limit: 0x");
+        SERIAL_PORT.write_str("64-bit IDT base: ");
+        SERIAL_PORT.write_hex64(idt_base as u64);
+        SERIAL_PORT.write_str(", limit: ");
         SERIAL_PORT.write_hex(idt_limit as u32);
         SERIAL_PORT.write_str("\n");
 
@@ -223,10 +222,9 @@ pub fn init() {
             readback[6], readback[7], readback[8], readback[9]
         ]);
 
-        SERIAL_PORT.write_str("IDT readback - base: 0x");
-        SERIAL_PORT.write_hex((rb_base >> 32) as u32);
-        SERIAL_PORT.write_hex(rb_base as u32);
-        SERIAL_PORT.write_str(", limit: 0x");
+        SERIAL_PORT.write_str("IDT readback - base: ");
+        SERIAL_PORT.write_hex64(rb_base as u64);
+        SERIAL_PORT.write_str(", limit: ");
         SERIAL_PORT.write_hex(rb_limit as u32);
         SERIAL_PORT.write_str("\n");
 

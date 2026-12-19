@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Boot smoke test for the headless (GUI=0) kernel.
+
+Boots the ISO in QEMU with the serial port on stdio, then drives the userspace
+shell over serial the way a user would and checks what comes back:
+
+  1. boot brings up the NIC and gets a DHCP lease from QEMU's user-mode
+     network, then reaches the shell prompt
+  2. a command runs and its output is the *result*, not just the echo of the
+     typed line (variable expansion tells the two apart)
+  3. Ctrl+C interrupts a long-running program and the prompt returns
+  4. `exit` makes the console respawn the shell
+
+Any kernel panic or CPU exception banner fails the run immediately.  The full
+serial transcript is written to the log file so a CI failure can be read
+afterwards.
+
+Usage: smoke-headless.py ISO [--log FILE] [--qemu BIN] [--nic MODEL] [--boot-timeout SECS]
+"""
+
+import argparse
+import os
+import select
+import subprocess
+import sys
+import time
+
+PROMPT = b"$ "
+FATAL = (b"KERNEL PANIC", b"CPU EXCEPTION")
+
+
+class Failure(Exception):
+    pass
+
+
+class Serial:
+    """The QEMU process plus everything it has written so far."""
+
+    def __init__(self, cmd, log_path):
+        self.proc = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, bufsize=0)
+        self.buf = b""
+        self.pos = 0  # everything before this has already been matched
+        self.log = open(log_path, "wb")
+
+    def _read(self, deadline):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        ready, _, _ = select.select([self.proc.stdout], [], [], min(remaining, 0.5))
+        if not ready:
+            return
+        chunk = os.read(self.proc.stdout.fileno(), 4096)
+        if not chunk:
+            raise Failure("QEMU exited (code %s)" % self.proc.poll())
+        self.buf += chunk
+        self.log.write(chunk)
+        self.log.flush()
+        for marker in FATAL:
+            if marker in self.buf:
+                raise Failure("kernel reported %r" % marker.decode())
+
+    def expect(self, needle, timeout, what):
+        """Wait for `needle` after the last match; consume up to its end."""
+        deadline = time.monotonic() + timeout
+        while True:
+            idx = self.buf.find(needle, self.pos)
+            if idx >= 0:
+                self.pos = idx + len(needle)
+                return
+            if time.monotonic() >= deadline:
+                raise Failure("timed out after %ss waiting for %s (%r)"
+                              % (timeout, what, needle.decode(errors="replace")))
+            self._read(deadline)
+
+    def send(self, data):
+        # Terminals send CR for Enter; the console translates it, so send what
+        # a real terminal would rather than a bare LF.
+        self.proc.stdin.write(data)
+        self.proc.stdin.flush()
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait()
+        self.log.close()
+
+
+def run(args):
+    cmd = [
+        args.qemu,
+        "-M", "pc", "-cpu", "max", "-m", "2G",
+        "-serial", "stdio", "-display", "none", "-no-reboot",
+        "-cdrom", args.iso, "-boot", "d",
+        # Pin the NIC so the DHCP check below tests a known driver.
+        "-netdev", "user,id=net0", "-device", args.nic + ",netdev=net0",
+    ]
+    s = Serial(cmd, args.log)
+    try:
+        step("boot: NIC up and DHCP lease (%s)" % args.nic)
+        # A lease proves frames go out and come back through the driver's DMA
+        # rings; the static fallback would print "DHCP timeout" instead.
+        s.expect(b"[net] DHCP lease", args.boot_timeout, "a DHCP lease")
+
+        step("boot to shell prompt")
+        s.expect(b"headless console", args.boot_timeout, "the headless console banner")
+        s.expect(PROMPT, 30, "the first shell prompt")
+
+        step("run a command")
+        s.send(b"export SMOKE=passed\r")
+        s.expect(PROMPT, 10, "prompt after export")
+        # The shell echoes the typed line, which contains "$SMOKE"; only the
+        # command's real output contains the expanded "smoke-passed".
+        s.send(b"echo smoke-$SMOKE\r")
+        s.expect(b"smoke-passed", 10, "the expanded echo output")
+        s.expect(PROMPT, 10, "prompt after echo")
+
+        step("Ctrl+C interrupts a running program")
+        s.send(b"sleep 60\r")
+        s.expect(b"sleep 60", 10, "the shell echoing the sleep command")
+        time.sleep(2)  # let the child start before interrupting it
+        s.send(b"\x03")
+        # sleep would hold the prompt for 60s; getting it back quickly means
+        # the SIGINT reached the child.
+        s.expect(PROMPT, 15, "prompt after Ctrl+C")
+
+        step("exit respawns the shell")
+        s.send(b"exit\r")
+        s.expect(b"shell exited", 10, "the console noticing the shell exit")
+        s.expect(PROMPT, 30, "the respawned shell's prompt")
+    finally:
+        s.close()
+
+
+def step(name):
+    print("smoke: " + name, flush=True)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("iso")
+    p.add_argument("--log", default="smoke-headless.log")
+    p.add_argument("--qemu", default="qemu-system-x86_64")
+    p.add_argument("--nic", default="e1000",
+                   help="QEMU NIC model: e1000, rtl8139 or pcnet")
+    p.add_argument("--boot-timeout", type=float, default=180,
+                   help="seconds to reach the console (TCG in CI is slow)")
+    args = p.parse_args()
+
+    start = time.monotonic()
+    try:
+        run(args)
+    except Failure as e:
+        print("smoke: FAIL: %s" % e, file=sys.stderr)
+        print("smoke: serial transcript in %s" % args.log, file=sys.stderr)
+        try:
+            with open(args.log, "rb") as f:
+                tail = f.read()[-3000:]
+            sys.stderr.write("---- last serial output ----\n")
+            sys.stderr.write(tail.decode(errors="replace") + "\n")
+        except OSError:
+            pass
+        return 1
+    print("smoke: PASS in %.1fs (transcript in %s)" % (time.monotonic() - start, args.log))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

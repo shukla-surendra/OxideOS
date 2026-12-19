@@ -113,7 +113,7 @@ pub unsafe fn init() {
                 if e.partition_type != 0 {
                     SERIAL_PORT.write_str("  [");
                     SERIAL_PORT.write_decimal(i as u32);
-                    SERIAL_PORT.write_str("] type=0x");
+                    SERIAL_PORT.write_str("] type=");
                     SERIAL_PORT.write_hex(e.partition_type as u32);
                     SERIAL_PORT.write_str(" lba=");
                     SERIAL_PORT.write_decimal(e.start_lba);
