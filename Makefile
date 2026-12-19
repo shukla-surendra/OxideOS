@@ -233,6 +233,16 @@ run-gui: run-gui-$(KARCH)
 run-headless:
 	$(MAKE) run-headless-$(KARCH) GUI=0
 
+# smoke-headless: build the GUI=0 ISO, boot it in QEMU (BIOS, no firmware
+# download needed) and drive the serial shell: run a command, Ctrl+C a running
+# program, exit and check the shell respawns. Fails on any kernel panic.
+# Overwrites $(IMAGE_NAME).iso with the headless build. x86_64 only for now:
+# the aarch64 kernel has no scheduler, so there is no shell to drive.
+.PHONY: smoke-headless
+smoke-headless:
+	$(MAKE) $(IMAGE_NAME).iso GUI=0
+	python3 tools/smoke-headless.py $(IMAGE_NAME).iso --log smoke-headless.log
+
 .PHONY: run-hdd
 run-hdd: run-hdd-$(KARCH)
 

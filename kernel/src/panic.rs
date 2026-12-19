@@ -179,15 +179,15 @@ unsafe fn print_register_dump() {
             options(nostack, nomem)
         );
 
-        SERIAL_PORT.write_str("  EAX: 0x");
+        SERIAL_PORT.write_str("  EAX: ");
         SERIAL_PORT.write_hex(eax);
-        SERIAL_PORT.write_str("  EBX: 0x");
+        SERIAL_PORT.write_str("  EBX: ");
         SERIAL_PORT.write_hex(ebx);
         SERIAL_PORT.write_str("\n");
 
-        SERIAL_PORT.write_str("  ECX: 0x");
+        SERIAL_PORT.write_str("  ECX: ");
         SERIAL_PORT.write_hex(ecx);
-        SERIAL_PORT.write_str("  EDX: 0x");
+        SERIAL_PORT.write_str("  EDX: ");
         SERIAL_PORT.write_hex(edx);
         SERIAL_PORT.write_str("\n");
     }

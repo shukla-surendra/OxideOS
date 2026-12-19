@@ -86,7 +86,7 @@ pub extern "C" fn isr_common_handler(frame: *mut InterruptFrame) {
             SERIAL_PORT.write_str("[64-INT:");
             SERIAL_PORT.write_decimal(int_no as u32);
             if err_code != 0 {
-                SERIAL_PORT.write_str(" ERR:0x");
+                SERIAL_PORT.write_str(" ERR:");
                 SERIAL_PORT.write_hex(err_code as u32);
             }
             SERIAL_PORT.write_str("] ");
@@ -228,7 +228,7 @@ unsafe fn handle_mouse_interrupt() {
         SERIAL_PORT.write_str("MOUSE_INT #");
         SERIAL_PORT.write_decimal(MOUSE_INTERRUPT_COUNT as u32);
         SERIAL_PORT.write_str(" fired!\n");
-        SERIAL_PORT.write_str("  Status: 0x");
+        SERIAL_PORT.write_str("  Status: ");
         SERIAL_PORT.write_hex(status as u32);
         if (status & 0x20) != 0 {
             SERIAL_PORT.write_str(" (mouse data)");
@@ -395,35 +395,27 @@ fn handle_cpu_exception_64(int_no: u64, err_code: u64, frame: *mut InterruptFram
             SERIAL_PORT.write_decimal(int_no as u32);
             SERIAL_PORT.write_str(" pid=");
             SERIAL_PORT.write_decimal(pid as u32);
-            SERIAL_PORT.write_str(" rip=0x");
-            SERIAL_PORT.write_hex(((*frame).rip >> 32) as u32);
-            SERIAL_PORT.write_hex((*frame).rip as u32);
-            SERIAL_PORT.write_str(" cr2=0x");
-            SERIAL_PORT.write_hex((fault_addr >> 32) as u32);
-            SERIAL_PORT.write_hex(fault_addr as u32);
+            SERIAL_PORT.write_str(" rip=");
+            SERIAL_PORT.write_hex64((*frame).rip as u64);
+            SERIAL_PORT.write_str(" cr2=");
+            SERIAL_PORT.write_hex64(fault_addr as u64);
             SERIAL_PORT.write_str("\n");
 
             // Dump registers and stack for diagnosis
             let user_rsp = (*frame).rsp;
-            SERIAL_PORT.write_str("  rsp=0x");
-            SERIAL_PORT.write_hex((user_rsp >> 32) as u32);
-            SERIAL_PORT.write_hex(user_rsp as u32);
-            SERIAL_PORT.write_str(" rax=0x");
-            SERIAL_PORT.write_hex(((*frame).rax >> 32) as u32);
-            SERIAL_PORT.write_hex((*frame).rax as u32);
-            SERIAL_PORT.write_str(" rbx=0x");
-            SERIAL_PORT.write_hex(((*frame).rbx >> 32) as u32);
-            SERIAL_PORT.write_hex((*frame).rbx as u32);
+            SERIAL_PORT.write_str("  rsp=");
+            SERIAL_PORT.write_hex64(user_rsp as u64);
+            SERIAL_PORT.write_str(" rax=");
+            SERIAL_PORT.write_hex64((*frame).rax as u64);
+            SERIAL_PORT.write_str(" rbx=");
+            SERIAL_PORT.write_hex64((*frame).rbx as u64);
             SERIAL_PORT.write_str("\n");
-            SERIAL_PORT.write_str("  rdi=0x");
-            SERIAL_PORT.write_hex(((*frame).rdi >> 32) as u32);
-            SERIAL_PORT.write_hex((*frame).rdi as u32);
-            SERIAL_PORT.write_str(" rsi=0x");
-            SERIAL_PORT.write_hex(((*frame).rsi >> 32) as u32);
-            SERIAL_PORT.write_hex((*frame).rsi as u32);
-            SERIAL_PORT.write_str(" rdx=0x");
-            SERIAL_PORT.write_hex(((*frame).rdx >> 32) as u32);
-            SERIAL_PORT.write_hex((*frame).rdx as u32);
+            SERIAL_PORT.write_str("  rdi=");
+            SERIAL_PORT.write_hex64((*frame).rdi as u64);
+            SERIAL_PORT.write_str(" rsi=");
+            SERIAL_PORT.write_hex64((*frame).rsi as u64);
+            SERIAL_PORT.write_str(" rdx=");
+            SERIAL_PORT.write_hex64((*frame).rdx as u64);
             SERIAL_PORT.write_str("\n");
 
             // Dump [rsp+0..+48] to see what argv/envp look like
@@ -434,9 +426,8 @@ fn handle_cpu_exception_64(int_no: u64, err_code: u64, frame: *mut InterruptFram
                     let val = core::ptr::read_unaligned(base.add(i));
                     SERIAL_PORT.write_str("    [rsp+");
                     SERIAL_PORT.write_decimal((i * 8) as u32);
-                    SERIAL_PORT.write_str("]=0x");
-                    SERIAL_PORT.write_hex((val >> 32) as u32);
-                    SERIAL_PORT.write_hex(val as u32);
+                    SERIAL_PORT.write_str("]=");
+                    SERIAL_PORT.write_hex64(val as u64);
                     SERIAL_PORT.write_str("\n");
                 }
             }
@@ -486,37 +477,31 @@ fn handle_cpu_exception_64(int_no: u64, err_code: u64, frame: *mut InterruptFram
         SERIAL_PORT.write_str("\n");
 
         // Error code
-        SERIAL_PORT.write_str("Error Code: 0x");
-        SERIAL_PORT.write_hex((err_code >> 32) as u32);
-        SERIAL_PORT.write_hex(err_code as u32);
+        SERIAL_PORT.write_str("Error Code: ");
+        SERIAL_PORT.write_hex64(err_code as u64);
         SERIAL_PORT.write_str("\n");
 
         // Register dump
-        SERIAL_PORT.write_str("RIP: 0x");
-        SERIAL_PORT.write_hex(((*frame).rip >> 32) as u32);
-        SERIAL_PORT.write_hex((*frame).rip as u32);
+        SERIAL_PORT.write_str("RIP: ");
+        SERIAL_PORT.write_hex64((*frame).rip as u64);
         SERIAL_PORT.write_str("\n");
 
-        SERIAL_PORT.write_str("RSP: 0x");
-        SERIAL_PORT.write_hex(((*frame).rsp >> 32) as u32);
-        SERIAL_PORT.write_hex((*frame).rsp as u32);
+        SERIAL_PORT.write_str("RSP: ");
+        SERIAL_PORT.write_hex64((*frame).rsp as u64);
         SERIAL_PORT.write_str("\n");
 
-        SERIAL_PORT.write_str("RBP: 0x");
-        SERIAL_PORT.write_hex(((*frame).rbp >> 32) as u32);
-        SERIAL_PORT.write_hex((*frame).rbp as u32);
+        SERIAL_PORT.write_str("RBP: ");
+        SERIAL_PORT.write_hex64((*frame).rbp as u64);
         SERIAL_PORT.write_str("\n");
 
-        SERIAL_PORT.write_str("RAX: 0x");
-        SERIAL_PORT.write_hex(((*frame).rax >> 32) as u32);
-        SERIAL_PORT.write_hex((*frame).rax as u32);
+        SERIAL_PORT.write_str("RAX: ");
+        SERIAL_PORT.write_hex64((*frame).rax as u64);
         SERIAL_PORT.write_str("\n");
 
-        SERIAL_PORT.write_str("CS: 0x");
+        SERIAL_PORT.write_str("CS: ");
         SERIAL_PORT.write_hex((*frame).cs as u32);
-        SERIAL_PORT.write_str(" RFLAGS: 0x");
-        SERIAL_PORT.write_hex(((*frame).rflags >> 32) as u32);
-        SERIAL_PORT.write_hex((*frame).rflags as u32);
+        SERIAL_PORT.write_str(" RFLAGS: ");
+        SERIAL_PORT.write_hex64((*frame).rflags as u64);
         SERIAL_PORT.write_str("\n");
 
         // Special handling for specific exceptions
@@ -525,9 +510,8 @@ fn handle_cpu_exception_64(int_no: u64, err_code: u64, frame: *mut InterruptFram
                 // Page fault - read CR2 for fault address
                 let fault_addr: u64;
                 asm!("mov {}, cr2", out(reg) fault_addr, options(nomem, nostack, preserves_flags));
-                SERIAL_PORT.write_str("Page Fault Address: 0x");
-                SERIAL_PORT.write_hex((fault_addr >> 32) as u32);
-                SERIAL_PORT.write_hex(fault_addr as u32);
+                SERIAL_PORT.write_str("Page Fault Address: ");
+                SERIAL_PORT.write_hex64(fault_addr as u64);
                 SERIAL_PORT.write_str("\n");
 
                 // Decode error code for page fault
@@ -540,7 +524,7 @@ fn handle_cpu_exception_64(int_no: u64, err_code: u64, frame: *mut InterruptFram
             13 => {
                 // General Protection Fault
                 if err_code != 0 {
-                    SERIAL_PORT.write_str("Selector: 0x");
+                    SERIAL_PORT.write_str("Selector: ");
                     SERIAL_PORT.write_hex(err_code as u32);
                     SERIAL_PORT.write_str("\n");
                 }
@@ -593,7 +577,7 @@ pub fn verify_handlers() {
         for (name, addr) in addrs.iter() {
             SERIAL_PORT.write_str("  ");
             SERIAL_PORT.write_str(name);
-            SERIAL_PORT.write_str(" at: 0x");
+            SERIAL_PORT.write_str(" at: ");
             SERIAL_PORT.write_hex((addr >> 32) as u32);
             SERIAL_PORT.write_hex(*addr as u32);
             SERIAL_PORT.write_str("\n");
@@ -650,10 +634,10 @@ pub unsafe fn verify_pic_mouse_state() {
     asm!("in al, 0xA1", out("al") slave_mask, options(nostack, nomem));
 
     SERIAL_PORT.write_str("Current PIC masks:\n");
-    SERIAL_PORT.write_str("  Master (0x21): 0x");
+    SERIAL_PORT.write_str("  Master (0x21): ");
     SERIAL_PORT.write_hex(master_mask as u32);
     SERIAL_PORT.write_str("\n");
-    SERIAL_PORT.write_str("  Slave (0xA1): 0x");
+    SERIAL_PORT.write_str("  Slave (0xA1): ");
     SERIAL_PORT.write_hex(slave_mask as u32);
     SERIAL_PORT.write_str("\n");
 

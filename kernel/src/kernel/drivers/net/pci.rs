@@ -78,6 +78,50 @@ impl PciDevice {
         if val & 1 != 0 { Some((val & 0xFFFC) as u16) } else { None }
     }
 
+    /// Read a memory BAR: returns `(physical base, size in bytes)`.
+    ///
+    /// Sizing writes all-ones to the BAR and reads back the mask, so call it
+    /// before enabling memory decoding or with nothing else touching the
+    /// device.  Handles 64-bit BARs (which span `bar` and `bar + 1`).
+    pub fn mem_bar(&self, bar: u8) -> Option<(u64, usize)> {
+        let reg = 0x10 + bar * 4;
+        let lo = read32(self.bus, self.dev, self.func, reg);
+        if lo & 1 != 0 { return None; } // I/O BAR
+        let is64 = (lo >> 1) & 0b11 == 0b10;
+        let hi = if is64 { read32(self.bus, self.dev, self.func, reg + 4) } else { 0 };
+        let base = ((hi as u64) << 32) | (lo & 0xFFFF_FFF0) as u64;
+        if base == 0 { return None; }
+
+        // Size probe: write ones, read the mask back, restore.
+        write32(self.bus, self.dev, self.func, reg, 0xFFFF_FFFF);
+        let mask = read32(self.bus, self.dev, self.func, reg) & 0xFFFF_FFF0;
+        write32(self.bus, self.dev, self.func, reg, lo);
+        let size = (!mask).wrapping_add(1) as usize;
+        if size == 0 { return None; }
+        Some((base, size))
+    }
+
+    /// Return the first I/O-space BAR among BAR0..BAR5, if any.
+    ///
+    /// Vendors and hypervisors disagree on which slot holds the I/O window
+    /// (QEMU's e1000 uses BAR1, VirtualBox's uses BAR2), so drivers that only
+    /// need "the I/O BAR" should scan rather than hard-code an index.
+    pub fn first_io_bar(&self) -> Option<u16> {
+        let mut bar = 0u8;
+        while bar < 6 {
+            let val = read32(self.bus, self.dev, self.func, 0x10 + bar * 4);
+            if val & 1 != 0 {
+                let base = (val & 0xFFFC) as u16;
+                if base != 0 { return Some(base); }
+                bar += 1;
+            } else {
+                // A 64-bit memory BAR (type bits 2:1 == 0b10) takes two slots.
+                bar += if (val >> 1) & 0b11 == 0b10 { 2 } else { 1 };
+            }
+        }
+        None
+    }
+
     /// Enable PCI bus mastering (needed for DMA).
     pub fn enable_bus_mastering(&self) {
         let cmd = read16(self.bus, self.dev, self.func, 0x04);
@@ -127,16 +171,16 @@ pub fn enumerate_to_serial() {
                     let class_dword = read32(bus, dev, func, 0x08);
                     let class = (class_dword >> 24) as u8;
                     let sub   = (class_dword >> 16) as u8;
-                    sp.write_str("  [");
-                    sp.write_hex(bus as u32); sp.write_str(":");
-                    sp.write_hex(dev as u32); sp.write_str(".");
-                    sp.write_hex(func as u32);
-                    sp.write_str("] ");
-                    sp.write_hex(vendor as u32); sp.write_str(":");
-                    sp.write_hex(device as u32);
-                    sp.write_str(" class=");
-                    sp.write_hex(class as u32); sp.write_str(":");
-                    sp.write_hex(sub as u32);
+                    sp.write_str("  ");
+                    sp.write_hex_padded(bus as u64, 2); sp.write_str(":");
+                    sp.write_hex_padded(dev as u64, 2); sp.write_str(".");
+                    sp.write_hex_padded(func as u64, 1);
+                    sp.write_str(" ");
+                    sp.write_hex_padded(vendor as u64, 4); sp.write_str(":");
+                    sp.write_hex_padded(device as u64, 4);
+                    sp.write_str(" class ");
+                    sp.write_hex_padded(class as u64, 2); sp.write_str(":");
+                    sp.write_hex_padded(sub as u64, 2);
                     sp.write_str("\n");
                 }
             }

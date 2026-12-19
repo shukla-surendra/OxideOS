@@ -27,7 +27,6 @@
 
 extern crate alloc;
 
-use alloc::boxed::Box;
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -96,11 +95,11 @@ pub struct Rtl8139 {
     /// Hardware MAC address (6 bytes).
     pub mac: [u8; 6],
     /// Receive ring buffer (allocated from the bump allocator).
-    rx_buf: Box<[u8; RX_BUF_SIZE]>,
+    rx_buf: &'static mut [u8; RX_BUF_SIZE],
     /// Offset into rx_buf of the next packet to read.
     rx_offset: u16,
     /// Four TX frame buffers.
-    tx_bufs: Box<[[u8; TX_BUF_SIZE]; TX_DESC_COUNT]>,
+    tx_bufs: &'static mut [[u8; TX_BUF_SIZE]; TX_DESC_COUNT],
     /// Next TX descriptor slot (0–3, cycles).
     tx_slot: usize,
 }
@@ -161,8 +160,8 @@ pub unsafe fn init() -> bool {
     pci_dev.enable_bus_mastering();
 
     // Allocate RX ring and TX buffers.
-    let rx_buf  = Box::new([0u8; RX_BUF_SIZE]);
-    let tx_bufs = Box::new([[0u8; TX_BUF_SIZE]; TX_DESC_COUNT]);
+    let rx_buf: &'static mut [u8; RX_BUF_SIZE] = super::dma_zeroed();
+    let tx_bufs: &'static mut [[u8; TX_BUF_SIZE]; TX_DESC_COUNT] = super::dma_zeroed();
 
     let mut nic = Rtl8139 {
         io_base,
@@ -182,7 +181,7 @@ pub unsafe fn init() -> bool {
 
     let mac = nic.mac;
     let sp  = &crate::kernel::serial::SERIAL_PORT;
-    sp.write_str("[net] RTL8139 at I/O 0x");
+    sp.write_str("[net] RTL8139 at I/O ");
     sp.write_hex(io_base as u32);
     sp.write_str(" MAC ");
     for i in 0..6 {

@@ -16,6 +16,25 @@ pub mod stack;
 pub mod socket;
 pub mod dns;
 
+/// Allocate a zero-filled `T` in physically contiguous, HHDM-mapped memory,
+/// suitable for handing to a NIC as a DMA target.
+///
+/// NIC drivers turn buffer pointers into bus addresses with `virt - hhdm`,
+/// which is only correct for HHDM memory.  `Box` memory comes from the kernel
+/// heap at 0xFFFFFF00_0000_0000, outside the HHDM and not physically
+/// contiguous, so DMA rings and buffers must come from here instead.
+///
+/// Only for types whose all-zero bit pattern is a valid value (byte arrays,
+/// plain-old-data descriptor rings).  The memory lives for the rest of the
+/// kernel's life.  Panics if no contiguous run of frames is free.
+pub(crate) fn dma_zeroed<T>() -> &'static mut T {
+    let layout = core::alloc::Layout::new::<T>();
+    assert!(layout.align() <= 4096, "DMA type alignment above a page");
+    let virt = unsafe { crate::kernel::paging_allocator::alloc_dma(layout.size()) }
+        .expect("net: out of contiguous memory for DMA buffers");
+    unsafe { &mut *(virt as *mut T) }
+}
+
 /// Initialise the full networking subsystem.
 /// Tries RTL8139 → e1000 → PCnet in order.
 pub unsafe fn init() {
