@@ -15,6 +15,12 @@ OxideOS has made significant progress, and the foundational steps for syscalls a
 -   While the `syscall`/`sysret` fast path for syscalls is present in the codebase, it is currently considered future work and is not the primary, supported ABI for user programs. The `int 0x80` mechanism is the current stable interface.
 -   **Full Linux Syscall ABI Compatibility**: OxideOS now supports over 80 Linux x86-64 syscalls, enabling the execution of complex musl libc programs like Lua and BusyBox. This includes robust `fork`/`exec`/`waitpid` for process management, `mmap`/`munmap` for memory management, and a comprehensive VFS layer.
 
+## Argument conventions
+
+-   **Linux-numbered syscalls (< 400) take exactly the Linux x86-64 arguments.** Paths are NUL-terminated C strings (`open(path, flags, mode)`, `mkdir(path, mode)`, `unlink(path)`, `rename(old, new)`, `stat(path, buf)`, `truncate(path, len)`, ...), and `stat`/`lstat`/`fstat` fill the 144-byte Linux `struct stat`. The kernel reads paths with `user_path()` in `syscall_core.rs`. There is no "pointer + length" variant on these numbers: musl programs (bash, BusyBox) call them the Linux way, so a second layout would break them.
+-   **OxideOS-specific syscalls (>= 400) may take explicit lengths**, e.g. `exec_args` (405), `readdir_path` (438, path-based listing that returns `name\n` lines), `getenv`/`setenv`.
+-   `oxide-rt` copies Rust `&str` paths into a NUL-terminated buffer (`with_cpath`, max 511 bytes) before calling a Linux-numbered syscall.
+
 ## Document Map
 
 -   `docs/oxide_cocepts/04_syscalls_and_usermode.md`: Provides a detailed theoretical and practical explanation of privilege separation, the `int 0x80` syscall mechanism, and the journey to user mode, including a deep dive into the demo task.
