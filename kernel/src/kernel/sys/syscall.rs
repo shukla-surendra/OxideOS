@@ -430,11 +430,15 @@ impl SyscallRuntime for KernelRuntime {
         0
     }
 
-    fn clock_gettime_impl(&mut self, _clk_id: u64, tp_ptr: u64) -> i64 {
+    fn clock_gettime_impl(&mut self, clk_id: u64, tp_ptr: u64) -> i64 {
         if tp_ptr == 0 { return -14; } // EFAULT
-        // Return monotonic time from PIT ticks (100 Hz).
+        // PIT ticks (100 Hz) since boot.
         let ticks = unsafe { crate::kernel::timer::get_ticks() };
-        let secs  = ticks / 100;
+        // CLOCK_REALTIME (0) and CLOCK_REALTIME_COARSE (5) are wall-clock
+        // time: the RTC, read once, plus the ticks since then. Everything
+        // else is monotonic time since boot.
+        let base = if clk_id == 0 || clk_id == 5 { realtime_base(ticks) } else { 0 };
+        let secs  = base + ticks / 100;
         let nsecs = (ticks % 100) * 10_000_000;
         unsafe {
             core::ptr::write_unaligned(tp_ptr as *mut u64, secs);
@@ -2011,4 +2015,16 @@ pub mod user {
 
         info
     }
+}
+
+/// Unix time at tick 0, from the RTC on first use. Reading the CMOS for every
+/// call would be slow and would make the clock jump in 1-second steps.
+fn realtime_base(ticks_now: u64) -> u64 {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static BASE: AtomicU64 = AtomicU64::new(0);
+    let b = BASE.load(Ordering::Relaxed);
+    if b != 0 { return b; }
+    let b = crate::kernel::rtc::unix_time().saturating_sub(ticks_now / 100).max(1);
+    BASE.store(b, Ordering::Relaxed);
+    b
 }

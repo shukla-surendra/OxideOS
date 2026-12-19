@@ -574,7 +574,7 @@ impl WindowManager {
 
     fn draw_window_with_controls(&self, graphics: &Graphics, window: &Window, is_focused: bool, is_maximized: bool) {
         // Deeper drop shadow for depth
-        graphics.draw_soft_shadow(window.x, window.y, window.width, window.height, 18, 0x60);
+        graphics.draw_soft_shadow(window.x, window.y, window.width, window.height, 24, 0x70);
 
         // Window body with GNOME-style 12px corner radius
         graphics.fill_rounded_rect(window.x, window.y, window.width, window.height, 12, window.bg_color);
