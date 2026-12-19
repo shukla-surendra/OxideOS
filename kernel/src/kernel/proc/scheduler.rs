@@ -466,9 +466,8 @@ pub unsafe fn spawn(code: &[u8], name: &str) -> Result<u8, &'static str> {
         SERIAL_PORT.write_decimal(pid as u32);
         SERIAL_PORT.write_str(" slot=");
         SERIAL_PORT.write_decimal(slot as u32);
-        SERIAL_PORT.write_str(" entry=0x");
-        SERIAL_PORT.write_hex((entry >> 32) as u32);
-        SERIAL_PORT.write_hex(entry as u32);
+        SERIAL_PORT.write_str(" entry=");
+        SERIAL_PORT.write_hex64(entry as u64);
         SERIAL_PORT.write_str("\n");
     }
 

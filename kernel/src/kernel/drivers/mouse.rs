@@ -128,7 +128,7 @@ impl PS2Mouse {
             if (status & 0x01) != 0 && (status & 0x20) != 0 { // Mouse data available
                 let data: u8;
                 core::arch::asm!("in al, 0x60", out("al") data);
-                SERIAL_PORT.write_str("    Cleared: 0x");
+                SERIAL_PORT.write_str("    Cleared: ");
                 SERIAL_PORT.write_hex(data as u32);
                 SERIAL_PORT.write_str("\n");
             } else {
@@ -162,7 +162,7 @@ impl PS2Mouse {
         let mut config: u8;
         core::arch::asm!("in al, 0x60", out("al") config);
 
-        SERIAL_PORT.write_str("    Current config: 0x");
+        SERIAL_PORT.write_str("    Current config: ");
         SERIAL_PORT.write_hex(config as u32);
         SERIAL_PORT.write_str("\n");
 
@@ -171,7 +171,7 @@ impl PS2Mouse {
         config &= !0x20; // Enable mouse clock (clear bit 5)
         config |= 0x01;  // Enable keyboard interrupts (keep bit 0 set)
 
-        SERIAL_PORT.write_str("    New config: 0x");
+        SERIAL_PORT.write_str("    New config: ");
         SERIAL_PORT.write_hex(config as u32);
         SERIAL_PORT.write_str("\n");
 
@@ -187,7 +187,7 @@ impl PS2Mouse {
         self.wait_data_ready();
         let verify_config: u8;
         core::arch::asm!("in al, 0x60", out("al") verify_config);
-        SERIAL_PORT.write_str("    Verified config: 0x");
+        SERIAL_PORT.write_str("    Verified config: ");
         SERIAL_PORT.write_hex(verify_config as u32);
         if (verify_config & 0x02) != 0 {
             SERIAL_PORT.write_str(" (mouse IRQ enabled)");
@@ -255,13 +255,13 @@ impl PS2Mouse {
         core::arch::asm!("in al, 0x60", out("al") response);
 
         if response == 0xFA {
-            SERIAL_PORT.write_str("    Command 0x");
+            SERIAL_PORT.write_str("    Command ");
             SERIAL_PORT.write_hex(command as u32);
             SERIAL_PORT.write_str(" acknowledged\n");
         } else {
-            SERIAL_PORT.write_str("    Command 0x");
+            SERIAL_PORT.write_str("    Command ");
             SERIAL_PORT.write_hex(command as u32);
-            SERIAL_PORT.write_str(" failed, response: 0x");
+            SERIAL_PORT.write_str(" failed, response: ");
             SERIAL_PORT.write_hex(response as u32);
             SERIAL_PORT.write_str("\n");
         }
@@ -274,7 +274,7 @@ impl PS2Mouse {
         // Validate first byte of packet (should have bit 3 set)
         if self.packet_index == 0 && (data & 0x08) == 0 {
             if MOUSE_PACKET_DEBUG_LOGGING {
-                SERIAL_PORT.write_str("Invalid packet start, discarding: 0x");
+                SERIAL_PORT.write_str("Invalid packet start, discarding: ");
                 SERIAL_PORT.write_hex(data as u32);
                 SERIAL_PORT.write_str("\n");
             }
@@ -346,7 +346,7 @@ impl PS2Mouse {
         self.wait_data_ready();
         let ack: u8;
         core::arch::asm!("in al, 0x60", out("al") ack);
-        SERIAL_PORT.write_str("    Reset ACK: 0x");
+        SERIAL_PORT.write_str("    Reset ACK: ");
         SERIAL_PORT.write_hex(ack as u32);
         SERIAL_PORT.write_str("\n");
 
@@ -354,7 +354,7 @@ impl PS2Mouse {
         self.wait_data_ready();
         let self_test: u8;
         core::arch::asm!("in al, 0x60", out("al") self_test);
-        SERIAL_PORT.write_str("    Self-test result: 0x");
+        SERIAL_PORT.write_str("    Self-test result: ");
         SERIAL_PORT.write_hex(self_test as u32);
         if self_test == 0xAA {
             SERIAL_PORT.write_str(" (PASSED)\n");
@@ -366,7 +366,7 @@ impl PS2Mouse {
         self.wait_data_ready();
         let mouse_id: u8;
         core::arch::asm!("in al, 0x60", out("al") mouse_id);
-        SERIAL_PORT.write_str("    Mouse ID: 0x");
+        SERIAL_PORT.write_str("    Mouse ID: ");
         SERIAL_PORT.write_hex(mouse_id as u32);
         SERIAL_PORT.write_str("\n");
     }
@@ -387,7 +387,7 @@ impl PS2Mouse {
             if (status & 0x01) != 0 { // Data available
                 let data: u8;
                 core::arch::asm!("in al, 0x60", out("al") data);
-                SERIAL_PORT.write_str("Got data: 0x");
+                SERIAL_PORT.write_str("Got data: ");
                 SERIAL_PORT.write_hex(data as u32);
 
                 // Check if it's from mouse (bit 5 of status)
@@ -417,7 +417,7 @@ impl PS2Mouse {
         if (status & 0x01) != 0 && (status & 0x20) != 0 {
             let data: u8;
             core::arch::asm!("in al, 0x60", out("al") data);
-            SERIAL_PORT.write_str("POLL: Found mouse data: 0x");
+            SERIAL_PORT.write_str("POLL: Found mouse data: ");
             SERIAL_PORT.write_hex(data as u32);
             SERIAL_PORT.write_str("\n");
             return true;

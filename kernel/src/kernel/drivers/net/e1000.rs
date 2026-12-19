@@ -1,14 +1,18 @@
 //! Intel 82540EM (e1000) Ethernet driver.
 //!
 //! Supports VirtualBox "Intel PRO/1000 MT Desktop (82540EM)" — the default
-//! VirtualBox NAT adapter.  Uses I/O port register access via BAR2
-//! (IOADDR at io_base+0, IODATA at io_base+4) — no MMIO/HHDM mapping needed.
+//! VirtualBox NAT adapter, and QEMU's default `-M pc` NIC.
+//!
+//! Registers are reached through the MMIO BAR0 when it can be mapped.  QEMU's
+//! e1000 implements its I/O BAR only as a stub that reads back zero, so MMIO
+//! is required there.  If BAR0 is unusable the driver falls back to the
+//! IOADDR/IODATA port window (IOADDR at io_base+0, IODATA at io_base+4) in
+//! whichever BAR is I/O space (BAR2 on VirtualBox).
 //!
 //! Also detected: 82545EM (0x100F), 82543GC (0x1004), 82541PI (0x107C).
 
 extern crate alloc;
 
-use alloc::boxed::Box;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::arch::asm;
 use super::pci;
@@ -55,8 +59,9 @@ const RX_BUF:  usize = 2048;
 const TX_BUF:  usize = 1514;
 
 // ── RX descriptor (legacy, 16 bytes) ─────────────────────────────────────────
+// align(16): the hardware requires descriptor ring bases to be 16-byte aligned.
 
-#[repr(C)]
+#[repr(C, align(16))]
 #[derive(Clone, Copy, Default)]
 struct RxDesc {
     addr:     u64,
@@ -71,7 +76,7 @@ const RX_DD: u8 = 1 << 0;
 
 // ── TX descriptor (legacy, 16 bytes) ─────────────────────────────────────────
 
-#[repr(C)]
+#[repr(C, align(16))]
 #[derive(Clone, Copy, Default)]
 struct TxDesc {
     addr:    u64,
@@ -104,32 +109,55 @@ fn port_inl(port: u16) -> u32 {
 
 // ── Driver state ──────────────────────────────────────────────────────────────
 
+/// How the device's register file is reached.
+#[derive(Clone, Copy)]
+enum Regs {
+    /// Uncached kernel mapping of BAR0.
+    Mmio(usize),
+    /// IOADDR/IODATA port pair.
+    Io(u16),
+}
+
 pub struct E1000 {
-    io_base:  u16,
+    regs:     Regs,
     pub mac:  [u8; 6],
-    rx_ring:  Box<[RxDesc; RX_RING]>,
-    rx_bufs:  Box<[[u8; RX_BUF]; RX_RING]>,
+    rx_ring:  &'static mut [RxDesc; RX_RING],
+    rx_bufs:  &'static mut [[u8; RX_BUF]; RX_RING],
     rx_tail:  usize,
-    tx_ring:  Box<[TxDesc; TX_RING]>,
-    tx_bufs:  Box<[[u8; TX_BUF]; TX_RING]>,
+    tx_ring:  &'static mut [TxDesc; TX_RING],
+    tx_bufs:  &'static mut [[u8; TX_BUF]; TX_RING],
     tx_tail:  usize,
 }
 
 pub static mut DRIVER:  Option<E1000> = None;
 pub static     PRESENT: AtomicBool    = AtomicBool::new(false);
 
-// ── I/O port register accessors (IOADDR + IODATA) ────────────────────────────
+// ── Register accessors (MMIO, or IOADDR + IODATA) ────────────────────────────
 
 impl E1000 {
     #[inline]
     fn r(&self, reg: u32) -> u32 {
-        port_outl(self.io_base,     reg);
-        port_inl (self.io_base + 4)
+        match self.regs {
+            Regs::Mmio(base) => unsafe {
+                core::ptr::read_volatile((base + reg as usize) as *const u32)
+            },
+            Regs::Io(io) => {
+                port_outl(io, reg);
+                port_inl(io + 4)
+            }
+        }
     }
     #[inline]
     fn w(&self, reg: u32, v: u32) {
-        port_outl(self.io_base,     reg);
-        port_outl(self.io_base + 4, v);
+        match self.regs {
+            Regs::Mmio(base) => unsafe {
+                core::ptr::write_volatile((base + reg as usize) as *mut u32, v)
+            },
+            Regs::Io(io) => {
+                port_outl(io, reg);
+                port_outl(io + 4, v);
+            }
+        }
     }
 }
 
@@ -169,14 +197,31 @@ pub unsafe fn init() -> bool {
         }
     };
 
-    // BAR2 (offset 0x18) is the 8-byte I/O port BAR on 82540EM.
-    // Fall back to BAR4 for variants that use a different slot.
-    let io_base = match pci_dev.io_bar(2) {
-        Some(b) if b > 0 => b,
-        _ => match pci_dev.io_bar(4) {
-            Some(b) if b > 0 => b,
-            _ => {
-                sp.write_str("[net] e1000 found but no I/O BAR — skipping\n");
+    // Prefer MMIO via BAR0; fall back to the I/O port window in whichever
+    // BAR is I/O space (QEMU: BAR1 but stubbed; VirtualBox: BAR2).
+    let mmio = pci_dev.mem_bar(0).and_then(|(phys, size)| {
+        // The register file we use ends below 0x6000; never map more than
+        // the BAR, nor more than 128 KB of it.
+        let len = size.min(128 * 1024);
+        unsafe { crate::kernel::paging_allocator::map_mmio(phys, len) }.ok()
+            .map(|virt| (phys, virt))
+    });
+    let regs = match mmio {
+        Some((phys, virt)) => {
+            sp.write_str("[net] e1000 MMIO at ");
+            sp.write_hex64(phys);
+            sp.write_str("\n");
+            Regs::Mmio(virt)
+        }
+        None => match pci_dev.first_io_bar() {
+            Some(io) => {
+                sp.write_str("[net] e1000 I/O base=");
+                sp.write_hex(io as u32);
+                sp.write_str("\n");
+                Regs::Io(io)
+            }
+            None => {
+                sp.write_str("[net] e1000 found but no usable BAR — skipping\n");
                 return false;
             }
         },
@@ -185,19 +230,15 @@ pub unsafe fn init() -> bool {
     pci_dev.enable_bus_mastering();
 
     let mut nic = E1000 {
-        io_base,
+        regs,
         mac:     [0; 6],
-        rx_ring: Box::new([RxDesc::default(); RX_RING]),
-        rx_bufs: Box::new([[0u8; RX_BUF];   RX_RING]),
+        rx_ring: super::dma_zeroed(),
+        rx_bufs: super::dma_zeroed(),
         rx_tail: 0,
-        tx_ring: Box::new([TxDesc::default(); TX_RING]),
-        tx_bufs: Box::new([[0u8; TX_BUF];   TX_RING]),
+        tx_ring: super::dma_zeroed(),
+        tx_bufs: super::dma_zeroed(),
         tx_tail: 0,
     };
-
-    sp.write_str("[net] e1000 I/O base=0x");
-    sp.write_hex(io_base as u32);
-    sp.write_str("\n");
 
     // Device reset (RST = bit 26 of CTRL).
     let ctrl = nic.r(CTRL);
@@ -223,7 +264,7 @@ pub unsafe fn init() -> bool {
     nic.w(CTRL, ctrl | (1 << 5) | (1 << 6)); // ASDE | SLU
 
     let mac = nic.mac;
-    sp.write_str("[net] e1000 (0x");
+    sp.write_str("[net] e1000 (");
     sp.write_hex(pci_dev.device as u32);
     sp.write_str(") MAC ");
     for i in 0..6 {

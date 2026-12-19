@@ -122,9 +122,8 @@ pub unsafe fn test_paging_allocation() {
     SERIAL_PORT.write_str("\n=== TESTING PAGING ALLOCATOR ===\n");
 
     let boxed = Box::new(0x1234567890ABCDEFu64);
-    SERIAL_PORT.write_str("Test 1: Box<u64> @ 0x");
-    SERIAL_PORT.write_hex(((&*boxed as *const u64 as usize) >> 32) as u32);
-    SERIAL_PORT.write_hex((&*boxed as *const u64 as usize) as u32);
+    SERIAL_PORT.write_str("Test 1: Box<u64> @ ");
+    SERIAL_PORT.write_hex64((&*boxed as *const u64 as usize) as u64);
     SERIAL_PORT.write_str("\n");
 
     let mut vec: Vec<u32> = Vec::new();
@@ -149,9 +148,8 @@ unsafe fn check_system_tables_64bit() {
         gdt_ptr[2], gdt_ptr[3], gdt_ptr[4], gdt_ptr[5],
         gdt_ptr[6], gdt_ptr[7], gdt_ptr[8], gdt_ptr[9],
     ]);
-    SERIAL_PORT.write_str("GDT Base: 0x");
-    SERIAL_PORT.write_hex((gdt_base >> 32) as u32);
-    SERIAL_PORT.write_hex(gdt_base as u32);
+    SERIAL_PORT.write_str("GDT Base: ");
+    SERIAL_PORT.write_hex64(gdt_base as u64);
     SERIAL_PORT.write_str("\n===================\n");
 }
 
@@ -162,10 +160,9 @@ unsafe fn verify_idt_entries_64bit() {
         idtr[2], idtr[3], idtr[4], idtr[5], idtr[6], idtr[7], idtr[8], idtr[9],
     ]);
     let idt_limit = u16::from_le_bytes([idtr[0], idtr[1]]);
-    SERIAL_PORT.write_str("  IDT Base: 0x");
-    SERIAL_PORT.write_hex((idt_base >> 32) as u32);
-    SERIAL_PORT.write_hex(idt_base as u32);
-    SERIAL_PORT.write_str(", Limit: 0x");
+    SERIAL_PORT.write_str("  IDT Base: ");
+    SERIAL_PORT.write_hex64(idt_base as u64);
+    SERIAL_PORT.write_str(", Limit: ");
     SERIAL_PORT.write_hex(idt_limit as u32);
     SERIAL_PORT.write_str("\n");
     if idt_base != 0 && idt_limit == 0xFFF {

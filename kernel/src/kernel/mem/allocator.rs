@@ -89,12 +89,10 @@ impl BumpAllocator {
                     let start = entry.base as usize;
                     let size = entry.length as usize;
                     unsafe{
-                        SERIAL_PORT.write_str("  Usable region: 0x");
-                        SERIAL_PORT.write_hex((start >> 32) as u32);
-                        SERIAL_PORT.write_hex(start as u32);
-                        SERIAL_PORT.write_str(" - 0x");
-                        SERIAL_PORT.write_hex(((start + size) >> 32) as u32);
-                        SERIAL_PORT.write_hex((start + size) as u32);
+                        SERIAL_PORT.write_str("  Usable region: ");
+                        SERIAL_PORT.write_hex64(start as u64);
+                        SERIAL_PORT.write_str(" - ");
+                        SERIAL_PORT.write_hex64((start + size) as u64);
                         SERIAL_PORT.write_str(" (");
                         SERIAL_PORT.write_decimal((size / 1024) as u32);
                         SERIAL_PORT.write_str(" KB)\n");
@@ -143,12 +141,10 @@ impl BumpAllocator {
 
                                 SERIAL_PORT.write_str("    Added as heap region #");
                                 SERIAL_PORT.write_decimal(region_count as u32);
-                                SERIAL_PORT.write_str(" at 0x");
-                                SERIAL_PORT.write_hex((aligned_start >> 32) as u32);
-                                SERIAL_PORT.write_hex(aligned_start as u32);
-                                SERIAL_PORT.write_str(" size 0x");
-                                SERIAL_PORT.write_hex((aligned_size >> 32) as u32);
-                                SERIAL_PORT.write_hex(aligned_size as u32);
+                                SERIAL_PORT.write_str(" at ");
+                                SERIAL_PORT.write_hex64(aligned_start as u64);
+                                SERIAL_PORT.write_str(" size ");
+                                SERIAL_PORT.write_hex64(aligned_size as u64);
                                 SERIAL_PORT.write_str("\n");
                             } else {
                                 SERIAL_PORT.write_str("    Skipping (safe portion too small)\n");
@@ -213,12 +209,10 @@ impl BumpAllocator {
             if let Some(region) = region {
                 SERIAL_PORT.write_str("Region ");
                 SERIAL_PORT.write_decimal(i as u32);
-                SERIAL_PORT.write_str(": 0x");
-                SERIAL_PORT.write_hex((region.start >> 32) as u32);
-                SERIAL_PORT.write_hex(region.start as u32);
-                SERIAL_PORT.write_str(" - 0x");
-                SERIAL_PORT.write_hex((region.end >> 32) as u32);
-                SERIAL_PORT.write_hex(region.end as u32);
+                SERIAL_PORT.write_str(": ");
+                SERIAL_PORT.write_hex64(region.start as u64);
+                SERIAL_PORT.write_str(" - ");
+                SERIAL_PORT.write_hex64(region.end as u64);
                 SERIAL_PORT.write_str(" (used: ");
                 SERIAL_PORT.write_decimal((region.used / 1024) as u32);
                 SERIAL_PORT.write_str(" KB, available: ");

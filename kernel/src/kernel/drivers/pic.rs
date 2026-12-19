@@ -39,9 +39,9 @@ pub unsafe fn init() {
     );
     io_wait();
     
-    SERIAL_PORT.write_str("64-bit PIC: Saved masks - Master: 0x");
+    SERIAL_PORT.write_str("64-bit PIC: Saved masks - Master: ");
     SERIAL_PORT.write_hex(mask1 as u32);
-    SERIAL_PORT.write_str(", Slave: 0x");
+    SERIAL_PORT.write_str(", Slave: ");
     SERIAL_PORT.write_hex(mask2 as u32);
     SERIAL_PORT.write_str("\n");
 
@@ -202,7 +202,7 @@ pub unsafe fn unmask_irq(irq: u8) {
     
     SERIAL_PORT.write_str("64-bit PIC: Unmasked IRQ");
     SERIAL_PORT.write_decimal(irq as u32);
-    SERIAL_PORT.write_str(" (mask now: 0x");
+    SERIAL_PORT.write_str(" (mask now: ");
     SERIAL_PORT.write_hex(mask as u32);
     SERIAL_PORT.write_str(")\n");
 }

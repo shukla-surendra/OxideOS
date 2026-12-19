@@ -172,10 +172,9 @@ unsafe extern "C" fn syscall_handler_wrapper(
     // Log arguments for key early-startup syscalls to help debug bash crash.
     match syscall_num {
         9 => {  // mmap
-            SERIAL_PORT.write_str("  mmap(addr=0x");
-            SERIAL_PORT.write_hex((arg1 >> 32) as u32);
-            SERIAL_PORT.write_hex(arg1 as u32);
-            SERIAL_PORT.write_str(", len=0x");
+            SERIAL_PORT.write_str("  mmap(addr=");
+            SERIAL_PORT.write_hex64(arg1 as u64);
+            SERIAL_PORT.write_str(", len=");
             SERIAL_PORT.write_hex(arg2 as u32);
             SERIAL_PORT.write_str(", prot=");
             SERIAL_PORT.write_decimal(arg3 as u32);
@@ -184,10 +183,9 @@ unsafe extern "C" fn syscall_handler_wrapper(
             SERIAL_PORT.write_str(")\n");
         }
         10 => { // mprotect
-            SERIAL_PORT.write_str("  mprotect(addr=0x");
-            SERIAL_PORT.write_hex((arg1 >> 32) as u32);
-            SERIAL_PORT.write_hex(arg1 as u32);
-            SERIAL_PORT.write_str(", len=0x");
+            SERIAL_PORT.write_str("  mprotect(addr=");
+            SERIAL_PORT.write_hex64(arg1 as u64);
+            SERIAL_PORT.write_str(", len=");
             SERIAL_PORT.write_hex(arg2 as u32);
             SERIAL_PORT.write_str(", prot=");
             SERIAL_PORT.write_decimal(arg3 as u32);
@@ -196,29 +194,25 @@ unsafe extern "C" fn syscall_handler_wrapper(
         158 => { // arch_prctl
             SERIAL_PORT.write_str("  arch_prctl(code=");
             SERIAL_PORT.write_decimal(arg1 as u32);
-            SERIAL_PORT.write_str(", addr=0x");
-            SERIAL_PORT.write_hex((arg2 >> 32) as u32);
-            SERIAL_PORT.write_hex(arg2 as u32);
+            SERIAL_PORT.write_str(", addr=");
+            SERIAL_PORT.write_hex64(arg2 as u64);
             SERIAL_PORT.write_str(")\n");
         }
         14 => { // rt_sigprocmask
             SERIAL_PORT.write_str("  rt_sigprocmask(how=");
             SERIAL_PORT.write_decimal(arg1 as u32);
-            SERIAL_PORT.write_str(", newset=0x");
-            SERIAL_PORT.write_hex((arg2 >> 32) as u32);
-            SERIAL_PORT.write_hex(arg2 as u32);
-            SERIAL_PORT.write_str(", oldset=0x");
-            SERIAL_PORT.write_hex((arg3 >> 32) as u32);
-            SERIAL_PORT.write_hex(arg3 as u32);
+            SERIAL_PORT.write_str(", newset=");
+            SERIAL_PORT.write_hex64(arg2 as u64);
+            SERIAL_PORT.write_str(", oldset=");
+            SERIAL_PORT.write_hex64(arg3 as u64);
             SERIAL_PORT.write_str(")\n");
         }
         257 => { // openat
             SERIAL_PORT.write_str("  openat(dirfd=");
             SERIAL_PORT.write_decimal(arg1 as u32);
-            SERIAL_PORT.write_str(", path=0x");
-            SERIAL_PORT.write_hex((arg2 >> 32) as u32);
-            SERIAL_PORT.write_hex(arg2 as u32);
-            SERIAL_PORT.write_str(", flags=0x");
+            SERIAL_PORT.write_str(", path=");
+            SERIAL_PORT.write_hex64(arg2 as u64);
+            SERIAL_PORT.write_str(", flags=");
             SERIAL_PORT.write_hex(arg3 as u32);
             if arg2 >= 0x1000 && arg2 < 0x0000_8000_0000_0000 {
                 SERIAL_PORT.write_str(", \"");
@@ -233,10 +227,9 @@ unsafe extern "C" fn syscall_handler_wrapper(
             SERIAL_PORT.write_str(")\n");
         }
         2 => { // open
-            SERIAL_PORT.write_str("  open(path=0x");
-            SERIAL_PORT.write_hex((arg1 >> 32) as u32);
-            SERIAL_PORT.write_hex(arg1 as u32);
-            SERIAL_PORT.write_str(", flags=0x");
+            SERIAL_PORT.write_str("  open(path=");
+            SERIAL_PORT.write_hex64(arg1 as u64);
+            SERIAL_PORT.write_str(", flags=");
             SERIAL_PORT.write_hex(arg2 as u32);
             // Print path string if it looks like a valid user pointer
             if arg1 >= 0x1000 && arg1 < 0x0000_8000_0000_0000 {
@@ -252,9 +245,8 @@ unsafe extern "C" fn syscall_handler_wrapper(
             SERIAL_PORT.write_str(")\n");
         }
         59 => { // execve
-            SERIAL_PORT.write_str("  execve(path=0x");
-            SERIAL_PORT.write_hex((arg1 >> 32) as u32);
-            SERIAL_PORT.write_hex(arg1 as u32);
+            SERIAL_PORT.write_str("  execve(path=");
+            SERIAL_PORT.write_hex64(arg1 as u64);
             if arg1 >= 0x1000 && arg1 < 0x0000_8000_0000_0000 {
                 SERIAL_PORT.write_str(", \"");
                 let p = arg1 as *const u8;
@@ -275,9 +267,8 @@ unsafe extern "C" fn syscall_handler_wrapper(
     // Log return value for the same key syscalls.
     match syscall_num {
         9 | 10 | 158 | 14 | 2 | 59 | 257 => {
-            SERIAL_PORT.write_str("    -> 0x");
-            SERIAL_PORT.write_hex((result.value >> 32) as u32);
-            SERIAL_PORT.write_hex(result.value as u32);
+            SERIAL_PORT.write_str("    -> ");
+            SERIAL_PORT.write_hex64(result.value as u64);
             SERIAL_PORT.write_str("\n");
         }
         _ => {}

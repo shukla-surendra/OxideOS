@@ -839,7 +839,7 @@ pub unsafe fn init(partition_lba: u32) {
     let magic = u16::from_le_bytes([unsafe { (*scratch)[56] }, unsafe { (*scratch)[57] }]);
     if magic != EXT2_MAGIC {
         unsafe {
-            SERIAL_PORT.write_str("ext2: bad magic 0x");
+            SERIAL_PORT.write_str("ext2: bad magic ");
             SERIAL_PORT.write_hex(magic as u32);
             SERIAL_PORT.write_str("\n");
         }
