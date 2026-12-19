@@ -82,10 +82,12 @@ pub unsafe fn load(data: &[u8]) -> Result<u64, &'static str> {
         let va_start = ph.p_vaddr & !0xFFF;
         let va_end   = (ph.p_vaddr + ph.p_memsz + 0xFFF) & !0xFFF;
         let npages   = ((va_end - va_start) / PAGE_SIZE as u64) as usize;
-        let writable = (ph.p_flags & PF_W) != 0;
 
         // Map pages (ignore "already mapped" for overlapping segments).
-        let _ = paging_allocator::map_user_region(va_start, npages, true, writable);
+        // Segments can share a boundary page with whichever segment was mapped
+        // first, so map everything executable (as `load_in` does) rather than
+        // risk NX on text.
+        let _ = paging_allocator::map_user_region(va_start, npages, true, true);
 
         // Zero the entire region first (handles .bss and alignment padding).
         unsafe {
