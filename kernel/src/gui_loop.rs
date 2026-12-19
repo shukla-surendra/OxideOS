@@ -64,10 +64,13 @@ pub unsafe fn create_boot_screen(graphics: &Graphics) -> (usize, usize) {
 
 unsafe fn init_demo_windows(screen_width: u64, screen_height: u64) -> (usize, usize) {
     let wm = ptr::addr_of_mut!(crate::WINDOW_MANAGER);
-    let term_h = (screen_height.saturating_sub(80 + 50)).min(420).max(260);
-    let win1 = widgets::Window::new(10, 50, 540, term_h, "Terminal");
+    // Scale with the screen: ~45% wide / 60% tall on 1080p, never smaller
+    // than the original 540×260 layout on small framebuffers.
+    let term_w = (screen_width * 45 / 100).clamp(540, 900).min(screen_width.saturating_sub(340));
+    let term_h = (screen_height * 6 / 10).min(screen_height.saturating_sub(80 + 50)).max(260);
+    let win1 = widgets::Window::new(24, 64, term_w, term_h, "Terminal");
     let terminal_id = unsafe { (*wm).add_window(win1).unwrap_or(0) };
-    let win2 = widgets::Window::new(screen_width - 310, 50, 290, 340, "System Info");
+    let win2 = widgets::Window::new(screen_width - 334, 64, 310, 360, "System Info");
     let sysinfo_id = unsafe { (*wm).add_window(win2).unwrap_or(1) };
     crate::kernel::serial::SERIAL_PORT.write_str("Demo windows initialized\n");
     (terminal_id, sysinfo_id)
@@ -454,8 +457,8 @@ fn spawn_program(
     if name == "notepad" {
         let (w, h) = graphics.get_dimensions();
         let offset  = (notepads.len() as u64).min(4) * 24;
-        let win_w   = 580u64.min(w.saturating_sub(160 + offset + 20));
-        let win_h   = 420u64.min(h.saturating_sub(70  + offset + 60));
+        let win_w   = (w * 40 / 100).max(580).min(w.saturating_sub(160 + offset + 20));
+        let win_h   = (h * 55 / 100).max(420).min(h.saturating_sub(70  + offset + 60));
         if let Some(wid) = wm.add_window(widgets::Window::new(160 + offset, 70 + offset, win_w, win_h, "Notepad")) {
             wm.set_focused(Some(wid));
             notepads.push(notepad::NotepadApp::new(wid));
@@ -468,8 +471,8 @@ fn spawn_program(
     if TERMINAL_PROGRAMS.contains(&name) {
         let (w, h) = graphics.get_dimensions();
         let offset  = (terminals.len() as u64).min(4) * 28;
-        let win_w   = 540u64.min(w.saturating_sub(30 + offset + 10));
-        let win_h   = 380u64.min(h.saturating_sub(60 + offset + 50));
+        let win_w   = (w * 42 / 100).max(540).min(w.saturating_sub(30 + offset + 10));
+        let win_h   = (h * 55 / 100).max(380).min(h.saturating_sub(60 + offset + 50));
         let title   = if name == "sh" { "Shell" } else { "Terminal" };
         if let Some(wid) = wm.add_window(widgets::Window::new(30 + offset, 60 + offset, win_w, win_h, title)) {
             wm.set_focused(Some(wid));

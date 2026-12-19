@@ -93,10 +93,11 @@ unsafe fn poll_once(hostname: &[u8], dns_ip: [u8; 4]) -> i64 {
 
             // Ephemeral source port derived from timestamp to avoid rebind races.
             let local_port = 49152 + (stack::timestamp().millis() as u16 & 0x3FFF);
-            let local_ep = IpEndpoint::new(
-                IpAddress::Ipv4(Ipv4Address::UNSPECIFIED), local_port,
-            );
-            if sock.bind(local_ep).is_err() { return -105; }
+            // Bind the port only. Binding `0.0.0.0:port` makes smoltcp use
+            // 0.0.0.0 as the *source address*: the ARP request for the DNS
+            // server then says "tell 0.0.0.0", smoltcp ignores the reply
+            // (not addressed to us), and the query never leaves the box.
+            if sock.bind(local_port).is_err() { return -105; }
 
             let handle = state.sockets.add(sock);
 

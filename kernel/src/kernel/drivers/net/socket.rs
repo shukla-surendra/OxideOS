@@ -132,7 +132,14 @@ pub unsafe fn sys_bind(sfd: i64, addr_ptr: *const u8, addr_len: usize) -> i64 {
                 let handle  = { let table = &*core::ptr::addr_of!(SOCK_TABLE);
                                 table[slot].as_ref().unwrap().handle };
                 let sock    = state.sockets.get_mut::<UdpSocket>(handle);
-                match sock.bind(endpoint) {
+                // INADDR_ANY must bind the port only; an explicit 0.0.0.0
+                // would become the packets' source address (see dns.rs).
+                let bound = if endpoint.addr.is_unspecified() {
+                    sock.bind(endpoint.port)
+                } else {
+                    sock.bind(endpoint)
+                };
+                match bound {
                     Ok(_)  => 0,
                     Err(_) => -98, // EADDRINUSE
                 }
@@ -310,6 +317,24 @@ pub unsafe fn sys_recvfrom(
     }
 }
 
+/// Next local port for an outgoing TCP connection.
+///
+/// Ports rotate through the IANA dynamic range instead of being derived from
+/// the socket slot: reusing `49152 + slot` meant a quick reconnect to the
+/// same server (an HTTP redirect, a retry) reused the exact 4-tuple of a
+/// connection still in TIME_WAIT on the server, which drops or resets it.
+fn next_ephemeral_port() -> u16 {
+    use core::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    // Seed from the tick counter so ports also differ across reboots.
+    if NEXT.load(Ordering::Relaxed) == 0 {
+        let seed = unsafe { crate::kernel::timer::get_ticks() } as u16;
+        let _ = NEXT.compare_exchange(0, 1 + seed % 16000, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    49152 + (n % 16384)
+}
+
 pub unsafe fn sys_connect(sfd: i64, addr_ptr: *const u8, addr_len: usize) -> i64 {
     let slot = match slot_from_fd(sfd) { Some(s) => s, None => return -9 };
 
@@ -332,8 +357,7 @@ pub unsafe fn sys_connect(sfd: i64, addr_ptr: *const u8, addr_len: usize) -> i64
         let state   = match &mut *net_ptr { Some(s) => s, None => return -100 };
         let sock    = state.sockets.get_mut::<TcpSocket>(handle);
         let ctx     = state.iface.context();
-        // Use slot as ephemeral port to avoid collision
-        match sock.connect(ctx, endpoint, 49152u16 + slot as u16) {
+        match sock.connect(ctx, endpoint, next_ephemeral_port()) {
             Ok(_)  => 0,
             Err(_) => -111,
         }
