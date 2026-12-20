@@ -32,7 +32,8 @@ use crate::gui::fonts;
 use crate::gui::graphics::Graphics;
 use crate::gui::menu::{MenuBar, MenuAction, Menu, MenuItem, MENUBAR_H};
 use crate::gui::window_manager::WindowManager;
-use crate::gui::terminal::{EVENT_SHIFT_UP, EVENT_SHIFT_DOWN, EVENT_SHIFT_LEFT, EVENT_SHIFT_RIGHT};
+use crate::gui::terminal::{EVENT_SHIFT_UP, EVENT_SHIFT_DOWN, EVENT_SHIFT_LEFT, EVENT_SHIFT_RIGHT,
+                           EVENT_COPY, EVENT_PASTE};
 use crate::kernel::fs::ramfs::RAMFS;
 
 // ── Persistent disk helpers ──────────────────────────────────────────────────
@@ -114,10 +115,8 @@ const UNDO_ZERO: UndoOp = UndoOp::Char { row: 0, col: 0, ch: 0, insert: false };
 #[derive(Copy, Clone, PartialEq)]
 enum BarMode { None, Find, Open }
 
-// ── Clipboard (module-level global) ───────────────────────────────────────────
-const CLIPBOARD_MAX: usize = 4096;
-static mut CLIPBOARD: [u8; CLIPBOARD_MAX] = [0u8; CLIPBOARD_MAX];
-static mut CLIPBOARD_LEN: usize = 0;
+// Copy/paste goes through the system-wide clipboard (super::clipboard), so
+// text moves freely between Notepad, the Terminal and userspace apps.
 
 // ── Colours ────────────────────────────────────────────────────────────────────
 const BG:           u32 = 0xFF1E1E1E;
@@ -340,6 +339,8 @@ impl NotepadApp {
                 0x19 => self.redo(),           // Ctrl+Y
                 0x01 => self.select_all(),     // Ctrl+A
                 0x03 => self.copy_selection(), // Ctrl+C
+                EVENT_COPY  => self.copy_selection(),  // Ctrl+Shift+C
+                EVENT_PASTE => self.paste_clipboard(), // Ctrl+Shift+V
                 0x18 => { self.copy_selection(); self.delete_selection(); } // Ctrl+X
                 0x16 => self.paste_clipboard(),// Ctrl+V
                 0x06 => self.find_bar(),       // Ctrl+F
@@ -383,6 +384,10 @@ impl NotepadApp {
         let Some((bx, by, bw)) = self.menu_bar_coords(wm) else { return MenuAction::None; };
 
         let was_open = self.menu.is_open();
+        // A closed menu bar only takes clicks when no other window covers it.
+        if !was_open && wm.window_at(mx, my) != Some(self.window_id) {
+            return MenuAction::None;
+        }
         if !self.menu.hit_test(mx, my, bx, by, bw) && !was_open {
             return MenuAction::None;
         }
@@ -862,19 +867,16 @@ impl NotepadApp {
 
     fn copy_selection(&mut self) {
         let Some((sr, sc, er, ec)) = self.sel_range() else { return; };
-        let mut pos = 0usize;
-        unsafe {
-            for row in sr..=er {
-                if row >= self.num_lines { break; }
-                let start = if row == sr { sc } else { 0 };
-                let end   = if row == er { ec } else { self.line_lens[row] };
-                for col in start..end.min(self.line_lens[row]) {
-                    if pos < CLIPBOARD_MAX { CLIPBOARD[pos] = self.lines[row][col]; pos += 1; }
-                }
-                if row < er && pos < CLIPBOARD_MAX { CLIPBOARD[pos] = b'\n'; pos += 1; }
-            }
-            CLIPBOARD_LEN = pos;
+        let mut out: Vec<u8> = Vec::new();
+        for row in sr..=er {
+            if row >= self.num_lines { break; }
+            let start = if row == sr { sc } else { 0 };
+            let end   = if row == er { ec } else { self.line_lens[row] };
+            let end   = end.min(self.line_lens[row]);
+            if start < end { out.extend_from_slice(&self.lines[row][start..end]); }
+            if row < er { out.push(b'\n'); }
         }
+        super::clipboard::set(&out);
     }
 
     fn delete_selection(&mut self) {
@@ -920,8 +922,9 @@ impl NotepadApp {
     fn paste_clipboard(&mut self) {
         if self.sel_active { self.delete_selection(); }
         self.redo_len = 0; // new edit
-        unsafe {
-            for &byte in CLIPBOARD[..CLIPBOARD_LEN].iter() {
+        let data = super::clipboard::get();
+        {
+            for &byte in data.iter() {
                 if byte == b'\n' {
                     if self.num_lines < MAX_LINES {
                         let r = self.cursor_row; let c = self.cursor_col;

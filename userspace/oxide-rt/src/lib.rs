@@ -1001,6 +1001,23 @@ mod gui_sys {
     pub const GUI_POLL_EVENT: u64 = 430;
     pub const GUI_GET_SIZE:   u64 = 431;
     pub const GUI_BLIT_SHM:   u64 = 432;
+    pub const GUI_CLIPBOARD_SET: u64 = 436;
+    pub const GUI_CLIPBOARD_GET: u64 = 437;
+}
+
+/// Put `data` on the system-wide clipboard, shared with every other window
+/// (Terminal, Notepad, other apps). Returns false if the kernel refused it.
+pub fn clipboard_set(data: &[u8]) -> bool {
+    unsafe { raw::syscall2(gui_sys::GUI_CLIPBOARD_SET, data.as_ptr() as u64, data.len() as u64) >= 0 }
+}
+
+/// Copy the clipboard into `buf`. Returns the number of bytes written, which
+/// is less than the clipboard's size if `buf` is too small.
+pub fn clipboard_get(buf: &mut [u8]) -> usize {
+    let total = unsafe {
+        raw::syscall2(gui_sys::GUI_CLIPBOARD_GET, buf.as_mut_ptr() as u64, buf.len() as u64)
+    };
+    if total < 0 { 0 } else { (total as usize).min(buf.len()) }
 }
 
 /// A raw GUI event as written by the kernel.

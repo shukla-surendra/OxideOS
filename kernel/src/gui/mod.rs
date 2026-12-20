@@ -19,3 +19,4 @@ pub mod overview;
 pub mod notifications;
 pub mod quick_settings;
 pub mod calendar;
+pub mod clipboard;

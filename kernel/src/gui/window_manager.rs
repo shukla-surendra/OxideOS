@@ -534,6 +534,17 @@ impl WindowManager {
         }
     }
 
+    pub fn is_context_menu_visible(&self) -> bool { self.context_menu_visible }
+
+    /// The topmost visible window containing screen point (x, y).
+    pub fn window_at(&self, x: u64, y: u64) -> Option<usize> {
+        self.z_order_slice().iter().rev().copied().find(|&id| {
+            self.is_window_visible(id) && self.get_window(id).is_some_and(|w| {
+                x >= w.x && x < w.x + w.width && y >= w.y && y < w.y + w.height
+            })
+        })
+    }
+
     pub fn z_order_slice(&self) -> &[usize] {
         &self.z_order[..self.window_count]
     }
