@@ -191,6 +191,10 @@ pub static SYSMON: &[u8] =
 pub static BROWSER: &[u8] =
     include_bytes!("../../../../userspace/bin/browser.elf");
 
+/// calculator — four-function desktop calculator (GUI).
+pub static CALCULATOR: &[u8] =
+    include_bytes!("../../../../userspace/bin/calculator.elf");
+
 /// Look up a built-in program by name.
 pub fn find(name: &str) -> Option<&'static [u8]> {
     match name {
@@ -242,6 +246,7 @@ pub fn find(name: &str) -> Option<&'static [u8]> {
         "bash"       => Some(BASH),
         "sysmon"     => Some(SYSMON),
         "browser"    => Some(BROWSER),
+        "calculator" => Some(CALCULATOR),
         _            => None,
     }
 }
@@ -264,4 +269,5 @@ pub const NAMES: &[&str] = &[
     "bash",
     "sysmon",
     "browser",
+    "calculator",
 ];

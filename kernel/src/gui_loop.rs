@@ -16,7 +16,7 @@ use core::ptr;
 
 use crate::gui::graphics::{Graphics, BackgroundStyle};
 use crate::gui::window_manager::WindowManager;
-use crate::gui::{colors, terminal, notepad, widgets, mouse};
+use crate::gui::{colors, terminal, notepad, widgets, mouse, clipboard};
 use crate::gui::launcher::LauncherApp;
 use crate::gui::start_menu::StartMenu;
 use crate::gui::overview::Overview;
@@ -127,7 +127,10 @@ pub unsafe fn run_gui_with_mouse(
         if current_sec != last_clock_sec { last_clock_sec = current_sec; clock_dirty = true; }
 
         let cursor_pos   = mouse::get_mouse_position();
-        let left_button  = mouse::is_mouse_button_pressed(mouse::MouseButton::Left);
+        // A press latched since the last frame counts even if the button is
+        // already up again, so a click is never lost to a slow frame.
+        let left_button  = mouse::is_mouse_button_pressed(mouse::MouseButton::Left)
+            || (mouse::take_left_press() && !last_left_button);
         let right_button = mouse::is_mouse_button_pressed(mouse::MouseButton::Right);
 
         let focused_id = unsafe { (*wm).get_focused() };
@@ -186,6 +189,12 @@ pub unsafe fn run_gui_with_mouse(
                 if launcher_app.handle_mouse_move(mx as u64, my as u64, screen_h) { needs_redraw = true; }
                 for np in notepads.iter_mut() {
                     if np.handle_mouse_move(mx as u64, my as u64, unsafe { &*wm }) { needs_redraw = true; }
+                }
+                // Extend a terminal text selection while the button is held.
+                if left_button {
+                    for term in terminals.iter_mut() {
+                        if term.mouse_drag(unsafe { &*wm }, mx as u64, my as u64) { terminal_dirty = true; }
+                    }
                 }
                 quick_settings.handle_mouse_move(mx as u64, my as u64, screen_w, left_button);
                 if quick_settings.visible { needs_redraw = true; }
@@ -276,6 +285,16 @@ pub unsafe fn run_gui_with_mouse(
                             let consumed = unsafe { (*wm).handle_context_menu_click(mx64, my64) };
                             if !consumed {
                                 unsafe { (*wm).handle_click(mx64, my64); }
+                                // A press on a terminal's text starts a selection
+                                // (the click above has already focused it).
+                                if !unsafe { (*wm).is_dragging() } {
+                                    let focused = unsafe { (*wm).get_focused() };
+                                    for term in terminals.iter_mut() {
+                                        let hit = Some(term.window_id()) == focused
+                                            && term.mouse_down(unsafe { &*wm }, mx64, my64);
+                                        if !hit { term.mouse_down(unsafe { &*wm }, u64::MAX, u64::MAX); }
+                                    }
+                                }
                                 if unsafe { (*wm).take_clock_click() } {
                                     calendar.toggle(); quick_settings.close(); start_menu.close();
                                 }
@@ -309,7 +328,12 @@ pub unsafe fn run_gui_with_mouse(
                 }
             }
 
-            if !left_button && last_left_button { unsafe { (*wm).release_drag(); } }
+            if !left_button && last_left_button {
+                unsafe { (*wm).release_drag(); }
+                for term in terminals.iter_mut() {
+                    if term.mouse_up() { terminal_dirty = true; }
+                }
+            }
             if right_button && !last_right_button {
                 unsafe { (*wm).handle_right_click(mx as u64, my as u64); }
                 needs_redraw = true;
@@ -318,6 +342,12 @@ pub unsafe fn run_gui_with_mouse(
             last_right_button = right_button;
         }
 
+        if let Some(n) = clipboard::take_copy_notice() {
+            let body = if n == 1 { alloc::string::String::from("Copied 1 character") }
+                       else { alloc::format!("Copied {} characters", n) };
+            notifications.push("Clipboard", &body, 0xFF5294E2);
+            needs_redraw = true;
+        }
         if launcher_app.tick() { needs_redraw = true; }
         if notifications.tick() { needs_redraw = true; }
         if net_probe.tick() { needs_redraw = true; }
@@ -329,6 +359,22 @@ pub unsafe fn run_gui_with_mouse(
         // interleaved z-order compositing runs.
         if terminal_dirty && unsafe { gui_proc::has_active_windows() } {
             needs_redraw = true;
+        }
+
+        // A userspace window presented a frame. Copy it straight to the
+        // screen when nothing covers it; otherwise (another window or an
+        // overlay is on top) fall back to a full z-ordered redraw.
+        let mut proc_fast_drawn = false;
+        if unsafe { gui_proc::take_layout_changed() } { needs_redraw = true; }
+        if unsafe { gui_proc::take_present_flag() } && !needs_redraw {
+            let overlay = start_menu.open || launcher_app.visible || overview.is_visible()
+                || quick_settings.visible || calendar.visible
+                || unsafe { (*wm).is_context_menu_visible() };
+            if overlay || !unsafe { gui_proc::composite_dirty(graphics) } {
+                needs_redraw = true;
+            } else {
+                proc_fast_drawn = true;
+            }
         }
 
         // ── Draw ──────────────────────────────────────────────────────────────
@@ -403,7 +449,10 @@ pub unsafe fn run_gui_with_mouse(
         for term in terminals.iter_mut() {
             if term.poll_task_outputs() { terminal_dirty = true; }
         }
-        if unsafe { gui_proc::take_present_flag() } { did_draw = true; }
+        if proc_fast_drawn {
+            notifications.draw(graphics, screen_w); // toasts stay on top
+            did_draw = true;
+        }
 
         // Present — full blit if drew, or cursor-only blit if only cursor moved.
         let cursor_moved = cursor_pos.map(|(mx, my)| (mx, my) != prev_cursor_pos).unwrap_or(false);

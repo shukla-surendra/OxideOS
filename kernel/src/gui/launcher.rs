@@ -42,6 +42,8 @@ const ENTRIES: &[Entry] = &[
     Entry { name: "notepad",     desc: "GUI Text Editor",       accent: 0xFFE5A50A, section: 0 },
     Entry { name: "filemanager", desc: "GUI File Manager",      accent: 0xFF8844CC, section: 0 },
     Entry { name: "browser",     desc: "Web Browser (HTTPS)",   accent: 0xFF2196F3, section: 0 },
+    Entry { name: "calculator",  desc: "Calculator",            accent: 0xFFE5A50A, section: 0 },
+    Entry { name: "sysmon",      desc: "System Monitor",        accent: 0xFF26A269, section: 0 },
     Entry { name: "sh",          desc: "Minimal Shell",         accent: 0xFF1A9A50, section: 0 },
     // Programs
     Entry { name: "hello_rust",  desc: "Hello from Rust",       accent: 0xFFCC6633, section: 1 },

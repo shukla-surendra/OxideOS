@@ -245,8 +245,15 @@ unsafe fn dispatch_unicode(c: char) {
         }
     }
 
+    // Ctrl+Shift+C / Ctrl+Shift+V are the desktop's copy/paste shortcuts; the
+    // GUI handles them through the key callback, so keep them out of stdin
+    // (a running shell would otherwise see a stray ^C or ^V).
+    let m = unsafe { &*core::ptr::addr_of!(MODS) };
+    let clipboard_chord = (m.lctrl || m.rctrl) && (m.lshift || m.rshift)
+        && (byte == 0x03 || byte == 0x16);
+
     unsafe {
-        crate::kernel::stdin::push(byte);
+        if !clipboard_chord { crate::kernel::stdin::push(byte); }
 
         if CALLBACK_ENABLED.load(Ordering::Relaxed) {
             if let Some(cb) = KEY_CALLBACK {

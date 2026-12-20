@@ -377,7 +377,7 @@ unsafe fn handle_event(etype: u16, code: u16, value: u32) {
                 BTN_LEFT | BTN_RIGHT | BTN_MIDDLE => unsafe {
                     if let Some(mouse) = (*core::ptr::addr_of_mut!(MOUSE_CONTROLLER)).as_mut() {
                         match code {
-                            BTN_LEFT => mouse.left_button = pressed,
+                            BTN_LEFT => mouse.set_left(pressed),
                             BTN_RIGHT => mouse.right_button = pressed,
                             _ => mouse.middle_button = pressed,
                         }

@@ -167,6 +167,12 @@ pub enum Syscall {
     InstallBegin  = 434,
     /// DNS A-record resolve: arg1=hostname_ptr, arg2=hostname_len → packed IPv4 u32
     DnsResolve    = 435,
+    // ── Clipboard (OxideOS-specific, 436–437) ─────────────────────────────
+    /// Replace the system clipboard: arg1=data_ptr, arg2=len → 0
+    GuiClipboardSet = 436,
+    /// Read the system clipboard: arg1=buf_ptr, arg2=cap → full clipboard
+    /// length (may exceed cap; only `cap` bytes are written).
+    GuiClipboardGet = 437,
     Invalid       = u64::MAX,
 }
 
@@ -266,6 +272,8 @@ impl Syscall {
             Self::InstallQuery  => "install_query",
             Self::InstallBegin  => "install_begin",
             Self::DnsResolve    => "dns_resolve",
+            Self::GuiClipboardSet => "gui_clipboard_set",
+            Self::GuiClipboardGet => "gui_clipboard_get",
             Self::Pread64       => "pread64",
             Self::Pwrite64      => "pwrite64",
             Self::Writev        => "writev",
@@ -465,6 +473,8 @@ impl From<u64> for Syscall {
             433 => Self::InstallQuery,
             434 => Self::InstallBegin,
             435 => Self::DnsResolve,
+            436 => Self::GuiClipboardSet,
+            437 => Self::GuiClipboardGet,
             _   => Self::Invalid,
         }
     }
@@ -916,6 +926,10 @@ pub trait SyscallRuntime {
     fn install_begin_impl(&mut self) -> i64 { ENOSYS }
     /// DNS A-record lookup. Returns packed IPv4 (ip[0] | ip[1]<<8 | ...) or negative.
     fn dns_resolve_impl(&mut self, _hostname: &[u8]) -> i64 { ENOSYS }
+    /// Replace the system clipboard with `data`.
+    fn clipboard_set_impl(&mut self, _data: &[u8]) -> i64 { ENOSYS }
+    /// Copy the clipboard into `out`; returns the clipboard's full length.
+    fn clipboard_get_impl(&mut self, _out: &mut [u8]) -> i64 { ENOSYS }
 }
 
 // ── Validation ─────────────────────────────────────────────────────────────
@@ -1355,6 +1369,26 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
             if let Err(e) = validate_user_range(host_ptr, host_len as u64) { return SyscallResult::err(e); }
             let hostname = slice::from_raw_parts(host_ptr as *const u8, host_len);
             let r = runtime.dns_resolve_impl(hostname);
+            if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
+        }
+        Syscall::GuiClipboardSet => unsafe {
+            let (ptr, len) = (request.arg1, request.arg2 as usize);
+            if len > 1 << 20 { return SyscallResult::err(EINVAL); }
+            let data: &[u8] = if len == 0 { &[] } else {
+                if let Err(e) = validate_user_range(ptr, len as u64) { return SyscallResult::err(e); }
+                slice::from_raw_parts(ptr as *const u8, len)
+            };
+            let r = runtime.clipboard_set_impl(data);
+            if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
+        }
+        Syscall::GuiClipboardGet => unsafe {
+            let (ptr, cap) = (request.arg1, request.arg2 as usize);
+            if cap > 1 << 20 { return SyscallResult::err(EINVAL); }
+            let out: &mut [u8] = if cap == 0 { &mut [] } else {
+                if let Err(e) = validate_user_range(ptr, cap as u64) { return SyscallResult::err(e); }
+                slice::from_raw_parts_mut(ptr as *mut u8, cap)
+            };
+            let r = runtime.clipboard_get_impl(out);
             if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
         }
         Syscall::Invalid       => SyscallResult::err(ENOSYS),

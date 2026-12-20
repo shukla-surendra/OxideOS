@@ -112,11 +112,44 @@ impl Graphics {
         }
     }
 
+    /// A drawing surface over an off-screen pixel buffer (row-major, stride =
+    /// `width`), e.g. a userspace window's private canvas. Every drawing
+    /// method works on it; `present`/`present_region` are no-ops.
+    ///
+    /// The caller keeps `buf` alive and unresized while the surface is used.
+    pub fn offscreen(buf: &mut [u32], width: u64, height: u64) -> Self {
+        let height = if width == 0 { 0 } else { height.min(buf.len() as u64 / width) };
+        Self {
+            framebuffer_addr: core::ptr::null_mut(),
+            back_buffer: buf.as_mut_ptr(),
+            width,
+            height,
+            pitch: width * 4,
+        }
+    }
+
+    /// Copy a `w`×`h` block of `src` (row stride `stride` pixels) into the
+    /// back buffer at (x, y), clipped to the screen.
+    pub fn blit(&self, x: u64, y: u64, w: u64, h: u64, stride: u64, src: &[u32]) {
+        if x >= self.width || y >= self.height || w > stride { return; }
+        let cols = w.min(self.width - x) as usize;
+        for row in 0..h.min(self.height - y) {
+            let s = (row * stride) as usize;
+            let Some(src_row) = src.get(s..s + cols) else { break };
+            let d = self.pixel_offset(x, y + row);
+            unsafe {
+                core::slice::from_raw_parts_mut(self.back_buffer.add(d), cols)
+                    .copy_from_slice(src_row);
+            }
+        }
+    }
+
     // ── Present ────────────────────────────────────────────────────────────────
 
     /// Blit the back buffer to the real framebuffer.
     /// Called once per frame after all drawing is done.
     pub fn present(&self) {
+        if self.framebuffer_addr.is_null() { return; } // off-screen surface
         let fb_ptr       = self.framebuffer_addr as *mut u32;
         let pitch_pixels = self.pitch_pixels();
         let w            = self.width  as usize;
@@ -134,7 +167,7 @@ impl Graphics {
     /// Blit a small rectangular region of the back buffer to the framebuffer.
     /// Used for cursor-only updates to avoid the ~3 MB full blit cost in QEMU.
     pub fn present_region(&self, x: i64, y: i64, w: usize, h: usize) {
-        if x < 0 || y < 0 { return; }
+        if x < 0 || y < 0 || self.framebuffer_addr.is_null() { return; }
         let fb_ptr    = self.framebuffer_addr as *mut u32;
         let pitch_px  = self.pitch_pixels();
         let bb_w      = self.width  as usize;

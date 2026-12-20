@@ -39,6 +39,9 @@ pub const EVENT_SHIFT_UP:    u16 = 0x108;
 pub const EVENT_SHIFT_DOWN:  u16 = 0x109;
 pub const EVENT_SHIFT_LEFT:  u16 = 0x10A;
 pub const EVENT_SHIFT_RIGHT: u16 = 0x10B;
+// Clipboard shortcuts that don't collide with Ctrl+C (interrupt) — Ctrl+Shift+C/V.
+pub const EVENT_COPY:  u16 = 0x110;
+pub const EVENT_PASTE: u16 = 0x111;
 
 const SCROLL_AMOUNT: usize = 5;
 
@@ -115,7 +118,37 @@ fn line_color(line: &str) -> u32 {
     }
 }
 
-unsafe fn terminal_key_callback(ch: u8) { unsafe { queue_event(ch as u16); } }
+unsafe fn terminal_key_callback(ch: u8) {
+    let ctrl_shift = unsafe { keyboard::is_ctrl_pressed() && keyboard::is_shift_pressed() };
+    let event = match ch {
+        0x03 if ctrl_shift => EVENT_COPY,   // Ctrl+Shift+C
+        0x16 if ctrl_shift => EVENT_PASTE,  // Ctrl+Shift+V
+        _ => ch as u16,
+    };
+    unsafe { queue_event(event); }
+}
+
+/// Where the text area and visible history rows sit for a window, shared by
+/// draw() and the mouse-selection hit test so both agree to the pixel.
+struct TextLayout {
+    text_x:     u64,
+    text_top:   u64,
+    text_right: u64,
+    text_h:     u64,
+    max_cols:   usize,
+    /// First screen row holding history (1 while the scroll-back banner shows).
+    banner_row: usize,
+    /// Index into `history` of the first visible line.
+    start_idx:  usize,
+    /// Number of history rows on screen.
+    avail_rows: usize,
+}
+
+const SBAR_H: u64 = 18; // status bar height
+const SB_W:   u64 = 6;  // scrollbar width
+const ACC_W:  u64 = 2;  // left focus accent width
+const MARGIN: u64 = 6;  // left text margin (after accent)
+const C_SELECTION: u32 = 0xFF264F78;
 
 unsafe fn terminal_arrow_callback(key: keyboard::ArrowKey) {
     let shift = unsafe { keyboard::is_shift_pressed() };
@@ -168,6 +201,14 @@ pub struct TerminalApp {
     /// The kernel terminal stays as a fallback — if the userspace process exits
     /// this is cleared and the kernel terminal takes over automatically.
     compositor_mode:  bool,
+    /// Lines dropped from the front of `history`; a line's sequence number is
+    /// `trimmed + index`, which keeps the selection pinned as history scrolls.
+    trimmed:          usize,
+    /// Mouse selection as (line seq, column) anchor and moving end.
+    sel_anchor:       Option<(usize, usize)>,
+    sel_end:          Option<(usize, usize)>,
+    /// True while the left button is held after pressing in the text area.
+    selecting:        bool,
 }
 
 impl TerminalApp {
@@ -185,6 +226,10 @@ impl TerminalApp {
             passthrough_input: String::new(),
             scroll_offset:    0,
             compositor_mode:  false,
+            trimmed:          0,
+            sel_anchor:       None,
+            sel_end:          None,
+            selecting:        false,
         };
         t.print_banner();
         t
@@ -342,6 +387,9 @@ impl TerminalApp {
                             changed = true;
                         }
                     }
+                    EVENT_COPY  => { self.copy_selection(); }
+                    // Paste goes to the running program's stdin.
+                    EVENT_PASTE => { changed |= self.paste_to_program(); }
                     // Scroll history while program is running
                     EVENT_PAGE_UP => {
                         let max = self.history.len().saturating_sub(1);
@@ -405,7 +453,6 @@ impl TerminalApp {
         let cx = window.x + 1;
         let cy = window.y + 31;
         let cw = window.width.saturating_sub(2);
-        let ch = window.height.saturating_sub(32);
 
         // ── Colour palette (Ubuntu Terminal inspired) ─────────────────────
         const BG:         u32 = 0xFF0D0D0D; // near-black
@@ -423,7 +470,6 @@ impl TerminalApp {
         const C_PASS:     u32 = 0xFF3A3A3A; // passthrough label
 
         // ── Status bar ────────────────────────────────────────────────────
-        const SBAR_H: u64 = 18;
         graphics.fill_rect(cx, cy, cw, SBAR_H, STATUS_BG);
         graphics.fill_rect(cx, cy + SBAR_H, cw, 1, STATUS_SEP);
 
@@ -447,12 +493,9 @@ impl TerminalApp {
         }
 
         // ── Text area ─────────────────────────────────────────────────────
-        const SB_W:   u64 = 6;  // scrollbar width
-        const ACC_W:  u64 = 2;  // left focus accent width
-        const MARGIN: u64 = 6;  // left text margin (after accent)
-
-        let text_top = cy + SBAR_H + 1;
-        let text_h   = ch.saturating_sub(SBAR_H + 1);
+        let lay      = self.layout(window.x, window.y, window.width, window.height);
+        let text_top = lay.text_top;
+        let text_h   = lay.text_h;
 
         // Background with rounded bottom (matching window)
         graphics.fill_rounded_rect(cx, text_top, cw, text_h, 8, BG);
@@ -468,15 +511,15 @@ impl TerminalApp {
 
 
         // Usable text column metrics
-        let text_x   = cx + ACC_W + MARGIN;
-        let usable_w = cw.saturating_sub(ACC_W + MARGIN + SB_W + 2);
-        let max_cols = (usable_w / CHAR_WIDTH).max(4) as usize;
+        let text_x   = lay.text_x;
+        let max_cols = lay.max_cols;
 
         let total_rows   = (text_h / LINE_HEIGHT).max(2) as usize;
         let history_rows = total_rows.saturating_sub(1); // last row = prompt
 
         // ── Scroll-back banner ────────────────────────────────────────────
-        let banner_row = if self.scroll_offset > 0 {
+        let banner_row = lay.banner_row;
+        if self.scroll_offset > 0 {
             let above = self.history.len()
                 .saturating_sub(history_rows + self.scroll_offset);
             let msg = format!(" \u{2191} {} lines above  (PgDn to scroll down) ",
@@ -484,19 +527,32 @@ impl TerminalApp {
             graphics.fill_rect(cx + ACC_W, text_top, cw.saturating_sub(ACC_W + SB_W), LINE_HEIGHT, 0xFF181828);
             let d = if msg.len() > max_cols { &msg[..max_cols] } else { msg.as_str() };
             fonts::draw_string(graphics, text_x, text_top + 2, d, 0xFF555580);
-            1usize // first history row is taken by the banner
-        } else {
-            0usize
-        };
+        }
 
         // ── History ───────────────────────────────────────────────────────
-        let end_idx   = self.history.len().saturating_sub(self.scroll_offset);
-        let avail_rows = history_rows.saturating_sub(banner_row);
-        let start_idx = end_idx.saturating_sub(avail_rows);
+        let avail_rows = lay.avail_rows;
+        let start_idx  = lay.start_idx;
+        let selection  = self.selection_range();
 
         for (i, line) in self.history.iter().skip(start_idx).take(avail_rows).enumerate() {
             let row = banner_row + i;
             let y   = text_top + row as u64 * LINE_HEIGHT + 2;
+            // Selection highlight behind the text.
+            if let Some(((sl, sc), (el, ec))) = selection {
+                let seq = self.trimmed + start_idx + i;
+                if seq >= sl && seq <= el {
+                    let from = if seq == sl { sc } else { 0 };
+                    // Lines fully inside a multi-line selection show one extra
+                    // cell for the newline, as most terminals do.
+                    let to = if seq == el { ec } else { line.len() + 1 };
+                    let to = to.min(max_cols);
+                    if to > from {
+                        graphics.fill_rect(text_x + from as u64 * CHAR_WIDTH, y - 1,
+                                           (to - from) as u64 * CHAR_WIDTH, LINE_HEIGHT,
+                                           C_SELECTION);
+                    }
+                }
+            }
             let col = line_color(line);
             let d   = if line.len() > max_cols { &line[..max_cols] } else { line.as_str() };
             fonts::draw_string(graphics, text_x, y, d, col);
@@ -647,6 +703,11 @@ impl TerminalApp {
                 self.scroll_offset = self.scroll_offset.saturating_sub(SCROLL_AMOUNT);
                 true
             }
+            EVENT_COPY        => { self.copy_selection(); false }
+            EVENT_PASTE       => self.paste_to_input(),
+            // Plain Ctrl+V also pastes in the built-in shell (there is no
+            // program here that would want a literal ^V).
+            0x16              => self.paste_to_input(),
             _                 => self.handle_key(event as u8),
         }
     }
@@ -1380,8 +1441,173 @@ impl TerminalApp {
     }
 
     fn trim_history(&mut self) {
-        while self.history.len() > HISTORY_LIMIT {
-            self.history.remove(0);
+        if self.history.len() > HISTORY_LIMIT {
+            let excess = self.history.len() - HISTORY_LIMIT;
+            self.history.drain(..excess);
+            self.trimmed += excess;
+            // Drop a selection whose start scrolled out of history.
+            if let Some(((sl, _), _)) = self.selection_range() {
+                if sl < self.trimmed { self.clear_selection(); }
+            }
         }
+    }
+
+    // ── Geometry ─────────────────────────────────────────────────────────────
+
+    fn layout(&self, wx: u64, wy: u64, ww: u64, wh: u64) -> TextLayout {
+        let cx = wx + 1;
+        let cy = wy + 31;
+        let cw = ww.saturating_sub(2);
+        let ch = wh.saturating_sub(32);
+        let text_top = cy + SBAR_H + 1;
+        let text_h   = ch.saturating_sub(SBAR_H + 1);
+        let text_x   = cx + ACC_W + MARGIN;
+        let usable_w = cw.saturating_sub(ACC_W + MARGIN + SB_W + 2);
+        let max_cols = (usable_w / CHAR_WIDTH).max(4) as usize;
+        let total_rows   = (text_h / LINE_HEIGHT).max(2) as usize;
+        let history_rows = total_rows.saturating_sub(1); // last row = prompt
+        let banner_row   = if self.scroll_offset > 0 { 1 } else { 0 };
+        let end_idx      = self.history.len().saturating_sub(self.scroll_offset);
+        let avail_rows   = history_rows.saturating_sub(banner_row);
+        let start_idx    = end_idx.saturating_sub(avail_rows);
+        TextLayout {
+            text_x, text_top, text_right: cx + cw.saturating_sub(SB_W), text_h,
+            max_cols, banner_row, start_idx, avail_rows,
+        }
+    }
+
+    // ── Mouse selection + clipboard ──────────────────────────────────────────
+
+    /// Map a screen point to (line seq, column) in the visible history.
+    /// `clamp` snaps points outside the history rows to the nearest line, for
+    /// drags that leave the text area.
+    fn hit_test(&self, wm: &WindowManager, mx: u64, my: u64, clamp: bool) -> Option<(usize, usize)> {
+        let win = wm.get_window(self.window_id)?;
+        let lay = self.layout(win.x, win.y, win.width, win.height);
+        if lay.avail_rows == 0 || self.history.is_empty() { return None; }
+        let rows_top = lay.text_top + lay.banner_row as u64 * LINE_HEIGHT;
+        let rows_bot = rows_top + lay.avail_rows as u64 * LINE_HEIGHT;
+        if !clamp && (mx < lay.text_x.saturating_sub(ACC_W + MARGIN) || mx >= lay.text_right
+                      || my < rows_top || my >= rows_bot) {
+            return None;
+        }
+        let visible = (self.history.len() - lay.start_idx).min(lay.avail_rows);
+        if visible == 0 { return None; }
+        let row = if my < rows_top { 0 } else { ((my - rows_top) / LINE_HEIGHT) as usize };
+        let past_end = row >= visible;
+        let idx = lay.start_idx + row.min(visible - 1);
+        let line_len = self.history[idx].len().min(lay.max_cols);
+        let col = if past_end {
+            line_len
+        } else if mx <= lay.text_x {
+            0
+        } else {
+            (((mx - lay.text_x) + CHAR_WIDTH / 2) / CHAR_WIDTH) as usize
+        };
+        Some((self.trimmed + idx, col.min(line_len)))
+    }
+
+    /// Left button pressed at (mx, my). Starts a selection and returns true
+    /// when the press landed on this terminal's history text.
+    pub fn mouse_down(&mut self, wm: &WindowManager, mx: u64, my: u64) -> bool {
+        if self.compositor_mode { return false; }
+        let had = self.sel_anchor.is_some();
+        match self.hit_test(wm, mx, my, false) {
+            Some(pos) => {
+                self.sel_anchor = Some(pos);
+                self.sel_end    = Some(pos);
+                self.selecting  = true;
+                true
+            }
+            None => { self.clear_selection(); had }
+        }
+    }
+
+    /// Mouse moved with the button held. Returns true when the selection changed.
+    pub fn mouse_drag(&mut self, wm: &WindowManager, mx: u64, my: u64) -> bool {
+        if !self.selecting { return false; }
+        let pos = self.hit_test(wm, mx, my, true);
+        if pos.is_some() && pos != self.sel_end { self.sel_end = pos; true } else { false }
+    }
+
+    /// Left button released: a non-empty selection is copied to the clipboard
+    /// (select-to-copy); a plain click clears it. Returns true to redraw.
+    pub fn mouse_up(&mut self) -> bool {
+        if !self.selecting { return false; }
+        self.selecting = false;
+        if self.selection_range().is_some() {
+            self.copy_selection();
+        } else {
+            self.clear_selection();
+        }
+        true
+    }
+
+    fn clear_selection(&mut self) {
+        self.sel_anchor = None;
+        self.sel_end    = None;
+        self.selecting  = false;
+    }
+
+    /// Normalised (start, end) of a non-empty selection.
+    fn selection_range(&self) -> Option<((usize, usize), (usize, usize))> {
+        let (a, b) = (self.sel_anchor?, self.sel_end?);
+        if a == b { return None; }
+        Some(if a <= b { (a, b) } else { (b, a) })
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        let ((sl, sc), (el, ec)) = self.selection_range()?;
+        let mut out = String::new();
+        for seq in sl..=el {
+            let Some(line) = seq.checked_sub(self.trimmed).and_then(|i| self.history.get(i)) else { continue };
+            let from = if seq == sl { sc } else { 0 }.min(line.len());
+            let to   = if seq == el { ec } else { line.len() }.min(line.len());
+            if let Some(part) = line.get(from..to.max(from)) { out.push_str(part); }
+            if seq != el { out.push('\n'); }
+        }
+        Some(out)
+    }
+
+    fn copy_selection(&mut self) {
+        if let Some(text) = self.selected_text() {
+            super::clipboard::set(text.as_bytes());
+        }
+    }
+
+    /// Paste into the built-in shell's input line. Each newline in the
+    /// clipboard runs the line typed so far, like pasting into a real shell.
+    fn paste_to_input(&mut self) -> bool {
+        let data = super::clipboard::get();
+        if data.is_empty() { return false; }
+        for &b in data.iter() {
+            match b {
+                b'\n' => self.submit_command(),
+                b'\r' => {}
+                b'\t' | 32..=126 => {
+                    let c = if b == b'\t' { ' ' } else { b as char };
+                    self.history_cursor = None;
+                    self.input.insert(self.cursor_pos, c);
+                    self.cursor_pos += 1;
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    /// Paste into the foreground program's stdin, echoing printable text.
+    fn paste_to_program(&mut self) -> bool {
+        let data = super::clipboard::get();
+        if data.is_empty() { return false; }
+        for &b in data.iter() {
+            if b == b'\r' { continue; }
+            if b == b'\n' || b == b'\t' || (32..=126).contains(&b) {
+                crate::kernel::stdin::push(b);
+            }
+            if b == b'\n' { self.passthrough_input.clear(); }
+            else if (32..=126).contains(&b) { self.passthrough_input.push(b as char); }
+        }
+        true
     }
 }

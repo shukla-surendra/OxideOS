@@ -24,6 +24,7 @@
 use oxide_rt::{
     GuiWindow, GuiEvent,
     gui_fill_rect, gui_draw_text, gui_present, gui_poll_event, gui_get_size,
+    clipboard_get, clipboard_set,
 };
 
 // ── Rect ──────────────────────────────────────────────────────────────────────
@@ -362,7 +363,20 @@ impl<const N: usize> TextInput<N> {
             }
             GuiEvent::KEY if self.focused => {
                 let ch = ev.data[0];
-                if ch == 8 || ch == 127 {
+                if ch == 0x03 {
+                    // Ctrl+C: copy the field to the system clipboard.
+                    clipboard_set(&self.buf[..self.len]);
+                } else if ch == 0x16 {
+                    // Ctrl+V: paste (first line, printable ASCII only).
+                    let mut tmp = [0u8; 256];
+                    let n = clipboard_get(&mut tmp);
+                    for &c in tmp[..n].iter().take_while(|&&c| c != b'\n' && c != b'\r') {
+                        if c >= 32 && c < 127 && self.len < N {
+                            self.buf[self.len] = c;
+                            self.len += 1;
+                        }
+                    }
+                } else if ch == 8 || ch == 127 {
                     if self.len > 0 { self.len -= 1; }
                 } else if ch >= 32 && ch < 127 && self.len < N {
                     self.buf[self.len] = ch;
