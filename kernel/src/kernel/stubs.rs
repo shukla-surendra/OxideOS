@@ -258,6 +258,8 @@ pub mod gui_proc {
     pub unsafe fn on_process_exit(_pid: u32) {}
     pub unsafe fn has_active_windows() -> bool { false }
     pub unsafe fn take_present_flag() -> bool { false }
+    pub unsafe fn take_layout_changed() -> bool { false }
+    pub unsafe fn composite_dirty(_graphics: &Graphics) -> bool { true }
     pub unsafe fn composite_window(_graphics: &Graphics, _window_id: u32) -> bool { false }
     pub unsafe fn composite_all(_graphics: &Graphics) {}
 }

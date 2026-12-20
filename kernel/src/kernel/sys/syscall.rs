@@ -1606,6 +1606,17 @@ impl SyscallRuntime for KernelRuntime {
                                                     sx, sy, sw, sh, dx, dy) }
     }
 
+    #[cfg(feature = "gui")]
+    fn clipboard_set_impl(&mut self, data: &[u8]) -> i64 {
+        crate::gui::clipboard::set(data);
+        0
+    }
+
+    #[cfg(feature = "gui")]
+    fn clipboard_get_impl(&mut self, out: &mut [u8]) -> i64 {
+        crate::gui::clipboard::read_into(out) as i64
+    }
+
     fn install_query_impl(&mut self) -> i64 {
         if !crate::kernel::ata::is_present_sec() { return -1; }
         crate::kernel::ata::sector_count_sec() as i64

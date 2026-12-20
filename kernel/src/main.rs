@@ -92,7 +92,7 @@ use kernel::interrupts;
 use limine::BaseRevision;
 use limine::request::{
     FramebufferRequest, MemoryMapRequest, RsdpRequest,
-    HhdmRequest, ExecutableFileRequest,
+    HhdmRequest, ExecutableFileRequest, StackSizeRequest,
     RequestsEndMarker, RequestsStartMarker,
 };
 
@@ -122,6 +122,16 @@ pub static HHDM_REQUEST: HhdmRequest = HhdmRequest::new();
 
 #[used] #[unsafe(link_section = ".requests")]
 pub static RSDP_REQUEST: RsdpRequest = RsdpRequest::new();
+
+/// Boot stack size. The GUI loop runs on this stack for the life of the
+/// system, and Limine's default is only 64 KiB. Launching an app from the
+/// start menu went deeper than that and overflowed into the page tables
+/// Limine places directly below the stack, unmapping random kernel pages
+/// (a "Non-present" #PF in memcpy a few frames later).
+const BOOT_STACK_SIZE: u64 = 1024 * 1024;
+
+#[used] #[unsafe(link_section = ".requests")]
+static STACK_SIZE_REQUEST: StackSizeRequest = StackSizeRequest::new().with_size(BOOT_STACK_SIZE);
 
 #[used] #[unsafe(link_section = ".requests")]
 static KERNEL_FILE_REQUEST: ExecutableFileRequest = ExecutableFileRequest::new();
