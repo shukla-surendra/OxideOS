@@ -18,6 +18,7 @@ mod net;
 use alloc::borrow::ToOwned;
 use alloc::vec::Vec;
 use oxide_rt::{
+    clipboard_get, clipboard_set,
     exit, sleep_ms,
     gui_create, gui_fill_rect, gui_draw_text, gui_present, gui_poll_event,
     GuiWindow, GuiEvent,
@@ -1474,7 +1475,8 @@ impl Browser {
                 self.url_select_all = false;
                 match k {
                     8 | 127 => { self.url_bar.clear(); self.url_cursor = 0; self.dirty = true; return; }
-                    c if c >= 32 && c < 127 => { self.url_bar.clear(); self.url_cursor = 0; }
+                    // Typing or pasting over a selected address replaces it.
+                    c if (c >= 32 && c < 127) || c == 0x16 => { self.url_bar.clear(); self.url_cursor = 0; }
                     _ => {}
                 }
             }
@@ -1491,7 +1493,23 @@ impl Browser {
                         self.dirty = true;
                     }
                 }
-                3 => { self.url_bar.clear(); self.url_cursor = 0; self.dirty = true; }
+                // Ctrl+C / Ctrl+X: copy the address (cut clears it too).
+                3 | 0x18 => {
+                    clipboard_set(self.url_bar.as_str().as_bytes());
+                    if k == 0x18 { self.url_bar.clear(); self.url_cursor = 0; self.dirty = true; }
+                }
+                // Ctrl+V: paste from the system clipboard (first line only).
+                0x16 => {
+                    let mut buf = [0u8; URL_CAP];
+                    let n = clipboard_get(&mut buf);
+                    for &c in buf[..n].iter().take_while(|&&c| c != b'\n' && c != b'\r') {
+                        if c >= 32 && c < 127 && self.url_bar.len() < URL_CAP {
+                            self.url_bar.insert(self.url_cursor, c);
+                            self.url_cursor += 1;
+                        }
+                    }
+                    self.dirty = true;
+                }
                 12 => { self.focus_url(); }
                 c if c >= 32 && c < 127 => {
                     self.url_bar.insert(self.url_cursor, c);

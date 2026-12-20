@@ -31,6 +31,21 @@ pub fn get_mouse_position() -> Option<(i64, i64)> {
     }
 }
 
+/// True once for each left-button press since the last call, even if the
+/// button was already released again. The GUI loop samples button state once
+/// per frame; a quick click during a slow frame would otherwise be lost.
+pub fn take_left_press() -> bool {
+    let was_enabled = crate::kernel::cpu::irq_save();
+    let pressed = unsafe {
+        match (*core::ptr::addr_of_mut!(MOUSE_CONTROLLER)).as_mut() {
+            Some(mouse) => core::mem::replace(&mut mouse.left_press_latch, false),
+            None => false,
+        }
+    };
+    crate::kernel::cpu::irq_restore(was_enabled);
+    pressed
+}
+
 /// Check if mouse button is pressed - FIXED VERSION
 pub fn is_mouse_button_pressed(button: MouseButton) -> bool {
     unsafe {
@@ -89,6 +104,8 @@ pub struct PS2Mouse {
     pub left_button: bool,
     pub right_button: bool,
     pub middle_button: bool,
+    /// Set on every left-button press; cleared by `take_left_press`.
+    pub left_press_latch: bool,
 }
 
 impl PS2Mouse {
@@ -99,7 +116,14 @@ impl PS2Mouse {
             left_button: false,
             right_button: false,
             middle_button: false,
+            left_press_latch: false,
         }
+    }
+
+    /// Record the left button's state, latching presses for `take_left_press`.
+    pub fn set_left(&mut self, pressed: bool) {
+        if pressed && !self.left_button { self.left_press_latch = true; }
+        self.left_button = pressed;
     }
 
     pub fn is_left_clicked(&self) -> bool {
@@ -305,7 +329,7 @@ impl PS2Mouse {
         let dy: i16 = if (flags & 0x20) != 0 { dy_raw as i16 - 256 } else { dy_raw as i16 };
 
         // Update button states
-        self.left_button   = (flags & 0x01) != 0;
+        self.set_left((flags & 0x01) != 0);
         self.right_button  = (flags & 0x02) != 0;
         self.middle_button = (flags & 0x04) != 0;
 

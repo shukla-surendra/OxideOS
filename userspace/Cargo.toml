@@ -14,5 +14,6 @@ members = [
     "ping",
     "sysmon",
     "browser",
+    "calculator",
 ]
 resolver = "2"

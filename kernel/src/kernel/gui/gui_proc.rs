@@ -5,9 +5,11 @@
 //! A userspace program calls `GuiCreate` syscall → `create_window()` allocates a
 //! slot, creates a real WM window, and returns a `window_id`.
 //!
-//! Drawing syscalls (`GuiFillRect`, `GuiDrawText`, …) translate window-relative
-//! coordinates to absolute screen coordinates and paint directly onto the
-//! back-buffer via the `Graphics` pointer.
+//! Drawing syscalls (`GuiFillRect`, `GuiDrawText`, …) paint into the window's
+//! own off-screen buffer (`backing`), never the screen. `GuiPresent` marks the
+//! window dirty; the main loop then composites it — straight into the
+//! back-buffer when nothing covers it, otherwise through a full z-ordered
+//! redraw — so a busy app can never paint over a window stacked above it.
 //!
 //! Events (key presses, mouse moves/clicks, focus/close) are pushed from the
 //! main GUI loop via `push_*` helpers.  The process reads them one at a time
@@ -91,15 +93,14 @@ struct GprocEntry {
     events:    [GuiEventRaw; EVENT_RING_SIZE],
     head:      usize,
     tail:      usize,
-    /// Snapshot of the window content area taken on every gui_present call.
-    /// Composited back into the backbuffer during kernel redraws so content
-    /// survives full-screen repaints without needing the task to be awake.
+    /// The window's private canvas (row-major, stride `back_w`). Drawing
+    /// syscalls render here; the compositor copies it to the screen, so the
+    /// content survives redraws without the task being awake.
     backing:   Vec<u32>,
     back_w:    u32,
     back_h:    u32,
-    /// Absolute screen position of the content area (updated on present).
-    back_cx:   u64,
-    back_cy:   u64,
+    /// Presented since the compositor last copied `backing` to the screen.
+    dirty:     bool,
 }
 
 impl GprocEntry {
@@ -115,8 +116,7 @@ impl GprocEntry {
             backing:   Vec::new(),
             back_w:    0,
             back_h:    0,
-            back_cx:   0,
-            back_cy:   0,
+            dirty:     false,
         }
     }
 
@@ -312,7 +312,7 @@ pub unsafe fn create_window(pid: u32, title_bytes: &[u8], width: u32, height: u3
     };
 
     // Allocate backing buffer for the content area.
-    let (back_cx, back_cy, back_cw, back_ch) =
+    let (_, _, back_cw, back_ch) =
         content_area(wm_id).unwrap_or((win_x, win_y + TITLE_BAR_H, win_w, win_h.saturating_sub(TITLE_BAR_H)));
     let cap = (back_cw * back_ch) as usize;
 
@@ -324,10 +324,10 @@ pub unsafe fn create_window(pid: u32, title_bytes: &[u8], width: u32, height: u3
         entries()[slot].tail      = 0;
         entries()[slot].back_w    = back_cw as u32;
         entries()[slot].back_h    = back_ch as u32;
-        entries()[slot].back_cx   = back_cx;
-        entries()[slot].back_cy   = back_cy;
+        entries()[slot].dirty     = false;
         entries()[slot].backing   = Vec::with_capacity(cap);
         entries()[slot].backing.resize(cap, 0u32);
+        LAYOUT_CHANGED = true;
     }
 
     wm_id as i64
@@ -345,8 +345,25 @@ pub unsafe fn destroy_window(pid: u32, window_id: u32) -> i64 {
         }
         entries()[slot].active  = false;
         entries()[slot].backing = Vec::new(); // free memory
+        LAYOUT_CHANGED = true;
     }
     0
+}
+
+/// The off-screen surface for `pid`'s window, resized first if the window's
+/// content area changed (maximize/restore/resize). Coordinates are
+/// window-relative; the surface clips everything to the content area.
+unsafe fn surface(pid: u32, window_id: u32) -> Option<Graphics> {
+    let slot = slot_by_pid_and_win(pid, window_id)?;
+    let (_, _, cw, ch) = content_area(window_id as usize)?;
+    let e = unsafe { &mut entries()[slot] };
+    if cw as u32 != e.back_w || ch as u32 != e.back_h || e.backing.len() != (cw * ch) as usize {
+        e.back_w = cw as u32;
+        e.back_h = ch as u32;
+        e.backing.clear();
+        e.backing.resize((cw * ch) as usize, 0u32);
+    }
+    Some(Graphics::offscreen(&mut e.backing, cw, ch))
 }
 
 /// Fill a rectangle in `window_id`'s content area (window-relative coords).
@@ -354,22 +371,8 @@ pub unsafe fn fill_rect(
     pid: u32, window_id: u32,
     x: u32, y: u32, w: u32, h: u32, color: u32,
 ) -> i64 {
-    if !GFX_VALID || WM_PTR.is_null() { return -1; }
-    if slot_by_pid_and_win(pid, window_id).is_none() { return -9; }
-
-    let (cx, cy, cw, ch) = match content_area(window_id as usize) {
-        Some(r) => r,
-        None    => return -9,
-    };
-    let gfx = unsafe { &*GFX_PTR };
-
-    let ax = cx + (x as u64).min(cw);
-    let ay = cy + (y as u64).min(ch);
-    let aw = (w as u64).min(cw.saturating_sub(x as u64));
-    let ah = (h as u64).min(ch.saturating_sub(y as u64));
-    if aw > 0 && ah > 0 {
-        gfx.fill_rect(ax, ay, aw, ah, color);
-    }
+    let Some(surf) = (unsafe { surface(pid, window_id) }) else { return -9 };
+    surf.fill_rect(x as u64, y as u64, w as u64, h as u64, color);
     0
 }
 
@@ -379,59 +382,33 @@ pub unsafe fn draw_text(
     x: u32, y: u32, color: u32,
     text_bytes: &[u8],
 ) -> i64 {
-    if !GFX_VALID || WM_PTR.is_null() { return -1; }
-    if slot_by_pid_and_win(pid, window_id).is_none() { return -9; }
-
-    let (cx, cy, cw, ch) = match content_area(window_id as usize) {
-        Some(r) => r,
-        None    => return -9,
-    };
-    let gfx = unsafe { &*GFX_PTR };
-
-    let ax = cx + (x as u64).min(cw);
-    let ay = cy + (y as u64).min(ch);
-
+    let Some(surf) = (unsafe { surface(pid, window_id) }) else { return -9 };
     if let Ok(s) = core::str::from_utf8(text_bytes) {
-        fonts::draw_string(gfx, ax, ay, s, color);
+        fonts::draw_string(&surf, x as u64, y as u64, s, color);
     }
     0
 }
 
-/// Present the window: snapshot the content area into the backing buffer so
-/// it survives kernel redraws, then signal the main loop to blit.
+/// Present the window: the frame drawn so far is complete. The main loop
+/// composites it on its next pass.
 pub unsafe fn present(pid: u32, window_id: u32) -> i64 {
-    if !GFX_VALID { unsafe { NEEDS_PRESENT = true; } return 0; }
-    let gfx = unsafe { &*GFX_PTR };
-
-    // Find the entry, resize the backing buffer if the content area changed
-    // (e.g. after maximize / restore), then snapshot.
-    if let Some(slot) = slot_by_pid_and_win(pid, window_id) {
-        let e = unsafe { &mut entries()[slot] };
-
-        // Re-query content area from WM so maximize/restore is reflected.
-        if let Some((cx, cy, cw, ch)) = content_area(e.window_id as usize) {
-            if cw as u32 != e.back_w || ch as u32 != e.back_h {
-                e.back_w  = cw as u32;
-                e.back_h  = ch as u32;
-                let cap = (cw * ch) as usize;
-                e.backing.clear();
-                e.backing.resize(cap, 0u32);
-            }
-            e.back_cx = cx;
-            e.back_cy = cy;
-        }
-
-        let w = e.back_w as u64;
-        let h = e.back_h as u64;
-        if w > 0 && h > 0 && e.backing.len() == (w * h) as usize {
-            gfx.read_rect(e.back_cx, e.back_cy, w, h, &mut e.backing);
-        }
+    let Some(slot) = slot_by_pid_and_win(pid, window_id) else { return -9 };
+    unsafe {
+        entries()[slot].dirty = true;
+        NEEDS_PRESENT = true;
     }
-    unsafe { NEEDS_PRESENT = true; }
     0
 }
 
 static mut NEEDS_PRESENT: bool = false;
+/// A window was created or destroyed; the desktop needs a full redraw to
+/// paint (or erase) its frame.
+static mut LAYOUT_CHANGED: bool = false;
+
+/// True once after a GUI-proc window was created or destroyed.
+pub unsafe fn take_layout_changed() -> bool {
+    unsafe { core::mem::replace(&mut *core::ptr::addr_of_mut!(LAYOUT_CHANGED), false) }
+}
 
 /// True if any gui-proc window called `present` since last call.
 pub unsafe fn take_present_flag() -> bool {
@@ -449,17 +426,10 @@ pub unsafe fn blit_shm(
     src_x: u32, src_y: u32, src_w: u32, src_h: u32,
     dst_x: u32, dst_y: u32,
 ) -> i64 {
-    if !GFX_VALID || WM_PTR.is_null() { return -1; }
-    if slot_by_pid_and_win(pid, window_id).is_none() { return -9; }
-
-    let (cx, cy, cw, ch) = match content_area(window_id as usize) {
-        Some(r) => r,
-        None    => return -9,
-    };
-    let gfx = unsafe { &*GFX_PTR };
-
     let phys = shm::seg_phys_base(shm_id as usize);
     if phys == 0 { return -9; }
+    let Some(surf) = (unsafe { surface(pid, window_id) }) else { return -9 };
+    let (cw, ch) = surf.get_dimensions();
 
     const HHDM: u64 = 0xFFFF_8000_0000_0000;
     let base_ptr = (phys + HHDM) as *const u32;
@@ -473,11 +443,9 @@ pub unsafe fn blit_shm(
         let sy = src_y as u64 + row;
         let dy = dst_y as u64 + row;
         let src_row = unsafe { base_ptr.add((sy * stride_px + src_x as u64) as usize) };
-        let abs_x   = cx + dst_x as u64;
-        let abs_y   = cy + dy;
         for col in 0..blit_w {
             let pixel = unsafe { src_row.add(col as usize).read_volatile() };
-            gfx.put_pixel(abs_x + col, abs_y, pixel);
+            surf.put_pixel(dst_x as u64 + col, dy, pixel);
         }
     }
     0
@@ -574,6 +542,7 @@ pub unsafe fn on_process_exit(pid: u32) {
                 }
                 entries()[i].active  = false;
                 entries()[i].backing = Vec::new(); // free backing buffer
+                LAYOUT_CHANGED = true;
             }
         }
     }
@@ -599,21 +568,49 @@ pub unsafe fn has_active_windows() -> bool {
 /// on top.
 pub unsafe fn composite_window(graphics: &Graphics, window_id: u32) -> bool {
     if !GFX_VALID { return false; }
-    for i in 0..MAX_ENTRIES {
-        let e = unsafe { &entries()[i] };
-        if !e.active || e.window_id != window_id { continue; }
-        // Don't blit if the WM window has been removed (e.g. user clicked ×).
-        if !WM_PTR.is_null() && !unsafe { (*WM_PTR).is_window_visible(e.window_id as usize) } {
-            return false;
-        }
-        let w = e.back_w as u64;
-        let h = e.back_h as u64;
-        if w == 0 || h == 0 { return false; }
-        if e.backing.len() != (w * h) as usize { return false; }
-        graphics.write_rect(e.back_cx, e.back_cy, w, h, &e.backing);
-        return true;
+    let Some(slot) = slot_by_win(window_id) else { return false };
+    let e = unsafe { &mut entries()[slot] };
+    e.dirty = false;
+    // Don't blit if the WM window has been removed (e.g. user clicked ×).
+    if !WM_PTR.is_null() && !unsafe { (*WM_PTR).is_window_visible(e.window_id as usize) } {
+        return false;
     }
-    false
+    // Position comes from the live window, so content follows a drag
+    // immediately instead of waiting for the app's next present.
+    let Some((cx, cy, cw, ch)) = content_area(window_id as usize) else { return false };
+    let (bw, bh) = (e.back_w as u64, e.back_h as u64);
+    if bw == 0 || bh == 0 || e.backing.len() != (bw * bh) as usize { return false; }
+    graphics.blit(cx, cy, bw.min(cw), bh.min(ch), bw, &e.backing);
+    true
+}
+
+/// Copy every presented (dirty) window to the screen without a full redraw.
+/// Returns false — and copies nothing — if a dirty window is overlapped by a
+/// window stacked above it; the caller must then do a full z-ordered redraw.
+pub unsafe fn composite_dirty(graphics: &Graphics) -> bool {
+    if !GFX_VALID || WM_PTR.is_null() { return false; }
+    let wm = unsafe { &*WM_PTR };
+    let z = wm.z_order_slice();
+    let rect = |id: usize| wm.get_window(id).map(|w| (w.x, w.y, w.x + w.width, w.y + w.height));
+    for (i, &wid) in z.iter().enumerate() {
+        let Some(slot) = slot_by_win(wid as u32) else { continue };
+        if !unsafe { entries()[slot].dirty } || !wm.is_window_visible(wid) { continue; }
+        let Some((x0, y0, x1, y1)) = rect(wid) else { continue };
+        for &above in &z[i + 1..] {
+            if !wm.is_window_visible(above) { continue; }
+            if let Some((ax0, ay0, ax1, ay1)) = rect(above) {
+                if ax0 < x1 && x0 < ax1 && ay0 < y1 && y0 < ay1 { return false; }
+            }
+        }
+    }
+    for &wid in z.iter() {
+        if let Some(slot) = slot_by_win(wid as u32) {
+            if unsafe { entries()[slot].dirty } {
+                unsafe { composite_window(graphics, wid as u32); }
+            }
+        }
+    }
+    true
 }
 
 /// Composite every active GUI-proc window's backing buffer into the
@@ -631,16 +628,6 @@ pub unsafe fn composite_all(graphics: &Graphics) {
             unsafe { composite_window(graphics, wid as u32); }
         }
         return;
-    }
-    // Fallback (no WM): slot order.
-    for i in 0..MAX_ENTRIES {
-        let e = unsafe { &entries()[i] };
-        if !e.active { continue; }
-        let w = e.back_w as u64;
-        let h = e.back_h as u64;
-        if w == 0 || h == 0 { continue; }
-        if e.backing.len() != (w * h) as usize { continue; }
-        graphics.write_rect(e.back_cx, e.back_cy, w, h, &e.backing);
     }
 }
 
