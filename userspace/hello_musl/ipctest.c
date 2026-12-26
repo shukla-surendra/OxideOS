@@ -604,7 +604,7 @@ static void mistakes(void)
     /* Linux's numbers must not reach OxideOS's own calls: pidfd_open (434)
        has the number of the one that installs the system on a disk. */
     for (int n = 400; n < 452; n++)
-        if (n != SYS_close_range && n != SYS_faccessat2) FAILS(syscall(n, 0, 0, 0), ENOSYS);
+        if (n != 436 /* close_range */ && n != 439 /* faccessat2 */) FAILS(syscall(n, 0, 0, 0), ENOSYS);
     char *kernel = (char *)0xffff800000100000, *none = (char *)0x7ffffff00000, c;
     int s[2], e = epoll_create1(0);
     struct msghdr m = { .msg_iov = (void *)none, .msg_iovlen = 1 };

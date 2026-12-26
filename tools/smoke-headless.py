@@ -138,6 +138,11 @@ def run_persistence(args):
         s.send(b"disktest\r")
         s.expect(b"disktest: ALL OK", 60, "disktest to pass")
         s.expect(PROMPT, 10, "prompt after disktest")
+        # It maps files and reads /etc/resolv.conf, which need the root disk.
+        step("memory of large programs: vmtest passes")
+        s.send(b"vmtest\r")
+        s.expect(b"vmtest: ALL OK", 60, "vmtest to pass")
+        s.expect(PROMPT, 10, "prompt after vmtest")
     finally:
         s.close()  # kills QEMU: no clean shutdown
 
@@ -197,10 +202,6 @@ def run(args):
         s.send(b"signaltest\r")
         s.expect(b"signaltest: ALL OK", 60, "signaltest to pass")
         s.expect(PROMPT, 10, "prompt after signaltest")
-        step("memory of large programs: vmtest passes")
-        s.send(b"vmtest\r")
-        s.expect(b"vmtest: ALL OK", 60, "vmtest to pass")
-        s.expect(PROMPT, 10, "prompt after vmtest")
 
         step("threads: threadtest passes, Ctrl+C ends a program with threads")
         s.send(b"threadtest\r")

@@ -3,7 +3,6 @@
  * Exits with the number of failed checks. */
 #define _GNU_SOURCE
 #include <errno.h>
-#include <linux/futex.h>
 #include <pthread.h>
 #include <semaphore.h>
 #include <signal.h>
@@ -16,6 +15,13 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+// From <linux/futex.h>, which Ubuntu's musl-gcc has no copy of.
+#define FUTEX_PRIVATE_FLAG        128
+#define FUTEX_WAIT_PRIVATE        (0 | FUTEX_PRIVATE_FLAG)
+#define FUTEX_WAKE_PRIVATE        (1 | FUTEX_PRIVATE_FLAG)
+#define FUTEX_WAIT_BITSET         9
+#define FUTEX_WAKE_BITSET_PRIVATE (10 | FUTEX_PRIVATE_FLAG)
 
 static int failed;
 #define CHECK(name, cond) do { \
@@ -124,6 +130,13 @@ static void *fork_here(void *arg) {
     return (void *)wait_code(p);
 }
 
+static void *pass(void *gate)
+{
+    pthread_mutex_lock(gate);
+    pthread_mutex_unlock(gate);
+    return NULL;
+}
+
 int main(int argc, char **argv) {
     pthread_t t[N], u;
     void *r;
@@ -185,12 +198,20 @@ int main(int argc, char **argv) {
     }
     CHECK("300 detached threads leave nothing behind", made == 300);
 
+    /* More at once than the system has room for: 1000 tasks. All of them wait
+       for the lock, however long making them takes. */
+    enum { TOO_MANY = 1100 };
+    static pthread_t crowd[TOO_MANY];
+    static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_JOINABLE);
+    pthread_attr_setstacksize(&at, 32768);
     int many = 0;
-    pthread_t crowd[100];
-    while (many < 100 && !(e = pthread_create(&crowd[many], NULL, nap, (void *)300L))) many++;
+    pthread_mutex_lock(&gate);
+    while (many < TOO_MANY && !(e = pthread_create(&crowd[many], &at, pass, &gate))) many++;
+    pthread_mutex_unlock(&gate);
     for (int i = 0; i < many; i++) pthread_join(crowd[i], NULL);
     printf("     (%d threads at once)\n", many);
-    CHECK("too many threads is an error, not a crash", many >= 40 && many < 100 && e == EAGAIN);
+    CHECK("too many threads is an error, not a crash", many >= 900 && many < TOO_MANY && e == EAGAIN);
 
     pipe(fds);
     pthread_create(&u, NULL, reader, NULL);
