@@ -286,18 +286,12 @@ pub unsafe fn run_gui_with_mouse(
                     } else {
                         // Notepad menu clicks
                         let mut np_consumed = false;
-                        let mut np_exit_id: Option<usize> = None;
                         for np in notepads.iter_mut() {
                             let action = np.handle_click(mx64, my64, unsafe { &*wm });
                             if action != MenuAction::None {
                                 np_consumed = true; needs_redraw = true;
-                                if action == MenuAction::FileExit { np_exit_id = Some(np.window_id()); }
                                 break;
                             }
-                        }
-                        if let Some(exit_wid) = np_exit_id {
-                            unsafe { (*wm).remove_window(exit_wid); }
-                            handle_window_close(exit_wid, &mut terminals, &mut notepads, &mut file_managers, terminal_window_id);
                         }
                         if !np_consumed {
                             let consumed = unsafe { (*wm).handle_context_menu_click(mx64, my64) };
@@ -371,6 +365,20 @@ pub unsafe fn run_gui_with_mouse(
             }
             last_left_button  = left_button;
             last_right_button = right_button;
+        }
+
+        if let Some(id) = unsafe { (*wm).take_close_request() } {
+            launcher_app.visible = false; // it would cover the question
+            if let Some(np) = notepads.iter_mut().find(|n| n.window_id() == id) { np.request_exit(); }
+            needs_redraw = true;
+        }
+        while let Some(id) = notepads.iter().find(|n| n.wants_exit()).map(|n| n.window_id()) {
+            unsafe { (*wm).remove_window(id); }
+            handle_window_close(id, &mut terminals, &mut notepads, &mut file_managers, terminal_window_id);
+            needs_redraw = true;
+        }
+        for np in notepads.iter() {
+            unsafe { (*wm).set_ask_before_close(np.window_id(), np.has_unsaved_work()); }
         }
 
         if let FileAction::OpenFile(path) = file_action {
