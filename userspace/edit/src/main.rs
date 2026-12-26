@@ -26,7 +26,7 @@ use oxide_rt::{
 
 const WIN_W:  u32 = 580;
 const WIN_H:  u32 = 400;
-const CHAR_W: u32 = 9;
+const CHAR_W: u32 = 8;
 const LINE_H: u32 = 16;
 
 const TITLE_H:    u32 = 18;
@@ -52,26 +52,26 @@ const MAX_LINE_LEN: usize = 256;
 
 // ── Colour palette ─────────────────────────────────────────────────────────────
 
-const COL_BG:           u32 = 0xFF1E1E2E;
-const COL_TITLE_BG:     u32 = 0xFF181825;
-const COL_MENUBAR_BG:   u32 = 0xFF242434;
-const COL_MENU_HOT:     u32 = 0xFF313244;
-const COL_STATUS_BG:    u32 = 0xFF181825;
-const COL_TEXT:         u32 = 0xFFCDD6F4;
-const COL_DIM:          u32 = 0xFF585B70;
-const COL_ACCENT:       u32 = 0xFF89B4FA;
-const COL_CURSOR_BG:    u32 = 0xFF89B4FA;
-const COL_CURSOR_FG:    u32 = 0xFF1E1E2E;
-const COL_LINE_NUM:     u32 = 0xFF45475A;
-const COL_MODIFIED:     u32 = 0xFFF38BA8;
-const COL_SAVED:        u32 = 0xFFA6E3A1;
-const COL_HINT:         u32 = 0xFF585B70;
-const COL_SELECTION:    u32 = 0xFF313244;
-const COL_WARN:         u32 = 0xFFFAB387;
-const COL_DROP_BG:      u32 = 0xFF1E1E2E;
-const COL_DROP_HOT:     u32 = 0xFF313244;
-const COL_DROP_BORDER:  u32 = 0xFF45475A;
-const COL_SAVE_PROMPT:  u32 = 0xFF313244;
+const COL_BG:           u32 = 0xFF1A1B21;
+const COL_TITLE_BG:     u32 = 0xFF22242B;
+const COL_MENUBAR_BG:   u32 = 0xFF272932;
+const COL_MENU_HOT:     u32 = 0xFF32343F;
+const COL_STATUS_BG:    u32 = 0xFF22242B;
+const COL_TEXT:         u32 = 0xFFF0F0F4;
+const COL_DIM:          u32 = 0xFF747889;
+const COL_ACCENT:       u32 = 0xFFDD6031;
+const COL_CURSOR_BG:    u32 = 0xFFDD6031;
+const COL_CURSOR_FG:    u32 = 0xFFFFFFFF;
+const COL_LINE_NUM:     u32 = 0xFF5A5E6E;
+const COL_MODIFIED:     u32 = 0xFFFF8F87;
+const COL_SAVED:        u32 = 0xFF6FD08C;
+const COL_HINT:         u32 = 0xFF747889;
+const COL_SELECTION:    u32 = 0xFF22242B;
+const COL_WARN:         u32 = 0xFFFFB38A;
+const COL_DROP_BG:      u32 = 0xFF1A1B21;
+const COL_DROP_HOT:     u32 = 0xFF32343F;
+const COL_DROP_BORDER:  u32 = 0xFF5A5E6E;
+const COL_SAVE_PROMPT:  u32 = 0xFF32343F;
 
 // ── Menu definitions ──────────────────────────────────────────────────────────
 
@@ -371,7 +371,7 @@ fn fmt_u32(buf: &mut [u8; 8], v: u32) -> &str {
 
 fn draw_title(win: GuiWindow, doc: &Doc) {
     w(win, 0, 0, WIN_W, TITLE_H, COL_TITLE_BG);
-    w(win, 0, TITLE_H - 1, WIN_W, 1, 0xFF313244);
+    w(win, 0, TITLE_H - 1, WIN_W, 1, 0xFF32343F);
     t(win, 4, 3, COL_ACCENT, "edit");
     let fname = doc.fname_str();
     let fx = 4 + 5 * CHAR_W;
@@ -398,7 +398,7 @@ fn draw_title(win: GuiWindow, doc: &Doc) {
 fn draw_menubar(win: GuiWindow, doc: &Doc) {
     let y = TITLE_H;
     w(win, 0, y, WIN_W, MENUBAR_H, COL_MENUBAR_BG);
-    w(win, 0, y + MENUBAR_H - 1, WIN_W, 1, 0xFF313244);
+    w(win, 0, y + MENUBAR_H - 1, WIN_W, 1, 0xFF32343F);
     for i in 0..MENU_COUNT {
         let tx = tab_x(i);
         let is_open = doc.menu_open == Some(i);
@@ -451,7 +451,7 @@ fn draw_text_area(win: GuiWindow, doc: &Doc) {
             let ns = fmt_u32(&mut nb, (row + 1) as u32);
             let npad = 4usize.saturating_sub(ns.len());
             t(win, TEXT_X + npad as u32 * CHAR_W, y, COL_LINE_NUM, ns);
-            w(win, TEXT_X + 4 * CHAR_W, y, 1, LINE_H, 0xFF313244);
+            w(win, TEXT_X + 4 * CHAR_W, y, 1, LINE_H, 0xFF32343F);
         }
         if row == doc.cur_row {
             w(win, EDIT_X, y, TEXT_W - GUTTER_W, LINE_H, COL_SELECTION);
@@ -482,7 +482,7 @@ fn draw_status(win: GuiWindow, doc: &Doc, ticks: u64) {
     if !doc.show_status { return; }
     let sy = WIN_H - STATUS_H;
     w(win, 0, sy, WIN_W, STATUS_H, COL_STATUS_BG);
-    w(win, 0, sy, WIN_W, 1, 0xFF313244);
+    w(win, 0, sy, WIN_W, 1, 0xFF32343F);
     if doc.saveas_mode {
         w(win, 0, sy, WIN_W, STATUS_H, COL_SAVE_PROMPT);
         t(win, 4, sy + 3, COL_ACCENT, "Save as: ");
@@ -513,9 +513,9 @@ fn draw_about(win: GuiWindow, doc: &Doc) {
     let aw = 240u32; let ah = 90u32;
     let ax = (WIN_W - aw) / 2; let ay = (WIN_H - ah) / 2;
     w(win, ax + 3, ay + 3, aw, ah, 0x88000000);
-    w(win, ax, ay, aw, ah, 0xFF242434);
-    w(win, ax, ay, aw, 22, 0xFF89B4FA);
-    t(win, ax + 8, ay + 5, 0xFF1E1E2E, "About edit");
+    w(win, ax, ay, aw, ah, 0xFF272932);
+    w(win, ax, ay, aw, 22, 0xFFDD6031);
+    t(win, ax + 8, ay + 5, 0xFFFFFFFF, "About edit");
     t(win, ax + 12, ay + 28, COL_TEXT, "OxideOS Text Editor");
     t(win, ax + 12, ay + 44, COL_DIM,  "File-based  |  Alt+F opens menu");
     t(win, ax + 12, ay + 60, COL_DIM,  "Click Help > About to close");
@@ -640,7 +640,7 @@ fn handle_esc(doc: &mut Doc, win: GuiWindow) -> bool {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn oxide_main() {
-    let Some(win) = gui_create("edit", WIN_W, WIN_H) else { exit(1); };
+    let Some(win) = gui_create("Edit", WIN_W, WIN_H) else { exit(1); };
     let mut doc = Doc::new();
 
     // Load filename from /tmp/edit_arg if available

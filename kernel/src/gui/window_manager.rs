@@ -1,36 +1,29 @@
-// src/gui/window_manager.rs - Enhanced with minimize/maximize and taskbar
+//! The windows on the desktop: where they are, which is in front, their frames,
+//! and what the mouse does to those.
+
+use super::graphics::{corner_hole, Graphics};
+use super::icons::{self, Sign};
+use super::theme::{self, BAR_H, TITLE_H, WINDOW_R};
 use super::widgets::Window;
-use super::graphics::{Graphics, BackgroundStyle};
-use super::colors;
-use super::fonts;
+use super::{apps, fonts, file_view::{fit, Rect}};
 use crate::kernel::serial::SERIAL_PORT;
 
-const MAX_WINDOWS:   usize = 16;
-const TASKBAR_HEIGHT: u64 = 48;
-const TITLEBAR_H:    u64 = 34;
-const C_CLOSE_ICON:  u32 = 0xFF7A1015;
-const RESIZE_ZONE:   u64 = 8;   // px from window edge that activates resize
-const MIN_WIN_W:     u64 = 200;
-const MIN_WIN_H:     u64 = 100;
+const MAX_WINDOWS: usize = 16;
+const RESIZE_ZONE: u64 = 8;   // px from window edge that activates resize
+const MIN_WIN_W:   u64 = 200;
+const MIN_WIN_H:   u64 = 100;
+/// The pointer this close to the screen's edge offers to fill half of it.
+const SNAP_EDGE:   u64 = 6;
+const DOUBLE_CLICK_TICKS: u64 = 50;
 
-/// Format timer ticks as "HH:MM:SS" into `buf` (exactly 8 bytes).
-/// The timer runs at 100 Hz, so ticks / 100 = seconds since boot.
-fn format_uptime(ticks: u64, buf: &mut [u8; 8]) {
-    let total_secs = ticks / 100;
-    let h = (total_secs / 3600) % 100; // cap hours at 99 to stay 2 digits
-    let m = (total_secs / 60) % 60;
-    let s = total_secs % 60;
-    buf[0] = b'0' + (h / 10) as u8;
-    buf[1] = b'0' + (h % 10) as u8;
-    buf[2] = b':';
-    buf[3] = b'0' + (m / 10) as u8;
-    buf[4] = b'0' + (m % 10) as u8;
-    buf[5] = b':';
-    buf[6] = b'0' + (s / 10) as u8;
-    buf[7] = b'0' + (s % 10) as u8;
-}
-const TASKBAR_ITEM_WIDTH: u64 = 150;
-const TASKBAR_ITEM_SPACING: u64 = 5;
+/// What was behind the corners of each window when it was last drawn.
+static mut BEHIND: [[u32; CORNERS]; MAX_WINDOWS] = [[0; CORNERS]; MAX_WINDOWS];
+const R: usize = WINDOW_R as usize;
+const CORNERS: usize = 4 * R * R;
+
+/// The buttons in a title bar.
+#[derive(Clone, Copy, PartialEq)]
+enum Button { Close, Maximize, Minimize }
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum WindowState {
@@ -53,18 +46,16 @@ pub struct WindowManager {
     drag_offset_y: i64,
     screen_width: u64,
     screen_height: u64,
-    // Desktop context menu
-    context_menu_visible: bool,
-    context_menu_x: u64,
-    context_menu_y: u64,
-    background_style: BackgroundStyle,
     // ID of the last window closed via the × button (cleared by take_closed_window).
     last_closed_window: Option<usize>,
     // Windows with unsaved work: their owner is asked before they close.
     ask_before_close: [bool; MAX_WINDOWS],
     close_request: Option<usize>,
-    // Set when user clicks the center clock pill (cleared by take_clock_click).
-    clock_was_clicked: bool,
+    /// The button under the pointer.
+    hover: Option<(usize, Button)>,
+    pointer: (u64, u64),
+    /// The last press on a title bar: which window's, and when.
+    title_press: (usize, u64),
     // Window resize state
     resizing_window:   Option<usize>,
     resize_edge:       u8,           // 1=right, 2=bottom, 3=corner
@@ -88,14 +79,12 @@ impl WindowManager {
             drag_offset_y: 0,
             screen_width: 1280,
             screen_height: 800,
-            context_menu_visible: false,
-            context_menu_x: 0,
-            context_menu_y: 0,
-            background_style: BackgroundStyle::Default,
             last_closed_window: None,
             ask_before_close: [false; MAX_WINDOWS],
             close_request: None,
-            clock_was_clicked: false,
+            hover: None,
+            pointer: (0, 0),
+            title_press: (MAX_WINDOWS, 0),
             resizing_window: None,
             resize_edge: 0,
             resize_start_mx: 0,
@@ -103,13 +92,6 @@ impl WindowManager {
             resize_start_w: 0,
             resize_start_h: 0,
         }
-    }
-
-    /// Returns `true` once if the user clicked the taskbar clock, then resets.
-    pub fn take_clock_click(&mut self) -> bool {
-        let v = self.clock_was_clicked;
-        self.clock_was_clicked = false;
-        v
     }
 
     /// Returns the WM window id of the most recently × -closed window, then
@@ -198,16 +180,17 @@ impl WindowManager {
         }
         
         if self.focused_window == Some(window_id) {
-            self.focused_window = if self.window_count > 0 {
-                Some(self.z_order[self.window_count - 1])
-            } else {
-                None
-            };
+            self.focused_window = self.front();
         }
         
-        if self.dragging_window == Some(window_id) {
-            self.dragging_window = None;
-        }
+        if self.dragging_window == Some(window_id) { self.dragging_window = None; }
+        if self.resizing_window == Some(window_id) { self.resizing_window = None; }
+        self.hover = None;
+    }
+
+    /// The topmost window that can be seen.
+    pub fn front(&self) -> Option<usize> {
+        self.z_order_slice().iter().rev().copied().find(|&id| self.is_window_visible(id))
     }
 
     pub fn minimize_window(&mut self, window_id: usize) {
@@ -217,18 +200,7 @@ impl WindowManager {
 
         self.window_states[window_id] = WindowState::Minimized;
         
-        // Unfocus this window
-        if self.focused_window == Some(window_id) {
-            self.focused_window = None;
-            // Focus next visible window
-            for i in (0..self.window_count).rev() {
-                let id = self.z_order[i];
-                if id != window_id && self.window_states[id] != WindowState::Minimized {
-                    self.focused_window = Some(id);
-                    break;
-                }
-            }
-        }
+        if self.focused_window == Some(window_id) { self.focused_window = self.front(); }
 
         unsafe {
             SERIAL_PORT.write_str("WindowManager: Minimized window ");
@@ -253,9 +225,9 @@ impl WindowManager {
                 _ => {
                     self.saved_positions[window_id] = (window.x, window.y, window.width, window.height);
                     window.x = 0;
-                    window.y = TASKBAR_HEIGHT;
+                    window.y = BAR_H;
                     window.width  = self.screen_width;
-                    window.height = self.screen_height.saturating_sub(TASKBAR_HEIGHT);
+                    window.height = self.screen_height.saturating_sub(BAR_H);
                     self.window_states[window_id] = WindowState::Maximized;
                 }
             }
@@ -284,9 +256,9 @@ impl WindowManager {
         if let Some(ref mut win) = self.windows[window_id] {
             self.saved_positions[window_id] = (win.x, win.y, win.width, win.height);
             win.x = 0;
-            win.y = TASKBAR_HEIGHT;
+            win.y = BAR_H;
             win.width  = self.screen_width / 2;
-            win.height = self.screen_height.saturating_sub(TASKBAR_HEIGHT);
+            win.height = self.screen_height.saturating_sub(BAR_H);
             self.window_states[window_id] = WindowState::SnappedLeft;
         }
     }
@@ -297,9 +269,9 @@ impl WindowManager {
         if let Some(ref mut win) = self.windows[window_id] {
             self.saved_positions[window_id] = (win.x, win.y, win.width, win.height);
             win.x = self.screen_width / 2;
-            win.y = TASKBAR_HEIGHT;
+            win.y = BAR_H;
             win.width  = self.screen_width / 2;
-            win.height = self.screen_height.saturating_sub(TASKBAR_HEIGHT);
+            win.height = self.screen_height.saturating_sub(BAR_H);
             self.window_states[window_id] = WindowState::SnappedRight;
         }
     }
@@ -317,17 +289,12 @@ impl WindowManager {
             }
         }
 
+        self.focused_window = Some(window_id);
         if let Some(pos) = current_pos {
-            if pos == self.window_count - 1 {
-                return;
-            }
-
             for i in pos..self.window_count - 1 {
                 self.z_order[i] = self.z_order[i + 1];
             }
             self.z_order[self.window_count - 1] = window_id;
-            
-            self.focused_window = Some(window_id);
         }
     }
 
@@ -339,7 +306,7 @@ impl WindowManager {
                      my <  window.y + window.height + RESIZE_ZONE;
         // Must be at least roughly inside the window horizontally/vertically
         if mx < window.x { return 0; }
-        if my < window.y + TITLEBAR_H { return 0; } // don't conflict with titlebar
+        if my < window.y + TITLE_H { return 0; } // don't conflict with titlebar
         match (right, bottom) {
             (true,  true)  => 3,
             (true,  false) => 1,
@@ -349,16 +316,9 @@ impl WindowManager {
     }
 
     pub fn handle_click(&mut self, mouse_x: u64, mouse_y: u64) -> bool {
-        // Check taskbar first
-        if mouse_y < TASKBAR_HEIGHT {
-            return self.handle_taskbar_click(mouse_x);
-        }
-
         // Check windows from top to bottom
         let mut clicked_window: Option<usize> = None;
-        let mut clicked_close_button = false;
-        let mut clicked_minimize_button = false;
-        let mut clicked_maximize_button = false;
+        let mut clicked_button = None;
         let mut clicked_titlebar = false;
         let mut clicked_resize_edge: u8 = 0;
         let mut drag_offset_x = 0i64;
@@ -377,21 +337,9 @@ impl WindowManager {
                 }
 
                 // Check window control buttons
-                if self.is_close_button_clicked(window, mouse_x, mouse_y) {
+                if let Some(b) = Self::button_at(window, mouse_x, mouse_y) {
                     clicked_window = Some(window_id);
-                    clicked_close_button = true;
-                    break;
-                }
-
-                if self.is_maximize_button_clicked(window, mouse_x, mouse_y) {
-                    clicked_window = Some(window_id);
-                    clicked_maximize_button = true;
-                    break;
-                }
-
-                if self.is_minimize_button_clicked(window, mouse_x, mouse_y) {
-                    clicked_window = Some(window_id);
-                    clicked_minimize_button = true;
+                    clicked_button = Some(b);
                     break;
                 }
 
@@ -422,12 +370,13 @@ impl WindowManager {
         }
 
         if let Some(window_id) = clicked_window {
-            if clicked_close_button {
-                if self.close_window(window_id) { self.last_closed_window = Some(window_id); }
-            } else if clicked_maximize_button {
-                self.maximize_window(window_id);
-            } else if clicked_minimize_button {
-                self.minimize_window(window_id);
+            if let Some(button) = clicked_button {
+                match button {
+                    Button::Close => if self.close_window(window_id) { self.last_closed_window = Some(window_id); },
+                    Button::Maximize => { self.bring_to_front(window_id); self.maximize_window(window_id); }
+                    Button::Minimize => self.minimize_window(window_id),
+                }
+                self.hover = None;
             } else if clicked_resize_edge > 0 {
                 self.bring_to_front(window_id);
                 if let Some(ref w) = self.windows[window_id] {
@@ -440,11 +389,24 @@ impl WindowManager {
                 }
             } else if clicked_titlebar {
                 self.bring_to_front(window_id);
+                let now = unsafe { crate::kernel::timer::get_ticks() };
+                let (last, when) = core::mem::replace(&mut self.title_press, (window_id, now));
+                if last == window_id && now.saturating_sub(when) < DOUBLE_CLICK_TICKS {
+                    self.title_press.0 = MAX_WINDOWS;
+                    self.maximize_window(window_id);
+                    return true;
+                }
                 let state = self.window_states[window_id];
                 if state != WindowState::Maximized {
                     // Dragging a snapped window restores it to its saved size first
                     if matches!(state, WindowState::SnappedLeft | WindowState::SnappedRight) {
                         self.restore_window(window_id);
+                        // Keep it under the pointer at its old size.
+                        if let Some(w) = &mut self.windows[window_id] {
+                            drag_offset_x = drag_offset_x.min(w.width as i64 / 2);
+                            w.x = (mouse_x as i64 - drag_offset_x).max(0) as u64;
+                            w.y = window_top(mouse_y, drag_offset_y);
+                        }
                     }
                     self.dragging_window = Some(window_id);
                     self.drag_offset_x = drag_offset_x;
@@ -457,60 +419,26 @@ impl WindowManager {
             return true;
         }
 
+        // The desktop itself: no window has the keyboard then.
+        self.focused_window = None;
         false
     }
 
-    fn handle_taskbar_click(&mut self, mouse_x: u64) -> bool {
-        // Clock pill is centered on screen; clicking it opens Time settings.
-        const CLOCK_PILL_W: u64 = 90 + 24;
-        let clock_pill_x = (self.screen_width.saturating_sub(CLOCK_PILL_W)) / 2;
-        if mouse_x >= clock_pill_x && mouse_x < clock_pill_x + CLOCK_PILL_W {
-            self.clock_was_clicked = true;
-            return true;
-        }
-
-        // Window taskbar items
-        let items_start = 158u64;
-        for i in 0..self.window_count {
-            let window_id = self.z_order[i];
-            let item_x = items_start + (i as u64) * (TASKBAR_ITEM_WIDTH + TASKBAR_ITEM_SPACING);
-            if mouse_x >= item_x && mouse_x < item_x + TASKBAR_ITEM_WIDTH {
-                match self.window_states[window_id] {
-                    WindowState::Minimized => { self.restore_window(window_id); },
-                    _ => {
-                        if self.focused_window == Some(window_id) {
-                            self.minimize_window(window_id);
-                        } else {
-                            self.bring_to_front(window_id);
-                        }
-                    }
-                }
-                return true;
-            }
-        }
-
-        false
+    fn button_rect(window: &Window, button: Button) -> Rect {
+        let n = match button { Button::Close => 0, Button::Maximize => 1, Button::Minimize => 2 };
+        Rect::new((window.x + window.width).saturating_sub(34 + n * 30), window.y + 5, 28, 24)
     }
 
-    fn is_close_button_clicked(&self, window: &Window, mouse_x: u64, mouse_y: u64) -> bool {
-        let bx = window.x + Self::BTN_CLOSE_OX;
-        let by = Self::btn_by(window);
-        mouse_x >= bx && mouse_x < bx + Self::BTN_SIZE &&
-        mouse_y >= by && mouse_y < by + Self::BTN_SIZE
+    fn button_at(window: &Window, mx: u64, my: u64) -> Option<Button> {
+        [Button::Close, Button::Maximize, Button::Minimize].into_iter().find(|&b| Self::button_rect(window, b).has(mx, my))
     }
 
-    fn is_minimize_button_clicked(&self, window: &Window, mouse_x: u64, mouse_y: u64) -> bool {
-        let bx = window.x + Self::BTN_MIN_OX;
-        let by = Self::btn_by(window);
-        mouse_x >= bx && mouse_x < bx + Self::BTN_SIZE &&
-        mouse_y >= by && mouse_y < by + Self::BTN_SIZE
-    }
-
-    fn is_maximize_button_clicked(&self, window: &Window, mouse_x: u64, mouse_y: u64) -> bool {
-        let bx = window.x + Self::BTN_MAX_OX;
-        let by = Self::btn_by(window);
-        mouse_x >= bx && mouse_x < bx + Self::BTN_SIZE &&
-        mouse_y >= by && mouse_y < by + Self::BTN_SIZE
+    /// Returns whether something looks different now.
+    pub fn handle_mouse_move(&mut self, mx: u64, my: u64) -> bool {
+        self.pointer = (mx, my);
+        let hover = self.window_at(mx, my)
+            .and_then(|id| Some((id, Self::button_at(self.windows[id].as_ref()?, mx, my)?)));
+        core::mem::replace(&mut self.hover, hover) != hover
     }
 
     pub fn handle_drag(&mut self, mouse_x: u64, mouse_y: u64) {
@@ -531,8 +459,8 @@ impl WindowManager {
         }
         if let Some(window_id) = self.dragging_window {
             if let Some(ref mut window) = self.windows[window_id] {
-                window.x = (mouse_x as i64 - self.drag_offset_x).max(0) as u64;
-                window.y = (mouse_y as i64 - self.drag_offset_y).max(TASKBAR_HEIGHT as i64) as u64;
+                window.x = (mouse_x as i64 - self.drag_offset_x).clamp(0, self.screen_width as i64 - 60) as u64;
+                window.y = window_top(mouse_y, self.drag_offset_y);
             }
         }
     }
@@ -543,25 +471,45 @@ impl WindowManager {
             return;
         }
         if let Some(window_id) = self.dragging_window {
-            // Edge snapping (only for Normal windows; already excluded Maximized from dragging)
-            if self.window_states[window_id] == WindowState::Normal {
-                const SNAP_EDGE: u64 = 20;
-                let snap = if let Some(ref w) = self.windows[window_id] {
-                    if w.x <= SNAP_EDGE { 1i8 }
-                    else if w.x + w.width + SNAP_EDGE >= self.screen_width { 2i8 }
-                    else { 0 }
-                } else { 0 };
-                match snap {
-                    1 => self.snap_left(window_id),
-                    2 => self.snap_right(window_id),
-                    _ => {}
-                }
+            match self.snap_offer() {
+                Some(WindowState::SnappedLeft)  => self.snap_left(window_id),
+                Some(WindowState::SnappedRight) => self.snap_right(window_id),
+                Some(WindowState::Maximized)    => self.maximize_window(window_id),
+                _ => {}
             }
             self.dragging_window = None;
         }
     }
 
-    pub fn is_context_menu_visible(&self) -> bool { self.context_menu_visible }
+    /// What letting go of a dragged window here would do to it.
+    fn snap_offer(&self) -> Option<WindowState> {
+        let id = self.dragging_window?;
+        if self.window_states[id] != WindowState::Normal { return None; }
+        let (mx, my) = self.pointer;
+        if mx < SNAP_EDGE { Some(WindowState::SnappedLeft) }
+        else if mx + SNAP_EDGE >= self.screen_width { Some(WindowState::SnappedRight) }
+        else if my < BAR_H { Some(WindowState::Maximized) }
+        else { None }
+    }
+
+    /// Show where the window would go.
+    pub fn draw_snap_offer(&self, g: &Graphics) {
+        let Some(offer) = self.snap_offer() else { return };
+        let half = self.screen_width / 2;
+        let (x, w) = match offer {
+            WindowState::SnappedLeft  => (0, half),
+            WindowState::SnappedRight => (half, half),
+            _ => (0, self.screen_width),
+        };
+        let (y, h) = (BAR_H, self.screen_height - BAR_H);
+        g.shade_smooth_rect(x + 8, y + 8, w - 16, h - 16, 14, theme::accent(), 70);
+        g.stroke_smooth_rect(x + 8, y + 8, w - 16, h - 16, 14, theme::accent_light(), 220);
+    }
+
+    /// Whether a window fills the screen, or half of it.
+    pub fn any_filling(&self) -> bool {
+        self.z_order_slice().iter().any(|&id| self.is_window_visible(id) && self.window_states[id] != WindowState::Normal)
+    }
 
     /// The topmost visible window containing screen point (x, y).
     pub fn window_at(&self, x: u64, y: u64) -> Option<usize> {
@@ -576,454 +524,62 @@ impl WindowManager {
         &self.z_order[..self.window_count]
     }
 
-    pub fn draw_all(&self, graphics: &Graphics) {
-        // Draw windows in z-order (bottom to top)
-        for i in 0..self.window_count {
-            let window_id = self.z_order[i];
-            
-            if self.window_states[window_id] == WindowState::Minimized {
-                continue;
-            }
-            
-            if let Some(ref window) = self.windows[window_id] {
-                if window.visible {
-                    let is_focused = self.focused_window == Some(window_id);
-                    let is_maximized = self.window_states[window_id] == WindowState::Maximized;
-                    
-                    self.draw_window_with_controls(graphics, window, is_focused, is_maximized);
-                }
-            }
+    /// Everything of a window but its content. `finish_window` must follow once
+    /// that is drawn too.
+    pub fn draw_window(&self, g: &Graphics, id: usize) {
+        if !self.is_window_visible(id) { return; }
+        let Some(w) = self.get_window(id) else { return };
+        if self.window_states[id] == WindowState::Normal {
+            let (blur, strength) = if self.focused_window == Some(id) { (28, 0x78) } else { (18, 0x50) };
+            g.draw_soft_shadow(w.x, w.y, w.width, w.height, blur, strength);
+            if w.x > 0 { g.stroke_smooth_rect(w.x - 1, w.y - 1, w.width + 2, w.height + 2, WINDOW_R + 1, 0xFF0A0A0E, 200); }
+            for (n, (x, y, ..)) in corner_pixels(w) { unsafe { BEHIND[id][n] = g.get_pixel(x, y); } }
+        }
+        self.draw_title(g, id);
+        g.fill_rect(w.x, w.y + TITLE_H, w.width, w.height.saturating_sub(TITLE_H), theme::BG);
+    }
+
+    /// The title bar alone, over itself.
+    pub fn draw_title(&self, g: &Graphics, id: usize) {
+        let Some(w) = self.get_window(id) else { return };
+        let front = self.focused_window == Some(id);
+        g.fill_rect(w.x, w.y, w.width, TITLE_H, if front { theme::BAR } else { theme::BAR_BLUR });
+        g.fill_rect(w.x, w.y, w.width, 1, if front { 0xFF454956 } else { 0xFF30323C });
+        g.fill_rect(w.x, w.y + TITLE_H - 1, w.width, 1, 0xFF121318);
+
+        let icon = apps::index(w.app).map(|i| apps::APPS[i].icon);
+        match icon {
+            Some(icon) => icons::draw(g, w.x + 9, w.y + 7, 20, icon),
+            None       => icons::letter(g, w.x + 9, w.y + 7, 20, w.title),
+        }
+        let title = fit(w.title, w.width.saturating_sub(38 + 104));
+        let color = if front { theme::TEXT } else { theme::FAINT };
+        fonts::draw_string_bold(g, w.x + 38, w.y + 9, &title, color);
+
+        for button in [Button::Close, Button::Maximize, Button::Minimize] {
+            let r = Self::button_rect(w, button);
+            let hot = self.hover == Some((id, button));
+            if hot { g.fill_smooth_rect(r.x, r.y, r.w, r.h, 7, if button == Button::Close { theme::DANGER } else { theme::BUTTON_ON }); }
+            let sign = match button {
+                Button::Close => Sign::Close,
+                Button::Minimize => Sign::Minimize,
+                Button::Maximize if self.window_states[id] == WindowState::Normal => Sign::Maximize,
+                Button::Maximize => Sign::Restore,
+            };
+            let color = if hot { 0xFFFFFFFF } else if front { theme::DIM } else { theme::FAINT };
+            icons::sign(g, r.x + 7, r.y + 5, 14, sign, color);
         }
     }
 
-    pub fn draw_window(&self, graphics: &Graphics, window_id: usize) {
-        if window_id >= MAX_WINDOWS || self.window_states[window_id] == WindowState::Minimized {
-            return;
+    /// Round the corners: put back what is behind them. With `only`, where
+    /// something was drawn since they were last rounded.
+    pub fn finish_window(&self, g: &Graphics, id: usize, only: Option<(u64, u64, u64, u64)>) {
+        if !self.is_window_visible(id) || self.window_states[id] != WindowState::Normal { return; }
+        let Some(w) = self.get_window(id) else { return };
+        for (n, (x, y, hole)) in corner_pixels(w) {
+            if only.is_some_and(|(ox, oy, ow, oh)| x < ox || y < oy || x >= ox + ow || y >= oy + oh) { continue; }
+            g.blend_pixel(x, y, unsafe { BEHIND[id][n] }, hole);
         }
-
-        if let Some(ref window) = self.windows[window_id] {
-            if window.visible {
-                let is_focused = self.focused_window == Some(window_id);
-                let is_maximized = self.window_states[window_id] == WindowState::Maximized;
-                self.draw_window_with_controls(graphics, window, is_focused, is_maximized);
-            }
-        }
-    }
-
-    fn draw_window_with_controls(&self, graphics: &Graphics, window: &Window, is_focused: bool, is_maximized: bool) {
-        // Deeper drop shadow for depth
-        graphics.draw_soft_shadow(window.x, window.y, window.width, window.height, 24, 0x70);
-
-        // Window body with GNOME-style 12px corner radius
-        graphics.fill_rounded_rect(window.x, window.y, window.width, window.height, 12, window.bg_color);
-
-        // Title bar — subtle horizontal gradient, rounded top corners
-        let (tb_left, tb_right, accent) = if is_focused {
-            (colors::ui::TITLEBAR_FOCUSED_LEFT, colors::ui::TITLEBAR_FOCUSED_RIGHT, colors::ui::TITLEBAR_ACCENT_FOCUSED)
-        } else {
-            (colors::ui::TITLEBAR_UNFOCUSED_LEFT, colors::ui::TITLEBAR_UNFOCUSED_RIGHT, colors::ui::TITLEBAR_ACCENT_UNFOCUSED)
-        };
-
-        graphics.fill_rounded_rect(window.x, window.y, window.width, TITLEBAR_H, 12, tb_left);
-        // Flatten bottom portion so titlebar joins content area cleanly
-        graphics.fill_rect(window.x, window.y + TITLEBAR_H / 2, window.width, TITLEBAR_H / 2, tb_left);
-        graphics.fill_rect_gradient_h(window.x, window.y, window.width, TITLEBAR_H, tb_left, tb_right);
-
-        // Thin accent line at bottom of titlebar (GNOME blue when focused)
-        graphics.fill_rect(window.x, window.y + TITLEBAR_H - 1, window.width, 1, accent);
-
-        // Outer border — blue highlight when focused, subtle gray when unfocused
-        let border_col = if is_focused { colors::ui::WINDOW_BORDER_FOCUSED } else { colors::ui::WINDOW_BORDER_UNFOCUSED };
-        graphics.draw_rounded_rect(window.x, window.y, window.width, window.height, 12, border_col, 1);
-
-        // Title text — centered horizontally, clear of the left-side buttons
-        let title_y = window.y + TITLEBAR_H / 2 - 4;
-        let title = fonts::cut_to_width(window.title, window.width.saturating_sub(68 + 12));
-        let title_len_px = fonts::get_text_width(title);
-        // Center, but never overlap the three left buttons (3×18px + 10 margin = 64px)
-        let title_x = {
-            let centered = window.x + (window.width.saturating_sub(title_len_px)) / 2;
-            centered.max(window.x + 68)
-        };
-        let title_color = if is_focused { 0xFFEEEEEE } else { 0xFF888888 };
-        fonts::draw_string(graphics, title_x + 1, title_y + 1, title, 0x80000000);
-        fonts::draw_string(graphics, title_x, title_y, title, title_color);
-
-        // Control buttons — LEFT side (GNOME style): [×] [-] [+]
-        self.draw_close_button(graphics, window);
-        self.draw_minimize_button(graphics, window);
-        self.draw_maximize_button(graphics, window, is_maximized);
-    }
-
-    // ── Window control button helpers ──────────────────────────────────────────
-    // Layout: LEFT-aligned (GNOME style), 3 buttons of 14×14, 4px gaps, 10px from left.
-    //   Close    at window.x + 10
-    //   Minimize at window.x + 28  (10 + 14 + 4)
-    //   Maximize at window.x + 46  (28 + 14 + 4)
-    // Vertical: centered in TITLEBAR_H=34 → by = window.y + 10
-    const BTN_SIZE:   u64 = 14;
-    const BTN_RADIUS: u64 = 7;
-    const BTN_CLOSE_OX:  u64 = 10; // offset from left edge
-    const BTN_MIN_OX:    u64 = 28; // close + size + gap
-    const BTN_MAX_OX:    u64 = 46; // min + size + gap
-
-    #[inline(always)]
-    fn btn_by(window: &Window) -> u64 { window.y + (TITLEBAR_H - Self::BTN_SIZE) / 2 }
-
-    fn draw_close_button(&self, graphics: &Graphics, window: &Window) {
-        let bx = window.x + Self::BTN_CLOSE_OX;
-        let by = Self::btn_by(window);
-        // Filled red circle
-        graphics.fill_rounded_rect(bx, by, Self::BTN_SIZE, Self::BTN_SIZE, Self::BTN_RADIUS, 0xFFED333B);
-        graphics.draw_rounded_rect(bx, by, Self::BTN_SIZE, Self::BTN_SIZE, Self::BTN_RADIUS, 0xFFA8222A, 1);
-        // Crisp 2-pixel-wide × using two diagonal lines (Bresenham), each drawn
-        // twice offset by 1 px so it's readable on a 14×14 disc.
-        let x0 = bx as i64 + 3; let y0 = by as i64 + 3;
-        let x1 = bx as i64 + 10; let y1 = by as i64 + 10;
-        let xc = C_CLOSE_ICON;
-        graphics.draw_line(x0,   y0,   x1,   y1,   xc);
-        graphics.draw_line(x0+1, y0,   x1+1, y1,   xc);
-        graphics.draw_line(x1,   y0,   x0,   y1,   xc);
-        graphics.draw_line(x1+1, y0,   x0+1, y1,   xc);
-    }
-
-    fn draw_minimize_button(&self, graphics: &Graphics, window: &Window) {
-        let bx = window.x + Self::BTN_MIN_OX;
-        let by = Self::btn_by(window);
-        graphics.fill_rounded_rect(bx, by, Self::BTN_SIZE, Self::BTN_SIZE, Self::BTN_RADIUS, 0xFFE5A50A);
-        graphics.draw_rounded_rect(bx, by, Self::BTN_SIZE, Self::BTN_SIZE, Self::BTN_RADIUS, 0xFFA07008, 1);
-        // Clean 2-pixel-high minus bar, centered
-        graphics.fill_rect(bx + 3, by + 6, 8, 2, 0xFF5A3800);
-    }
-
-    fn draw_maximize_button(&self, graphics: &Graphics, window: &Window, is_maximized: bool) {
-        let bx = window.x + Self::BTN_MAX_OX;
-        let by = Self::btn_by(window);
-        graphics.fill_rounded_rect(bx, by, Self::BTN_SIZE, Self::BTN_SIZE, Self::BTN_RADIUS, 0xFF26A269);
-        graphics.draw_rounded_rect(bx, by, Self::BTN_SIZE, Self::BTN_SIZE, Self::BTN_RADIUS, 0xFF186A44, 1);
-        let ic = 0xFF0A4A20u32;
-        if is_maximized {
-            // Two overlapping squares
-            graphics.draw_rect(bx + 4, by + 6, 5, 5, ic, 1);
-            graphics.draw_rect(bx + 6, by + 4, 5, 5, ic, 1);
-        } else {
-            // Single square
-            graphics.draw_rect(bx + 3, by + 3, 8, 8, ic, 2);
-        }
-    }
-
-    pub fn draw_taskbar(&self, graphics: &Graphics) {
-        // ── Background ────────────────────────────────────────────────────────
-        graphics.fill_rect(0, 0, self.screen_width, TASKBAR_HEIGHT, 0xFF2E2E2E);
-        graphics.fill_rect(0, TASKBAR_HEIGHT - 1, self.screen_width, 1, 0xFF1A1A1A);
-
-        // ── Center clock — two-line pill: "HH:MM AM" + "Ddd DD Mon" ─────────────
-        // "HH:MM AM"  = 8 chars × 9px = 72px
-        // "Thu 01 May"= 10 chars × 9px = 90px  ← widest line
-        const CLOCK_PILL_W: u64 = 90 + 24; // 12px padding each side
-        const CLOCK_PILL_H: u64 = 34;      // two text rows + top/bottom padding
-        let clock_pill_x = (self.screen_width.saturating_sub(CLOCK_PILL_W)) / 2;
-        let clock_pill_y = (TASKBAR_HEIGHT - CLOCK_PILL_H) / 2;
-        // Center the narrower time row; date row is left-padded to match
-        let time_row_x = clock_pill_x + (CLOCK_PILL_W - 72) / 2;
-        let date_row_x = clock_pill_x + 12;
-        let time_row_y = clock_pill_y + 5;
-        let date_row_y = clock_pill_y + 18;
-
-        let mut time_buf = [0u8; 8];
-        crate::kernel::rtc::format_time_hhmm(&mut time_buf);
-        let time_str = core::str::from_utf8(&time_buf).unwrap_or("--:-- --");
-
-        let mut date_buf = [0u8; 10];
-        crate::kernel::rtc::format_date(&mut date_buf);
-        let date_str = core::str::from_utf8(&date_buf).unwrap_or("--- -- ---");
-
-        graphics.fill_rounded_rect(clock_pill_x, clock_pill_y, CLOCK_PILL_W, CLOCK_PILL_H, 8, 0xFF323232);
-        graphics.draw_rounded_rect(clock_pill_x, clock_pill_y, CLOCK_PILL_W, CLOCK_PILL_H, 8, 0xFF484848, 1);
-        fonts::draw_string(graphics, time_row_x, time_row_y, time_str, 0xFFEEEEEE);
-        fonts::draw_string(graphics, date_row_x, date_row_y, date_str, 0xFF8899BB);
-
-        // ── Right-side system tray ─────────────────────────────────────────────
-        // TRAY_W: brightness icon + network dot + margin — no IP text.
-        const TRAY_W: u64 = 90;  // reserved pixels from right edge
-        let tray_x = self.screen_width.saturating_sub(TRAY_W);
-        self.draw_system_tray(graphics, tray_x);
-
-        // ── Left-side: separator + window items ───────────────────────────────
-        // Items are allowed up to `clock_pill_x - 8` so they never touch the clock.
-        graphics.fill_rect(146, 10, 1, 28, 0x28FFFFFF);
-        let items_start = 158u64;
-        let items_max_right = clock_pill_x.saturating_sub(8);
-
-        for i in 0..self.window_count {
-            let window_id = self.z_order[i];
-            let item_x = items_start + (i as u64) * (TASKBAR_ITEM_WIDTH + TASKBAR_ITEM_SPACING);
-            // Stop drawing items that would overlap the clock.
-            if item_x + TASKBAR_ITEM_WIDTH > items_max_right { break; }
-            if let Some(ref window) = self.windows[window_id] {
-                self.draw_taskbar_item(graphics, window, window_id, item_x);
-            }
-        }
-    }
-
-    /// Draw the right-side system tray: brightness icon + network dot.
-    /// `tray_x` is the left edge of the reserved tray area.
-    fn draw_system_tray(&self, graphics: &Graphics, tray_x: u64) {
-        let icon_cy = TASKBAR_HEIGHT / 2; // vertical centre of taskbar
-
-        // ── Brightness icon (sun) — left of tray ──────────────────────────────
-        // 80% brightness is the fixed display value (visual only for now).
-        let sun_cx = tray_x + 14;
-        let sun_cy = icon_cy;
-        draw_sun_icon(graphics, sun_cx, sun_cy, 0xFFDDAA30);
-        fonts::draw_string(graphics, sun_cx + 12, sun_cy - 4, "80%", 0xFF888888);
-
-        // ── Network status dot — right of tray ────────────────────────────────
-        let net_present = crate::kernel::net::is_present();
-        let dot_col = if net_present { 0xFF26A269u32 } else { 0xFFED333Bu32 };
-        let dot_x = tray_x + 60; // leaves room for the label below
-        let dot_y = icon_cy - 4;
-        graphics.fill_rounded_rect(dot_x, dot_y, 10, 10, 5, dot_col);
-        // Subtle tooltip-style label below dot
-        let net_label = if net_present { "NET" } else { "OFF" };
-        fonts::draw_string(graphics, dot_x - 1, dot_y + 12, net_label, 0xFF666666);
-    }
-
-    fn draw_taskbar_item(&self, graphics: &Graphics, window: &Window, window_id: usize, x: u64) {
-        let is_focused   = self.focused_window == Some(window_id);
-        let is_minimized = self.window_states[window_id] == WindowState::Minimized;
-
-        const ITEM_Y: u64 = 6;
-        const ITEM_H: u64 = 36;
-
-        let (bg_c, border_c, text_c) = if is_focused && !is_minimized {
-            (0xFF3A3A3A, 0xFF5294E2, 0xFFEEEEEE) // Focused: GNOME blue border
-        } else if is_minimized {
-            (0x00000000, 0xFF4A4A4A, 0xFF777777)  // Minimized: dim text
-        } else {
-            (0x00000000, 0x00000000, 0xFFCCCCCC)  // Normal: transparent bg
-        };
-
-        if bg_c != 0 {
-            graphics.fill_rounded_rect(x, ITEM_Y, TASKBAR_ITEM_WIDTH, ITEM_H, 6, bg_c);
-        }
-        if border_c != 0 {
-            graphics.draw_rounded_rect(x, ITEM_Y, TASKBAR_ITEM_WIDTH, ITEM_H, 6, border_c, 1);
-        }
-
-        // Bottom indicator — GNOME blue pill for active, small dot for open
-        if is_focused && !is_minimized {
-            let ind_w = 28u64;
-            let ind_x = x + (TASKBAR_ITEM_WIDTH - ind_w) / 2;
-            graphics.fill_rounded_rect(ind_x, TASKBAR_HEIGHT - 4, ind_w, 3, 1, 0xFF5294E2);
-        } else if !is_minimized {
-            let ind_x = x + TASKBAR_ITEM_WIDTH / 2 - 2;
-            graphics.fill_rounded_rect(ind_x, TASKBAR_HEIGHT - 4, 4, 3, 1, 0xFF5294E2);
-        }
-
-        let title = fonts::cut_to_width(window.title, TASKBAR_ITEM_WIDTH - 20);
-        fonts::draw_string(graphics, x + 12, ITEM_Y + 14, title, text_c);
-    }
-
-    // ── Context menu ───────────────────────────────────────────────────────────
-
-    /// Show the desktop context menu at (mouse_x, mouse_y).
-    /// If the click lands on any visible window, the menu is dismissed instead.
-    pub fn handle_right_click(&mut self, mouse_x: u64, mouse_y: u64) {
-        // Clicked on a window? Dismiss any open menu and bail.
-        for i in (0..self.window_count).rev() {
-            let wid = self.z_order[i];
-            if self.window_states[wid] == WindowState::Minimized { continue; }
-            if let Some(ref w) = self.windows[wid] {
-                if w.visible
-                    && mouse_x >= w.x && mouse_x < w.x + w.width
-                    && mouse_y >= w.y && mouse_y < w.y + w.height
-                {
-                    self.context_menu_visible = false;
-                    return;
-                }
-            }
-        }
-
-        // Match the layout constants from handle_context_menu_click / draw_context_menu
-        const MENU_W: u64 = 210;
-        const MENU_H: u64 = 26 + 18 + 5 * 24 + 18 + 5 * 24; // header + 2 sections + 10 items
-        let mx = if mouse_x + MENU_W > self.screen_width {
-            self.screen_width.saturating_sub(MENU_W)
-        } else {
-            mouse_x
-        };
-        let my = if mouse_y + MENU_H > self.screen_height {
-            self.screen_height.saturating_sub(MENU_H)
-        } else {
-            mouse_y
-        };
-        self.context_menu_x       = mx;
-        self.context_menu_y       = my;
-        self.context_menu_visible = true;
-    }
-
-    /// Handle a left-click, checking the context menu first.
-    /// Returns `true` if the click was consumed by the context menu.
-    pub fn handle_context_menu_click(&mut self, mouse_x: u64, mouse_y: u64) -> bool {
-        if !self.context_menu_visible { return false; }
-
-        const MENU_W:    u64   = 210;
-        const ITEM_H:    u64   = 24;
-        const HEADER_H:  u64   = 26;
-        const SECTION_H: u64   = 18;
-        // Layout: header | section_a | 5 items | section_b | 5 items
-        let menu_h = HEADER_H + SECTION_H + 5 * ITEM_H + SECTION_H + 5 * ITEM_H;
-        let mx = self.context_menu_x;
-        let my = self.context_menu_y;
-
-        if mouse_x < mx || mouse_x >= mx + MENU_W
-            || mouse_y < my || mouse_y >= my + menu_h
-        {
-            self.context_menu_visible = false;
-            return false;
-        }
-
-        self.context_menu_visible = false;
-
-        // Map click → item index (skipping section headers)
-        let rel_y = mouse_y.saturating_sub(my + HEADER_H);
-
-        // Section A: procedural (5 items after SECTION_H)
-        let sec_a_start = SECTION_H;
-        let sec_a_end   = SECTION_H + 5 * ITEM_H;
-        // Section B: images (5 items after another SECTION_H)
-        let sec_b_start = sec_a_end + SECTION_H;
-        let sec_b_end   = sec_b_start + 5 * ITEM_H;
-
-        let procedural = [
-            BackgroundStyle::Default,
-            BackgroundStyle::Sunset,
-            BackgroundStyle::Space,
-            BackgroundStyle::Aurora,
-            BackgroundStyle::Geometric,
-        ];
-        let images = [
-            BackgroundStyle::Image,
-            BackgroundStyle::ImageDark,
-            BackgroundStyle::ImageBluePandas,
-            BackgroundStyle::ImageDarkRabbit,
-            BackgroundStyle::ImagePandasLight,
-        ];
-
-        if rel_y >= sec_a_start && rel_y < sec_a_end {
-            let idx = ((rel_y - sec_a_start) / ITEM_H) as usize;
-            if idx < procedural.len() {
-                self.background_style = procedural[idx];
-            }
-        } else if rel_y >= sec_b_start && rel_y < sec_b_end {
-            let idx = ((rel_y - sec_b_start) / ITEM_H) as usize;
-            if idx < images.len() {
-                self.background_style = images[idx];
-            }
-        }
-        true
-    }
-
-    /// Draw the context menu on top of everything else.
-    pub fn draw_context_menu(&self, graphics: &Graphics) {
-        if !self.context_menu_visible { return; }
-
-        const MENU_W:    u64 = 210;
-        const ITEM_H:    u64 = 24;
-        const HEADER_H:  u64 = 26;
-        const SECTION_H: u64 = 18;
-        let menu_h = HEADER_H + SECTION_H + 5 * ITEM_H + SECTION_H + 5 * ITEM_H;
-        let mx = self.context_menu_x;
-        let my = self.context_menu_y;
-
-        // Drop shadow
-        graphics.fill_rect(mx + 4, my + 4, MENU_W, menu_h, 0xAA020408);
-
-        // Background panel
-        graphics.fill_rect(mx, my, MENU_W, menu_h, 0xFF111828);
-
-        // Header
-        graphics.fill_rect_gradient_h(mx, my, MENU_W, HEADER_H, 0xFF0B5CB8, 0xFF063070);
-        graphics.fill_rect(mx, my + HEADER_H - 2, MENU_W, 2, 0xFF1EA8FF);
-        fonts::draw_string(graphics, mx + 10, my + 8, "Change Wallpaper", 0xFFEEF4FF);
-
-        // Outer border
-        graphics.draw_rect(mx, my, MENU_W, menu_h, 0xFF1A60A8, 1);
-
-        let procedural_names = ["Default", "Sunset", "Space", "Aurora", "Geometric"];
-        let procedural_styles = [
-            BackgroundStyle::Default,
-            BackgroundStyle::Sunset,
-            BackgroundStyle::Space,
-            BackgroundStyle::Aurora,
-            BackgroundStyle::Geometric,
-        ];
-        let image_names = ["OxideOS Classic", "Dark", "Blue Pandas", "Dark Rabbit", "Light Pandas"];
-        let image_styles = [
-            BackgroundStyle::Image,
-            BackgroundStyle::ImageDark,
-            BackgroundStyle::ImageBluePandas,
-            BackgroundStyle::ImageDarkRabbit,
-            BackgroundStyle::ImagePandasLight,
-        ];
-
-        // ── Section A: Procedural ─────────────────────────────────────────────
-        let sec_a_y = my + HEADER_H;
-        graphics.fill_rect(mx, sec_a_y, MENU_W, SECTION_H, 0xFF0A1020);
-        graphics.fill_rect(mx + 8, sec_a_y + SECTION_H - 1, MENU_W - 16, 1, 0xFF1E3050);
-        fonts::draw_string(graphics, mx + 10, sec_a_y + 5, "Procedural", 0xFF6080A0);
-
-        for i in 0..5usize {
-            let iy = sec_a_y + SECTION_H + i as u64 * ITEM_H;
-            let selected = self.background_style == procedural_styles[i];
-            self.draw_menu_item(graphics, mx, iy, MENU_W, ITEM_H, procedural_names[i], selected, i);
-        }
-
-        // ── Section B: Images ─────────────────────────────────────────────────
-        let sec_b_y = sec_a_y + SECTION_H + 5 * ITEM_H;
-        graphics.fill_rect(mx, sec_b_y, MENU_W, SECTION_H, 0xFF0A1020);
-        graphics.fill_rect(mx + 8, sec_b_y + SECTION_H - 1, MENU_W - 16, 1, 0xFF1E3050);
-        fonts::draw_string(graphics, mx + 10, sec_b_y + 5, "Images", 0xFF6080A0);
-
-        for i in 0..5usize {
-            let iy = sec_b_y + SECTION_H + i as u64 * ITEM_H;
-            let selected = self.background_style == image_styles[i];
-            self.draw_menu_item(graphics, mx, iy, MENU_W, ITEM_H, image_names[i], selected, i);
-        }
-    }
-
-    fn draw_menu_item(
-        &self,
-        graphics: &Graphics,
-        mx: u64, iy: u64,
-        menu_w: u64, item_h: u64,
-        label: &str,
-        selected: bool,
-        row: usize,
-    ) {
-        if selected {
-            graphics.fill_rect_gradient_h(mx + 1, iy, menu_w - 2, item_h, 0xFF0C3D6A, 0xFF082850);
-            // Left accent bar
-            graphics.fill_rect(mx + 1, iy, 3, item_h, 0xFF1EA8FF);
-        } else if row % 2 == 1 {
-            graphics.fill_rect(mx + 1, iy, menu_w - 2, item_h, 0xFF0D1525);
-        }
-
-        // Separator line
-        graphics.fill_rect(mx + 12, iy, menu_w - 24, 1, 0xFF182030);
-
-        let text_col = if selected { 0xFF00D4FF } else { 0xFFBBCCE4 };
-        // Checkmark or indent
-        if selected {
-            fonts::draw_string(graphics, mx + 8, iy + 8, ">", 0xFF1EA8FF);
-        }
-        fonts::draw_string(graphics, mx + 22, iy + 8, label, text_col);
-    }
-
-    /// Return the currently selected background style.
-    pub fn get_background_style(&self) -> BackgroundStyle {
-        self.background_style
     }
 
     pub fn get_window(&self, window_id: usize) -> Option<&Window> {
@@ -1079,21 +635,28 @@ impl WindowManager {
     }
 }
 
-// ── Standalone drawing helpers ────────────────────────────────────────────────
+/// The pixels of a window's four corners: a number for each, where it is, and
+/// how much of what is behind the window shows there.
+fn corner_pixels(w: &Window) -> impl Iterator<Item = (usize, (u64, u64, u8))> + use<> {
+    let (x, y, right, bottom) = (w.x, w.y, w.x + w.width, w.y + w.height);
+    (0..CORNERS).filter_map(move |n| {
+        let (corner, j, i) = (n / (R * R), (n / R % R) as u64, (n % R) as u64);
+        let hole = corner_hole(WINDOW_R, i, j);
+        let px = if corner % 2 == 0 { x + i } else { right - 1 - i };
+        let py = if corner < 2 { y + j } else { bottom - 1 - j };
+        (hole > 0).then_some((n, (px, py, hole)))
+    })
+}
 
-/// Draw a small sun icon centred at (cx, cy).
-/// Uses a filled circle core with 8 short rays.
-fn draw_sun_icon(graphics: &Graphics, cx: u64, cy: u64, color: u32) {
-    // Centre disc (5×5)
-    graphics.fill_rounded_rect(cx.saturating_sub(3), cy.saturating_sub(3), 6, 6, 3, color);
-    // Cardinal rays (2×3 rectangles)
-    graphics.fill_rect(cx.saturating_sub(1), cy.saturating_sub(8), 2, 4, color); // top
-    graphics.fill_rect(cx.saturating_sub(1), cy + 4,               2, 4, color); // bottom
-    graphics.fill_rect(cx.saturating_sub(8), cy.saturating_sub(1), 4, 2, color); // left
-    graphics.fill_rect(cx + 4,               cy.saturating_sub(1), 4, 2, color); // right
-    // Diagonal rays (2×2 dots)
-    graphics.fill_rect(cx.saturating_sub(6), cy.saturating_sub(6), 2, 2, color); // top-left
-    graphics.fill_rect(cx + 4,               cy.saturating_sub(6), 2, 2, color); // top-right
-    graphics.fill_rect(cx.saturating_sub(6), cy + 4,               2, 2, color); // bot-left
-    graphics.fill_rect(cx + 4,               cy + 4,               2, 2, color); // bot-right
+/// Where a window's top goes when it is dragged by a point `grab` below it.
+fn window_top(pointer: u64, grab: i64) -> u64 { (pointer as i64 - grab).max(BAR_H as i64) as u64 }
+
+/// Where a new window goes: the middle, a little further for each `nth`, clear
+/// of the bar and if possible of the dock.
+pub fn place(screen_w: u64, screen_h: u64, w: u64, h: u64, nth: u64) -> (u64, u64) {
+    let off = nth % 6 * 26;
+    let room = screen_h.saturating_sub(BAR_H + super::dock::height());
+    let x = (screen_w.saturating_sub(w) / 2 + off).min(screen_w.saturating_sub(w));
+    let y = BAR_H + (room.saturating_sub(h) / 2 + off).min(room.saturating_sub(h)).max(8);
+    (x, y)
 }

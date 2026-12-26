@@ -40,11 +40,11 @@ use crate::gui::fileops;
 
 // ── Layout ─────────────────────────────────────────────────────────────────────
 const CHAR_W:      u64 = 9;
-const LINE_H:      u64 = 16;
+const LINE_H:      u64 = 18;
 const GUTTER_W:    u64 = 38;
 const PAD_X:       u64 = 8;
-const STATUS_H:    u64 = 20;
-const FIND_BAR_H:  u64 = 26;
+const STATUS_H:    u64 = 24;
+const FIND_BAR_H:  u64 = 34;
 
 // ── Key event codes ────────────────────────────────────────────────────────────
 const EV_UP:    u16 = 0x100;
@@ -83,21 +83,12 @@ enum Next { New, Open, Exit }
 // text moves freely between Notepad, the Terminal and userspace apps.
 
 // ── Colours ────────────────────────────────────────────────────────────────────
-const BG:           u32 = 0xFF1E1E1E;
-const GUTTER_BG:    u32 = 0xFF252526;
-const GUTTER_LINE:  u32 = 0xFF333337;
-const GUTTER_FG:    u32 = 0xFF858585;
-const GUTTER_CUR:   u32 = 0xFFCCCCCC;
-const CUR_LINE_BG:  u32 = 0xFF282828;
-const TEXT_COL:     u32 = 0xFFD4D4D4;
-const CURSOR_COL:   u32 = 0xFFFFCC00;
-const STATUS_BG:    u32 = 0xFF007ACC;
-const STATUS_FG:    u32 = 0xFFFFFFFF;
-const SEL_BG:       u32 = 0xFF264F78;
+use super::theme::{self, BG, TITLE_H, FAINT as GUTTER_FG, FIELD as FIND_INPUT_BG, LINE as FIND_BAR_BORDER,
+                   PANEL as FIND_BAR_BG, PANEL as STATUS_BG, DIM as STATUS_FG, TEXT as TEXT_COL, TEXT as GUTTER_CUR};
+const GUTTER_BG:    u32 = 0xFF1E1F26;
+const GUTTER_LINE:  u32 = 0xFF2A2C35;
+const CUR_LINE_BG:  u32 = 0xFF22242C;
 const FIND_MATCH_BG:u32 = 0xFF6B4F1A;
-const FIND_BAR_BG:  u32 = 0xFF1A1A2E;
-const FIND_BAR_BORDER: u32 = 0xFF3F3F6E;
-const FIND_INPUT_BG:u32 = 0xFF2D2D42;
 
 // ── Menu indices ───────────────────────────────────────────────────────────────
 const MENU_FORMAT:     usize = 2;
@@ -106,10 +97,8 @@ const FORMAT_WORDWRAP: usize = 0;
 const VIEW_STATUSBAR:  usize = 0;
 
 // ── About dialog ──────────────────────────────────────────────────────────────
-const ABOUT_BG:     u32 = 0xFF252526;
-const ABOUT_BORDER: u32 = 0xFF3F3F46;
-const ABOUT_H:      u64 = 110;
-const ABOUT_W:      u64 = 260;
+const ABOUT_H:      u64 = 172;
+const ABOUT_W:      u64 = 330;
 
 // ── NotepadApp ─────────────────────────────────────────────────────────────────
 
@@ -420,7 +409,7 @@ impl NotepadApp {
         if !self.menu.is_open() { return; }
         if !wm.is_window_visible(self.window_id) { return; }
         let Some(win) = wm.get_window(self.window_id) else { return; };
-        let cy = win.y + 31;
+        let cy = win.y + TITLE_H;
         self.menu.draw_overlay(graphics, cy);
     }
 
@@ -457,10 +446,7 @@ impl NotepadApp {
 
     fn menu_bar_coords(&self, wm: &WindowManager) -> Option<(u64, u64, u64)> {
         let win = wm.get_window(self.window_id)?;
-        let bx = win.x + 1;
-        let by = win.y + 31;
-        let bw = win.width.saturating_sub(2);
-        Some((bx, by, bw))
+        Some((win.x, win.y + TITLE_H, win.width))
     }
 
     // ── File operations ────────────────────────────────────────────────────────
@@ -610,7 +596,7 @@ impl NotepadApp {
     /// The window's content, which the dialog covers.
     fn dialog_area(&self, wm: &WindowManager) -> Option<Rect> {
         let w = wm.get_window(self.window_id)?;
-        Some(Rect::new(w.x + 1, w.y + 34, w.width.saturating_sub(2), w.height.saturating_sub(35)))
+        Some(Rect::new(w.x, w.y + TITLE_H, w.width, w.height.saturating_sub(TITLE_H)))
     }
 
     // ── Find bar ───────────────────────────────────────────────────────────────
@@ -1042,10 +1028,8 @@ impl NotepadApp {
         let Some(win) = wm.get_window(self.window_id) else { return; };
         let is_focused = wm.get_focused() == Some(self.window_id);
 
-        let cx = win.x + 1;
-        let cy = win.y + 31;
-        let cw = win.width.saturating_sub(2);
-        let ch = win.height.saturating_sub(32);
+        let (cx, cy, cw) = (win.x, win.y + TITLE_H, win.width);
+        let ch = win.height.saturating_sub(TITLE_H);
 
         // ── Menu bar ───────────────────────────────────────────────────────────
         if cx != self.last_bar_x || cy != self.last_bar_y || cw != self.last_bar_w {
@@ -1104,22 +1088,22 @@ impl NotepadApp {
 
             let label = "Find: ";
             let label_w = label.len() as u64 * CHAR_W;
-            fonts::draw_string(graphics, cx + 6, bar_y + 9, label, 0xFFAAAAAA);
+            fonts::draw_string(graphics, cx + 10, bar_y + 9, label, STATUS_FG);
 
-            let input_x = cx + 6 + label_w;
+            let input_x = cx + 14 + label_w;
             let input_w = cw.saturating_sub(label_w + 16);
-            graphics.fill_rect(input_x - 2, bar_y + 4, input_w, FIND_BAR_H - 8, FIND_INPUT_BG);
+            graphics.fill_smooth_rect(input_x - 6, bar_y + 5, input_w, FIND_BAR_H - 9, 6, FIND_INPUT_BG);
 
             if let Ok(s) = core::str::from_utf8(&self.bar_text[..self.bar_len]) {
-                fonts::draw_string(graphics, input_x, bar_y + 9, s, 0xFFE0E0E0);
+                fonts::draw_string(graphics, input_x, bar_y + 9, s, TEXT_COL);
             }
 
             // Bar cursor
             let bcx = input_x + self.bar_len as u64 * CHAR_W;
-            graphics.fill_rect(bcx, bar_y + 6, 2, FIND_BAR_H - 10, CURSOR_COL);
+            graphics.fill_rect(bcx, bar_y + 9, 2, 16, theme::accent_light());
 
             if self.bar_mode == BarMode::Find && self.bar_len > 0 && !self.find_has_match {
-                fonts::draw_string(graphics, bcx + 8, bar_y + 9, "Not found", 0xFFAA4444);
+                fonts::draw_string(graphics, bcx + 8, bar_y + 9, "Not found", theme::WARN_TEXT);
             }
         }
 
@@ -1157,12 +1141,12 @@ impl NotepadApp {
                 None    => (status, STATUS_FG),
             };
             let s = crate::gui::file_view::fit(&status, cw.saturating_sub(50));
-            fonts::draw_string(graphics, cx + 4, sy + 3, &s, color);
+            fonts::draw_string(graphics, cx + 4, sy + 4, &s, color);
 
             let wrap_hint = if self.word_wrap { "Wrap" } else { "" };
             if !wrap_hint.is_empty() {
                 let hx = cx + cw.saturating_sub(wrap_hint.len() as u64 * CHAR_W + 6);
-                fonts::draw_string(graphics, hx, sy + 3, wrap_hint, 0xFFCCDDFF);
+                fonts::draw_string(graphics, hx, sy + 4, wrap_hint, STATUS_FG);
             }
         }
 
@@ -1208,12 +1192,12 @@ impl NotepadApp {
                     if hstart < hend {
                         let hx = text_x + hstart as u64 * CHAR_W;
                         let hw = (hend - hstart) as u64 * CHAR_W;
-                        graphics.fill_rect(hx, y + 1, hw.max(2), LINE_H - 2, SEL_BG);
+                        graphics.fill_rect(hx, y + 1, hw.max(2), LINE_H - 2, theme::selected());
                     }
                     // Extend to end-of-line marker for non-last rows
                     if row < er {
                         let eol_x = text_x + hend as u64 * CHAR_W;
-                        graphics.fill_rect(eol_x, y + 1, CHAR_W, LINE_H - 2, SEL_BG);
+                        graphics.fill_rect(eol_x, y + 1, CHAR_W, LINE_H - 2, theme::selected());
                     }
                 }
             }
@@ -1235,7 +1219,7 @@ impl NotepadApp {
             if is_cur && is_focused {
                 let col_c = self.cursor_col.min(max_cols);
                 let cx_c  = text_x + col_c as u64 * CHAR_W;
-                graphics.fill_rect(cx_c, y + 1, 2, LINE_H - 2, CURSOR_COL);
+                graphics.fill_rect(cx_c, y + 1, 2, LINE_H - 2, theme::accent_light());
             }
         }
     }
@@ -1286,12 +1270,12 @@ impl NotepadApp {
                         if cstart < cend {
                             let hx = text_x + (cstart - chunk_start) as u64 * CHAR_W;
                             let hw = (cend - cstart) as u64 * CHAR_W;
-                            graphics.fill_rect(hx, y + 1, hw.max(2), LINE_H - 2, SEL_BG);
+                            graphics.fill_rect(hx, y + 1, hw.max(2), LINE_H - 2, theme::selected());
                         }
                         // EOL marker on non-last selected rows
                         if logical_row < er && line_sel_end >= chunk_end {
                             let ex = text_x + (chunk_end - chunk_start) as u64 * CHAR_W;
-                            graphics.fill_rect(ex, y + 1, CHAR_W, LINE_H - 2, SEL_BG);
+                            graphics.fill_rect(ex, y + 1, CHAR_W, LINE_H - 2, theme::selected());
                         }
                     }
                 }
@@ -1322,7 +1306,7 @@ impl NotepadApp {
                     if cursor_chunk == chunk {
                         let vcol  = if max_cols > 0 { self.cursor_col % max_cols } else { self.cursor_col };
                         let cx_c  = text_x + vcol as u64 * CHAR_W;
-                        graphics.fill_rect(cx_c, y + 1, 2, LINE_H - 2, CURSOR_COL);
+                        graphics.fill_rect(cx_c, y + 1, 2, LINE_H - 2, theme::accent_light());
                     }
                 }
 
@@ -1335,19 +1319,14 @@ impl NotepadApp {
         let ax = cx + (cw.saturating_sub(ABOUT_W)) / 2;
         let ay = cy + (ch.saturating_sub(ABOUT_H)) / 2;
 
-        graphics.fill_rect(ax + 4, ay + 4, ABOUT_W, ABOUT_H, 0x88000000);
-        graphics.fill_rect(ax, ay, ABOUT_W, ABOUT_H, ABOUT_BG);
-        graphics.draw_rect(ax, ay, ABOUT_W, ABOUT_H, ABOUT_BORDER, 1);
-
-        graphics.fill_rect(ax, ay, ABOUT_W, 24, 0xFF007ACC);
-        fonts::draw_string(graphics, ax + 8, ay + 7, "About Notepad", 0xFFFFFFFF);
-
-        let line_y = |n: u64| ay + 32 + n * 16;
-        fonts::draw_string(graphics, ax + 16, line_y(0), "OxideOS Notepad", 0xFFE1E1E1);
-        fonts::draw_string(graphics, ax + 16, line_y(1), "Undo/Redo  Ctrl+Z / Ctrl+Y", 0xFF888888);
-        fonts::draw_string(graphics, ax + 16, line_y(2), "Selection  Shift+Arrows", 0xFF888888);
-        fonts::draw_string(graphics, ax + 16, line_y(3), "Find       Ctrl+F", 0xFF888888);
-        fonts::draw_string(graphics, ax + 16, line_y(4), "Click Help > About to close", 0xFF555555);
+        crate::gui::file_view::panel(graphics, Rect::new(ax, ay, ABOUT_W, ABOUT_H), 12);
+        super::icons::draw(graphics, ax + 18, ay + 16, 40, super::icons::Icon::Notepad);
+        fonts::draw_string_bold(graphics, ax + 72, ay + 18, "Notepad", TEXT_COL);
+        fonts::draw_string(graphics, ax + 72, ay + 38, "Part of OxideOS", STATUS_FG);
+        for (n, line) in ["Undo, do again   Ctrl+Z, Ctrl+Y", "Select           Shift+Arrows",
+                          "Find             Ctrl+F", "Help > About closes this"].iter().enumerate() {
+            fonts::draw_string(graphics, ax + 20, ay + 74 + n as u64 * 22, line, STATUS_FG);
+        }
     }
 }
 

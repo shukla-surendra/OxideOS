@@ -52,13 +52,7 @@ impl SyscallRuntime for KernelRuntime {
     }
 
     fn fill_system_info(&self, info: &mut SystemInfo) {
-        let ticks = unsafe { crate::kernel::timer::get_ticks() };
-        *info = SystemInfo {
-            total_memory: 128 * 1024 * 1024,
-            free_memory: 64 * 1024 * 1024,
-            uptime_ms: ticks * 1000 / super::syscall_core::TIMER_HZ,
-            process_count: 1,
-        };
+        *info = snapshot_system_info();
     }
 
     fn sleep_until_tick(&mut self, target_tick: u64) {
@@ -1896,6 +1890,7 @@ impl KernelRuntime {
             let old = (core::mem::replace(&mut (*task).cr3, image.cr3), core::mem::replace(&mut (*task).mmap, image.mmap));
             (*task).entry       = image.entry;
             (*task).set_exe(exe);
+            (*task).set_name(exe.rsplit(|&b| b == b'/').next().unwrap_or(exe));
             (*task).first_run   = true;
             (*task).initial_rsp = image.rsp;
             (*task).fd_table.close_on_exec();
@@ -2143,12 +2138,15 @@ pub unsafe fn run_boot_self_tests() {
 }
 
 pub fn snapshot_system_info() -> SystemInfo {
+    use crate::kernel::{paging_allocator::frame_stats, scheduler};
     let ticks = unsafe { crate::kernel::timer::get_ticks() };
+    let (used, total) = frame_stats();
+    let running = scheduler::task_infos().iter().filter(|t| !matches!(t.state, scheduler::TaskState::Empty)).count();
     SystemInfo {
-        total_memory: 128 * 1024 * 1024,
-        free_memory: 64 * 1024 * 1024,
+        total_memory: total as u64 * 4096,
+        free_memory: (total - used) as u64 * 4096,
         uptime_ms: ticks * 1000 / super::syscall_core::TIMER_HZ,
-        process_count: 1,
+        process_count: running as u32,
     }
 }
 

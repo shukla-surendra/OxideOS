@@ -109,7 +109,7 @@ For userspace, `println!()` from `oxide-rt` writes to the terminal compositor an
 | `/dev/tty` | VFS | Terminal I/O |
 | `/tmp/` | RamFS | In-memory, lost on reboot |
 
-Built-in programs are embedded in the kernel binary and are found by name via `programs::find()`. They do not appear on any filesystem path but are accessible to the shell and start menu by name.
+Built-in programs are embedded in the kernel binary and are found by name via `programs::find()`. They do not appear on any filesystem path but are accessible to the shell and the desktop by name.
 
 ---
 

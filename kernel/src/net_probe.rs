@@ -1,12 +1,9 @@
 //! Network connectivity probe — self-contained state machine.
 //!
 //! Opens a TCP connection to `PROBE_IP:PROBE_PORT` in non-blocking style and
-//! updates its phase each GUI frame.  The sysinfo panel reads `phase` to show
-//! the animated status and button.
+//! updates its phase each GUI frame.  Settings shows `phase`.
 
-use crate::gui::window_manager::WindowManager;
-
-const PROBE_IP:            [u8; 4] = [93, 184, 216, 34]; // example.com
+const PROBE_IP:            [u8; 4] = [1, 1, 1, 1]; // Cloudflare's public name server; it answers on port 80 too
 const PROBE_PORT:          u16      = 80;
 const PROBE_TIMEOUT_TICKS: u64      = 1000; // 10 s at 100 Hz
 
@@ -73,7 +70,7 @@ impl NetProbe {
         addr[4..8].copy_from_slice(&PROBE_IP);
 
         unsafe { crate::kernel::serial::SERIAL_PORT
-            .write_str("[probe] connecting to 93.184.216.34:80...\n"); }
+            .write_str("[probe] connecting to 1.1.1.1:80...\n"); }
 
         let r = unsafe { sys_connect(sfd, addr.as_ptr(), 8) };
         if r < 0 {
@@ -86,15 +83,5 @@ impl NetProbe {
 
         let start_tick = unsafe { crate::kernel::timer::get_ticks() };
         self.phase = NetProbePhase::Connecting { sfd, start_tick };
-    }
-
-    /// Returns `true` if `(mx, my)` lands on the "Test" button in the sysinfo window.
-    pub fn is_button_hit(&self, wm: &WindowManager, sysinfo_id: usize, mx: u64, my: u64) -> bool {
-        let Some(win) = wm.get_window(sysinfo_id) else { return false; };
-        if !wm.is_window_visible(sysinfo_id) { return false; }
-        let btn_x = win.x + 12;
-        let btn_y = win.y + 260; // matches draw_sysinfo_panel layout
-        let btn_w = win.width.saturating_sub(24);
-        mx >= btn_x && mx < btn_x + btn_w && my >= btn_y && my < btn_y + 22
     }
 }

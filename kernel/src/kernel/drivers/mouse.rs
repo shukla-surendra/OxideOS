@@ -22,6 +22,16 @@ pub struct MouseCursor {
     pub color: u32,
 }
 
+/// Percent of the usual speed, and whether the wheel turns the other way.
+static SPEED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(100);
+static WHEEL_REVERSED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[allow(dead_code)] // the headless build has no settings
+pub fn set_speed(percent: u32, wheel_reversed: bool) {
+    SPEED.store(percent, core::sync::atomic::Ordering::Relaxed);
+    WHEEL_REVERSED.store(wheel_reversed, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// Get cursor position from interrupt system
 pub fn get_mouse_position() -> Option<(i64, i64)> {
     unsafe {
@@ -54,7 +64,7 @@ pub fn take_wheel() -> i32 {
             .map_or(0, |mouse| core::mem::take(&mut mouse.wheel))
     };
     crate::kernel::cpu::irq_restore(was_enabled);
-    notches
+    if WHEEL_REVERSED.load(core::sync::atomic::Ordering::Relaxed) { -notches } else { notches }
 }
 
 /// Check if mouse button is pressed - FIXED VERSION
@@ -89,11 +99,13 @@ impl MouseCursor {
         // Raw deltas in QEMU are already ~1:1 with pixel distance, so heavy
         // multiplication makes the cursor fly.  Use a gentle linear curve:
         // 1× below 4, 1.5× below 10, 2× above — no hard jumps.
+        let speed = SPEED.load(core::sync::atomic::Ordering::Relaxed) as i64;
         let scale = |d: i16| -> i64 {
             let a = d.abs() as i64;
             let sign = if d < 0 { -1i64 } else { 1 };
             let scaled = if a > 10 { a * 2 } else if a > 4 { (a * 3) / 2 } else { a };
-            sign * scaled
+            // Slow, but never stuck.
+            sign * (scaled * speed / 100).max(a.min(1))
         };
 
         self.x += scale(dx);

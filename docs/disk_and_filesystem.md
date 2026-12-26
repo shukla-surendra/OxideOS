@@ -228,7 +228,7 @@ ATA: disk detected, sectors=8192 (~4 MB)
 FAT16: mounted, root_start=5, data_start=7, cluster_size=4096
 ```
 
-And the System Info panel in the GUI will show **ATA detected**.
+And **Settings → Storage → Disks** in the desktop will list it.
 
 ---
 

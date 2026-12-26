@@ -57,10 +57,7 @@ unsafe fn control(option: u64, arg: u64) -> i64 {
             // The name of the thread.
             15 => {
                 let Some(name) = super::syscall::user_string(arg) else { return EFAULT };
-                let name = &name[..name.len().min(15)];
-                (*task).name = [0; 16];
-                (&mut (*task).name)[..name.len()].copy_from_slice(name);
-                (*task).name_len = name.len();
+                (*task).set_name(name);
                 0
             }
             16 => match bytes(arg, 16) {

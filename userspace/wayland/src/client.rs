@@ -921,7 +921,7 @@ impl Client {
         if t.active { states.push(4); }
         let (toplevel, surface, size, version) = (t.id, xdg.id, t.size, self.objects[&t.id].1);
         // Before the first picture (0, 0) lets the program choose.
-        let room = (sh.screen.0 as i32, sh.screen.1 as i32 - 48 - 34);
+        let room = (sh.screen.0 as i32, sh.screen.1 as i32 - 32 - 34);
         let size = if t.window.is_none() && t.state == 1 { room } else { size };
         if first {
             if version >= 4 { self.event(toplevel, 2).int(room.0).int(room.1); }

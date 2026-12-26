@@ -78,22 +78,23 @@ pub struct Theme {
 }
 
 impl Theme {
+    /// The desktop's colours: see `gui/theme.rs` in the kernel.
     pub const DARK: Self = Self {
-        bg:          0xFF0C0C0C,
-        panel:       0xFF161B22,
-        border:      0xFF2A2A2A,
-        text:        0xFFCDD9E5,
-        text_dim:    0xFF636E7B,
-        accent:      0xFF4EC9B0,
-        btn_normal:  0xFF21262D,
-        btn_hover:   0xFF30363D,
-        btn_press:   0xFF1A3A5C,
-        btn_text:    0xFFCDD9E5,
-        progress_bg: 0xFF161B22,
-        progress_fg: 0xFF4EC9B0,
-        input_bg:    0xFF0D1117,
-        input_focus: 0xFF1F6FEB,
-        selection:   0xFF1A3A5C,
+        bg:          0xFF1A1B21,
+        panel:       0xFF22242B,
+        border:      0xFF363843,
+        text:        0xFFF0F0F4,
+        text_dim:    0xFFA6A9B8,
+        accent:      0xFFDD6031,
+        btn_normal:  0xFF32343F,
+        btn_hover:   0xFF3E414E,
+        btn_press:   0xFF6B3A2C,
+        btn_text:    0xFFF0F0F4,
+        progress_bg: 0xFF32343F,
+        progress_fg: 0xFFDD6031,
+        input_bg:    0xFF15161B,
+        input_focus: 0xFFDD6031,
+        selection:   0xFF713A2B,
     };
 
     pub const LIGHT: Self = Self {
@@ -161,7 +162,7 @@ impl Canvas {
 
     /// Draw text centered horizontally within `r`.
     pub fn draw_text_centered(&self, r: Rect, color: u32, text: &str) {
-        const CHAR_W: u32 = 9;
+        const CHAR_W: u32 = 8;
         let text_w = text.len() as u32 * CHAR_W;
         let tx = r.x + (r.w.saturating_sub(text_w)) / 2;
         let ty = r.y + (r.h.saturating_sub(16)) / 2;

@@ -7,10 +7,10 @@ use alloc::{format, string::String, vec::Vec};
 use super::file_view::{self as fv, Answer, DirView, Glyph, Look, Prompt, Rect, TextField, ViewEvent, PLACES};
 use super::fileops::{self, Entry};
 use super::graphics::Graphics;
+use super::theme::TITLE_H;
 use super::terminal::{pop_key_event, EVENT_ARROW_LEFT, EVENT_DELETE};
 use super::window_manager::WindowManager;
 
-const TITLE_H:   u64 = 34;
 const TOOLBAR_H: u64 = 46;
 const STATUS_H:  u64 = 26;
 /// Files up to this size get a text preview.
@@ -75,7 +75,7 @@ impl FileManager {
     fn content(&self, wm: &WindowManager) -> Option<Rect> {
         let w = wm.get_window(self.window_id)?;
         wm.is_window_visible(self.window_id)
-            .then(|| Rect::new(w.x + 1, w.y + TITLE_H, w.width.saturating_sub(2), w.height.saturating_sub(TITLE_H + 1)))
+            .then(|| Rect::new(w.x, w.y + TITLE_H, w.width, w.height.saturating_sub(TITLE_H)))
     }
 
     // ── Moving around ────────────────────────────────────────────────────────
@@ -351,7 +351,7 @@ impl FileManager {
     }
 
     fn icon_button(&mut self, g: &Graphics, r: Rect, icon: Glyph, cmd: Cmd, on: bool) {
-        if on && self.hover == Some(cmd) { fv::smooth(g, r, 7, 0xFF45454F); }
+        if on && self.hover == Some(cmd) { fv::smooth(g, r, 7, fv::BUTTON_ON); }
         fv::glyph(g, r.x + (r.w - 16) / 2, r.y + (r.h - 16) / 2, icon, if on { fv::TEXT } else { fv::FAINT });
         self.zones.push((r, cmd));
     }
@@ -366,9 +366,8 @@ impl FileManager {
             return;
         }
 
-        // The status bar goes first: its rounded bottom follows the window's.
         let bottom = area.y + area.h - STATUS_H;
-        g.fill_smooth_rect(area.x, bottom - 12, area.w, STATUS_H + 12, 11, fv::BAR);
+        g.fill_rect(area.x, bottom, area.w, STATUS_H, fv::PANEL);
         self.draw_toolbar(g, Rect::new(area.x, area.y, area.w, TOOLBAR_H), focused);
 
         let body = Rect::new(area.x, area.y + TOOLBAR_H, area.w, area.h - TOOLBAR_H - STATUS_H);
@@ -494,7 +493,7 @@ impl FileManager {
         self.zones.clear();
         for (i, &(cmd, label, keys)) in menu.iter().enumerate() {
             let row = Rect::new(r.x + 5, r.y + 5 + i as u64 * 30, r.w - 10, 30);
-            if self.hover == Some(cmd) { fv::smooth(g, row, 6, fv::SELECTED); }
+            if self.hover == Some(cmd) { fv::smooth(g, row, 6, fv::selected()); }
             let color = if cmd == Cmd::Delete { fv::WARN_TEXT } else { fv::TEXT };
             fv::text(g, Rect::new(row.x + 10, row.y, 110, row.h), label, color);
             let w = keys.len() as u64 * 8;

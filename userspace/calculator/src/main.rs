@@ -13,7 +13,7 @@ use oxide_widgets::{Button, Canvas, Rect, Theme};
 
 const WIN_W: u32 = 320;
 const WIN_H: u32 = 430;
-const CHAR_W: u32 = 9;
+const CHAR_W: u32 = 8;
 const PAD: u32 = 12;
 const GAP: u32 = 8;
 const DISPLAY_H: u32 = 84;
@@ -322,22 +322,18 @@ fn draw(canvas: &Canvas, theme: &Theme, calc: &Calc, buttons: &[Button; 20]) {
 
     let entry = calc.entry.as_str();
     let entry = &entry[entry.len().saturating_sub(max_chars)..];
-    let color = if calc.error { 0xFFF14C4C } else { theme.text };
+    let color = if calc.error { 0xFFFF8F87 } else { theme.text };
     canvas.draw_text(right.saturating_sub(entry.len() as u32 * CHAR_W), disp.y + 50, color, entry);
 
     for (i, b) in buttons.iter().enumerate() {
         let key = KEYPAD[i].1;
-        b.draw(canvas, theme);
-        // Accent the operator column and "=" so the keypad reads at a glance.
-        let accent = match key {
-            Key::Equals => Some(theme.accent),
-            Key::Op(_) => Some(0xFF569CD6),
-            Key::Clear => Some(0xFFE5A50A),
-            _ => None,
+        // Digits, operators and "=" differ, so the keypad reads at a glance.
+        let look = match key {
+            Key::Equals => Theme { btn_normal: theme.accent, btn_hover: 0xFFE77A50, border: theme.accent, ..*theme },
+            Key::Op(_) | Key::Clear => Theme { btn_normal: 0xFF454957, btn_hover: 0xFF545969, border: 0xFF454957, ..*theme },
+            _ => Theme { border: theme.btn_normal, ..*theme },
         };
-        if let Some(col) = accent {
-            canvas.fill_rect(Rect::new(b.rect.x, b.rect.bottom().saturating_sub(3), b.rect.w, 3), col);
-        }
+        b.draw(canvas, &look);
         if let Some(op) = calc.op {
             if key == Key::Op(op) && calc.fresh {
                 canvas.draw_border(b.rect, theme.accent);

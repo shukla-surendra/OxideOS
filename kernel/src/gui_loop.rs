@@ -1,694 +1,770 @@
-//! Main GUI event loop and all of its immediate helpers.
-//!
-//! Entry point: `run_gui_with_mouse` — called once from `kmain` after the
-//! framebuffer and boot screen are ready.  Runs forever (halts between frames).
-//!
-//! Helper functions:
-//!   create_boot_screen       — set up the initial windows and compositor
-//!   init_demo_windows        — place terminal + sysinfo windows on screen
-//!   spawn_program            — open a new terminal/notepad or background-spawn
-//!   handle_window_close      — clean up kernel state for a closed window
-//!   refresh_compositor_geometry — sync compositor clip rect to window position
+//! The desktop: takes the mouse and the keyboard to where they belong, and
+//! draws. `run_gui_with_mouse` is called once and never returns.
 
 extern crate alloc;
-use alloc::vec::Vec;
+use alloc::{format, string::String, vec::Vec};
 use core::ptr;
 
-use crate::gui::graphics::{Graphics, BackgroundStyle};
-use crate::gui::window_manager::WindowManager;
-use crate::gui::{colors, terminal, notepad, widgets, mouse, clipboard, fileops};
+use crate::gui::bar::{Bar, Part};
+use crate::gui::calendar::{self, Calendar};
+use crate::gui::dock::{self, Dock, Item};
 use crate::gui::file_manager::{Action as FileAction, FileManager};
-use crate::gui::launcher::LauncherApp;
-use crate::gui::start_menu::StartMenu;
-use crate::gui::overview::Overview;
-use crate::gui::quick_settings::{QuickSettings, QsAction};
-use crate::gui::notifications::NotificationManager;
-use crate::gui::calendar::CalendarPanel;
+use crate::gui::graphics::Graphics;
+use crate::gui::launcher::{self, Launcher};
 use crate::gui::menu::MenuAction;
+use crate::gui::notepad::NotepadApp;
+use crate::gui::notifications::Notifications;
+use crate::gui::overview::{self, Overview, Picture};
+use crate::gui::popup::{Cmd, Popup};
+use crate::gui::prefs::{self, Key};
+use crate::gui::quick_settings::{self, QuickSettings};
+use crate::gui::settings::{self, Page, Settings};
+use crate::gui::terminal::{self, TerminalApp};
+use crate::gui::theme::{self, BAR_H, TITLE_H};
+use crate::gui::widgets::Window;
+use crate::gui::window_manager::{place, WindowManager};
+use crate::gui::{apps, clipboard, fileops, mouse, wallpapers};
+use crate::kernel::keyboard::{self, DesktopKey};
+use crate::kernel::{compositor, gui_proc, interrupts, programs, scheduler, timer};
 
-use crate::kernel::{compositor, gui_proc, scheduler, timer, keyboard, programs, shutdown, interrupts};
-use crate::net_probe::{NetProbe, NetProbePhase};
-use crate::sysinfo::draw_sysinfo_panel;
+/// Programs that need a terminal window to talk through.
+const TERMINAL_PROGRAMS: &[&str] = &["sh", "input"];
 
-/// Programs that get their own terminal window when launched.
-const TERMINAL_PROGRAMS: &[&str] = &["sh", "terminal", "input"];
+type Area = (u64, u64, u64, u64);
 
-// ── Boot screen setup ─────────────────────────────────────────────────────────
+fn wm() -> &'static mut WindowManager {
+    // Only the GUI loop and what it calls get here.
+    unsafe { &mut *ptr::addr_of_mut!(crate::WINDOW_MANAGER) }
+}
 
-pub unsafe fn create_boot_screen(graphics: &Graphics) -> (usize, usize) {
-    let (width, height) = graphics.get_dimensions();
-    crate::kernel::serial::SERIAL_PORT.write_str("Creating boot screen...\n");
+fn overlap(a: Area, b: Area) -> bool { a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3 }
 
-    graphics.draw_background(BackgroundStyle::Default);
+struct Desktop<'a> {
+    g:      &'a Graphics,
+    screen: (u64, u64),
 
-    let wm = ptr::addr_of_mut!(crate::WINDOW_MANAGER);
-    unsafe { (*wm).set_screen_dimensions(width, height); }
-    unsafe { (*wm).draw_taskbar(graphics); }
+    terminals: Vec<TerminalApp>,
+    notepads:  Vec<NotepadApp>,
+    files:     Vec<FileManager>,
+    settings:  Vec<Settings>,
 
-    let (terminal_id, sysinfo_id) = unsafe { init_demo_windows(width, height) };
+    bar:      Bar,
+    dock:     Dock,
+    launcher: Launcher,
+    overview: Overview,
+    quick:    QuickSettings,
+    calendar: Calendar,
+    popup:    Option<Popup>,
+    toasts:   Notifications,
 
-    const TITLE_BAR_H: u64 = 34;
-    if let Some(win) = unsafe { (*wm).get_window(terminal_id) } {
-        unsafe {
-            compositor::init(
-                graphics,
-                win.x, win.y + TITLE_BAR_H, win.width,
-                win.height.saturating_sub(TITLE_BAR_H),
-                colors::dark_theme::SURFACE,
-            );
+    /// The window whose content the compositor may take over.
+    first_terminal: usize,
+    /// The windows opened so far, to place the next.
+    opened: u64,
+    /// Everything has to be drawn again,
+    redraw: bool,
+    /// or only the content of these windows,
+    stale: Vec<usize>,
+    /// or only the clock.
+    clock: String,
+    switching: Option<(Vec<usize>, usize)>,
+}
+
+pub unsafe fn run_gui_with_mouse(g: &Graphics) {
+    let screen = g.get_dimensions();
+    prefs::load();
+    wm().set_screen_dimensions(screen.0, screen.1);
+    unsafe { terminal::install_input_hooks(); }
+
+    let mut d = Desktop {
+        g, screen,
+        terminals: Vec::new(), notepads: Vec::new(), files: Vec::new(), settings: Vec::new(),
+        bar: Bar::new(screen.0), dock: Dock::new(screen), launcher: Launcher::new(screen),
+        overview: Overview::new(screen), quick: QuickSettings::new(screen.0), calendar: Calendar::new(screen.0),
+        popup: None, toasts: Notifications::new(screen.0),
+        first_terminal: 0, opened: 0, redraw: true, stale: Vec::new(), clock: String::new(), switching: None,
+    };
+    if d.launch("terminal").is_ok() {
+        d.first_terminal = d.terminals[0].window_id();
+        if let Some(w) = wm().get_window(d.first_terminal) {
+            unsafe { compositor::init(g, w.x, w.y + TITLE_H, w.width, w.height.saturating_sub(TITLE_H), theme::BG); }
         }
     }
-
-    crate::kernel::serial::SERIAL_PORT.write_str("Boot screen created\n");
-    (terminal_id, sysinfo_id)
-}
-
-unsafe fn init_demo_windows(screen_width: u64, screen_height: u64) -> (usize, usize) {
-    let wm = ptr::addr_of_mut!(crate::WINDOW_MANAGER);
-    // Scale with the screen: ~45% wide / 60% tall on 1080p, never smaller
-    // than the original 540×260 layout on small framebuffers.
-    let term_w = (screen_width * 45 / 100).clamp(540, 900).min(screen_width.saturating_sub(340));
-    let term_h = (screen_height * 6 / 10).min(screen_height.saturating_sub(80 + 50)).max(260);
-    let win1 = widgets::Window::new(24, 64, term_w, term_h, "Terminal");
-    let terminal_id = unsafe { (*wm).add_window(win1).unwrap_or(0) };
-    let win2 = widgets::Window::new(screen_width - 334, 64, 310, 360, "System Info");
-    let sysinfo_id = unsafe { (*wm).add_window(win2).unwrap_or(1) };
-    crate::kernel::serial::SERIAL_PORT.write_str("Demo windows initialized\n");
-    (terminal_id, sysinfo_id)
-}
-
-// ── Main GUI loop ─────────────────────────────────────────────────────────────
-
-pub unsafe fn run_gui_with_mouse(
-    graphics: &Graphics,
-    terminal_window_id: usize,
-    sysinfo_window_id:  usize,
-) {
-    crate::kernel::serial::SERIAL_PORT.write_str("Starting GUI with enhanced window manager...\n");
-
-    let mut last_cursor_pos   = (-1i64, -1i64);
-    let mut saved_pixels      = [[0u32; 11]; 19];
-    let mut last_left_button  = false;
-    let mut pressed_again     = false;
-    let mut last_right_button = false;
-    let mut needs_redraw      = true;
-    let mut terminal_dirty    = false;
-    let mut clock_dirty       = false;
-    let mut net_probe         = NetProbe::new();
-
-    let mut terminals: Vec<terminal::TerminalApp> = Vec::new();
-    terminals.push(terminal::TerminalApp::new(terminal_window_id));
-    let mut notepads:      Vec<notepad::NotepadApp> = Vec::new();
-    let mut file_managers: Vec<FileManager> = Vec::new();
-    let mut launcher_app   = LauncherApp::new();
-    let mut start_menu     = StartMenu::new();
-    let mut overview       = Overview::new();
-    let mut quick_settings = QuickSettings::new();
-    let mut notifications  = NotificationManager::new();
-    let mut calendar       = CalendarPanel::new();
-    let mut last_clock_sec: u64 = u64::MAX;
-
-    let wm = ptr::addr_of_mut!(crate::WINDOW_MANAGER);
-    terminal::install_input_hooks();
-
-    let (screen_w, screen_h) = unsafe { &*wm }.get_screen_dimensions();
-
-    notifications.push(crate::version::NAME, "System ready. Click Activities to open apps.", 0xFF5294E2);
-    unsafe { gui_proc::init(wm, graphics); }
+    d.toasts.push("Welcome to OxideOS", "Windows key: all programs", false);
+    unsafe { gui_proc::init(wm(), g); }
+    unsafe { crate::kernel::serial::SERIAL_PORT.write_str("Desktop ready\n"); }
 
     #[cfg(has_bash)]
     { let _ = unsafe { scheduler::spawn(programs::BASH, "bash") }; }
 
-    // Linux programs draw their windows through this one.
-    let mut wayland: Option<scheduler::Pid> = None;
-    let mut wayland_start = unsafe { timer::get_ticks() };
-    let mut raw_pointer = gui_proc::Pointer::new();
+    d.run()
+}
 
-    let mut last_focused_id: Option<usize> = None;
+impl Desktop<'_> {
+    fn run(&mut self) -> ! {
+        // Linux programs draw their windows through this one.
+        let mut wayland: Option<scheduler::Pid> = None;
+        let mut wayland_start = unsafe { timer::get_ticks() };
+        let mut pointer = gui_proc::Pointer::new();
 
-    loop {
-        // Again if it ends, but not all the time if it can't even start.
-        let now = unsafe { timer::get_ticks() };
-        if wayland.is_none() && now >= wayland_start {
-            wayland = programs::find("wayland").and_then(|code| unsafe { scheduler::spawn(code, "wayland") }.ok());
-            wayland_start = now + 500;
-        }
+        let mut cursor_drawn: Option<(i64, i64)> = None;
+        let mut under_cursor = [[0u32; 11]; 19];
+        let mut last_pos = (-1i64, -1i64);
+        let (mut left_before, mut right_before, mut pressed_again) = (false, false, false);
+        let mut focus_before: Option<usize> = None;
+        let mut last_second = u64::MAX;
 
-        keyboard::poll();
-        interrupts::poll_mouse_data();
-
-        // Update clock once per second.
-        let current_sec = unsafe { timer::get_ticks() } / 100;
-        if current_sec != last_clock_sec { last_clock_sec = current_sec; clock_dirty = true; }
-
-        let cursor_pos   = mouse::get_mouse_position();
-        // A press latched since the last frame counts even if the button is
-        // already up again, so a click is never lost to a slow frame.
-        // Released and pressed again since the last frame, as in a double click
-        // while drawing is slow: show the release now and the press next frame.
-        let new_press    = mouse::take_left_press();
-        let press_again  = new_press && last_left_button;
-        let left_button  = !press_again && (new_press || pressed_again
-            || mouse::is_mouse_button_pressed(mouse::MouseButton::Left));
-        pressed_again = press_again;
-        let right_button = mouse::is_mouse_button_pressed(mouse::MouseButton::Right);
-
-        let focused_id = unsafe { (*wm).get_focused() };
-        crate::kernel::stdin::set_open(terminals.iter().any(|t| Some(t.window_id()) == focused_id));
-
-        for np in notepads.iter_mut() {
-            let focused = Some(np.window_id()) == focused_id;
-            if np.process_input(focused) { terminal_dirty = true; }
-        }
-        let mut file_action = FileAction::None;
-        for fm in file_managers.iter_mut() {
-            match fm.process_input(Some(fm.window_id()) == focused_id) {
-                FileAction::None => {}
-                action => { needs_redraw = true; file_action = action; }
+        loop {
+            // Again if it ends, but not all the time if it can't even start.
+            let now = unsafe { timer::get_ticks() };
+            if wayland.is_none() && now >= wayland_start {
+                wayland = programs::find("wayland").and_then(|code| unsafe { scheduler::spawn(code, "wayland") }.ok());
+                wayland_start = now + 500;
             }
-        }
-        match terminals.iter_mut().find(|t| Some(t.window_id()) == focused_id) {
-            Some(term) => terminal_dirty |= term.process_pending_input(),
-            // Typed into another window: that has its own way to get keys.
-            None => while crate::gui::terminal::pop_key_event().is_some() {},
-        }
 
-        // Route keys to focused GUI-proc window.
-        {
-            let focused_now = unsafe { (*wm).get_focused() };
+            unsafe { keyboard::poll(); }
+            unsafe { interrupts::poll_mouse_data(); }
+
+            let pos = mouse::get_mouse_position();
+            // A press latched since the last frame counts even if the button is
+            // already up again, so a click is never lost to a slow frame.
+            // Released and pressed again since the last frame, as in a double click
+            // while drawing is slow: show the release now and the press next frame.
+            let new_press   = mouse::take_left_press();
+            let press_again = new_press && left_before;
+            let left = !press_again && (new_press || pressed_again || mouse::is_mouse_button_pressed(mouse::MouseButton::Left));
+            pressed_again = press_again;
+            let right = mouse::is_mouse_button_pressed(mouse::MouseButton::Right);
+
+            // ── Keys ─────────────────────────────────────────────────────────
+            self.desktop_keys();
+            let focus = if self.modal() { None } else { wm().get_focused() };
+            crate::kernel::stdin::set_open(self.terminals.iter().any(|t| Some(t.window_id()) == focus));
+            let mut open_file = None;
+            self.keys(focus, &mut open_file);
             // Keys go to the window that had the focus when they were pressed.
-            unsafe { gui_proc::route_raw_keys(last_focused_id); }
             unsafe {
+                gui_proc::route_raw_keys(focus_before);
+                let program = |id: Option<usize>| id.filter(|&id| gui_proc::is_proc_window(id as u32));
                 while let Some(ch) = gui_proc::pop_pending_key() {
-                    if let Some(wid) = focused_now {
-                        if gui_proc::is_proc_window(wid as u32) {
-                            gui_proc::push_key_event(wid as u32, ch);
-                        }
-                    }
+                    if let Some(id) = program(focus) { gui_proc::push_key_event(id as u32, ch); }
+                }
+                if focus != focus_before {
+                    if let Some(id) = program(focus_before) { gui_proc::push_focus_event(id as u32, false); }
+                    if let Some(id) = program(focus) { gui_proc::push_focus_event(id as u32, true); }
+                    focus_before = focus;
                 }
             }
-            if focused_now != last_focused_id {
-                unsafe {
-                    if let Some(old) = last_focused_id {
-                        if gui_proc::is_proc_window(old as u32) {
-                            gui_proc::push_focus_event(old as u32, false);
-                        }
-                    }
-                    if let Some(new_id) = focused_now {
-                        if gui_proc::is_proc_window(new_id as u32) {
-                            gui_proc::push_focus_event(new_id as u32, true);
-                        }
-                    }
+
+            // Take the pointer off the picture before drawing below it.
+            if let Some((x, y)) = cursor_drawn { self.g.restore_cursor_area(x, y, &under_cursor); }
+
+            // ── Mouse ────────────────────────────────────────────────────────
+            if let Some((x, y)) = pos {
+                let (mx, my) = (x.max(0) as u64, y.max(0) as u64);
+                if (x, y) != last_pos {
+                    last_pos = (x, y);
+                    self.mouse_moved(mx, my, left);
                 }
-                last_focused_id = focused_now;
+                if left && !left_before { self.pressed(mx, my, &mut open_file); }
+                let wheel = mouse::take_wheel();
+                if wheel != 0 && !self.modal() { self.wheel(mx, my, wheel); }
+
+                let under = if wm().is_dragging() { None } else { self.content_at(mx, my) };
+                unsafe { pointer.update(under, (x, y), [left, right, mouse::is_mouse_button_pressed(mouse::MouseButton::Middle)]); }
+                if left != left_before { self.button_to_program(mx, my, left); }
+
+                if !left && left_before {
+                    if wm().is_dragging() { self.redraw = true; }
+                    wm().release_drag();
+                    for t in &mut self.terminals { if t.mouse_up() { self.stale.push(t.window_id()); } }
+                }
+                if right && !right_before { self.right_pressed(mx, my); }
+                left_before = left;
+                right_before = right;
+            }
+
+            // ── What happened meanwhile ──────────────────────────────────────
+            self.closing();
+            if let Some(path) = open_file { self.open_file(&path); }
+            if !left { prefs::save(); }
+            settings::disk_changed(&mut self.settings);
+            if let Some(n) = clipboard::take_copy_notice() {
+                self.toasts.push("Copied", &format!("{} character{}", n, if n == 1 { "" } else { "s" }), false);
+                self.redraw = true;
+            }
+            if self.toasts.tick() { self.redraw = true; }
+            for s in &mut self.settings { if s.tick() { self.stale.push(s.window_id()); } }
+            let mut new_clock = false;
+            if now / 100 != last_second {
+                last_second = now / 100;
+                let clock = calendar::clock_text();
+                new_clock = clock != self.clock;
+                self.clock = clock;
+                for s in &self.settings { if s.is_live() { self.stale.push(s.window_id()); } }
+            }
+
+            // ── Draw ─────────────────────────────────────────────────────────
+            // What changed on the screen, if not all of it.
+            let mut parts: Vec<Area> = Vec::new();
+            if unsafe { gui_proc::take_layout_changed() } { self.redraw = true; }
+            if unsafe { gui_proc::take_present_flag() } && !self.redraw && !self.hides_windows() {
+                match unsafe { gui_proc::composite_dirty(self.g) } {
+                    Some(places) => for p in places { self.finish_part(p); parts.push(p); },
+                    None => self.redraw = true,
+                }
+            }
+            unsafe { gui_proc::tell_sizes(); }
+            if !self.redraw { self.draw_stale(&mut parts); }
+            if new_clock && !self.redraw {
+                if self.panel_open() { self.redraw = true; }
+                else { self.bar.draw(self.g, wm(), None); parts.push((0, 0, self.screen.0, BAR_H)); }
+            }
+            let mut all = self.redraw;
+            if self.redraw { self.draw(); }
+            if unsafe { compositor::process_messages() } { all = true; }
+
+            // ── Tasks ────────────────────────────────────────────────────────
+            if let Some(pid) = unsafe { gui_proc::overdue_close() } { unsafe { scheduler::kill(pid as scheduler::Pid); } }
+            if let Some((pid, code)) = unsafe { scheduler::tick() } {
+                for t in &mut self.terminals { t.on_task_exit(pid, code); }
+                unsafe { gui_proc::on_process_exit(pid as u32); }
+                if wayland == Some(pid) { wayland = None; }
+                self.redraw = true;
+            }
+            for t in &mut self.terminals { if t.poll_task_outputs() { self.stale.push(t.window_id()); } }
+
+            // ── Show it ──────────────────────────────────────────────────────
+            let was = cursor_drawn;
+            if let Some((x, y)) = pos {
+                under_cursor = self.g.save_cursor_area(x, y);
+                self.g.draw_cursor(x, y, 0xFFFFFFFF);
+                cursor_drawn = pos;
+            }
+            if all { self.g.present(); }
+            else {
+                for &(x, y, w, h) in &parts { self.g.present_region(x as i64, y as i64, w as usize, h as usize); }
+                if was != cursor_drawn {
+                    for (x, y) in [was, cursor_drawn].into_iter().flatten() { self.g.present_region(x, y, 11, 19); }
+                }
+            }
+
+            unsafe { crate::kernel::net::poll(); }
+            if !scheduler::has_more_to_run() { crate::kernel::cpu::wait_for_interrupt(); }
+        }
+    }
+
+    // ── What is open ─────────────────────────────────────────────────────────
+
+    fn panel_open(&self) -> bool { self.quick.open || self.calendar.open || self.popup.is_some() }
+
+    /// The windows aren't on the screen at all.
+    fn hides_windows(&self) -> bool { self.launcher.open || self.overview.open }
+
+    /// Keys and the wheel don't go to the windows now.
+    fn modal(&self) -> bool { self.panel_open() || self.hides_windows() }
+
+    fn close_panels(&mut self) {
+        self.launcher.open = false;
+        self.overview.close();
+        self.quick.open = false;
+        self.calendar.open = false;
+        self.popup = None;
+        self.redraw = true;
+    }
+
+    /// What a click on this part of the bar does.
+    fn bar_part(&mut self, part: Part) {
+        let was = [self.launcher.open, self.overview.open, self.calendar.open, self.quick.open];
+        self.close_panels();
+        match part {
+            Part::Launcher => if !was[0] { self.launcher.show(); },
+            Part::Overview => if !was[1] { self.show_overview(); },
+            Part::Clock    => if !was[2] { self.calendar.toggle(); },
+            Part::Tray     => if !was[3] { self.toasts.clear(); self.quick.toggle(); }, // same place
+        }
+    }
+
+    // ── Keys ─────────────────────────────────────────────────────────────────
+
+    fn desktop_keys(&mut self) {
+        match keyboard::take_desktop_key() {
+            DesktopKey::None => {}
+            DesktopKey::Launcher => self.bar_part(Part::Launcher),
+            DesktopKey::NextWindow => {
+                self.close_panels();
+                // The order from before Alt went down: every window has its turn.
+                let (order, at) = self.switching.take()
+                    .unwrap_or_else(|| (wm().z_order_slice().iter().rev().copied().collect(), 0));
+                // With no window in front, the first is the next.
+                let at = if wm().get_focused().is_none() && at == 0 { 0 } else { (at + 1) % order.len().max(1) };
+                if let Some(&id) = order.get(at) { self.bring_up(id); }
+                self.switching = Some((order, at));
             }
         }
+        if self.switching.is_some() && !unsafe { keyboard::is_alt_pressed() } { self.switching = None; }
+    }
 
-        let prev_cursor_pos = last_cursor_pos;
-        if last_cursor_pos.0 >= 0 {
-            graphics.restore_cursor_area(last_cursor_pos.0, last_cursor_pos.1, &saved_pixels);
+    fn keys(&mut self, focus: Option<usize>, open_file: &mut Option<String>) {
+        if self.modal() {
+            while let Some(ev) = terminal::pop_key_event() {
+                if self.launcher.open {
+                    match self.launcher.key(ev) {
+                        launcher::Outcome::None => {}
+                        launcher::Outcome::Redraw => self.redraw = true,
+                        launcher::Outcome::Close => self.close_panels(),
+                        launcher::Outcome::Launch(i) => { self.close_panels(); self.launch_app(i); }
+                    }
+                } else if ev == 0x1B { self.close_panels(); }
+            }
+            return;
         }
-
-        if let Some((mx, my)) = cursor_pos {
-            if (mx, my) != last_cursor_pos {
-                if unsafe { (*wm).is_dragging() } {
-                    unsafe { (*wm).handle_drag(mx as u64, my as u64); }
-                    needs_redraw = true;
-                }
-                if start_menu.handle_mouse_move(mx as u64, my as u64) { needs_redraw = true; }
-                if launcher_app.handle_mouse_move(mx as u64, my as u64, screen_h) { needs_redraw = true; }
-                for np in notepads.iter_mut() {
-                    if np.handle_mouse_move(mx as u64, my as u64, left_button, unsafe { &*wm }) { needs_redraw = true; }
-                }
-                for fm in file_managers.iter_mut() {
-                    if fm.mouse_move(mx as u64, my as u64, left_button, unsafe { &*wm }) { needs_redraw = true; }
-                }
-                // Extend a terminal text selection while the button is held.
-                if left_button {
-                    for term in terminals.iter_mut() {
-                        if term.mouse_drag(unsafe { &*wm }, mx as u64, my as u64) { terminal_dirty = true; }
-                    }
-                }
-                quick_settings.handle_mouse_move(mx as u64, my as u64, screen_w, left_button);
-                if quick_settings.visible { needs_redraw = true; }
-                last_cursor_pos = (mx, my);
-
-                // Forward mouse-move to focused GUI-proc window.
-                unsafe {
-                    if let Some(wid) = (*wm).get_focused() {
-                        if gui_proc::is_proc_window(wid as u32) && !gui_proc::is_raw(wid) {
-                            const TB: u64 = 34;
-                            if let Some(win) = (*wm).get_window(wid) {
-                                let mx64 = mx as u64; let my64 = my as u64;
-                                let content_y = win.y + TB;
-                                if mx64 >= win.x && mx64 < win.x + win.width
-                                    && my64 >= content_y && my64 < win.y + win.height
-                                {
-                                    gui_proc::push_mouse_move(wid as u32,
-                                        (mx64 - win.x).min(0xFFFF) as u16,
-                                        (my64 - content_y).min(0xFFFF) as u16);
-                                }
-                            }
-                        }
-                    }
-                }
+        for n in &mut self.notepads { if n.process_input(Some(n.window_id()) == focus) { self.stale.push(n.window_id()); } }
+        for f in &mut self.files {
+            match f.process_input(Some(f.window_id()) == focus) {
+                FileAction::None => {}
+                FileAction::Redraw => self.stale.push(f.window_id()),
+                FileAction::OpenFile(path) => { self.redraw = true; *open_file = Some(path); }
             }
-
-            let overlay = start_menu.open || launcher_app.visible || overview.is_visible()
-                || quick_settings.visible || calendar.visible
-                || unsafe { (*wm).is_context_menu_visible() };
-            if left_button && !last_left_button {
-                let mx64 = mx as u64; let my64 = my as u64;
-                if notifications.handle_click(mx64, my64, screen_w) {
-                    needs_redraw = true;
-                } else if calendar.visible {
-                    calendar.handle_click(mx64, my64, screen_w);
-                    needs_redraw = true;
-                } else if overview.is_visible() {
-                    let (_, _) = overview.handle_click(mx64, my64, unsafe { &mut *wm }, screen_w, screen_h);
-                    if let Some(closed_id) = overview.take_last_closed() {
-                        handle_window_close(closed_id, &mut terminals, &mut notepads, &mut file_managers, terminal_window_id);
-                    }
-                    needs_redraw = true;
-                } else if quick_settings.visible {
-                    match quick_settings.handle_click(mx64, my64, screen_w) {
-                        QsAction::Shutdown => shutdown::poweroff(),
-                        QsAction::Reboot   => shutdown::reboot(),
-                        _                  => {}
-                    }
-                    needs_redraw = true;
-                } else if QuickSettings::is_toggle_area(mx64, my64, screen_w) {
-                    quick_settings.toggle(); start_menu.close(); calendar.close();
-                    needs_redraw = true;
-                } else {
-                    let (prog_name, sm_action, sm_consumed) = start_menu.handle_click(mx64, my64);
-                    if start_menu.take_activities_request() {
-                        launcher_app.toggle(); overview.toggle();
-                        quick_settings.close(); start_menu.close();
-                        needs_redraw = true;
-                    } else if let Some(name) = prog_name {
-                        match spawn_program(name, &mut terminals, &mut notepads, &mut file_managers, graphics, unsafe { &mut *wm }) {
-                            Ok(()) => notifications.push(name, "Application started", 0xFF26A269),
-                            Err(e) => notifications.push(name, &alloc::format!("Could not start: {e}"), 0xFFE01B24),
-                        }
-                        needs_redraw = true;
-                    } else if sm_action == 1 { shutdown::poweroff();
-                    } else if sm_action == 2 { shutdown::reboot();
-                    } else if sm_consumed { needs_redraw = true;
-                    } else if launcher_app.visible {
-                        if let Some(prog) = launcher_app.handle_click(mx64, my64, screen_h) {
-                            match spawn_program(prog, &mut terminals, &mut notepads, &mut file_managers, graphics, unsafe { &mut *wm }) {
-                                Ok(()) => notifications.push(prog, "Application started", 0xFF26A269),
-                                Err(e) => notifications.push(prog, &alloc::format!("Could not start: {e}"), 0xFFE01B24),
-                            }
-                        }
-                        needs_redraw = true;
-                    } else if net_probe.is_button_hit(unsafe { &*wm }, sysinfo_window_id, mx64, my64) {
-                        if crate::kernel::net::is_present() { net_probe.start(); needs_redraw = true; }
-                    } else {
-                        // Notepad menu clicks
-                        let mut np_consumed = false;
-                        for np in notepads.iter_mut() {
-                            let action = np.handle_click(mx64, my64, unsafe { &*wm });
-                            if action != MenuAction::None {
-                                np_consumed = true; needs_redraw = true;
-                                break;
-                            }
-                        }
-                        if !np_consumed {
-                            let consumed = unsafe { (*wm).handle_context_menu_click(mx64, my64) };
-                            if !consumed {
-                                // Looked up first: the click may move or resize windows.
-                                let pressed = content_window_at(unsafe { &*wm }, mx64, my64);
-                                unsafe { (*wm).handle_click(mx64, my64); }
-                                if !unsafe { (*wm).is_dragging() } {
-                                    if let Some(fm) = file_managers.iter_mut().find(|f| Some(f.window_id()) == pressed) {
-                                        file_action = fm.click(mx64, my64);
-                                    }
-                                }
-                                // A press on a terminal's text starts a selection
-                                // (the click above has already focused it).
-                                if !unsafe { (*wm).is_dragging() } {
-                                    let focused = unsafe { (*wm).get_focused() };
-                                    for term in terminals.iter_mut() {
-                                        let hit = Some(term.window_id()) == focused
-                                            && term.mouse_down(unsafe { &*wm }, mx64, my64);
-                                        if !hit { term.mouse_down(unsafe { &*wm }, u64::MAX, u64::MAX); }
-                                    }
-                                }
-                                if unsafe { (*wm).take_clock_click() } {
-                                    calendar.toggle(); quick_settings.close(); start_menu.close();
-                                }
-                                if let Some(closed) = unsafe { (*wm).take_closed_window() } {
-                                    handle_window_close(closed, &mut terminals, &mut notepads, &mut file_managers, terminal_window_id);
-                                }
-                            }
-                            needs_redraw = true;
-                        }
-                    }
-                }
-            }
-
-            // The wheel scrolls the window under the pointer.
-            let wheel = mouse::take_wheel();
-            if wheel != 0 {
-                if let Some(wid) = content_window_at(unsafe { &*wm }, mx as u64, my as u64) {
-                    if gui_proc::is_proc_window(wid as u32) {
-                        for _ in 0..wheel.unsigned_abs().min(8) {
-                            unsafe { gui_proc::push_wheel(wid as u32, wheel.signum() as i8); }
-                        }
-                    } else if let Some(term) = terminals.iter_mut().find(|t| t.window_id() == wid) {
-                        term.scroll_lines(wheel * 3);
-                        terminal_dirty = true;
-                    } else if let Some(fm) = file_managers.iter_mut().find(|f| f.window_id() == wid) {
-                        fm.scroll_rows(wheel);
-                        needs_redraw = true;
-                    }
-                }
-            }
-
-            let under = if overlay || unsafe { (*wm).is_dragging() } { None }
-                        else { content_window_at(unsafe { &*wm }, mx as u64, my as u64) };
-            unsafe {
-                raw_pointer.update(under, (mx, my),
-                    [left_button, right_button, mouse::is_mouse_button_pressed(mouse::MouseButton::Middle)]);
-            }
-
-            // Forward mouse-button events to focused GUI-proc window.
-            if left_button != last_left_button {
-                unsafe {
-                    if let Some(wid) = (*wm).get_focused() {
-                        if gui_proc::is_proc_window(wid as u32) && !gui_proc::is_raw(wid) {
-                            const TB: u64 = 34;
-                            if let Some(win) = (*wm).get_window(wid) {
-                                let mx64 = mx as u64; let my64 = my as u64;
-                                let cy = win.y + TB;
-                                let inside = mx64 >= win.x && mx64 < win.x + win.width && my64 >= cy && my64 < win.y + win.height;
-                                // A release outside still ends a drag begun inside.
-                                if inside || !left_button {
-                                    gui_proc::push_mouse_btn(wid as u32,
-                                        mx64.saturating_sub(win.x).min(win.width.saturating_sub(1)) as u16,
-                                        my64.saturating_sub(cy).min(win.height.saturating_sub(TB + 1)) as u16, 0, left_button);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if !left_button && last_left_button {
-                unsafe { (*wm).release_drag(); }
-                for term in terminals.iter_mut() {
-                    if term.mouse_up() { terminal_dirty = true; }
-                }
-            }
-            if right_button && !last_right_button {
-                let (mx64, my64) = (mx as u64, my as u64);
-                unsafe { (*wm).handle_right_click(mx64, my64); }
-                let pressed = content_window_at(unsafe { &*wm }, mx64, my64);
-                if let Some(fm) = file_managers.iter_mut().find(|f| Some(f.window_id()) == pressed) {
-                    unsafe { (*wm).bring_to_front(fm.window_id()); }
-                    fm.right_click(mx64, my64);
-                }
-                needs_redraw = true;
-            }
-            last_left_button  = left_button;
-            last_right_button = right_button;
         }
+        for s in &mut self.settings { if s.process_input(Some(s.window_id()) == focus) { self.stale.push(s.window_id()); } }
+        match self.terminals.iter_mut().find(|t| Some(t.window_id()) == focus) {
+            Some(t) => if t.process_pending_input() { self.stale.push(t.window_id()); },
+            // Typed into another window: that has its own way to get keys.
+            None => while terminal::pop_key_event().is_some() {},
+        }
+    }
 
-        if let Some(id) = unsafe { (*wm).take_close_request() } {
-            launcher_app.visible = false; // it would cover the question
-            if let Some(np) = notepads.iter_mut().find(|n| n.window_id() == id) { np.request_exit(); }
+    // ── Mouse ────────────────────────────────────────────────────────────────
+
+    /// The window whose content is at this point.
+    fn content_at(&self, mx: u64, my: u64) -> Option<usize> {
+        if self.modal() || my < BAR_H || self.dock.has(mx, my) || self.toasts.has(mx, my) { return None; }
+        content_window_at(wm(), mx, my)
+    }
+
+    fn mouse_moved(&mut self, mx: u64, my: u64, held: bool) {
+        if wm().is_dragging() {
+            wm().handle_mouse_move(mx, my);
+            wm().handle_drag(mx, my);
+            self.redraw = true;
+            return;
+        }
+        self.redraw |= self.bar.mouse_move(mx, my);
+        if self.launcher.open { self.redraw |= self.launcher.mouse_move(mx, my); return; }
+        if self.overview.open { self.redraw |= self.overview.mouse_move(mx, my); return; }
+        if self.quick.open    { self.redraw |= self.quick.mouse_move(mx, my, held); }
+        if self.calendar.open { self.redraw |= self.calendar.mouse_move(mx, my); }
+        if let Some(p) = &mut self.popup { self.redraw |= p.mouse_move(mx, my); }
+        self.redraw |= self.dock.mouse_move(mx, my);
+        if self.modal() { return; }
+
+        self.redraw |= wm().handle_mouse_move(mx, my);
+        for n in &mut self.notepads { if n.handle_mouse_move(mx, my, held, wm()) { self.redraw = true; } }
+        for f in &mut self.files { if f.mouse_move(mx, my, held, wm()) { self.stale.push(f.window_id()); } }
+        for s in &mut self.settings {
+            // Dragging a slider changes more than the window.
+            if s.mouse_move(mx, my, held, wm()) { if held { self.redraw = true; } else { self.stale.push(s.window_id()); } }
+        }
+        if held { for t in &mut self.terminals { if t.mouse_drag(wm(), mx, my) { self.stale.push(t.window_id()); } } }
+
+        if let Some((id, x, y, _)) = self.program_in_front(mx, my).filter(|p| p.3) {
+            unsafe { gui_proc::push_mouse_move(id, x, y); }
+        }
+    }
+
+    /// The program's window that has the focus, the point in its content, and
+    /// whether that is inside.
+    fn program_in_front(&self, mx: u64, my: u64) -> Option<(u32, u16, u16, bool)> {
+        if self.modal() { return None; }
+        let id = wm().get_focused().filter(|&id| gui_proc::is_proc_window(id as u32) && !gui_proc::is_raw(id))?;
+        let w = wm().get_window(id)?;
+        let top = w.y + TITLE_H;
+        let inside = mx >= w.x && mx < w.x + w.width && my >= top && my < w.y + w.height
+            && self.content_at(mx, my) == Some(id);
+        Some((id as u32, mx.saturating_sub(w.x).min(w.width.saturating_sub(1)) as u16,
+              my.saturating_sub(top).min(w.height.saturating_sub(TITLE_H + 1)) as u16, inside))
+    }
+
+    fn button_to_program(&mut self, mx: u64, my: u64, down: bool) {
+        // A release outside still ends a drag begun inside.
+        if let Some((id, x, y, _)) = self.program_in_front(mx, my).filter(|p| p.3 || !down) {
+            unsafe { gui_proc::push_mouse_btn(id, x, y, 0, down); }
+        }
+    }
+
+    fn wheel(&mut self, mx: u64, my: u64, notches: i32) {
+        let Some(id) = self.content_at(mx, my) else { return };
+        if gui_proc::is_proc_window(id as u32) {
+            for _ in 0..notches.unsigned_abs().min(8) { unsafe { gui_proc::push_wheel(id as u32, notches.signum() as i8); } }
+            return;
+        }
+        if let Some(t) = self.terminals.iter_mut().find(|t| t.window_id() == id) { t.scroll_lines(notches * 3); }
+        if let Some(f) = self.files.iter_mut().find(|f| f.window_id() == id) { f.scroll_rows(notches); }
+        if let Some(s) = self.settings.iter_mut().find(|s| s.window_id() == id) { s.scroll_by(notches); }
+        self.stale.push(id);
+    }
+
+    fn pressed(&mut self, mx: u64, my: u64, open_file: &mut Option<String>) {
+        self.redraw = true;
+        if self.toasts.click(mx, my) { return; }
+        if let Some(p) = self.popup.take() {
+            if let Some(cmd) = p.click(mx, my) { self.command(cmd); }
+            return;
+        }
+        if my < BAR_H {
+            match self.bar.part_at(mx, my) { Some(part) => self.bar_part(part), None => self.close_panels() }
+            return;
+        }
+        if self.calendar.open { self.calendar.open = self.calendar.click(mx, my); return; }
+        if self.quick.open {
+            match self.quick.click(mx, my) {
+                quick_settings::Outcome::Redraw => {}
+                quick_settings::Outcome::Close => self.quick.open = false,
+                quick_settings::Outcome::Settings(page) => self.show_settings(page),
+            }
+            return;
+        }
+        if self.launcher.open {
+            match self.launcher.click(mx, my) {
+                launcher::Outcome::Launch(i) => { self.close_panels(); self.launch_app(i); }
+                launcher::Outcome::Close => self.close_panels(),
+                _ => {}
+            }
+            return;
+        }
+        if self.overview.open {
+            match self.overview.click(mx, my) {
+                overview::Outcome::Show(id) => { self.close_panels(); self.bring_up(id); }
+                // One with unsaved work asks first, which has to be seen.
+                overview::Outcome::CloseWindow(id) => if self.close_window(id) { self.overview.forget(id); } else { self.close_panels(); },
+                overview::Outcome::Close => self.close_panels(),
+            }
+            return;
+        }
+        if let Some(item) = self.dock.item_at(mx, my) { self.dock_clicked(item); return; }
+        if self.dock.has(mx, my) { return; }
+
+        for n in &mut self.notepads { if n.handle_click(mx, my, wm()) != MenuAction::None { return; } }
+        // Looked up first: the click may move or resize windows.
+        let content = content_window_at(wm(), mx, my);
+        wm().handle_click(mx, my);
+        if let Some(id) = wm().take_closed_window() { self.window_closed(id); }
+        if wm().is_dragging() { return; }
+        if let Some(f) = self.files.iter_mut().find(|f| Some(f.window_id()) == content) {
+            if let FileAction::OpenFile(path) = f.click(mx, my) { *open_file = Some(path); }
+        }
+        if let Some(s) = self.settings.iter_mut().find(|s| Some(s.window_id()) == content) {
+            if let settings::Action::Launch(i) = s.click(mx, my) { self.launch_app(i); }
+        }
+        // A press on a terminal's text starts a selection.
+        let focus = wm().get_focused();
+        for t in &mut self.terminals {
+            let hit = Some(t.window_id()) == focus && t.mouse_down(wm(), mx, my);
+            if !hit { t.mouse_down(wm(), u64::MAX, u64::MAX); }
+        }
+    }
+
+    fn right_pressed(&mut self, mx: u64, my: u64) {
+        self.redraw = true;
+        self.popup = None;
+        if self.hides_windows() || my < BAR_H { return; }
+        self.quick.open = false;
+        self.calendar.open = false;
+        let line = || (String::new(), None);
+        if let Some(item) = self.dock.item_at(mx, my) {
+            let items = match item {
+                Item::Launcher => return,
+                Item::App(i) => {
+                    let mut items = alloc::vec![(String::from("New window"), Some(Cmd::Launch(i)))];
+                    let open = dock::windows_of(wm(), i);
+                    if open.len() == 1 { items.push((String::from("Close"), Some(Cmd::CloseAll(i)))); }
+                    if open.len() > 1 { items.push((format!("Close {} windows", open.len()), Some(Cmd::CloseAll(i)))); }
+                    items.extend([line(), (String::from("Remove from dock"), Some(Cmd::Pin(i)))]);
+                    items
+                }
+                Item::Window(id) => {
+                    let mut items = alloc::vec![(String::from("Show"), Some(Cmd::Show(id))), (String::from("Close"), Some(Cmd::Close(id)))];
+                    if let Some(i) = wm().get_window(id).and_then(|w| apps::index(w.app)) {
+                        items.extend([line(), (String::from("Keep in dock"), Some(Cmd::Pin(i)))]);
+                    }
+                    items
+                }
+            };
+            self.popup = Some(Popup::new(items, (mx, my), self.screen));
+        } else if self.dock.has(mx, my) {
+            self.popup = Some(Popup::new(alloc::vec![(String::from("Dock settings"), Some(Cmd::Settings(Page::Dock)))], (mx, my), self.screen));
+        } else if wm().window_at(mx, my).is_none() {
+            let app = |id| Some(Cmd::Launch(apps::index(id).unwrap_or(0)));
+            self.popup = Some(Popup::new(alloc::vec![
+                (String::from("Open Files"), app("filemanager")), (String::from("Open Terminal"), app("terminal")), line(),
+                (String::from("Next wallpaper"), Some(Cmd::NextWallpaper)),
+                (String::from("Choose wallpaper"), Some(Cmd::Settings(Page::Wallpaper))), line(),
+                (String::from("Show all windows"), Some(Cmd::Overview)), (String::from("Settings"), Some(Cmd::Settings(Page::System))),
+            ], (mx, my), self.screen));
+        } else if let Some(id) = content_window_at(wm(), mx, my) {
+            if let Some(f) = self.files.iter_mut().find(|f| f.window_id() == id) {
+                wm().bring_to_front(id);
+                f.right_click(mx, my);
+            }
+        }
+    }
+
+    fn command(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::Launch(i) => self.launch_app(i),
+            Cmd::Pin(i) => prefs::set(Key::Pins, prefs::get(Key::Pins) ^ 1 << i),
+            Cmd::Show(id) => self.bring_up(id),
+            Cmd::Close(id) => { self.close_window(id); }
+            Cmd::CloseAll(i) => for id in dock::windows_of(wm(), i) { self.close_window(id); },
+            Cmd::NextWallpaper => prefs::set(Key::Wallpaper, (prefs::get(Key::Wallpaper) + 1) % wallpapers::ALL.len() as i32),
+            Cmd::Settings(page) => self.show_settings(page),
+            Cmd::Overview => self.show_overview(),
+        }
+    }
+
+    fn dock_clicked(&mut self, item: Item) {
+        match item {
+            Item::Launcher => self.launcher.show(),
+            Item::Window(id) => if wm().get_focused() == Some(id) { wm().minimize_window(id) } else { self.bring_up(id) },
+            Item::App(i) => {
+                let open = dock::windows_of(wm(), i);
+                match (open.first(), open.last()) {
+                    (Some(&back), Some(&front)) =>
+                        if wm().get_focused() != Some(front) { self.bring_up(front) }
+                        else if back != front { self.bring_up(back) } // the others in turn
+                        else { wm().minimize_window(front) },
+                    _ => self.launch_app(i),
+                }
+            }
+        }
+    }
+
+    // ── Windows ──────────────────────────────────────────────────────────────
+
+    fn bring_up(&mut self, id: usize) {
+        if !wm().is_window_visible(id) { wm().restore_window(id); }
+        wm().bring_to_front(id);
+        self.redraw = true;
+    }
+
+    /// Returns whether it is gone; its owner may ask the user first.
+    fn close_window(&mut self, id: usize) -> bool {
+        let gone = wm().close_window(id);
+        if gone { self.window_closed(id); }
+        gone
+    }
+
+    fn window_closed(&mut self, id: usize) {
+        if gui_proc::is_proc_window(id as u32) { unsafe { gui_proc::on_window_closed(id as u32); } }
+        self.terminals.retain(|t| t.window_id() != id);
+        self.notepads.retain(|n| n.window_id() != id);
+        self.files.retain(|f| f.window_id() != id);
+        self.settings.retain(|s| s.window_id() != id);
+        if id == self.first_terminal {
+            unsafe { compositor::disable(); }
+            self.first_terminal = usize::MAX; // the number is used again
+        }
+        self.redraw = true;
+    }
+
+    /// Windows that were asked to close, and those that may now.
+    fn closing(&mut self) {
+        if let Some(id) = wm().take_close_request() {
+            self.close_panels(); // they would cover the question
+            if let Some(n) = self.notepads.iter_mut().find(|n| n.window_id() == id) { n.request_exit(); }
             unsafe { gui_proc::ask_to_close(id as u32); }
-            needs_redraw = true;
         }
-        while let Some(id) = notepads.iter().find(|n| n.wants_exit()).map(|n| n.window_id()) {
-            unsafe { (*wm).remove_window(id); }
-            handle_window_close(id, &mut terminals, &mut notepads, &mut file_managers, terminal_window_id);
-            needs_redraw = true;
+        while let Some(id) = self.notepads.iter().find(|n| n.wants_exit()).map(|n| n.window_id()) {
+            wm().remove_window(id);
+            self.window_closed(id);
         }
-        for np in notepads.iter() {
-            unsafe { (*wm).set_ask_before_close(np.window_id(), np.has_unsaved_work()); }
-        }
-
-        if let FileAction::OpenFile(path) = file_action {
-            // Check first, so a file Notepad can't edit doesn't leave an empty window.
-            let opened = fileops::read(&path).ok_or("The file can't be read")
-                .and_then(|data| notepad::NotepadApp::check(&data))
-                .and_then(|()| {
-                    let before = notepads.len();
-                    let _ = spawn_program("notepad", &mut terminals, &mut notepads, &mut file_managers, graphics, unsafe { &mut *wm });
-                    if notepads.len() == before { return Err("Too many windows are open"); }
-                    notepads.last_mut().map_or(Ok(()), |np| np.open_path(&path))
-                });
-            if let Err(e) = opened {
-                let focused = unsafe { (*wm).get_focused() };
-                if let Some(fm) = file_managers.iter_mut().find(|f| Some(f.window_id()) == focused) { fm.show_error(e); }
-            }
-            needs_redraw = true;
-        }
-
-        if let Some(n) = clipboard::take_copy_notice() {
-            let body = if n == 1 { alloc::string::String::from("Copied 1 character") }
-                       else { alloc::format!("Copied {} characters", n) };
-            notifications.push("Clipboard", &body, 0xFF5294E2);
-            needs_redraw = true;
-        }
-        if launcher_app.tick() { needs_redraw = true; }
-        if notifications.tick() { needs_redraw = true; }
-        if net_probe.tick() { needs_redraw = true; }
-        if matches!(net_probe.phase, NetProbePhase::Connecting { .. }) { needs_redraw = true; }
-
-        // The terminal/notepad-only partial redraw path can't preserve z-order
-        // when userspace (GUI-proc) windows are present, since it doesn't repaint
-        // the background or windows beneath them. Escalate to a full redraw so the
-        // interleaved z-order compositing runs.
-        if terminal_dirty && (!file_managers.is_empty() || unsafe { gui_proc::has_active_windows() }) {
-            needs_redraw = true;
-        }
-
-        // A userspace window presented a frame. Copy it straight to the
-        // screen when nothing covers it; otherwise (another window or an
-        // overlay is on top) fall back to a full z-ordered redraw.
-        let mut proc_drawn: Vec<(u64, u64, u64, u64)> = Vec::new();
-        if unsafe { gui_proc::take_layout_changed() } { needs_redraw = true; }
-        if unsafe { gui_proc::take_present_flag() } && !needs_redraw {
-            let overlay = start_menu.open || launcher_app.visible || overview.is_visible()
-                || quick_settings.visible || calendar.visible
-                || unsafe { (*wm).is_context_menu_visible() };
-            let places = if overlay { None } else { unsafe { gui_proc::composite_dirty(graphics) } };
-            match places {
-                Some(p) => proc_drawn = p,
-                None => needs_redraw = true,
-            }
-        }
-
-        unsafe { gui_proc::tell_sizes(); }
-
-        // ── Draw ──────────────────────────────────────────────────────────────
-        let mut did_draw = false;
-
-        if needs_redraw {
-            unsafe { refresh_compositor_geometry(graphics, &*wm, terminal_window_id); }
-            let bg = unsafe { (*wm).get_background_style() };
-            graphics.draw_background(bg);
-            unsafe { (*wm).draw_taskbar(graphics); }
-            start_menu.draw_button(graphics);
-            let z: Vec<usize> = unsafe { (*wm).z_order_slice().to_vec() };
-            for &wid in z.iter() {
-                unsafe { (*wm).draw_window(graphics, wid); }
-                for term in terminals.iter() {
-                    if term.window_id() == wid { term.draw(graphics, unsafe { &*wm }); break; }
-                }
-                for np in notepads.iter_mut() {
-                    if np.window_id() == wid { np.draw(graphics, unsafe { &*wm }); break; }
-                }
-                for fm in file_managers.iter_mut() {
-                    if fm.window_id() == wid { fm.draw(graphics, unsafe { &*wm }); break; }
-                }
-                if wid == sysinfo_window_id {
-                    unsafe { draw_sysinfo_panel(graphics, &*wm, sysinfo_window_id, &net_probe); }
-                }
-                // Composite this window's GUI-proc content (if any) right here,
-                // so userspace windows stack in the same z-order as native ones
-                // instead of always painting on top in a later batch pass.
-                unsafe { gui_proc::composite_window(graphics, wid as u32); }
-            }
-            launcher_app.draw(graphics, screen_h);
-            unsafe { (*wm).draw_context_menu(graphics); }
-            start_menu.draw_menu(graphics);
-            for np in notepads.iter() { np.draw_dropdown_overlay(graphics, unsafe { &*wm }); }
-            overview.draw(graphics, unsafe { &*wm }, screen_w, screen_h);
-            quick_settings.draw(graphics, screen_w);
-            calendar.draw(graphics, screen_w);
-            notifications.draw(graphics, screen_w);
-            needs_redraw = false; terminal_dirty = false; clock_dirty = false;
-            did_draw = true;
-        } else if terminal_dirty {
-            for term in terminals.iter() {
-                if !term.is_compositor_mode() {
-                    unsafe { (*wm).draw_window(graphics, term.window_id()); }
-                    term.draw(graphics, unsafe { &*wm });
-                }
-            }
-            for np in notepads.iter_mut() {
-                unsafe { (*wm).draw_window(graphics, np.window_id()); }
-                np.draw(graphics, unsafe { &*wm });
-            }
-            unsafe { gui_proc::composite_all(graphics); }
-            for np in notepads.iter() { np.draw_dropdown_overlay(graphics, unsafe { &*wm }); }
-            overview.draw(graphics, unsafe { &*wm }, screen_w, screen_h);
-            quick_settings.draw(graphics, screen_w);
-            calendar.draw(graphics, screen_w);
-            notifications.draw(graphics, screen_w);
-            terminal_dirty = false; clock_dirty = false; did_draw = true;
-        } else if clock_dirty {
-            unsafe { (*wm).draw_taskbar(graphics); }
-            start_menu.draw_button(graphics);
-            calendar.draw(graphics, screen_w);
-            notifications.draw(graphics, screen_w);
-            clock_dirty = false; did_draw = true;
-        }
-
-        if unsafe { compositor::process_messages() } { did_draw = true; }
-
-        if let Some(pid) = unsafe { gui_proc::overdue_close() } {
-            unsafe { scheduler::kill(pid as scheduler::Pid); }
-        }
-        if let Some((pid, exit_code)) = unsafe { scheduler::tick() } {
-            for term in terminals.iter_mut() { term.on_task_exit(pid, exit_code); }
-            unsafe { gui_proc::on_process_exit(pid as u32); }
-            if wayland == Some(pid) { wayland = None; }
-            terminal_dirty = true; needs_redraw = true;
-        }
-        for term in terminals.iter_mut() {
-            if term.poll_task_outputs() { terminal_dirty = true; }
-        }
-        if !proc_drawn.is_empty() {
-            notifications.draw(graphics, screen_w); // toasts stay on top
-        }
-
-        // Present — full blit if drew, or cursor-only blit if only cursor moved.
-        let cursor_moved = cursor_pos.map(|(mx, my)| (mx, my) != prev_cursor_pos).unwrap_or(false);
-        if let Some((mx, my)) = cursor_pos {
-            saved_pixels = graphics.save_cursor_area(mx, my);
-            graphics.draw_cursor(mx, my, 0xFFFFFFFF);
-        }
-        if did_draw {
-            graphics.present();
-        } else {
-            for &(x, y, w, h) in &proc_drawn {
-                graphics.present_region(x as i64, y as i64, w as usize, h as usize);
-            }
-        }
-        if !did_draw && cursor_moved {
-            const CW: usize = 11; const CH: usize = 19;
-            if prev_cursor_pos.0 >= 0 {
-                graphics.present_region(prev_cursor_pos.0, prev_cursor_pos.1, CW, CH);
-            }
-            if let Some((mx, my)) = cursor_pos {
-                graphics.present_region(mx, my, CW, CH);
-            }
-        }
-
-        unsafe { crate::kernel::net::poll(); }
-        if !scheduler::has_more_to_run() { crate::kernel::cpu::wait_for_interrupt(); }
-    }
-}
-
-// ── Window lifecycle helpers ──────────────────────────────────────────────────
-
-fn handle_window_close(
-    closed_id: usize,
-    terminals: &mut Vec<terminal::TerminalApp>,
-    notepads:  &mut Vec<notepad::NotepadApp>,
-    file_managers: &mut Vec<FileManager>,
-    terminal_window_id: usize,
-) {
-    if unsafe { gui_proc::is_proc_window(closed_id as u32) } {
-        unsafe { gui_proc::on_window_closed(closed_id as u32); }
-    }
-    terminals.retain(|t| t.window_id() != closed_id);
-    notepads.retain(|n| n.window_id() != closed_id);
-    file_managers.retain(|f| f.window_id() != closed_id);
-    if closed_id == terminal_window_id { unsafe { compositor::disable(); } }
-}
-
-fn spawn_program(
-    name: &str,
-    terminals: &mut Vec<terminal::TerminalApp>,
-    notepads:  &mut Vec<notepad::NotepadApp>,
-    file_managers: &mut Vec<FileManager>,
-    graphics: &Graphics,
-    wm: &mut WindowManager,
-) -> Result<(), &'static str> {
-    if name == "notepad" {
-        let (w, h) = graphics.get_dimensions();
-        let offset  = (notepads.len() as u64).min(4) * 24;
-        let win_w   = (w * 40 / 100).max(580).min(w.saturating_sub(160 + offset + 20));
-        let win_h   = (h * 55 / 100).max(420).min(h.saturating_sub(70  + offset + 60));
-        if let Some(wid) = wm.add_window(widgets::Window::new(160 + offset, 70 + offset, win_w, win_h, "Notepad")) {
-            wm.set_focused(Some(wid));
-            notepads.push(notepad::NotepadApp::new(wid));
-        }
-        return Ok(());
+        for n in &self.notepads { wm().set_ask_before_close(n.window_id(), n.has_unsaved_work()); }
     }
 
-    if name == "filemanager" {
-        let (w, h) = graphics.get_dimensions();
-        let offset = (file_managers.len() as u64).min(4) * 24;
-        let win_w  = (w * 76 / 100).min(1440);
-        let win_h  = (h * 74 / 100).min(860);
-        let (x, y) = ((w - win_w) / 2 + offset, 64 + (h - 64 - win_h) / 3 + offset);
-        if let Some(wid) = wm.add_window(widgets::Window::new(x, y, win_w, win_h, "Files")) {
-            wm.set_focused(Some(wid));
-            file_managers.push(FileManager::new(wid));
+    fn open_file(&mut self, path: &str) {
+        self.redraw = true;
+        // Check first, so a file Notepad can't edit doesn't leave an empty window.
+        let from = wm().get_focused();
+        let opened = fileops::read(path).ok_or("The file can't be read")
+            .and_then(|data| NotepadApp::check(&data))
+            .and_then(|()| self.launch("notepad"))
+            .and_then(|()| self.notepads.last_mut().map_or(Ok(()), |n| n.open_path(path)));
+        if let Err(e) = opened {
+            if let Some(f) = self.files.iter_mut().find(|f| Some(f.window_id()) == from) { f.show_error(e); }
         }
-        return Ok(());
     }
 
-    let code = match programs::find(name) { Some(c) => c, None => return Err("not in this build") };
-
-    if TERMINAL_PROGRAMS.contains(&name) {
-        let (w, h) = graphics.get_dimensions();
-        let offset  = (terminals.len() as u64).min(4) * 28;
-        let win_w   = (w * 42 / 100).max(540).min(w.saturating_sub(30 + offset + 10));
-        let win_h   = (h * 55 / 100).max(380).min(h.saturating_sub(60 + offset + 50));
-        let title   = if name == "sh" { "Shell" } else { "Terminal" };
-        if let Some(wid) = wm.add_window(widgets::Window::new(30 + offset, 60 + offset, win_w, win_h, title)) {
-            wm.set_focused(Some(wid));
-            let mut term = terminal::TerminalApp::new(wid);
-            let started = unsafe { scheduler::spawn(code, name) };
-            if let Ok(pid) = started { term.attach_foreground(pid); }
-            terminals.push(term);
-            started?;
+    fn show_settings(&mut self, page: Page) {
+        self.close_panels();
+        // One window is enough.
+        if let Some(s) = self.settings.first_mut() {
+            s.go(page);
+            let id = s.window_id();
+            self.bring_up(id);
+        } else if self.launch("settings").is_ok() {
+            if let Some(s) = self.settings.last_mut() { s.go(page); }
         }
-    } else {
-        unsafe { scheduler::spawn(code, name) }?;
     }
-    Ok(())
+
+    fn launch_app(&mut self, i: usize) {
+        self.redraw = true;
+        let app = &apps::APPS[i];
+        if app.id == "settings" { return self.show_settings(Page::System); }
+        if let Err(e) = self.launch(app.id) { self.toasts.push(app.name, &format!("Could not start: {e}"), true); }
+    }
+
+    fn launch(&mut self, name: &'static str) -> Result<(), &'static str> {
+        let (w, h) = self.screen;
+        let room = h - BAR_H - dock::height();
+        let title = apps::index(name).map_or(name, |i| apps::APPS[i].name);
+        let nth = self.opened;
+        let window = |ww: u64, wh: u64| {
+            let (ww, wh) = (ww.min(w - 16), wh.min(room.saturating_sub(16)));
+            let (x, y) = place(w, h, ww, wh, nth);
+            wm().add_window(Window::new(x, y, ww, wh, title, name)).ok_or("Too many windows are open")
+        };
+        match name {
+            "notepad" => { let id = window((w * 44 / 100).max(620), room * 72 / 100)?; self.notepads.push(NotepadApp::new(id)); }
+            "filemanager" => { let id = window((w * 70 / 100).min(1360), (room * 84 / 100).min(860))?; self.files.push(FileManager::new(id)); }
+            "settings" => { let id = window(1010, (room * 84 / 100).min(760))?; self.settings.push(Settings::new(id, Page::System)); }
+            // The terminal is part of the desktop; the shells run inside one.
+            _ if name == "terminal" || TERMINAL_PROGRAMS.contains(&name) => {
+                let code = if name == "terminal" { None } else { Some(programs::find(name).ok_or("not in this build")?) };
+                let id = window((w * 46 / 100).max(660), room * 66 / 100)?;
+                self.terminals.push(TerminalApp::new(id));
+                if let (Some(code), Some(t)) = (code, self.terminals.last_mut()) { t.attach_foreground(unsafe { scheduler::spawn(code, name) }?); }
+            }
+            _ => {
+                let code = programs::find(name).ok_or("not in this build")?;
+                unsafe { scheduler::spawn(code, name) }?;
+                return Ok(());
+            }
+        }
+        self.opened += 1;
+        self.redraw = true;
+        Ok(())
+    }
+
+    // ── Drawing ──────────────────────────────────────────────────────────────
+
+    fn draw_content(&mut self, id: usize) {
+        let g = self.g;
+        if let Some(t) = self.terminals.iter().find(|t| t.window_id() == id) { t.draw(g, wm()); }
+        else if let Some(n) = self.notepads.iter_mut().find(|n| n.window_id() == id) { n.draw(g, wm()); }
+        else if let Some(f) = self.files.iter_mut().find(|f| f.window_id() == id) { f.draw(g, wm()); }
+        else if let Some(s) = self.settings.iter_mut().find(|s| s.window_id() == id) { s.draw(g, wm()); }
+        else { unsafe { gui_proc::composite_window(g, id as u32); } }
+    }
+
+    /// The bar, dock and panels, from the back to the front.
+    fn draw_over_windows(&self) {
+        let g = self.g;
+        for n in &self.notepads { n.draw_dropdown_overlay(g, wm()); }
+        self.dock.draw(g, wm(), self.popup.is_none());
+        self.quick.draw(g);
+        self.calendar.draw(g);
+        if let Some(p) = &self.popup { p.draw(g); }
+        self.toasts.draw(g);
+    }
+
+    fn draw(&mut self) {
+        self.redraw = false;
+        self.stale.clear();
+        let g = self.g;
+        g.unclip();
+        wallpapers::draw(g);
+        self.dock.arrange(wm());
+        if self.hides_windows() {
+            g.darken(0, 0, self.screen.0, self.screen.1);
+            if self.launcher.open { self.launcher.draw(g); } else { self.overview.draw(g, wm()); }
+            self.bar.draw(g, wm(), Some(if self.launcher.open { Part::Launcher } else { Part::Overview }));
+            self.toasts.draw(g);
+            return;
+        }
+        if let Some(w) = wm().get_window(self.first_terminal) {
+            unsafe { compositor::update_geometry(w.x, w.y + TITLE_H, w.width, w.height.saturating_sub(TITLE_H)); }
+        }
+        let order: Vec<usize> = wm().z_order_slice().to_vec();
+        for id in order {
+            wm().draw_window(g, id);
+            self.draw_content(id);
+            wm().finish_window(g, id, None);
+        }
+        wm().draw_snap_offer(g);
+        let open = if self.calendar.open { Some(Part::Clock) } else if self.quick.open { Some(Part::Tray) } else { None };
+        self.bar.draw(g, wm(), open);
+        self.draw_over_windows();
+    }
+
+    /// Something was drawn over this part of a window: round the window's
+    /// corners again and put back what is in front of it.
+    fn finish_part(&self, part: Area) {
+        let (x, y, w, h) = part;
+        // Only a window that nothing covers is drawn in part.
+        let owner = wm().z_order_slice().iter().rev().copied().filter(|&id| wm().is_window_visible(id))
+            .find(|&id| wm().get_window(id).is_some_and(|o| x >= o.x && y >= o.y && x + w <= o.x + o.width && y + h <= o.y + o.height));
+        if let Some(id) = owner { wm().finish_window(self.g, id, Some(part)); }
+        self.g.clip(x, y, w, h);
+        self.draw_over_windows();
+        self.g.unclip();
+    }
+
+    /// Draw windows whose content changed, without drawing everything.
+    fn draw_stale(&mut self, parts: &mut Vec<Area>) {
+        let mut stale = core::mem::take(&mut self.stale);
+        stale.sort();
+        stale.dedup();
+        if self.hides_windows() { return; } // drawn when they come back
+        for id in stale {
+            if !wm().is_window_visible(id) { continue; }
+            let Some(w) = wm().get_window(id) else { continue };
+            let part = (w.x, w.y + TITLE_H, w.width.min(self.screen.0.saturating_sub(w.x)),
+                        w.height.saturating_sub(TITLE_H).min(self.screen.1.saturating_sub(w.y + TITLE_H)));
+            let covered = wm().z_order_slice().iter().skip_while(|&&o| o != id).skip(1).filter(|&&o| wm().is_window_visible(o))
+                .filter_map(|&o| wm().get_window(o)).any(|o| overlap(part, (o.x, o.y, o.width, o.height)));
+            if covered { self.redraw = true; return; }
+            self.draw_content(id);
+            self.finish_part(part);
+            parts.push(part);
+        }
+    }
+
+    /// Draw every window by itself to take its picture.
+    fn show_overview(&mut self) {
+        let order: Vec<usize> = wm().z_order_slice().iter().rev().copied().collect();
+        let count = order.len();
+        let g = self.g;
+        let mut pictures = Vec::new();
+        for id in order {
+            let Some(w) = wm().get_window(id).copied() else { continue };
+            let size = self.overview.picture_size(count, w.width, w.height);
+            let mut pixels = Vec::new();
+            if wm().is_window_visible(id) {
+                wm().draw_window(g, id);
+                self.draw_content(id);
+                // Black where it is off the screen.
+                let seen = (w.width.min(self.screen.0.saturating_sub(w.x)), w.height.min(self.screen.1.saturating_sub(w.y)));
+                pixels = if seen == (w.width, w.height) { overview::shrink(g.pixels(), self.screen.0, (w.x, w.y), seen, size) }
+                         else {
+                             let mut whole = alloc::vec![0xFF000000; (w.width * w.height) as usize];
+                             for y in 0..seen.1 {
+                                 let (to, from) = ((y * w.width) as usize, ((w.y + y) * self.screen.0 + w.x) as usize);
+                                 whole[to..to + seen.0 as usize].copy_from_slice(&g.pixels()[from..from + seen.0 as usize]);
+                             }
+                             overview::shrink(&whole, w.width, (0, 0), (w.width, w.height), size)
+                         };
+            }
+            pictures.push(Picture { window: id, size, pixels });
+        }
+        self.overview.show(pictures);
+        self.redraw = true;
+    }
 }
 
 /// The topmost window at a point, if the point is in its content rather than
 /// its title bar.
 fn content_window_at(wm: &WindowManager, mx: u64, my: u64) -> Option<usize> {
     let id = wm.window_at(mx, my)?;
-    (my >= wm.get_window(id)?.y + 34).then_some(id)
-}
-
-/// Sync the compositor clip rect to the terminal window's content area.
-pub unsafe fn refresh_compositor_geometry(
-    _graphics: &Graphics,
-    wm: &WindowManager,
-    terminal_id: usize,
-) {
-    const TITLE_BAR_H: u64 = 34;
-    if let Some(win) = wm.get_window(terminal_id) {
-        unsafe {
-            compositor::update_geometry(
-                win.x, win.y + TITLE_BAR_H, win.width,
-                win.height.saturating_sub(TITLE_BAR_H),
-            );
-        }
-    }
+    (my >= wm.get_window(id)?.y + TITLE_H).then_some(id)
 }

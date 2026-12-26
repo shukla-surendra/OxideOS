@@ -84,6 +84,10 @@ pub mod net {
     pub fn is_present() -> bool { false }
     pub fn nic_name() -> &'static str { "none" }
     pub fn get_ip() -> [u8; 4] { [0, 0, 0, 0] }
+    pub fn get_mac() -> Option<[u8; 6]> { None }
+
+    pub struct NetConfig { pub ip: [u8; 4], pub prefix_len: u8, pub gateway: [u8; 4], pub dns: [u8; 4], pub dhcp_ok: bool }
+    pub fn config() -> Option<NetConfig> { None }
 
     pub mod socket {
         pub const SOCK_STREAM: u32 = 1;
@@ -221,11 +225,12 @@ pub mod syscall {
 
     pub fn snapshot_system_info() -> SystemInfo {
         let ticks = unsafe { crate::kernel::timer::get_ticks() };
+        let (used, total) = crate::heap::usage();
         SystemInfo {
-            total_memory: 128 * 1024 * 1024,
-            free_memory: 64 * 1024 * 1024,
+            total_memory: total,
+            free_memory: total - used,
             uptime_ms: ticks * 10,
-            process_count: 1,
+            process_count: 0, // no programs on this processor yet
         }
     }
 }

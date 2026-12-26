@@ -123,7 +123,7 @@ Controller: IDE
 
 Start the VM. OxideOS boots from the ISO.
 
-In the terminal window (or open a shell from the start menu), type `run install` (`install` in the headless shell):
+In the terminal window (or open a shell from the launcher (Windows key)), type `run install` (`install` in the headless shell):
 
 ```
 run install
@@ -169,7 +169,7 @@ Next steps:
 
 #### 6. Remove the ISO
 
-- Shut down the VM (start menu → Shutdown, or type `kill 1` in the shell)
+- Shut down the VM (power icon at the top right → Shut down, or type `kill 1` in the shell)
 - **Settings → Storage** → click the ISO in the optical drive → click the disk icon → *Remove disk from virtual drive*
 
 #### 7. Boot from disk

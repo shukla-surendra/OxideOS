@@ -66,25 +66,25 @@ fn visible_lines(win: GuiWindow) -> usize { (content_h(win).saturating_sub(8) / 
 
 // ── Colour palette ─────────────────────────────────────────────────────────────
 
-const C_BG:        u32 = 0xFF0D1117;
-const C_PANEL:     u32 = 0xFF161B22;
+const C_BG:        u32 = 0xFF1A1B21;
+const C_PANEL:     u32 = 0xFF22242B;
 const C_SECURE:    u32 = 0xFF3FB950;
-const C_SCROLL:    u32 = 0xFF30363D;
-const C_BORDER:    u32 = 0xFF30363D;
-const C_TEXT:      u32 = 0xFFB4BEC9;
-const C_DIM:       u32 = 0xFF6E7681;
-const C_H1:        u32 = 0xFFF0F6FC;
-const C_H2:        u32 = 0xFFCDD9E5;
-const C_H3:        u32 = 0xFF8B949E;
+const C_SCROLL:    u32 = 0xFF363843;
+const C_BORDER:    u32 = 0xFF363843;
+const C_TEXT:      u32 = 0xFFD2D4DE;
+const C_DIM:       u32 = 0xFF747889;
+const C_H1:        u32 = 0xFFF0F0F4;
+const C_H2:        u32 = 0xFFE2E3EA;
+const C_H3:        u32 = 0xFFA6A9B8;
 const C_LINK:      u32 = 0xFF58A6FF;
 const C_LINK_HOV:  u32 = 0xFF79C0FF;
-const C_BTN_BG:    u32 = 0xFF21262D;
-const C_BTN_FG:    u32 = 0xFFC9D1D9;
-const C_BTN_BORD:  u32 = 0xFF444C56;
-const C_INPUT_BG:  u32 = 0xFF010409;
-const C_INPUT_FG:  u32 = 0xFFE6EDF3;
-const C_CURSOR:    u32 = 0xFF58A6FF;
-const C_STATUS_FG: u32 = 0xFF7D8590;
+const C_BTN_BG:    u32 = 0xFF32343F;
+const C_BTN_FG:    u32 = 0xFFF0F0F4;
+const C_BTN_BORD:  u32 = 0xFF454957;
+const C_INPUT_BG:  u32 = 0xFF15161B;
+const C_INPUT_FG:  u32 = 0xFFF0F0F4;
+const C_CURSOR:    u32 = 0xFFDD6031;
+const C_STATUS_FG: u32 = 0xFFA6A9B8;
 const C_OK:        u32 = 0xFF3FB950;
 const C_ERR:       u32 = 0xFFF85149;
 const C_WARN:      u32 = 0xFFD29922;
@@ -912,7 +912,7 @@ fn rbox(win: GuiWindow, x: u32, y: u32, w: u32, h: u32, fill: u32, border: u32) 
 }
 
 fn draw_button(win: GuiWindow, x: u32, y: u32, w: u32, h: u32, label: &str, enabled: bool) {
-    let (bg, fg) = if enabled { (C_BTN_BG, C_BTN_FG) } else { (0xFF161B22, C_DIM) };
+    let (bg, fg) = if enabled { (C_BTN_BG, C_BTN_FG) } else { (0xFF22242B, C_DIM) };
     rbox(win, x, y, w, h, bg, C_BTN_BORD);
     let text_w = label.len() as u32 * CHAR_W;
     let tx = x + w.saturating_sub(text_w) / 2;
@@ -969,7 +969,7 @@ fn draw_toolbar(
         gui_draw_text(win, text_x, ty, C_DIM, &disp[..split]);
         gui_draw_text(win, text_x + split as u32 * CHAR_W, ty, C_INPUT_FG, &disp[split..]);
     } else if select_all {
-        gui_fill_rect(win, text_x - 1, BTN_Y + 5, disp.len() as u32 * CHAR_W + 2, BTN_H - 10, 0xFF1F6FEB);
+        gui_fill_rect(win, text_x - 1, BTN_Y + 5, disp.len() as u32 * CHAR_W + 2, BTN_H - 10, 0xFFDD6031);
         gui_draw_text(win, text_x, ty, 0xFFFFFFFF, disp);
     } else {
         gui_draw_text(win, text_x, ty, C_INPUT_FG, disp);
@@ -983,7 +983,7 @@ fn draw_toolbar(
         rbox(win, go_x, BTN_Y, BTN_GO_W, BTN_H, 0xFF5A1D1D, 0xFFB62324);
         gui_draw_text(win, go_x + (BTN_GO_W - 4 * CHAR_W) / 2, ty, 0xFFFFC1C0, "Stop");
     } else {
-        rbox(win, go_x, BTN_Y, BTN_GO_W, BTN_H, 0xFF1F6FEB, 0xFF388BFD);
+        rbox(win, go_x, BTN_Y, BTN_GO_W, BTN_H, 0xFFDD6031, 0xFFE77A50);
         gui_draw_text(win, go_x + (BTN_GO_W - 2 * CHAR_W) / 2, ty, 0xFFFFFFFF, "Go");
     }
 }

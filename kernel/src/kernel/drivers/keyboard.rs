@@ -109,6 +109,35 @@ fn extended_key(code: u8) -> Option<u8> {
     })
 }
 
+/// Keys the desktop keeps for itself.
+#[derive(Clone, Copy, PartialEq)]
+#[allow(dead_code)] // the headless build has no desktop
+pub enum DesktopKey { None, Launcher, NextWindow }
+
+static mut DESKTOP_KEY: DesktopKey = DesktopKey::None;
+/// The Logo key is down, and no other was pressed since.
+static mut LOGO_ALONE: bool = false;
+
+#[allow(dead_code)]
+pub fn take_desktop_key() -> DesktopKey {
+    unsafe { core::mem::replace(&mut *core::ptr::addr_of_mut!(DESKTOP_KEY), DesktopKey::None) }
+}
+
+/// Look for the desktop's keys; returns whether nobody else may have this one.
+unsafe fn desktop_key(scancode: u8) -> bool {
+    unsafe {
+        if scancode == 0xE0 || scancode == 0xE1 { return false; }
+        let extended = RAW_PREFIX == 0xE0;
+        match scancode {
+            0x5B | 0x5C if extended => LOGO_ALONE = true,
+            0xDB | 0xDC if extended => if core::mem::replace(&mut *core::ptr::addr_of_mut!(LOGO_ALONE), false) { DESKTOP_KEY = DesktopKey::Launcher; },
+            0x0F if RAW_PREFIX == 0 && is_alt_pressed() => { DESKTOP_KEY = DesktopKey::NextWindow; return true; }
+            _ => LOGO_ALONE = false,
+        }
+        false
+    }
+}
+
 unsafe fn raw_key(scancode: u8) {
     unsafe {
         let prefix = core::mem::replace(&mut *core::ptr::addr_of_mut!(RAW_PREFIX), 0);
@@ -231,6 +260,8 @@ pub unsafe fn poll() {
 /// ends (aarch64 virtio-input) can inject translated scancodes.
 pub unsafe fn process_scancode(scancode: u8) {
     unsafe {
+        #[cfg(feature = "gui")]
+        if desktop_key(scancode) { return; }
         let kb = match core::ptr::addr_of_mut!(KB).as_mut().and_then(|o| o.as_mut()) {
             Some(kb) => kb,
             None => return,

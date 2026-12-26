@@ -11,12 +11,11 @@
 //!   boot_init    Hardware init (GDT/IDT/PIC/keyboard/timer/SYSCALL/SMEP),
 //!                memory and filesystem init, allocator smoke-test
 //!   net_probe    NetProbe state machine — "Test Internet Connection" feature
-//!   sysinfo      draw_sysinfo_panel — System Info window renderer
 //!   gui_loop     run_gui_with_mouse — main 60-fps GUI event + render loop
 //!   console      headless serial console — replaces gui_loop without `gui`
 //!
 //! The desktop is the `gui` Cargo feature (on by default).  `make GUI=0`
-//! builds without it: no gui/, gui_loop, sysinfo, net_probe, wallpaper or
+//! builds without it: no gui/, gui_loop, net_probe, wallpaper or
 //! kernel-side compositor, and the boot ends in the serial shell instead.
 //! ─────────────────────────────────────────────────────────────────────────────
 #![no_std]
@@ -27,7 +26,7 @@ mod panic;
 mod kernel;
 mod version;
 
-// The desktop (gui/, gui_loop, sysinfo, net_probe, wallpaper) builds for both
+// The desktop (gui/, gui_loop, net_probe, wallpaper) builds for both
 // architectures — on aarch64 the kernel-side subsystems it calls are the
 // stubs/real drivers wired up in `kernel/mod.rs`.  Only the x86 hardware
 // bring-up (boot_init) stays arch-specific.
@@ -37,8 +36,6 @@ mod gui;
 mod wallpaper;
 #[cfg(feature = "gui")]
 mod net_probe;
-#[cfg(feature = "gui")]
-mod sysinfo;
 #[cfg(feature = "gui")]
 mod gui_loop;
 #[cfg(not(feature = "gui"))]
@@ -80,6 +77,13 @@ mod heap {
             HEAP.lock().init((hhdm_offset + base) as *mut u8, size as usize);
         }
         size
+    }
+
+    /// Used and total bytes.
+    #[allow(dead_code)] // the headless build has no settings
+    pub fn usage() -> (u64, u64) {
+        let heap = HEAP.lock();
+        (heap.used() as u64, heap.size() as u64)
     }
 }
 
@@ -195,8 +199,7 @@ unsafe extern "C" fn kmain() -> ! {
                 SERIAL_PORT.write_str("=== INITIALIZING MOUSE ===\n");
                 interrupts::init_mouse_system(width, height);
                 SERIAL_PORT.write_str("=== MOUSE INIT DONE ===\n");
-                let (terminal_id, sysinfo_id) = gui_loop::create_boot_screen(&graphics);
-                gui_loop::run_gui_with_mouse(&graphics, terminal_id, sysinfo_id);
+                                gui_loop::run_gui_with_mouse(&graphics);
             }
         } else {
             unsafe { SERIAL_PORT.write_str("✗ No framebuffer\n"); }
@@ -366,9 +369,8 @@ unsafe extern "C" fn kmain() -> ! {
             let (width, height) = graphics.get_dimensions();
             unsafe {
                 interrupts::init_mouse_system(width, height);
-                let (terminal_id, sysinfo_id) = gui_loop::create_boot_screen(&graphics);
-                SERIAL_PORT.write_str("Entering GUI loop (virtio-input polled)\n");
-                gui_loop::run_gui_with_mouse(&graphics, terminal_id, sysinfo_id);
+                                SERIAL_PORT.write_str("Entering GUI loop (virtio-input polled)\n");
+                gui_loop::run_gui_with_mouse(&graphics);
             }
         } else {
             unsafe { SERIAL_PORT.write_str("✗ No framebuffer\n"); }

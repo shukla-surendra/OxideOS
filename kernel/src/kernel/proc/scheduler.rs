@@ -987,6 +987,14 @@ pub unsafe fn become_only_thread() {
 }
 
 impl Task {
+    /// What lists of programs call it: at most 15 bytes, as on Linux.
+    pub fn set_name(&mut self, name: &[u8]) {
+        let name = &name[..name.len().min(15)];
+        self.name = [0; 16];
+        self.name[..name.len()].copy_from_slice(name);
+        self.name_len = name.len();
+    }
+
     /// Remember which program this is. A bare name is one in /bin.
     pub fn set_exe(&mut self, path: &[u8]) {
         let dir: &[u8] = if path.starts_with(b"/") { b"" } else { b"/bin/" };
