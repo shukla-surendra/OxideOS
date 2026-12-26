@@ -402,26 +402,28 @@ pub struct Prompt {
     /// `None` for a yes/no question.
     pub field:   Option<TextField>,
     pub ok:      &'static str,
+    /// A third button, between Cancel and `ok`.
+    pub other:   Option<&'static str>,
     pub danger:  bool,
     pub error:   Option<&'static str>,
-    buttons: [Rect; 2], // cancel, ok
+    buttons: [Rect; 3], // cancel, ok, other
     hover: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Answer { None, Cancel, Ok }
+pub enum Answer { None, Cancel, Ok, Other }
 
 impl Prompt {
     pub fn name(title: &'static str, initial: &str, ok: &'static str) -> Self {
         let mut field = TextField::default();
         field.set(initial, true);
         Self { title, message: String::new(), field: Some(field), ok, danger: false,
-               error: None, buttons: [Rect::default(); 2], hover: None }
+               error: None, other: None, buttons: [Rect::default(); 3], hover: None }
     }
 
     pub fn confirm(title: &'static str, message: String, ok: &'static str) -> Self {
         Self { title, message, field: None, ok, danger: true,
-               error: None, buttons: [Rect::default(); 2], hover: None }
+               error: None, other: None, buttons: [Rect::default(); 3], hover: None }
     }
 
     pub fn text(&self) -> &str { self.field.as_ref().map_or("", |f| f.text.trim()) }
@@ -438,6 +440,7 @@ impl Prompt {
     pub fn click(&self, mx: u64, my: u64) -> Answer {
         if self.buttons[0].has(mx, my) { Answer::Cancel }
         else if self.buttons[1].has(mx, my) { Answer::Ok }
+        else if self.buttons[2].has(mx, my) { Answer::Other }
         else { Answer::None }
     }
 
@@ -469,7 +472,12 @@ impl Prompt {
         if let Some(e) = self.error { text(g, Rect::new(r.x + 20, r.y + 88, w, 20), e, WARN_TEXT); }
         let by = r.y + r.h.saturating_sub(46);
         let bx = r.x + r.w.saturating_sub(120);
-        self.buttons = [Rect::new(bx.saturating_sub(110), by, 100, 30), Rect::new(bx, by, 100, 30)];
+        let at = |n: u64| Rect::new(bx.saturating_sub(n * 110), by, 100, 30);
+        self.buttons = [at(1), at(0), Rect::default()];
+        if let Some(label) = self.other {
+            self.buttons = [at(2), at(0), at(1)];
+            button(g, at(1), label, Look::Plain, self.hover == Some(2));
+        }
         button(g, self.buttons[0], "Cancel", Look::Plain, self.hover == Some(0));
         button(g, self.buttons[1], self.ok, if self.danger { Look::Danger } else { Look::Primary }, self.hover == Some(1));
     }

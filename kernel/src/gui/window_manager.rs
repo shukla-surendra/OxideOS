@@ -60,6 +60,9 @@ pub struct WindowManager {
     background_style: BackgroundStyle,
     // ID of the last window closed via the × button (cleared by take_closed_window).
     last_closed_window: Option<usize>,
+    // Windows with unsaved work: their owner is asked before they close.
+    ask_before_close: [bool; MAX_WINDOWS],
+    close_request: Option<usize>,
     // Set when user clicks the center clock pill (cleared by take_clock_click).
     clock_was_clicked: bool,
     // Window resize state
@@ -90,6 +93,8 @@ impl WindowManager {
             context_menu_y: 0,
             background_style: BackgroundStyle::Default,
             last_closed_window: None,
+            ask_before_close: [false; MAX_WINDOWS],
+            close_request: None,
             clock_was_clicked: false,
             resizing_window: None,
             resize_edge: 0,
@@ -111,6 +116,28 @@ impl WindowManager {
     /// clears it.  Called from the main loop to propagate close to gui_proc.
     pub fn take_closed_window(&mut self) -> Option<usize> {
         self.last_closed_window.take()
+    }
+
+    pub fn set_ask_before_close(&mut self, window_id: usize, ask: bool) {
+        if window_id < MAX_WINDOWS { self.ask_before_close[window_id] = ask; }
+    }
+
+    /// The window the user tried to close but whose owner must be asked first.
+    pub fn take_close_request(&mut self) -> Option<usize> {
+        self.close_request.take()
+    }
+
+    /// Close a window for the user. Returns false if its owner has to be asked
+    /// first; the window is then brought up so the question can be seen.
+    pub fn close_window(&mut self, window_id: usize) -> bool {
+        if window_id < MAX_WINDOWS && self.ask_before_close[window_id] {
+            if self.window_states[window_id] == WindowState::Minimized { self.restore_window(window_id); }
+            self.bring_to_front(window_id);
+            self.close_request = Some(window_id);
+            return false;
+        }
+        self.remove_window(window_id);
+        true
     }
 
     pub fn set_screen_dimensions(&mut self, width: u64, height: u64) {
@@ -153,6 +180,7 @@ impl WindowManager {
         }
 
         self.windows[window_id] = None;
+        self.ask_before_close[window_id] = false;
         
         let mut found_idx = None;
         for i in 0..self.window_count {
@@ -395,8 +423,7 @@ impl WindowManager {
 
         if let Some(window_id) = clicked_window {
             if clicked_close_button {
-                self.last_closed_window = Some(window_id);
-                self.remove_window(window_id);
+                if self.close_window(window_id) { self.last_closed_window = Some(window_id); }
             } else if clicked_maximize_button {
                 self.maximize_window(window_id);
             } else if clicked_minimize_button {

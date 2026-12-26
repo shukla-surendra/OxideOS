@@ -72,7 +72,11 @@ impl Overview {
                 let cbx = tx + THUMB_W.saturating_sub(16);
                 let cby = ty + 8;
                 if mx >= cbx && mx < cbx + 16 && my >= cby && my < cby + 16 {
-                    wm.remove_window(wid);
+                    if !wm.close_window(wid) {
+                        // It has a question to ask, so get out of the way.
+                        self.visible = false;
+                        return (true, Some(wid));
+                    }
                     self.last_closed = Some(wid);
                     // Close overview if no windows remain
                     if visible_windows(wm).is_empty() { self.visible = false; }
