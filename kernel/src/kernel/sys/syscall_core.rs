@@ -180,6 +180,8 @@ pub enum Syscall {
     /// `buf` with `name\n` lines (`name/\n` for directories).
     ReadDirPath   = 438,
     GuiBlit       = 439,
+    /// For display servers: arg1=win_id, arg2=what (`gui_proc::CONTROL_*`), arg3, arg4
+    GuiControl    = 441,
     /// Linux nanosleep(const struct timespec *). The `syscall` entry maps
     /// Linux's own numbers to this one; number 35 through `int 0x80` is
     /// OxideOS's sleep in milliseconds.
@@ -287,6 +289,7 @@ impl Syscall {
             Self::GuiGetSize    => "gui_get_size",
             Self::GuiBlitShm    => "gui_blit_shm",
             Self::GuiBlit       => "gui_blit",
+            Self::GuiControl    => "gui_control",
             Self::GetRandom     => "getrandom",
             Self::Nanosleep     => "nanosleep",
             Self::InstallQuery  => "install_query",
@@ -502,6 +505,7 @@ impl From<u64> for Syscall {
             437 => Self::GuiClipboardGet,
             438 => Self::ReadDirPath,
             439 => Self::GuiBlit,
+            441 => Self::GuiControl,
             318 => Self::GetRandom,
             440 => Self::Nanosleep,
             217 => Self::Getdents64,
@@ -956,6 +960,8 @@ pub trait SyscallRuntime {
     /// Copy a rectangle of the program's own ARGB pixels into its window.
     fn gui_blit_impl(&mut self, _pid: u64, _win_id: u32, _pixels: &[u32], _stride: u32,
                      _x: u32, _y: u32, _w: u32, _h: u32) -> i64 { ENOSYS }
+    /// `title` is what a and b describe if `what` is 0.
+    fn gui_control_impl(&mut self, _pid: u64, _win_id: u32, _what: u32, _a: u64, _b: u64, _title: &[u8]) -> i64 { ENOSYS }
     fn gui_blit_shm_impl(&mut self, _pid: u64, _win_id: u32, _shm_id: u32,
                          _sx: u32, _sy: u32, _sw: u32, _sh: u32,
                          _dx: u32, _dy: u32) -> i64 { ENOSYS }
@@ -1231,6 +1237,17 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
             let r = runtime.gui_blit_impl(pid, request.arg1 as u32, pixels, stride, x, y, w, h);
             if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
         }
+        Syscall::GuiControl => {
+            let (a, b) = (request.arg3, request.arg4);
+            let title: &[u8] = if request.arg2 != 0 || b == 0 { &[] } else {
+                if b > 4096 { return SyscallResult::err(EINVAL); }
+                if let Err(e) = validate_user_range(a, b) { return SyscallResult::err(e); }
+                unsafe { slice::from_raw_parts(a as *const u8, b as usize) }
+            };
+            let pid = runtime.current_pid();
+            let r = runtime.gui_control_impl(pid, request.arg1 as u32, request.arg2 as u32, a, b, title);
+            if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
+        }
         Syscall::GuiBlitShm => {
             // arg1=win_id, arg2=shm_id, arg3=packed(sx,sy), arg4=packed(sw,sh), arg5=packed(dx,dy)
             let win_id = request.arg1 as u32;
@@ -1406,8 +1423,8 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
             let r = runtime.pselect6_impl(request.arg1, request.arg2, request.arg3, request.arg4, request.arg5);
             if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
         }
-        Syscall::Pread64     => { let r = runtime.pread64_impl(request.arg1 as i32, request.arg2, request.arg3, request.arg4 as i64); if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) } }
-        Syscall::Pwrite64    => { let r = runtime.pwrite64_impl(request.arg1 as i32, request.arg2, request.arg3, request.arg4 as i64); if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) } }
+        Syscall::Pread64     => { if let Err(e) = validate_user_range(request.arg2, request.arg3) { return SyscallResult::err(e); } let r = runtime.pread64_impl(request.arg1 as i32, request.arg2, request.arg3, request.arg4 as i64); if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) } }
+        Syscall::Pwrite64    => { if let Err(e) = validate_user_range(request.arg2, request.arg3) { return SyscallResult::err(e); } let r = runtime.pwrite64_impl(request.arg1 as i32, request.arg2, request.arg3, request.arg4 as i64); if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) } }
         Syscall::Sendfile    => { let r = runtime.sendfile_impl(request.arg1 as i32, request.arg2 as i32, request.arg3, request.arg4); if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) } }
         Syscall::Shmctl      => SyscallResult::ok(0),
         Syscall::Alarm       => SyscallResult::ok(runtime.alarm_impl(request.arg1 as u32)),

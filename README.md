@@ -139,6 +139,7 @@ Prefer to install manually? See `install_dep.sh` or the [dependency table](#depe
 - **Memory**: Physical frame allocator, `mmap` of memory and files (private copies), `mprotect`, real `munmap`, `brk/sbrk`
 - **Signals**: handlers, masks, alternate stacks, real-time signals and timers as on Linux; see [docs/scheduler.md](docs/scheduler.md#signals) (test: `signaltest`)
 - **Packages**: `pkg` installs programs from Alpine Linux's repositories, signatures checked; see [docs/packages.md](docs/packages.md)
+- **Wayland**: graphical Linux programs open windows on the desktop; see [docs/wayland.md](docs/wayland.md) (test: `waylandtest`)
 
 ### Filesystems
 
@@ -162,7 +163,7 @@ Editor:       edit (nano-like)
 GUI apps:     terminal filemanager notepad sysmon browser textbrowser
 System:       install (live disk installer), pkg (package installer)
 musl/C:       hello_musl musl_test threadtest sharedtest ipctest
-              disktest signaltest
+              disktest signaltest waylandtest
 Interpreters: lua busybox (embedded), python3 (loaded from /disk at runtime)
 ```
 
@@ -605,7 +606,7 @@ See [docs/plan.md](docs/plan.md) for the full feature roadmap. Key upcoming mile
 - [ ] Job control (`bg`, `fg`, `Ctrl+Z`)
 - [x] Shared memory (`memfd`, shared `mmap`; System V `shm` calls are missing)
 - [x] Package installer
-- [ ] Wayland display support for Linux programs
+- [x] Wayland display support for Linux programs (drawn by the processor; no OpenGL)
 - [ ] SMP (multi-core)
 
 ---
@@ -622,6 +623,7 @@ known limitations for each subsystem:
 - [docs/filesystem.md](docs/filesystem.md)
 - [docs/ipc.md](docs/ipc.md)
 - [docs/packages.md](docs/packages.md)
+- [docs/wayland.md](docs/wayland.md)
 
 For step-by-step "how it works" walkthroughs instead, see
 [docs/oxide_cocepts/](docs/oxide_cocepts/) and [docs/study/](docs/study/).

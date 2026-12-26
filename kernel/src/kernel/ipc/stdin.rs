@@ -21,6 +21,15 @@ pub fn push(ch: u8) {
     }
 }
 
+/// Whether the window in front reads from here. The desktop keeps this current,
+/// so that what is typed into one window doesn't also reach a shell in another.
+static OPEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+pub fn set_open(open: bool) { OPEN.store(open, core::sync::atomic::Ordering::Relaxed); }
+
+/// A byte from the keyboard.
+pub fn typed(ch: u8) { if OPEN.load(core::sync::atomic::Ordering::Relaxed) { push(ch); } }
+
 /// Pop one byte. Returns `None` if the buffer is empty.
 pub fn pop() -> Option<u8> {
     unsafe {

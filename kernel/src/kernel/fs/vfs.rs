@@ -4,6 +4,7 @@
 //!
 //! | Prefix       | Backend       |
 //! |--------------|---------------|
+//! | `/dev/shm/*` | files in memory (`kobj`) |
 //! | `/dev/*`     | DevFS         |
 //! | `/disk/*`    | FAT16         |
 //! | `/ext2/*`    | ext2 (alias of `/`) |
@@ -15,7 +16,7 @@
 extern crate alloc;
 use alloc::string::String;
 
-use crate::kernel::fs::ramfs::FdBackend;
+use crate::kernel::fs::ramfs::{FdBackend, FdEntry};
 
 // ── Resolved ──────────────────────────────────────────────────────────────
 
@@ -25,6 +26,8 @@ pub enum Resolved<'a> {
     Ext2      { path: &'a [u8] },
     /// A device by its name; empty is `/dev` itself.
     Dev       { name: &'a str },
+    /// Shared memory by its name (`shm_open`); empty is `/dev/shm` itself.
+    Shm       { name: &'a str },
     Proc      { path: &'a str },
     /// `/store` or `/store/<id>` — backed by the on-disk record store.
     DiskStore { path: &'a str },
@@ -41,6 +44,9 @@ fn device(name: &str) -> Option<FdBackend> {
 }
 
 pub fn resolve<'a>(path: &'a str) -> Resolved<'a> {
+    if path == "/dev/shm" || path.starts_with("/dev/shm/") {
+        return Resolved::Shm { name: path.get(9..).unwrap_or("") };
+    }
     if path.starts_with("/dev/") || path == "/dev" {
         return Resolved::Dev { name: path.get(5..).unwrap_or("") };
     }
@@ -92,6 +98,16 @@ pub unsafe fn vfs_open(path: &str, flags: u32) -> i64 {
         Resolved::Dev { name } => match device(name) {
             Some(backend) => (*fdt).open_dev(backend),
             None => crate::kernel::fs::ENOENT,
+        },
+
+        Resolved::Shm { name: "" } => (*fdt).open_dir(b"/dev/shm"),
+        Resolved::Shm { name } => match crate::kernel::kobj::open_shared(name, flags) {
+            Ok(id) => {
+                let fd = (*fdt).add(FdEntry::new(FdBackend::Object, id, true));
+                if fd < 0 { crate::kernel::kobj::release(id); }
+                fd
+            }
+            Err(e) => e,
         },
 
         Resolved::Fat16 { fat_path } => {
@@ -179,8 +195,19 @@ pub unsafe fn vfs_open(path: &str, flags: u32) -> i64 {
 
 pub fn vfs_readdir(path: &str, buf: &mut [u8]) -> i64 {
     match resolve(path) {
+        Resolved::Shm { .. } => {
+            let mut n = 0;
+            for name in crate::kernel::kobj::shared_names() {
+                let end = n + name.len() + 1;
+                if end > buf.len() { break; }
+                buf[n..end - 1].copy_from_slice(name.as_bytes());
+                buf[end - 1] = b'\n';
+                n = end;
+            }
+            n as i64
+        }
         Resolved::Dev { .. } => {
-            let listing = b"null\nrandom\ntty\nurandom\nzero\n";
+            let listing = b"null\nrandom\nshm\ntty\nurandom\nzero\n";
             let n = listing.len().min(buf.len());
             buf[..n].copy_from_slice(&listing[..n]);
             n as i64
@@ -232,7 +259,7 @@ pub unsafe fn vfs_mkdir(path: &str) -> i64 {
             if !crate::kernel::ext2::is_ready() { return -19; }
             unsafe { crate::kernel::ext2::mkdir(ext2_path) }
         }
-        Resolved::Dev   { .. }       => -1, // EPERM
+        Resolved::Dev { .. } | Resolved::Shm { .. } => -1, // EPERM
         Resolved::Proc  { .. }       => -1, // EPERM
         Resolved::DiskStore { .. }   => -1, // EPERM
         Resolved::RamFS { path } => {
@@ -266,7 +293,7 @@ pub unsafe fn vfs_chdir(path: &str) -> i64 {
                    .and_then(|fs| fs.list_dir(rpath))
                    .is_some()
         }
-        Resolved::Dev       { name } => name.is_empty(),
+        Resolved::Dev { name } | Resolved::Shm { name } => name.is_empty(),
         Resolved::Proc { path: rpath } => {
             rpath == "/proc"
             || unsafe { crate::kernel::fs::ramfs::RAMFS.get() }
@@ -384,6 +411,14 @@ impl LinuxStat {
 pub unsafe fn vfs_stat_linux(path: &str, out: *mut LinuxStat) -> i64 {
     unsafe { *out = LinuxStat::zeroed(); }
     match resolve(path) {
+        Resolved::Shm { name: "" } => {
+            unsafe { *out = LinuxStat::fill_dir(2); }
+            0
+        }
+        Resolved::Shm { name } => match crate::kernel::kobj::shared_size(name) {
+            Some(size) => { unsafe { *out = LinuxStat::fill_file(size, path_id(path.as_bytes(), false)); } 0 }
+            None => -2,
+        },
         Resolved::Dev { name: "" } => {
             unsafe { *out = LinuxStat::fill_dir(1); }
             0
@@ -472,6 +507,13 @@ pub unsafe fn vfs_stat_linux(path: &str, out: *mut LinuxStat) -> i64 {
 pub unsafe fn vfs_stat(path: &str, out: *mut FileStat) -> i64 {
     unsafe {
         match resolve(path) {
+            Resolved::Shm { name } => {
+                let size = if name.is_empty() { Some(0) } else { crate::kernel::kobj::shared_size(name) };
+                let Some(size) = size else { return -7 };
+                let kind = if name.is_empty() { StatKind::Directory } else { StatKind::File };
+                (*out) = FileStat { size: size as _, kind: kind as u32, _pad: 0 };
+                0
+            }
             Resolved::Dev { name } => {
                 if !name.is_empty() && device(name).is_none() { return -7; }
                 let kind = if name.is_empty() { StatKind::Directory } else { StatKind::Device };

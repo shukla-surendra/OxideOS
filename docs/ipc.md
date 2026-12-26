@@ -1,7 +1,7 @@
 # Programs that talk to each other
 
 Linux programs can use Unix sockets, `epoll`, `eventfd`, `timerfd`, `poll`,
-`select` and `memfd` (x86-64 only). Wayland and the processes of a browser are
+`select` and `memfd` (x86-64 only). [Wayland](wayland.md) and the processes of a browser are
 built on these. `ipctest` exercises all of it, and is part of the smoke test.
 
 | Where | What |
@@ -39,6 +39,9 @@ returns to free it.
 pages carry a bit of their own in the page table, so that `fork` shares them for
 good instead of copying on the first write, and futexes in them are known by
 physical address, equal in every process.
+
+`shm_open` gives such a file a name in `/dev/shm`. All who open it share one
+position for `read` and `write`; programs map these files instead.
 
 ## Not done
 

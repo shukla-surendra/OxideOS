@@ -119,9 +119,21 @@ pub unsafe fn run_gui_with_mouse(
     #[cfg(has_bash)]
     { let _ = unsafe { scheduler::spawn(programs::BASH, "bash") }; }
 
+    // Linux programs draw their windows through this one.
+    let mut wayland: Option<u8> = None;
+    let mut wayland_start = unsafe { timer::get_ticks() };
+    let mut raw_pointer = gui_proc::Pointer::new();
+
     let mut last_focused_id: Option<usize> = None;
 
     loop {
+        // Again if it ends, but not all the time if it can't even start.
+        let now = unsafe { timer::get_ticks() };
+        if wayland.is_none() && now >= wayland_start {
+            wayland = programs::find("wayland").and_then(|code| unsafe { scheduler::spawn(code, "wayland") }.ok());
+            wayland_start = now + 500;
+        }
+
         keyboard::poll();
         interrupts::poll_mouse_data();
 
@@ -142,7 +154,7 @@ pub unsafe fn run_gui_with_mouse(
         let right_button = mouse::is_mouse_button_pressed(mouse::MouseButton::Right);
 
         let focused_id = unsafe { (*wm).get_focused() };
-        let focused_is_notepad = notepads.iter().any(|n| Some(n.window_id()) == focused_id);
+        crate::kernel::stdin::set_open(terminals.iter().any(|t| Some(t.window_id()) == focused_id));
 
         for np in notepads.iter_mut() {
             let focused = Some(np.window_id()) == focused_id;
@@ -155,14 +167,17 @@ pub unsafe fn run_gui_with_mouse(
                 action => { needs_redraw = true; file_action = action; }
             }
         }
-        for term in terminals.iter_mut() {
-            let focused = !focused_is_notepad && Some(term.window_id()) == focused_id;
-            if term.process_pending_input(focused) { terminal_dirty = true; }
+        match terminals.iter_mut().find(|t| Some(t.window_id()) == focused_id) {
+            Some(term) => terminal_dirty |= term.process_pending_input(),
+            // Typed into another window: that has its own way to get keys.
+            None => while crate::gui::terminal::pop_key_event().is_some() {},
         }
 
         // Route keys to focused GUI-proc window.
         {
             let focused_now = unsafe { (*wm).get_focused() };
+            // Keys go to the window that had the focus when they were pressed.
+            unsafe { gui_proc::route_raw_keys(last_focused_id); }
             unsafe {
                 while let Some(ch) = gui_proc::pop_pending_key() {
                     if let Some(wid) = focused_now {
@@ -221,7 +236,7 @@ pub unsafe fn run_gui_with_mouse(
                 // Forward mouse-move to focused GUI-proc window.
                 unsafe {
                     if let Some(wid) = (*wm).get_focused() {
-                        if gui_proc::is_proc_window(wid as u32) {
+                        if gui_proc::is_proc_window(wid as u32) && !gui_proc::is_raw(wid) {
                             const TB: u64 = 34;
                             if let Some(win) = (*wm).get_window(wid) {
                                 let mx64 = mx as u64; let my64 = my as u64;
@@ -239,6 +254,9 @@ pub unsafe fn run_gui_with_mouse(
                 }
             }
 
+            let overlay = start_menu.open || launcher_app.visible || overview.is_visible()
+                || quick_settings.visible || calendar.visible
+                || unsafe { (*wm).is_context_menu_visible() };
             if left_button && !last_left_button {
                 let mx64 = mx as u64; let my64 = my as u64;
                 if notifications.handle_click(mx64, my64, screen_w) {
@@ -349,11 +367,18 @@ pub unsafe fn run_gui_with_mouse(
                 }
             }
 
+            let under = if overlay || unsafe { (*wm).is_dragging() } { None }
+                        else { content_window_at(unsafe { &*wm }, mx as u64, my as u64) };
+            unsafe {
+                raw_pointer.update(under, (mx, my),
+                    [left_button, right_button, mouse::is_mouse_button_pressed(mouse::MouseButton::Middle)]);
+            }
+
             // Forward mouse-button events to focused GUI-proc window.
             if left_button != last_left_button {
                 unsafe {
                     if let Some(wid) = (*wm).get_focused() {
-                        if gui_proc::is_proc_window(wid as u32) {
+                        if gui_proc::is_proc_window(wid as u32) && !gui_proc::is_raw(wid) {
                             const TB: u64 = 34;
                             if let Some(win) = (*wm).get_window(wid) {
                                 let mx64 = mx as u64; let my64 = my as u64;
@@ -394,6 +419,7 @@ pub unsafe fn run_gui_with_mouse(
         if let Some(id) = unsafe { (*wm).take_close_request() } {
             launcher_app.visible = false; // it would cover the question
             if let Some(np) = notepads.iter_mut().find(|n| n.window_id() == id) { np.request_exit(); }
+            unsafe { gui_proc::ask_to_close(id as u32); }
             needs_redraw = true;
         }
         while let Some(id) = notepads.iter().find(|n| n.wants_exit()).map(|n| n.window_id()) {
@@ -456,6 +482,8 @@ pub unsafe fn run_gui_with_mouse(
                 None => needs_redraw = true,
             }
         }
+
+        unsafe { gui_proc::tell_sizes(); }
 
         // ── Draw ──────────────────────────────────────────────────────────────
         let mut did_draw = false;
@@ -530,6 +558,7 @@ pub unsafe fn run_gui_with_mouse(
         if let Some((pid, exit_code)) = unsafe { scheduler::tick() } {
             for term in terminals.iter_mut() { term.on_task_exit(pid, exit_code); }
             unsafe { gui_proc::on_process_exit(pid as u32); }
+            if wayland == Some(pid) { wayland = None; }
             terminal_dirty = true; needs_redraw = true;
         }
         for term in terminals.iter_mut() {

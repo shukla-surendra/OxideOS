@@ -188,6 +188,14 @@ pub static SIGNALTEST: &[u8] =
 pub static PKG: &[u8] =
     include_bytes!("../../../../userspace/bin/pkg.elf");
 
+/// wayland — shows the windows of graphical Linux programs.
+pub static WAYLAND: &[u8] =
+    include_bytes!("../../../../userspace/bin/wayland.elf");
+
+/// waylandtest — a small client of it, for tools/test-wayland.py.
+pub static WAYLANDTEST: &[u8] =
+    include_bytes!("../../../../userspace/bin/waylandtest.elf");
+
 /// sharedtest — exercises shared libraries: dynamic linking and dlopen.
 pub static SHAREDTEST: &[u8] =
     include_bytes!("../../../../userspace/bin/sharedtest.elf");
@@ -279,6 +287,8 @@ pub fn find(name: &str) -> Option<&'static [u8]> {
         "disktest"   => Some(DISKTEST),
         "signaltest" => Some(SIGNALTEST),
         "pkg"        => Some(PKG),
+        "wayland"    => Some(WAYLAND),
+        "waylandtest" => Some(WAYLANDTEST),
         #[cfg(has_lua)]
         "lua"        => Some(LUA),
         #[cfg(has_busybox)]
@@ -315,6 +325,8 @@ pub const NAMES: &[&str] = &[
     "disktest",
     "signaltest",
     "pkg",
+    "wayland",
+    "waylandtest",
     "lua",
     "busybox",
     "bash",

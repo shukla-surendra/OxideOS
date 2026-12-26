@@ -39,13 +39,14 @@ struct ModState {
     caps:    bool,
     num:     bool,
     scroll:  bool,
+    logo:    bool,
 }
 
 static mut MODS: ModState = ModState {
     lshift: false, rshift: false,
     lctrl: false,  rctrl: false,
     lalt: false,   ralt: false,
-    caps: false, num: true, scroll: false, // num-lock on by default
+    caps: false, num: true, scroll: false, logo: false, // num-lock on by default
 };
 
 /// Last LED byte sent to the keyboard (scroll=bit0, num=bit1, caps=bit2).
@@ -75,6 +76,54 @@ static ARROW_CALLBACK_ENABLED: AtomicBool               = AtomicBool::new(false)
 
 /// Secondary callback for GUI proc key routing (set by `gui_proc::init`).
 static mut GUI_KEY_CALLBACK: Option<unsafe fn(u8)> = None;
+
+/// Gets every press and release: the key's number in Linux's input system,
+/// whether it is down now, and `modifiers()`.
+static mut RAW_KEY_CALLBACK: Option<unsafe fn(u8, bool, u8)> = None;
+
+/// The part of a scancode seen so far: 0xE0, or how much of Pause is to come.
+static mut RAW_PREFIX: u8 = 0;
+
+pub unsafe fn register_raw_key_callback(callback: unsafe fn(u8, bool, u8)) {
+    unsafe { RAW_KEY_CALLBACK = Some(callback); }
+}
+
+/// The modifier keys in the order X11 and Wayland have them: Shift, Caps Lock,
+/// Control, Alt, Num Lock, -, Logo.
+pub fn modifiers() -> u8 {
+    let m = unsafe { *core::ptr::addr_of!(MODS) };
+    (m.lshift || m.rshift) as u8 | (m.caps as u8) << 1 | ((m.lctrl || m.rctrl) as u8) << 2
+        | ((m.lalt || m.ralt) as u8) << 3 | (m.num as u8) << 4 | (m.logo as u8) << 6
+}
+
+/// Linux numbers most keys as scancode set 1 does; these came later.
+fn extended_key(code: u8) -> Option<u8> {
+    Some(match code {
+        0x1C => 96, 0x1D => 97, 0x35 => 98, 0x37 => 99, 0x38 => 100,  // Enter, Ctrl, /, Print, Alt
+        0x47 => 102, 0x48 => 103, 0x49 => 104,                         // Home, Up, Page Up
+        0x4B => 105, 0x4D => 106,                                      // Left, Right
+        0x4F => 107, 0x50 => 108, 0x51 => 109,                         // End, Down, Page Down
+        0x52 => 110, 0x53 => 111,                                      // Insert, Delete
+        0x5B => 125, 0x5C => 126, 0x5D => 127,                         // Logo, Logo, Menu
+        _ => return None,
+    })
+}
+
+unsafe fn raw_key(scancode: u8) {
+    unsafe {
+        let prefix = core::mem::replace(&mut *core::ptr::addr_of_mut!(RAW_PREFIX), 0);
+        let key = match (prefix, scancode) {
+            (0, 0xE0) => { RAW_PREFIX = 0xE0; return }
+            (0, 0xE1) => { RAW_PREFIX = 2; return } // Pause: two more bytes, then the same again
+            (0, code) => (1..=0x58).contains(&(code & 0x7F)).then_some(code & 0x7F),
+            (0xE0, code) => extended_key(code & 0x7F),
+            (left, _) => { RAW_PREFIX = left - 1; return }
+        };
+        if let (Some(key), Some(callback)) = (key, RAW_KEY_CALLBACK) {
+            callback(key, scancode & 0x80 == 0, modifiers());
+        }
+    }
+}
 
 pub unsafe fn register_key_callback(callback: KeyCallback) {
     unsafe { KEY_CALLBACK = Some(callback); }
@@ -204,6 +253,7 @@ pub unsafe fn process_scancode(scancode: u8) {
             Ok(None) => {} // incomplete multi-byte sequence — nothing yet
             Err(_)   => {} // bad scancode — ignore
         }
+        raw_key(scancode);
     }
 }
 
@@ -219,6 +269,7 @@ unsafe fn update_modifiers(code: KeyCode, state: KeyState) {
             KeyCode::RControl   => m.rctrl  = down,
             KeyCode::LAlt       => m.lalt   = down,
             KeyCode::RAltGr     => m.ralt   = down,
+            KeyCode::LWin | KeyCode::RWin => m.logo = down,
             // Toggle on key-down only
             KeyCode::CapsLock   if down => { m.caps   = !m.caps;   update_leds(m); }
             KeyCode::NumpadLock if down => { m.num    = !m.num;    update_leds(m); }
@@ -275,7 +326,7 @@ unsafe fn dispatch_unicode(c: char) {
         && (byte == 0x03 || byte == 0x16);
 
     unsafe {
-        if !clipboard_chord { crate::kernel::stdin::push(byte); }
+        if !clipboard_chord { crate::kernel::stdin::typed(byte); }
 
         if CALLBACK_ENABLED.load(Ordering::Relaxed) {
             if let Some(cb) = KEY_CALLBACK {
@@ -306,7 +357,7 @@ unsafe fn dispatch_raw_key(kc: KeyCode) {
 
     if let Some(byte) = ascii {
         unsafe {
-            crate::kernel::stdin::push(byte);
+            crate::kernel::stdin::typed(byte);
             if CALLBACK_ENABLED.load(Ordering::Relaxed) {
                 if let Some(cb) = KEY_CALLBACK {
                     cb(byte);
@@ -336,7 +387,7 @@ unsafe fn dispatch_raw_key(kc: KeyCode) {
     };
     if let Some(seq) = vt100 {
         for &byte in seq {
-            crate::kernel::stdin::push(byte);
+            crate::kernel::stdin::typed(byte);
             // Windowed userspace apps (browser, editors) read keys from the
             // GUI event queue, not stdin: without this they never saw
             // arrows or PgUp/PgDn.

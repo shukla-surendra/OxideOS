@@ -43,6 +43,20 @@ pub const GUI_EVENT_CLOSE:      u32 = 4;
 /// data[0]: signed notches, positive = towards the user (scroll down)
 pub const GUI_EVENT_WHEEL:      u32 = 5;
 
+// Only for windows that asked for them with `control(EVENTS)`; those get no
+// GUI_EVENT_KEY, and mouse positions are signed.
+
+/// data: key in Linux's numbers, pressed, modifiers
+pub const GUI_EVENT_RAW_KEY:    u32 = 6;
+pub const GUI_EVENT_LEAVE:      u32 = 7;
+/// data: width, height (u16 each), `STATE_*`, whether the user is still at it
+pub const GUI_EVENT_RESIZE:     u32 = 8;
+
+pub const STATE_NORMAL:    u8 = 0;
+pub const STATE_MAXIMIZED: u8 = 1;
+pub const STATE_MINIMIZED: u8 = 2;
+pub const STATE_SNAPPED:   u8 = 3;
+
 // ── Raw event struct (matches oxide-rt's GuiEvent for zero-copy) ──────────────
 
 #[repr(C)]
@@ -109,7 +123,14 @@ struct GprocEntry {
     /// already name another one. The process has until this tick to end.
     /// 0: open.
     close_by:  u64,
+    /// The program wants full events, and this eventfd counted up for each.
+    /// It is asked to close its windows, and not ended if it doesn't.
+    raw:       Option<Id>,
+    /// Size and state as last told: a RESIZE event's data.
+    told:      [u8; 6],
 }
+
+use crate::kernel::kobj::{self, Id};
 
 /// Ticks a process has to end after its window was closed.
 const CLOSE_TICKS: u64 = 300;
@@ -132,7 +153,15 @@ impl GprocEntry {
             dirty:     false,
             damage:    NO_DAMAGE,
             close_by:  0,
+            raw:       None,
+            told:      [0; 6],
         }
+    }
+
+    fn forget(&mut self) {
+        self.active  = false;
+        self.backing = Vec::new();
+        if let Some(id) = self.raw.take() { kobj::release(id); }
     }
 
     fn add_damage(&mut self, x: u64, y: u64, w: u64, h: u64) {
@@ -141,7 +170,14 @@ impl GprocEntry {
     }
 
     fn push(&mut self, ev: GuiEventRaw) {
+        if let Some(id) = self.raw { unsafe { kobj::write(id, &1u64.to_ne_bytes()); } }
         let next = (self.tail + 1) % EVENT_RING_SIZE;
+        // Only the latest of several positions matters.
+        let last = (self.tail + EVENT_RING_SIZE - 1) % EVENT_RING_SIZE;
+        if ev.kind == GUI_EVENT_MOUSE_MOVE && self.tail != self.head && self.events[last].kind == ev.kind {
+            self.events[last] = ev;
+            return;
+        }
         if next == self.head { return; } // drop if full
         self.events[self.tail] = ev;
         self.tail = next;
@@ -196,6 +232,11 @@ static mut KEY_RING: [u8; KEY_RING_SIZE] = [0; KEY_RING_SIZE];
 static mut KEY_HEAD:  usize = 0;
 static mut KEY_TAIL:  usize = 0;
 
+/// Presses and releases, for windows that want them.
+static mut RAW_KEYS: [[u8; 3]; KEY_RING_SIZE] = [[0; 3]; KEY_RING_SIZE];
+static mut RAW_HEAD: usize = 0;
+static mut RAW_TAIL: usize = 0;
+
 // ── Initialization ────────────────────────────────────────────────────────────
 
 /// Called once from the main GUI loop after WM and Graphics are set up.
@@ -209,6 +250,33 @@ pub unsafe fn init(
     GFX_VALID = true;
     // Register the GUI key callback with the keyboard driver.
     crate::kernel::keyboard::register_gui_key_callback(gui_key_isr_callback);
+    crate::kernel::keyboard::register_raw_key_callback(raw_key_isr_callback);
+}
+
+unsafe fn raw_key_isr_callback(key: u8, down: bool, modifiers: u8) {
+    unsafe {
+        let next = (RAW_TAIL + 1) % KEY_RING_SIZE;
+        if next != RAW_HEAD {
+            RAW_KEYS[RAW_TAIL] = [key, down as u8, modifiers];
+            RAW_TAIL = next;
+        }
+    }
+}
+
+/// Hand the presses and releases so far to `window_id`, if it wants them.
+pub unsafe fn route_raw_keys(window_id: Option<usize>) {
+    unsafe {
+        let slot = window_id.and_then(|w| slot_by_win(w as u32)).filter(|&s| entries()[s].raw.is_some());
+        while RAW_HEAD != RAW_TAIL {
+            let [key, down, modifiers] = RAW_KEYS[RAW_HEAD];
+            RAW_HEAD = (RAW_HEAD + 1) % KEY_RING_SIZE;
+            if let Some(slot) = slot {
+                let mut data = [0u8; 12];
+                data[..3].copy_from_slice(&[key, down, modifiers]);
+                entries()[slot].push(GuiEventRaw { kind: GUI_EVENT_RAW_KEY, data });
+            }
+        }
+    }
 }
 
 /// Called from the keyboard ISR to buffer a char for GUI routing.
@@ -343,6 +411,7 @@ pub unsafe fn create_window(pid: u32, title_bytes: &[u8], width: u32, height: u3
         entries()[slot].dirty     = false;
         entries()[slot].damage    = NO_DAMAGE;
         entries()[slot].close_by  = 0;
+        entries()[slot].raw       = None;
         entries()[slot].backing   = Vec::with_capacity(cap);
         entries()[slot].backing.resize(cap, 0u32);
         LAYOUT_CHANGED = true;
@@ -361,8 +430,7 @@ pub unsafe fn destroy_window(pid: u32, window_id: u32) -> i64 {
         if !WM_PTR.is_null() && entries()[slot].close_by == 0 {
             (*WM_PTR).remove_window(window_id as usize);
         }
-        entries()[slot].active  = false;
-        entries()[slot].backing = Vec::new(); // free memory
+        entries()[slot].forget();
         LAYOUT_CHANGED = true;
     }
     0
@@ -528,12 +596,145 @@ pub unsafe fn get_size(pid: u32, window_id: u32, w_ptr: u64, h_ptr: u64) -> i64 
     0
 }
 
+// ── Control: what a display server needs beyond drawing ──────────────────────
+
+pub const CONTROL_TITLE:  u32 = 0; // a: address, b: length
+pub const CONTROL_RESIZE: u32 = 1; // a, b: size of the content
+pub const CONTROL_STATE:  u32 = 2; // a: STATE_NORMAL, _MAXIMIZED or _MINIMIZED
+pub const CONTROL_EVENTS: u32 = 3; // a: an eventfd of the caller
+pub const CONTROL_SCREEN: u32 = 4; // of any window: width | height << 32 of the screen
+
+pub unsafe fn set_title(pid: u32, window_id: u32, title: &[u8]) -> i64 {
+    let Some(slot) = slot_by_pid_and_win(pid, window_id) else { return -9 };
+    unsafe {
+        // Cut between characters.
+        let mut len = title.len().min(TITLE_BUF_LEN - 1);
+        while len > 0 && len < title.len() && title[len] & 0xC0 == 0x80 { len -= 1; }
+        TITLE_BUFS[slot][..len].copy_from_slice(&title[..len]);
+        TITLE_LENS[slot] = len;
+        if let Some(w) = (*WM_PTR).get_window_mut(window_id as usize) { w.title = static_title(slot); }
+        LAYOUT_CHANGED = true;
+    }
+    0
+}
+
+/// `events` is the kernel object for `CONTROL_EVENTS`.
+pub unsafe fn control(pid: u32, window_id: u32, what: u32, a: u64, b: u64, events: Option<Id>) -> i64 {
+    if unsafe { WM_PTR.is_null() } { return -1; }
+    let wm = unsafe { &mut *WM_PTR };
+    if what == CONTROL_SCREEN {
+        let (w, h) = wm.get_screen_dimensions();
+        return (w | h << 32) as i64;
+    }
+    let Some(slot) = slot_by_pid_and_win(pid, window_id) else { return -9 };
+    let id = window_id as usize;
+    match what {
+        CONTROL_RESIZE => {
+            let state = wm.state_code(id);
+            if wm.is_resizing(id) || state == STATE_MAXIMIZED || state == STATE_SNAPPED { return -16; } // EBUSY
+            let (screen_w, screen_h) = wm.get_screen_dimensions();
+            if let Some(w) = wm.get_window_mut(id) {
+                w.width  = a.clamp(1, screen_w);
+                w.height = b.saturating_add(TITLE_BAR_H).clamp(TITLE_BAR_H + 1, screen_h);
+            }
+            unsafe { LAYOUT_CHANGED = true; }
+        }
+        CONTROL_STATE => {
+            let state = wm.state_code(id);
+            match a as u8 {
+                STATE_MAXIMIZED if state != STATE_MAXIMIZED => {
+                    if state != STATE_NORMAL { wm.restore_window(id); }
+                    wm.maximize_window(id);
+                }
+                STATE_MINIMIZED if state != STATE_MINIMIZED => wm.minimize_window(id),
+                STATE_NORMAL if state != STATE_NORMAL => wm.restore_window(id),
+                STATE_NORMAL..=STATE_MINIMIZED => {}
+                _ => return -22,
+            }
+            unsafe { LAYOUT_CHANGED = true; }
+        }
+        CONTROL_EVENTS => {
+            let Some(events) = events else { return -9 };
+            kobj::addref(events);
+            let e = unsafe { &mut entries()[slot] };
+            if let Some(old) = e.raw.replace(events) { kobj::release(old); }
+            wm.set_ask_before_close(id, true);
+        }
+        _ => return -22,
+    }
+    0
+}
+
+pub fn is_raw(window_id: usize) -> bool {
+    slot_by_win(window_id as u32).is_some_and(|s| unsafe { entries()[s].raw.is_some() })
+}
+
+/// Tell programs that want to know about windows whose size or state changed.
+pub unsafe fn tell_sizes() {
+    for slot in 0..MAX_ENTRIES {
+        let e = unsafe { &mut entries()[slot] };
+        if !e.active || e.raw.is_none() || e.close_by != 0 { continue; }
+        let id = e.window_id as usize;
+        let Some((_, _, w, h)) = content_area(id) else { continue };
+        let wm = unsafe { &*WM_PTR };
+        let ([w0, w1], [h0, h1]) = ((w as u16).to_le_bytes(), (h as u16).to_le_bytes());
+        let now = [w0, w1, h0, h1, wm.state_code(id), wm.is_resizing(id) as u8];
+        if now != e.told {
+            e.told = now;
+            let mut data = [0u8; 12];
+            data[..6].copy_from_slice(&now);
+            e.push(GuiEventRaw { kind: GUI_EVENT_RESIZE, data });
+        }
+    }
+}
+
+/// The user wants a window closed whose program decides about that.
+pub unsafe fn ask_to_close(window_id: u32) {
+    if let Some(slot) = slot_by_win(window_id) { unsafe { entries()[slot].push(GuiEventRaw::close()); } }
+}
+
+/// The pointer on windows that want full events. A button pressed on one keeps
+/// the pointer there until all buttons are up again.
+pub struct Pointer { over: Option<usize>, held: bool, buttons: [bool; 3], at: (i64, i64) }
+
+impl Pointer {
+    pub const fn new() -> Self { Self { over: None, held: false, buttons: [false; 3], at: (-1, -1) } }
+
+    /// `under`: the window whose content is under the pointer, if any.
+    pub unsafe fn update(&mut self, under: Option<usize>, at: (i64, i64), buttons: [bool; 3]) {
+        let pressed = self.buttons;
+        self.buttons = buttons;
+        self.held &= self.over.is_some_and(is_raw);
+        let over = if self.held { self.over } else { under.filter(|&w| is_raw(w)) };
+        let entered = over != self.over;
+        if entered && let Some(slot) = self.over.and_then(|w| slot_by_win(w as u32)) {
+            unsafe { entries()[slot].push(GuiEventRaw { kind: GUI_EVENT_LEAVE, data: [0; 12] }); }
+        }
+        self.over = over;
+        let moved = core::mem::replace(&mut self.at, at) != at;
+        let Some(window) = over else { return };
+        let (Some(slot), Some((cx, cy, _, _))) = (slot_by_win(window as u32), content_area(window)) else { return };
+        let clamp = |v: i64| v.clamp(i16::MIN as i64, i16::MAX as i64) as i16 as u16;
+        let (x, y) = (clamp(at.0 - cx as i64), clamp(at.1 - cy as i64));
+        let e = unsafe { &mut entries()[slot] };
+        if entered || moved { e.push(GuiEventRaw::mouse_move(x, y)); }
+        for button in 0..3 {
+            // A press that began elsewhere is not this window's.
+            if buttons[button] != pressed[button] && (buttons[button] || self.held) {
+                e.push(GuiEventRaw::mouse_btn(x, y, button as u8, buttons[button]));
+                self.held |= buttons[button];
+            }
+        }
+        self.held &= buttons.contains(&true);
+    }
+}
+
 // ── Main-loop event injection ─────────────────────────────────────────────────
 
 /// Push a keyboard char to the event queue of the window with `window_id`.
 pub unsafe fn push_key_event(window_id: u32, ch: u8) {
     if let Some(slot) = slot_by_win(window_id) {
-        unsafe { entries()[slot].push(GuiEventRaw::key(ch)); }
+        unsafe { if entries()[slot].raw.is_none() { entries()[slot].push(GuiEventRaw::key(ch)); } }
     }
 }
 
@@ -563,7 +764,9 @@ pub unsafe fn push_wheel(window_id: u32, notches: i8) {
 /// Push a focus-change event to `window_id`.
 pub unsafe fn push_focus_event(window_id: u32, gained: bool) {
     if let Some(slot) = slot_by_win(window_id) {
-        unsafe { entries()[slot].push(GuiEventRaw::focus(gained)); }
+        let mut event = GuiEventRaw::focus(gained);
+        event.data[1] = crate::kernel::keyboard::modifiers();
+        unsafe { entries()[slot].push(event); }
     }
 }
 
@@ -574,7 +777,8 @@ pub unsafe fn on_window_closed(window_id: u32) {
         let e = unsafe { &mut entries()[slot] };
         e.head = e.tail; // nothing else matters now, and there must be room
         e.push(GuiEventRaw::close());
-        e.close_by = crate::kernel::timer::get_ticks() + CLOSE_TICKS;
+        // A display server has other programs' windows to look after.
+        e.close_by = if e.raw.is_some() { u64::MAX } else { crate::kernel::timer::get_ticks() + CLOSE_TICKS };
         e.backing = Vec::new();
     }
 }
@@ -594,8 +798,7 @@ pub unsafe fn on_process_exit(pid: u32) {
                 if !WM_PTR.is_null() && entries()[i].close_by == 0 {
                     (*WM_PTR).remove_window(wid as usize);
                 }
-                entries()[i].active  = false;
-                entries()[i].backing = Vec::new(); // free backing buffer
+                entries()[i].forget();
                 LAYOUT_CHANGED = true;
             }
         }

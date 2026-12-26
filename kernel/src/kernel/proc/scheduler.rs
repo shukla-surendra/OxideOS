@@ -13,7 +13,7 @@
 //! # Threads
 //! Every thread is a task of its own: registers, TLS pointer, signal mask,
 //! pending signals. What the threads of a process share (memory, open files,
-//! working directory, signal handlers, terminal output) lives in the slot of
+//! working directory, signal handlers) lives in the slot of
 //! the process's first thread, which `Task::leader` names; for that one it is
 //! its own slot. The slot is kept until the last thread is gone. A thread id
 //! is the task's `pid`, and the process id is the `pid` of the leader.
@@ -31,7 +31,6 @@ pub(super) const PAGE_SIZE: usize = 4096;
 pub(super) const USER_CODE_ADDR: u64 = 0x0040_0000;
 pub(super) const USER_STACK_TOP: u64 = 0x0080_0000;
 pub(super) const USER_STACK_PAGES: usize = 64; // 256 KB — Rust programs need deep stacks
-const  TASK_OUTPUT_CAP:    usize = 16 * 1024;
 
 /// Timer ticks a task runs before being preempted (100 Hz → 20 ms).
 pub const TICKS_PER_SLICE: u64 = 2;
@@ -132,8 +131,6 @@ pub struct Task {
     pub fs_base:    u64,
     /// Current userspace heap break (virtual address).  0 = unset (use USER_HEAP_BASE).
     pub heap_end:   u64,
-    pub output:     [u8; TASK_OUTPUT_CAP],
-    pub output_len: usize,
     /// Per-process open file-descriptor table.
     /// FDs 0/1/2 (stdin/stdout/stderr) are reserved; real files start at FD 3.
     pub fd_table:   FdTable,
@@ -197,8 +194,6 @@ impl Task {
             pgid:       0,
             fs_base:    0,
             heap_end:   0,
-            output:     [0u8; TASK_OUTPUT_CAP],
-            output_len: 0,
             fd_table:   FdTable::new(),
             cwd,
             cwd_len:    1, // "/"
@@ -247,36 +242,36 @@ impl Scheduler {
 pub static mut SCHED: Scheduler = Scheduler::new();
 
 /// Index of the task currently executing (set before every launch/resume).
-/// Read by the timer ISR and by `output_write_for_task`.
+/// Read by the timer ISR.
 pub static mut CURRENT_TASK_IDX: usize = 0;
 
 /// Slot holding what the threads of the current task's process share.
 pub static mut CURRENT_PROC_IDX: usize = 0;
 
-// ── Per-task output capture ────────────────────────────────────────────────
+// ── Output capture ─────────────────────────────────────────────────────────
 
-/// Append bytes to the running task's output buffer.
-/// Called from `user_mode::output_write` on every Write(fd=1) syscall.
-pub fn output_write_for_task(idx: usize, bytes: &[u8]) {
-    if idx >= MAX_TASKS { return; }
+/// What programs wrote to the console and the desktop hasn't shown yet. One
+/// buffer for all, so that it stays in the order it was written.
+static mut OUTPUT: [u8; 64 * 1024] = [0; 64 * 1024];
+static mut OUTPUT_LEN: usize = 0;
+
+/// Called from `user_mode::output_write` on every Write(fd=1) syscall. What
+/// doesn't fit is lost.
+pub fn output_push(bytes: &[u8]) {
     unsafe {
-        let used  = SCHED.tasks[idx].output_len;
-        let space = TASK_OUTPUT_CAP - used;
-        let n     = bytes.len().min(space);
-        SCHED.tasks[idx].output[used..used + n].copy_from_slice(&bytes[..n]);
-        SCHED.tasks[idx].output_len = used + n;
+        let buffer = &mut *(&raw mut OUTPUT);
+        let n = bytes.len().min(buffer.len() - OUTPUT_LEN);
+        buffer[OUTPUT_LEN..OUTPUT_LEN + n].copy_from_slice(&bytes[..n]);
+        OUTPUT_LEN += n;
     }
 }
 
-/// Drain task `idx`'s output buffer, calling `f` for each `\n`-terminated
-/// line.  Clears the buffer afterwards.
-pub fn output_drain_task(idx: usize, f: impl FnOnce(&[u8])) {
-    if idx >= MAX_TASKS { return; }
+/// Take all of it.
+pub fn output_drain(f: impl FnOnce(&[u8])) {
     unsafe {
-        let task = &raw mut SCHED.tasks[idx];
-        if (*task).output_len == 0 { return; }
-        f(&(&(*task).output)[..(*task).output_len]);
-        (*task).output_len = 0;
+        if OUTPUT_LEN == 0 { return; }
+        f(&(&*(&raw const OUTPUT))[..OUTPUT_LEN]);
+        OUTPUT_LEN = 0;
     }
 }
 
@@ -343,7 +338,6 @@ pub unsafe fn spawn(code: &[u8], name: &str) -> Result<u8, &'static str> {
     (*task).pgid            = 0;
     (*task).fs_base         = 0;
     (*task).heap_end        = 0;
-    (*task).output_len          = 0;
     (*task).fd_table            = FdTable::new();
     (*task).cwd                 = [0u8; CWD_MAX];
     (*task).cwd[0]              = b'/';
@@ -871,7 +865,6 @@ pub unsafe fn fork_task(
     (*child).fs_base    = parent_fsbase; // same TLS block, at the same address
     // The parent is the running task, so its registers are still in the CPU.
     FpuState::save(&raw mut (*child).fpu);
-    (*child).output_len = 0;
     (*child).fd_table   = parent_fd;
     (*child).cwd             = parent_cwd;
     (*child).cwd_len         = parent_cwdl;
@@ -925,7 +918,6 @@ pub unsafe fn spawn_thread(ctx: TaskContext, fs_base: u64, clear_tid: u64) -> Op
     (*thread).parent_pid        = 0;
     (*thread).pgid              = 0;
     (*thread).fs_base           = fs_base;
-    (*thread).output_len        = 0;
     (*thread).pending_signals   = 0;
     (*thread).signal_mask       = (*maker).signal_mask;
     (*thread).saved_signal_mask = 0;

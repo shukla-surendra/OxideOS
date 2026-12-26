@@ -49,9 +49,7 @@ pub unsafe fn run() -> ! {
             }
         }
 
-        for idx in 0..scheduler::MAX_TASKS {
-            scheduler::output_drain_task(idx, |_| {});
-        }
+        scheduler::output_drain(|_| {});
 
         unsafe { net::poll(); }
         if !scheduler::has_more_to_run() { cpu::wait_for_interrupt(); }

@@ -329,7 +329,7 @@ impl TerminalApp {
         let was_compositor_fg = self.compositor_mode && self.fg_pid == Some(pid);
 
         // Final drain of any buffered output
-        crate::kernel::scheduler::output_drain_task((pid as usize).saturating_sub(1), |bytes| self.push_output(bytes));
+        self.poll_task_outputs();
 
         // Children of the program in front are its own business.
         let tell = !self.passthrough_mode || self.fg_pid == Some(pid);
@@ -353,12 +353,10 @@ impl TerminalApp {
     /// new output was flushed (so the caller can trigger a redraw).
     pub fn poll_task_outputs(&mut self) -> bool {
         let mut any = false;
-        for idx in 0..crate::kernel::scheduler::MAX_TASKS {
-            crate::kernel::scheduler::output_drain_task(idx, |bytes| {
-                self.push_output(bytes);
-                any = true;
-            });
-        }
+        crate::kernel::scheduler::output_drain(|bytes| {
+            self.push_output(bytes);
+            any = true;
+        });
         any
     }
 
@@ -380,7 +378,8 @@ impl TerminalApp {
         self.passthrough_input.clear();
     }
 
-    pub fn process_pending_input(&mut self, focused: bool) -> bool {
+    /// Handle what was typed; to be called for the terminal in front only.
+    pub fn process_pending_input(&mut self) -> bool {
         let mut changed = false;
         while let Some(event) = dequeue_event() {
             if self.passthrough_mode {
@@ -429,7 +428,7 @@ impl TerminalApp {
                     }
                     _ => {}
                 }
-            } else if focused {
+            } else {
                 changed |= self.handle_event(event);
             }
         }
