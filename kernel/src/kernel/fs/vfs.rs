@@ -274,25 +274,16 @@ pub unsafe fn vfs_chdir(path: &str) -> i64 {
 
     if !exists { return -7; }
 
-    let mut norm = [0u8; CWD_MAX];
-    let bytes = path.as_bytes();
-    let len = bytes.len().min(CWD_MAX - 1);
-    norm[..len].copy_from_slice(&bytes[..len]);
-    let final_len = if norm[len.saturating_sub(1)] == b'/' {
-        len
-    } else if len < CWD_MAX - 1 {
-        norm[len] = b'/';
-        len + 1
-    } else {
-        len
-    };
+    // Cutting a long path short would land in a different directory.
+    let path = if path.len() > 1 { path.trim_end_matches('/') } else { path };
+    if path.len() >= CWD_MAX { return -36; } // ENAMETOOLONG
 
     unsafe {
         let sched = &raw mut SCHED;
         let idx   = CURRENT_TASK_IDX;
         let task  = &raw mut (*sched).tasks[idx];
-        core::ptr::copy_nonoverlapping(norm.as_ptr(), (*task).cwd.as_mut_ptr(), final_len);
-        (*task).cwd_len = final_len;
+        core::ptr::copy_nonoverlapping(path.as_ptr(), (*task).cwd.as_mut_ptr(), path.len());
+        (*task).cwd_len = path.len();
     }
     0
 }

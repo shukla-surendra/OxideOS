@@ -34,9 +34,7 @@ pub extern "C" fn oxide_main() {
         };
         let fd = open(path, O_RDONLY);
         if fd < 0 {
-            print_bytes_inline(b"cat: cannot open: ");
-            print_bytes_inline(path.as_bytes());
-            print_bytes_inline(b"\n");
+            for part in ["cat: ", path, ": not found\n"] { write(2, part.as_bytes()); }
             any_error = true;
             continue;
         }

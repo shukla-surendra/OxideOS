@@ -1,7 +1,7 @@
 //! OxideOS Shell — minimal userspace shell using fork/exec/waitpid.
 //!
 //! Features:
-//!   - Built-in commands: echo, cat, ls, pwd, clear, help, export, exit
+//!   - Built-in commands: echo, cd, pwd, clear, help, export, jobs, fg, exit
 //!   - External commands: any name in the built-in program registry
 //!   - Output redirects: cmd > file, cmd >> file
 //!   - Pipelines: cmd1 | cmd2 | ... | cmdN (up to 8 stages)
@@ -12,13 +12,12 @@
 
 use oxide_rt::{
     exit, fork, waitpid, exec_args, getchar, sleep_ms,
-    print_str, print_bytes, readdir, open, write, read, close, dup2, pipe,
-    setenv, getenv_bytes,
+    print_str, print_bytes, open, write, close, dup2, pipe,
+    setenv, getenv_bytes, chdir, getcwd,
 };
 
 // ── Open-flag constants ────────────────────────────────────────────────────────
 
-const O_RDONLY: u32 = 0;
 const O_WRONLY: u32 = 1;
 const O_CREAT:  u32 = 0x40;
 const O_TRUNC:  u32 = 0x200;
@@ -280,46 +279,12 @@ fn run_pipeline(segs: &[&[u8]], final_out_fd: i32) {
     }
 }
 
-// ── Built-in: cat <path> ──────────────────────────────────────────────────────
-
-fn do_cat(path: &str) {
-    if path.is_empty() { print_str("cat: missing filename\n"); return; }
-    let fd = open(path, O_RDONLY);
-    if fd < 0 {
-        print_str("cat: "); print_str(path); print_str(": not found\n");
-        return;
-    }
-    let mut buf = [0u8; 512];
-    loop {
-        let n = read(fd, &mut buf);
-        if n <= 0 { break; }
-        print_bytes(&buf[..n as usize]);
-    }
-    print_str("\n");
-    close(fd);
-}
-
-// ── Built-in: ls [path] ───────────────────────────────────────────────────────
-
-fn do_ls(path: &str) {
-    let p = if path.is_empty() { "/" } else { path };
-    let mut buf = [0u8; 1024];
-    let n = readdir(p, &mut buf);
-    if n < 0 {
-        print_str("ls: "); print_str(p); print_str(": not found\n");
-        return;
-    }
-    if n == 0 { print_str("(empty)\n"); return; }
-    print_bytes(&buf[..n as usize]);
-}
-
 // ── Built-in: help ────────────────────────────────────────────────────────────
 
 fn print_help() {
     print_str("Built-in commands:\n");
     print_str("  echo <text>          print text\n");
-    print_str("  cat  <file>          print file contents\n");
-    print_str("  ls   [dir]           list directory\n");
+    print_str("  cd [dir]             change directory (default $HOME or /)\n");
     print_str("  pwd                  print working directory\n");
     print_str("  export VAR=val       set environment variable\n");
     print_str("  clear                scroll screen\n");
@@ -376,11 +341,13 @@ pub extern "C" fn oxide_main() {
 
     let mut line_buf   = [0u8; 256];
     let mut expand_buf = [0u8; 512];
-    let mut cwd: &str  = "/";
+    let mut cwd_buf    = [0u8; 160];
     let mut jobs       = JobTable::new();
 
     loop {
-        // Prompt.
+        // Prompt: the working directory, which `cd` changes.
+        let n = getcwd(&mut cwd_buf).max(0) as usize;
+        let cwd = core::str::from_utf8(&cwd_buf[..n]).unwrap_or("?");
         print_str(cwd);
         print_str(" $ ");
 
@@ -447,6 +414,17 @@ pub extern "C" fn oxide_main() {
             None    => (line, ""),
         };
 
+        // These built-ins print to fd 1; point it at the redirect target while
+        // they run.
+        const SAVED_STDOUT: i32 = 31;
+        let redirected = redir_fd >= 0 && matches!(cmd, "pwd" | "help" | "jobs" | "clear");
+        let mut had_stdout = false;
+        if redirected {
+            had_stdout = dup2(1, SAVED_STDOUT) >= 0;
+            dup2(redir_fd, 1);
+            close(redir_fd);
+        }
+
         match cmd {
             "exit" | "quit" => exit(0),
 
@@ -462,13 +440,24 @@ pub extern "C" fn oxide_main() {
                 }
             }
 
-            // The built-ins below print to the console. With a redirect, run
-            // the external program instead: it writes to stdout.
-            "cat" if redir_fd < 0 => do_cat(args),
+            "pwd" => { print_str(cwd); print_str("\n"); }
 
-            "ls" if redir_fd < 0 => do_ls(args),
-
-            "pwd" if redir_fd < 0 => { print_str(cwd); print_str("\n"); }
+            // cd [dir]: without an argument, go to $HOME, or / if it is unset.
+            "cd" => {
+                let mut home = [0u8; 128];
+                let target = if args.is_empty() {
+                    let n = getenv_bytes("HOME", &mut home).max(0) as usize;
+                    match core::str::from_utf8(&home[..n.min(128)]) {
+                        Ok(h) if !h.is_empty() => h,
+                        _ => "/",
+                    }
+                } else {
+                    args
+                };
+                if chdir(target) < 0 {
+                    for part in ["cd: no such directory: ", target, "\n"] { write(2, part.as_bytes()); }
+                }
+            }
 
             "clear" => { for _ in 0..50usize { print_str("\n"); } }
 
@@ -560,6 +549,14 @@ pub extern "C" fn oxide_main() {
                     print_str("sh: fork failed\n");
                 }
             }
+        }
+
+        if redirected {
+            // With no fd 1 entry to restore, closing it goes back to the console.
+            if had_stdout { dup2(SAVED_STDOUT, 1); close(SAVED_STDOUT); } else { close(1); }
+        } else if redir_fd >= 0 && matches!(cmd, "cd" | "export" | "fg") {
+            // Built-ins with no output to redirect.
+            close(redir_fd);
         }
 
         line_buf[..len].fill(0);
