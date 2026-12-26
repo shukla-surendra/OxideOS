@@ -1639,7 +1639,7 @@ unsafe fn sys_stat<R: SyscallRuntime>(
     if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
 }
 
-/// Measure length of a NUL-terminated user string (including NUL), up to `max` bytes.
+/// Measure length of a NUL-terminated user string (excluding the NUL), up to `max` bytes.
 /// Returns 0 if an unmapped page is encountered before the NUL terminator.
 unsafe fn strnlen_user(ptr: u64, max: usize) -> u64 {
     use crate::kernel::paging_allocator::is_page_mapped_current;
@@ -1655,8 +1655,8 @@ unsafe fn strnlen_user(ptr: u64, max: usize) -> u64 {
             checked_page = page;
         }
         let b = unsafe { core::ptr::read_unaligned(addr as *const u8) };
-        i += 1;
         if b == 0 { break; }
+        i += 1;
     }
     i as u64
 }
