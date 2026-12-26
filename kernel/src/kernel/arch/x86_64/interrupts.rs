@@ -260,13 +260,10 @@ unsafe fn handle_mouse_interrupt() {
                 SERIAL_PORT.write_str("  Mouse interrupt but no handler initialized\n");
             }
         }
-    } else {
-        // Read and discard the data anyway
-        let _data: u8;
-        asm!("in al, 0x60", out("al") _data, options(nostack, nomem));
-        if MOUSE_DEBUG_LOGGING {
-            SERIAL_PORT.write_str("  Mouse interrupt but no mouse data available!\n");
-        }
+    } else if MOUSE_DEBUG_LOGGING {
+        // The main loop's poll already took the byte. One waiting now is the
+        // keyboard's: leave it to that handler.
+        SERIAL_PORT.write_str("  Mouse interrupt but no mouse data available!\n");
     }
 }
 
