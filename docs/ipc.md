@@ -8,7 +8,7 @@ built on these. `ipctest` exercises all of it, and is part of the smoke test.
 |---|---|
 | `ipc/kobj.rs` | The objects: sockets, counters, timers, epoll sets, files in memory. Never waits. |
 | `sys/linux.rs` | The system calls: the program's memory, flags, error numbers, waiting. |
-| `ipc/pipe.rs` | Pipes: 64 of them, 64 KB each. |
+| `ipc/pipe.rs` | Pipes: 256 of them, 64 KB each. |
 
 ## Descriptors
 

@@ -1,0 +1,229 @@
+/* Tests of what very large programs need: reserved, lazy, shared and moved
+ * memory, files in memory, hundreds of threads, and assorted calls. */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static volatile int failures; /* also counted right before an expected fault */
+#define CHECK(x) do { if (!(x)) { failures++; \
+    printf("  line %d: %s (errno %d)\n", __LINE__, #x, errno); } } while (0)
+#define RUN(x) do { printf("vmtest: %s\n", #x); x; } while (0)
+
+#define PAGE 4096UL
+#define RW (PROT_READ | PROT_WRITE)
+#define ANON (MAP_PRIVATE | MAP_ANONYMOUS)
+
+static sigjmp_buf back;
+static void fault(int sig) { siglongjmp(back, sig); }
+#define FAULTS(x) (sigsetjmp(back, 1) ? 1 : ((void)(x), 0))
+
+static void reservations(void)
+{
+    /* Far more than there is memory */
+    char *p = mmap(NULL, 64UL << 30, PROT_NONE, ANON | MAP_NORESERVE, -1, 0);
+    CHECK(p != MAP_FAILED);
+    if (p == MAP_FAILED) return;
+    CHECK(FAULTS(*(volatile char *)p));
+    char *mid = p + (40UL << 30);
+    CHECK(mprotect(mid, 1 << 20, RW) == 0);
+    mid[5] = 1;
+    CHECK(mid[5] == 1 && mid[PAGE] == 0);
+    CHECK(FAULTS(*(volatile char *)(mid - 1)) && FAULTS(*(volatile char *)(mid + (1 << 20))));
+    CHECK(mmap(mid, PAGE, RW, ANON | MAP_FIXED, -1, 0) == mid && mid[5] == 0);
+    CHECK(munmap(p, 64UL << 30) == 0 && FAULTS(*(volatile char *)mid));
+
+    char *lazy = mmap(NULL, 16UL << 30, RW, ANON | MAP_NORESERVE, -1, 0);
+    CHECK(lazy != MAP_FAILED);
+    for (unsigned long i = 0; i < 16; i++) lazy[i << 30] = i;
+    for (unsigned long i = 0; i < 16; i++) CHECK(lazy[i << 30] == (char)i && lazy[(i << 30) + PAGE] == 0);
+    munmap(lazy, 16UL << 30);
+}
+
+static void giving_back(void)
+{
+    char *p = mmap(NULL, 64 * PAGE, RW, ANON, -1, 0);
+    memset(p, 7, 64 * PAGE);
+    CHECK(madvise(p + PAGE, 2 * PAGE, MADV_DONTNEED) == 0);
+    CHECK(p[0] == 7 && p[PAGE] == 0 && p[2 * PAGE] == 0 && p[3 * PAGE] == 7);
+    CHECK(munmap(p + 10 * PAGE, PAGE) == 0);
+    CHECK(FAULTS(*(volatile char *)(p + 10 * PAGE)) && p[9 * PAGE] == 7 && p[11 * PAGE] == 7);
+    munmap(p, 64 * PAGE);
+}
+
+static void moving(void)
+{
+    char *p = mmap(NULL, 8 * PAGE, RW, ANON, -1, 0);
+    for (int i = 0; i < 8; i++) p[i * PAGE] = i + 1;
+    /* In the way, so that it has to move */
+    mmap(p + 8 * PAGE, PAGE, RW, ANON | MAP_FIXED_NOREPLACE, -1, 0);
+    errno = 0;
+    CHECK(mremap(p, 8 * PAGE, 100 * PAGE, 0) == MAP_FAILED && errno == ENOMEM);
+    char *q = mremap(p, 8 * PAGE, 100 * PAGE, MREMAP_MAYMOVE);
+    CHECK(q != MAP_FAILED);
+    for (int i = 0; i < 8; i++) CHECK(q[i * PAGE] == i + 1);
+    CHECK(q[99 * PAGE] == 0);
+    CHECK(q == p || FAULTS(*(volatile char *)p));
+    CHECK(mremap(q, 100 * PAGE, 4 * PAGE, 0) == q && q[3 * PAGE] == 4 && FAULTS(*(volatile char *)(q + 4 * PAGE)));
+    munmap(q, 4 * PAGE);
+}
+
+static void files(void)
+{
+    const char *name = "/home/vmtest.dat";
+    char buf[16] = "", *shared, *private;
+    int fd = open(name, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    CHECK(fd >= 0);
+    for (int i = 0; i < 20; i++) { char page[PAGE]; memset(page, 'a' + i, PAGE); CHECK(write(fd, page, PAGE) == (long)PAGE); }
+    shared  = mmap(NULL, 20 * PAGE, RW, MAP_SHARED, fd, 0);
+    private = mmap(NULL, 10 * PAGE, RW, MAP_PRIVATE, fd, 10 * PAGE);
+    CHECK(shared != MAP_FAILED && private != MAP_FAILED);
+    CHECK(shared[0] == 'a' && shared[19 * PAGE] == 't' && private[0] == 'k');
+    memcpy(shared + 3 * PAGE, "written", 7);
+    private[0] = 'P';
+    CHECK(shared[10 * PAGE] == 'k');
+    /* What is in memory is what `read` finds, and the other way round. */
+    CHECK(pread(fd, buf, 7, 3 * PAGE) == 7 && !memcmp(buf, "written", 7));
+    CHECK(pwrite(fd, "through", 7, 5 * PAGE) == 7 && !memcmp(shared + 5 * PAGE, "through", 7));
+    pid_t child = fork();
+    if (!child) { shared[7 * PAGE] = 'C'; private[1] = 'C'; _exit(0); }
+    waitpid(child, NULL, 0);
+    CHECK(shared[7 * PAGE] == 'C' && private[1] == 'k' && private[0] == 'P');
+    CHECK(msync(shared, 20 * PAGE, MS_SYNC) == 0);
+    munmap(shared, 20 * PAGE);
+    munmap(private, 10 * PAGE);
+    close(fd);
+    fd = open(name, O_RDONLY);
+    CHECK(pread(fd, buf, 7, 3 * PAGE) == 7 && !memcmp(buf, "written", 7));
+    CHECK(pread(fd, buf, 1, 7 * PAGE) == 1 && buf[0] == 'C');
+    CHECK(pread(fd, buf, 1, 10 * PAGE) == 1 && buf[0] == 'k');
+    close(fd);
+
+    struct statx x;
+    struct stat s;
+    CHECK(statx(AT_FDCWD, name, 0, STATX_BASIC_STATS, &x) == 0 && stat(name, &s) == 0);
+    CHECK(x.stx_size == 20 * PAGE && x.stx_ino == s.st_ino && x.stx_mode == s.st_mode && x.stx_mtime.tv_sec == s.st_mtime);
+    CHECK(unlink(name) == 0 && statx(AT_FDCWD, name, 0, STATX_SIZE, &x) == -1 && errno == ENOENT);
+}
+
+static void sharing(void)
+{
+    int *p = mmap(NULL, 4 * PAGE, RW, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    int *mine = mmap(NULL, 4 * PAGE, RW, ANON, -1, 0);
+    p[0] = mine[0] = 1;
+    pid_t child = fork();
+    if (!child) { p[0]++; p[3 * PAGE / 4] = 9; mine[0]++; _exit(mine[0] == 2 ? 0 : 1); }
+    siginfo_t info = { 0 };
+    CHECK(waitid(P_PID, child, &info, WEXITED) == 0);
+    CHECK(info.si_pid == child && info.si_code == CLD_EXITED && info.si_status == 0);
+    CHECK(p[0] == 2 && p[3 * PAGE / 4] == 9 && mine[0] == 1);
+    munmap(p, 4 * PAGE);
+    munmap(mine, 4 * PAGE);
+}
+
+static int deep(int n) { volatile char room[8192]; room[0] = n; return n ? deep(n - 1) + room[0] - (char)n : 0; }
+
+static void stack(void)
+{
+    struct rlimit r;
+    CHECK(getrlimit(RLIMIT_STACK, &r) == 0 && r.rlim_cur >= 8 << 20);
+    CHECK(deep(900) == 0); /* 7 MB of it */
+}
+
+/* The GS register belongs to the thread; WebAssembly in Firefox needs it. */
+static void *own_gs(void *arg)
+{
+    uint64_t mine[2] = { (uintptr_t)arg, 0 }, seen, base;
+    CHECK(syscall(SYS_arch_prctl, 0x1001, mine) == 0);
+    for (int i = 0; i < 20; i++) {
+        usleep(1000);
+        __asm__ volatile("mov %%gs:0, %0" : "=r"(seen));
+        CHECK(seen == (uintptr_t)arg);
+    }
+    CHECK(syscall(SYS_arch_prctl, 0x1004, &base) == 0 && base == (uintptr_t)mine);
+    return NULL;
+}
+
+static pthread_barrier_t all_here;
+static void *wait_for_all(void *arg) { pthread_barrier_wait(&all_here); return arg; }
+
+static void threads(void)
+{
+    enum { MANY = 400 };
+    pthread_t t[MANY];
+    pthread_attr_t small;
+    void *result;
+    int made = 0;
+    for (long i = 0; i < 8; i++) pthread_create(&t[i], NULL, own_gs, (void *)(i + 100));
+    for (int i = 0; i < 8; i++) pthread_join(t[i], NULL);
+
+    pthread_attr_init(&small);
+    pthread_attr_setstacksize(&small, 32768);
+    pthread_barrier_init(&all_here, NULL, MANY + 1);
+    for (long i = 0; i < MANY; i++) made += pthread_create(&t[i], &small, wait_for_all, (void *)i) == 0;
+    CHECK(made == MANY);
+    if (made != MANY) _exit(1); /* the others wait for ever */
+    pthread_barrier_wait(&all_here);
+    for (long i = 0; i < MANY; i++) CHECK(pthread_join(t[i], &result) == 0 && result == (void *)i);
+
+    char name[16] = "";
+    CHECK(prctl(PR_SET_NAME, "renamed") == 0 && prctl(PR_GET_NAME, name) == 0 && !strcmp(name, "renamed"));
+}
+
+static void internet_sockets(void)
+{
+    struct sockaddr_in a = { .sin_family = AF_INET };
+    socklen_t len = sizeof a;
+    char byte;
+    int kind = 0, other, s = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    CHECK(s >= 0 && s < 100); /* a descriptor like all others */
+    CHECK(fcntl(s, F_GETFL) & O_NONBLOCK && fcntl(s, F_GETFD) == FD_CLOEXEC);
+    CHECK(bind(s, (void *)&a, sizeof a) == 0);
+    CHECK(getsockname(s, (void *)&a, &len) == 0 && a.sin_port != 0);
+    CHECK(recv(s, &byte, 1, 0) == -1 && errno == EAGAIN);
+    struct pollfd p = { s, POLLIN | POLLOUT, 0 };
+    CHECK(poll(&p, 1, 0) == 1 && p.revents == POLLOUT);
+    other = dup(s);
+    CHECK(close(s) == 0 && fcntl(s, F_GETFD) == -1);
+    len = sizeof kind;
+    CHECK(getsockopt(other, SOL_SOCKET, SO_TYPE, &kind, &len) == 0 && kind == SOCK_DGRAM);
+    CHECK(close(other) == 0);
+    for (int i = 0; i < 300; i++) { s = socket(AF_INET, SOCK_STREAM, 0); CHECK(s >= 0); close(s); }
+    int fd = open("/etc/resolv.conf", O_RDONLY);
+    char text[12] = "";
+    CHECK(fd >= 0 && read(fd, text, 11) == 11 && !strcmp(text, "nameserver "));
+    close(fd);
+}
+
+int main(void)
+{
+    setvbuf(stdout, NULL, _IONBF, 0);
+    signal(SIGSEGV, fault);
+    signal(SIGBUS, fault);
+    RUN(reservations());
+    RUN(giving_back());
+    RUN(moving());
+    RUN(files());
+    RUN(sharing());
+    RUN(stack());
+    RUN(threads());
+    RUN(internet_sockets());
+    puts(failures ? "vmtest: FAILED" : "vmtest: ALL OK");
+    return failures != 0;
+}

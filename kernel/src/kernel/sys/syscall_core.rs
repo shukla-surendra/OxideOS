@@ -556,6 +556,7 @@ impl SyscallRequest {
 
 // ── Error codes ────────────────────────────────────────────────────────────
 pub const EINVAL: i64 = -1;
+const EFAULT: i64 = -14;
 pub const ENOSYS: i64 = -2;
 pub const EACCES: i64 = -3;
 pub const ENOMEM: i64 = -4;
@@ -985,6 +986,14 @@ pub fn validate_user_range(ptr_addr: u64, len: u64) -> Result<(), i64> {
     if ptr_addr < USER_SPACE_START || len > usize::MAX as u64 { return Err(EINVAL); }
     let end = ptr_addr.checked_add(len - 1).ok_or(EINVAL)?;
     if end >= KERNEL_SPACE_BASE { return Err(EINVAL); }
+    if end >= 1 << 47 { return Err(EFAULT); }
+    // Also gives pages their memory that were not used before, so that none has
+    // to be read from the disk in the middle of a call.
+    let mut page = ptr_addr;
+    while page <= end {
+        if !unsafe { crate::kernel::paging_allocator::is_page_mapped_current(page) } { return Err(EFAULT); }
+        page = (page & !0xFFF) + 4096;
+    }
     Ok(())
 }
 

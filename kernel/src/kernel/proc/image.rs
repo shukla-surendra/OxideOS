@@ -5,9 +5,9 @@ use alloc::{vec, vec::Vec};
 
 use crate::kernel::paging_allocator as pa;
 use super::elf_loader::{self, LoadError};
-use super::mmap::MmapTable;
+use super::mmap::{Access, Backing, MmapTable};
 use super::scheduler::{
-    PAGE_SIZE, SIGTRAMP_BYTES, USER_CODE_ADDR, USER_SIGTRAMP, USER_STACK_PAGES, USER_STACK_TOP,
+    PAGE_SIZE, SIGTRAMP_BYTES, USER_CODE_ADDR, USER_SIGTRAMP, USER_STACK_SIZE, USER_STACK_TOP,
 };
 
 /// Most that arguments and environment may take of the stack.
@@ -48,7 +48,11 @@ unsafe fn fill(cr3: u64, code: &[u8], args: &[&[u8]], env: &[&[u8]]) -> Result<I
         pa::map_user_region_in(cr3, at, pages, true, executable).map_err(|_| LoadError::NoMemory)
     };
 
-    map(USER_STACK_TOP - (USER_STACK_PAGES * PAGE_SIZE) as u64, USER_STACK_PAGES, false)?;
+    // The stack gets its memory as it grows, but for what is filled in here.
+    let filled = MAX_STRINGS / PAGE_SIZE + 1;
+    let pages  = USER_STACK_SIZE / PAGE_SIZE as u64;
+    if !mmap.insert(USER_STACK_TOP - USER_STACK_SIZE, pages, Access::DATA, Backing::Anonymous) { return Err(LoadError::NoMemory); }
+    map(USER_STACK_TOP - (filled * PAGE_SIZE) as u64, filled, false)?;
     map(USER_SIGTRAMP, 1, true)?;
     unsafe { pa::copy_to_region_in(cr3, USER_SIGTRAMP, SIGTRAMP_BYTES); }
 

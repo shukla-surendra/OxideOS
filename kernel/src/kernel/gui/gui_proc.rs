@@ -381,7 +381,7 @@ pub unsafe fn create_window(pid: u32, title_bytes: &[u8], width: u32, height: u3
 
     let off     = (slot as u64).min(6) * 24;
     let win_x   = (60 + off).min(screen_w.saturating_sub(width as u64 + 10));
-    let win_y   = (70 + off).min(screen_h.saturating_sub(height as u64 + 80));
+    let win_y   = (70 + off).min(screen_h.saturating_sub(height as u64 + 80)).max(52); // below the top bar
     let win_w   = (width  as u64).min(screen_w.saturating_sub(win_x + 4));
     let win_h   = (height as u64).min(screen_h.saturating_sub(win_y + 4));
 

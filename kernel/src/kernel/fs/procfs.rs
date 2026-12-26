@@ -47,6 +47,9 @@ model name\t: OxideOS Virtual CPU @ 100Hz\narch\t\t: x86_64\n",
         b"ramfs / ramfs rw 0 0\nfat16 /disk fat16 rw 0 0\next2 /ext2 ext2 rw 0 0\ndevfs /dev devfs rw 0 0\n",
     );
 
+    let _ = fs.create_dir("/proc/net");
+    let _ = fs.write_file("/proc/net/pnp", b"\n");
+
     // placeholder content for the dynamic files (will be refreshed on open)
     let _ = fs.write_file("/proc/uptime",  b"0.00 0.00\n");
     let _ = fs.write_file("/proc/meminfo", b"MemTotal: 0 kB\n");
@@ -58,8 +61,16 @@ pub fn refresh(path: &str) {
     match path {
         "/proc/uptime"  => refresh_uptime(),
         "/proc/meminfo" => refresh_meminfo(),
+        "/proc/net/pnp" => refresh_name_server(),
         _ => {}
     }
+}
+
+/// What DHCP said about name servers, in the form of `/etc/resolv.conf`, which
+/// is a link to this (Linux has the file for the same purpose).
+fn refresh_name_server() {
+    let [a, b, c, d] = crate::kernel::net::stack::get_dns();
+    write_proc_file("/proc/net/pnp", alloc::format!("nameserver {a}.{b}.{c}.{d}\n").as_bytes());
 }
 
 fn refresh_uptime() {

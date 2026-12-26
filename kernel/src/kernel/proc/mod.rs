@@ -7,6 +7,7 @@ pub mod fpu;
 #[cfg(target_arch = "x86_64")]
 pub mod signals;
 pub mod mmap;
+pub mod vm;
 pub mod programs;
 pub mod env;
 pub mod tty;

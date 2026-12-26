@@ -132,6 +132,11 @@ pub fn get_text_width(text: &str) -> u64 {
     text.chars().count() as u64 * CHAR_W
 }
 
+/// The part of `text` that fits into `width` pixels in the default font.
+pub fn cut_to_width(text: &str, width: u64) -> &str {
+    text.char_indices().nth((width / CHAR_W) as usize).map_or(text, |(end, _)| &text[..end])
+}
+
 pub fn draw_multiline_string(
     graphics: &Graphics,
     x: u64, y: u64,

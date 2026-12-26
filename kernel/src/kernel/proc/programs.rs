@@ -184,6 +184,10 @@ pub static DISKTEST: &[u8] =
 pub static SIGNALTEST: &[u8] =
     include_bytes!("../../../../userspace/bin/signaltest.elf");
 
+/// vmtest — tests memory management, and other things that large programs need.
+pub static VMTEST: &[u8] =
+    include_bytes!("../../../../userspace/bin/vmtest.elf");
+
 /// pkg — installs programs from Alpine package repositories.
 pub static PKG: &[u8] =
     include_bytes!("../../../../userspace/bin/pkg.elf");
@@ -286,6 +290,7 @@ pub fn find(name: &str) -> Option<&'static [u8]> {
         "ipctest"    => Some(IPCTEST),
         "disktest"   => Some(DISKTEST),
         "signaltest" => Some(SIGNALTEST),
+        "vmtest"     => Some(VMTEST),
         "pkg"        => Some(PKG),
         "wayland"    => Some(WAYLAND),
         "waylandtest" => Some(WAYLANDTEST),
@@ -324,6 +329,7 @@ pub const NAMES: &[&str] = &[
     "ipctest",
     "disktest",
     "signaltest",
+    "vmtest",
     "pkg",
     "wayland",
     "waylandtest",

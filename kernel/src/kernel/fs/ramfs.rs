@@ -25,8 +25,7 @@ use super::{
 
 // ── Constants ──────────────────────────────────────────────────────────────
 /// Maximum simultaneously open file descriptors per task (FDs 0–2 = stdin/stdout/stderr).
-/// Internet sockets are numbered from 200, outside the table.
-pub const MAX_FD: usize = 128;
+pub const MAX_FD: usize = 1024;
 /// Sentinel: parent_idx of the root directory.
 pub const ROOT_PARENT: usize = usize::MAX;
 
@@ -78,6 +77,8 @@ pub enum FdBackend {
     Dir,
     /// Socket, eventfd, timerfd, epoll or memfd; `raw_fd` is its id in `kobj`.
     Object,
+    /// Internet socket; `raw_fd` is its number in `net::socket`.
+    Internet,
 }
 
 // ── Open files ────────────────────────────────────────────────────────────
@@ -152,6 +153,7 @@ impl FdEntry {
                 FdBackend::Fat16 => crate::kernel::fat::addref(self.raw_fd),
                 FdBackend::Ext2  => crate::kernel::ext2::addref(self.raw_fd),
                 FdBackend::Object => crate::kernel::kobj::addref(self.raw_fd),
+                FdBackend::Internet => crate::kernel::net::socket::addref(self.raw_fd as i64),
                 FdBackend::RamFS | FdBackend::Dir => {
                     if let Some(f) = self.open_file() { f.refs += 1; }
                 }
@@ -168,6 +170,7 @@ impl FdEntry {
                 FdBackend::Fat16 => { crate::kernel::fat::close(self.raw_fd); }
                 FdBackend::Ext2  => { crate::kernel::ext2::close(self.raw_fd); }
                 FdBackend::Object => crate::kernel::kobj::release(self.raw_fd),
+                FdBackend::Internet => crate::kernel::net::socket::release(self.raw_fd as i64),
                 FdBackend::RamFS | FdBackend::Dir => {
                     if let Some(f) = self.open_file() {
                         f.refs = f.refs.saturating_sub(1);
@@ -185,15 +188,34 @@ impl FdEntry {
 ///
 /// FDs 0/1/2 (stdin/stdout/stderr) are reserved — `alloc_fd` never returns
 /// them.  Their semantics are handled in `syscall_core.rs`.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct FdTable {
-    pub entries: [Option<FdEntry>; MAX_FD],
+    pub entries: Entries,
+}
+
+/// `MAX_FD` entries. They take up memory once there is one to set.
+#[derive(Clone)]
+pub struct Entries(Vec<Option<FdEntry>>);
+
+impl core::ops::Deref for Entries {
+    type Target = [Option<FdEntry>];
+    fn deref(&self) -> &Self::Target {
+        static NONE: [Option<FdEntry>; MAX_FD] = [None; MAX_FD];
+        if self.0.is_empty() { &NONE } else { &self.0 }
+    }
+}
+
+impl core::ops::DerefMut for Entries {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        if self.0.is_empty() { self.0 = alloc::vec![None; MAX_FD]; }
+        &mut self.0
+    }
 }
 
 impl FdTable {
     /// Create an empty FD table (all slots vacant).
     pub const fn new() -> Self {
-        Self { entries: [None; MAX_FD] }
+        Self { entries: Entries(Vec::new()) }
     }
 
     /// Find the lowest free FD slot >= 3.
@@ -296,6 +318,7 @@ impl FdTable {
 
     /// Close every fd from `first` up.  Used when a task exits or execs.
     pub fn close_from(&mut self, first: usize) {
+        if self.entries.0.is_empty() { return; }
         for slot in &mut self.entries[first..] {
             if let Some(e) = slot.take() { e.release(); }
         }
@@ -303,7 +326,7 @@ impl FdTable {
 
     /// Close every fd that is marked close-on-exec.
     pub fn close_on_exec(&mut self) {
-        for slot in &mut self.entries {
+        for slot in &mut self.entries.0 {
             if slot.is_some_and(|e| e.cloexec) { slot.take().unwrap().release(); }
         }
     }
@@ -337,6 +360,7 @@ impl FdTable {
             }
             FdBackend::Dir => return EISDIR,
             FdBackend::Object => return unsafe { crate::kernel::kobj::read(entry.raw_fd, buf) },
+            FdBackend::Internet => return unsafe { crate::kernel::net::socket::sys_recv(entry.raw_fd as i64, buf.as_mut_ptr(), buf.len(), 0) },
             FdBackend::RamFS => {}
         }
         if entry.inode_idx >= fs.inodes.len() { return EBADF; }
@@ -379,6 +403,7 @@ impl FdTable {
             }
             FdBackend::Dir => return EISDIR,
             FdBackend::Object => return unsafe { crate::kernel::kobj::write(entry.raw_fd, buf) },
+            FdBackend::Internet => return unsafe { crate::kernel::net::socket::sys_send(entry.raw_fd as i64, buf.as_ptr(), buf.len(), 0) },
             FdBackend::RamFS => {}
         }
         if !entry.writable { return EACCES; }
@@ -422,7 +447,7 @@ impl FdTable {
     /// all open RamFS FD entries so indices above the gap are decremented.
     /// FDs pointing directly at the removed inode are closed (set to None).
     pub fn on_inode_removed(&mut self, removed_idx: usize) {
-        for slot in self.entries.iter_mut() {
+        for slot in &mut self.entries.0 {
             if let Some(e) = slot {
                 if e.backend != FdBackend::RamFS { continue; }
                 if e.inode_idx == removed_idx {
@@ -468,6 +493,7 @@ impl RamFs {
 
         // Pre-populated files
         let _ = fs.write_file("/etc/hostname", b"oxideos\n");
+        let _ = fs.write_file("/etc/hosts", b"127.0.0.1\tlocalhost oxideos\n");
         let _ = fs.write_file("/etc/version",  crate::version::ETC_VERSION.as_bytes());
         let _ = fs.write_file(
             "/etc/motd",

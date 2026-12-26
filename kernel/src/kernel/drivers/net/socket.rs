@@ -1,19 +1,9 @@
-//! Per-process socket table and socket syscall implementations.
+//! Internet sockets and the calls on them.
 //!
-//! Socket FDs start at 200 to avoid colliding with file FDs (0–127). Sockets
+//! A socket is known by a number from 200 up (`FIRST`). Programs don't see it:
+//! their descriptors have entries that name the socket (`FdBackend::Internet`).
+//! Nothing here waits; the callers do, if the program wants that. Sockets
 //! between programs on this machine are something else: see `ipc/kobj.rs`.
-//!
-//! Syscall numbers:
-//!   Socket      = 100
-//!   Bind        = 101
-//!   Connect     = 102
-//!   Listen      = 103
-//!   Accept      = 104
-//!   Send        = 105
-//!   Recv        = 106
-//!   CloseSocket = 107
-//!   Sendto      = 108
-//!   Recvfrom    = 109
 
 extern crate alloc;
 
@@ -32,7 +22,9 @@ pub const AF_INET:     u32 = 2;
 
 // ── Socket table ───────────────────────────────────────────────────────────
 
-const MAX_SOCKETS: usize = 16;
+const MAX_SOCKETS: usize = 256;
+/// Number of the first socket.
+const FIRST: i64 = 200;
 
 pub struct SocketEntry {
     pub handle:    SocketHandle,
@@ -41,37 +33,56 @@ pub struct SocketEntry {
     pub listen_port: u16,
     /// True if this is a passive (listening) socket.
     pub listening: bool,
-    /// The process that made it. 0: the kernel.
-    owner: u8,
+    /// Descriptors that stand for it, in all programs.
+    refs: u32,
+    /// O_NONBLOCK.
+    nonblock: bool,
+    /// `connect` was called.
+    started: bool,
+    /// Where a UDP socket sends to when nothing else is said.
+    peer: Option<IpEndpoint>,
 }
 
-fn current_pid() -> u8 {
-    unsafe {
-        let in_syscall = (*(&raw const crate::kernel::user_mode::CURRENT_SYSCALL_CTX)).is_some();
-        if !in_syscall { return 0; }
-        let sched = &raw const crate::kernel::scheduler::SCHED;
-        (*sched).tasks[crate::kernel::scheduler::CURRENT_PROC_IDX].pid
+impl SocketEntry {
+    fn new(handle: SocketHandle, sock_type: u32) -> Self {
+        Self { handle, sock_type, listen_port: 0, listening: false, refs: 1, nonblock: false, started: false, peer: None }
     }
 }
 
-/// `pid` is gone: close its sockets, or leave them to `heir`, a child of it
-/// that is still running and may be using them.
-pub unsafe fn on_process_exit(pid: u8, heir: Option<u8>) {
-    for i in 0..MAX_SOCKETS {
-        let entry = unsafe { &mut (*core::ptr::addr_of_mut!(SOCK_TABLE))[i] };
-        let Some(e) = entry else { continue };
-        if pid == 0 || e.owner != pid { continue; }
-        match heir {
-            Some(h) => e.owner = h,
-            None => { unsafe { sys_close_socket(i as i64 + 200); } }
-        }
-    }
+static mut SOCK_TABLE: [Option<SocketEntry>; MAX_SOCKETS] = [const { None }; MAX_SOCKETS];
+
+fn entry(sfd: i64) -> Option<&'static mut SocketEntry> {
+    let slot = slot_from_fd(sfd)?;
+    unsafe { (&mut (*core::ptr::addr_of_mut!(SOCK_TABLE)))[slot].as_mut() }
 }
 
-static mut SOCK_TABLE: [Option<SocketEntry>; MAX_SOCKETS] = [
-    None, None, None, None, None, None, None, None,
-    None, None, None, None, None, None, None, None,
-];
+/// Another descriptor stands for the socket.
+pub fn addref(sfd: i64) { if let Some(e) = entry(sfd) { e.refs += 1; } }
+
+/// One less does. The last one closes it.
+pub fn release(sfd: i64) {
+    let Some(e) = entry(sfd) else { return };
+    e.refs -= 1;
+    if e.refs == 0 { unsafe { sys_close_socket(sfd); } }
+}
+
+pub fn set_nonblock(sfd: i64, on: bool) { if let Some(e) = entry(sfd) { e.nonblock = on; } }
+pub fn is_nonblock(sfd: i64) -> bool { entry(sfd).is_none_or(|e| e.nonblock) }
+
+/// How far a TCP socket is with `connect`.
+pub enum Connection { Idle, Connecting, Connected, Failed }
+
+pub unsafe fn connection(sfd: i64) -> Connection {
+    use smoltcp::socket::tcp::State;
+    let Some(e) = entry(sfd) else { return Connection::Failed };
+    let Some(net) = (unsafe { &mut *core::ptr::addr_of_mut!(stack::NET) }) else { return Connection::Failed };
+    match net.sockets.get_mut::<TcpSocket>(e.handle).state() {
+        State::SynSent | State::SynReceived => Connection::Connecting,
+        State::Closed if e.started => Connection::Failed,
+        State::Closed | State::Listen => Connection::Idle,
+        _ => Connection::Connected,
+    }
+}
 
 /// Counts the calls that took data or found that they would have to wait. An
 /// edge-triggered epoll watch reports again after one.
@@ -97,7 +108,7 @@ pub unsafe fn address(sfd: i64, peer: bool) -> Option<[u8; 16]> {
         if entry.sock_type == SOCK_STREAM {
             let sock = net.sockets.get_mut::<TcpSocket>(entry.handle);
             (if peer { Some(sock.remote_endpoint()?) } else { sock.local_endpoint() }, entry.listen_port)
-        } else if peer { return None } else {
+        } else if peer { (Some(entry.peer?), 0) } else {
             let bound = net.sockets.get_mut::<UdpSocket>(entry.handle).endpoint();
             (bound.addr.map(|a| IpEndpoint::new(a, bound.port)), bound.port)
         }
@@ -144,7 +155,7 @@ fn alloc_slot() -> Option<usize> {
 }
 
 fn slot_from_fd(sfd: i64) -> Option<usize> {
-    let idx = sfd.wrapping_sub(200) as usize;
+    let idx = sfd.wrapping_sub(FIRST) as usize;
     if idx >= MAX_SOCKETS { return None; }
     unsafe {
         let table = &*core::ptr::addr_of!(SOCK_TABLE);
@@ -186,9 +197,9 @@ pub unsafe fn sys_socket(domain: u32, sock_type: u32, _proto: u32) -> i64 {
 
     unsafe {
         let table = &mut *core::ptr::addr_of_mut!(SOCK_TABLE);
-        table[slot] = Some(SocketEntry { handle, sock_type, listen_port: 0, listening: false, owner: current_pid() });
+        table[slot] = Some(SocketEntry::new(handle, sock_type));
     }
-    (slot as i64) + 200
+    (slot as i64) + FIRST
 }
 
 /// Bind a socket to a local address/port.
@@ -223,10 +234,12 @@ pub unsafe fn sys_bind(sfd: i64, addr_ptr: *const u8, addr_len: usize) -> i64 {
                 let sock    = state.sockets.get_mut::<UdpSocket>(handle);
                 // INADDR_ANY must bind the port only; an explicit 0.0.0.0
                 // would become the packets' source address (see dns.rs).
+                // Port 0 means any.
+                let port  = if endpoint.port == 0 { next_ephemeral_port() } else { endpoint.port };
                 let bound = if endpoint.addr.is_unspecified() {
-                    sock.bind(endpoint.port)
+                    sock.bind(port)
                 } else {
-                    sock.bind(endpoint)
+                    sock.bind(IpEndpoint::new(endpoint.addr, port))
                 };
                 match bound {
                     Ok(_)  => 0,
@@ -323,15 +336,9 @@ pub unsafe fn sys_accept(sfd: i64) -> i64 {
 
     unsafe {
         let table = &mut *core::ptr::addr_of_mut!(SOCK_TABLE);
-        table[new_slot] = Some(SocketEntry {
-            handle:      old_handle,
-            sock_type:   SOCK_STREAM,
-            listen_port: 0,
-            listening:   false, // accepted socket is not a listener
-            owner:       current_pid(),
-        });
+        table[new_slot] = Some(SocketEntry::new(old_handle, SOCK_STREAM)); // not a listener
     }
-    (new_slot as i64) + 200
+    (new_slot as i64) + FIRST
 }
 
 /// Send a datagram to a specific address (UDP).
@@ -357,6 +364,7 @@ pub unsafe fn sys_sendto(
         let net_ptr = core::ptr::addr_of_mut!(stack::NET);
         let state   = match &mut *net_ptr { Some(s) => s, None => return -100 };
         let sock    = state.sockets.get_mut::<UdpSocket>(handle);
+        if !sock.is_open() { let _ = sock.bind(next_ephemeral_port()); }
         match sock.send_slice(buf, endpoint) {
             Ok(_)  => len as i64,
             Err(_) => -11,
@@ -434,15 +442,24 @@ pub unsafe fn sys_connect(sfd: i64, addr_ptr: *const u8, addr_len: usize) -> i64
         let table = &*core::ptr::addr_of!(SOCK_TABLE);
         table[slot].as_ref().map(|e| e.sock_type).unwrap_or(0)
     };
-    if sock_type != SOCK_STREAM { return -38; }
+    let addr_buf = unsafe { core::slice::from_raw_parts(addr_ptr, addr_len) };
+    let endpoint = match parse_sockaddr(addr_buf) { Some(e) => e, None => return -22 };
+    if sock_type != SOCK_STREAM {
+        unsafe {
+            let entry = entry(sfd).unwrap();
+            entry.peer = Some(endpoint);
+            if let Some(net) = &mut *core::ptr::addr_of_mut!(stack::NET) {
+                let sock = net.sockets.get_mut::<UdpSocket>(entry.handle);
+                if !sock.is_open() { let _ = sock.bind(next_ephemeral_port()); }
+            }
+        }
+        return 0;
+    }
 
     let handle = unsafe {
         let table = &*core::ptr::addr_of!(SOCK_TABLE);
         table[slot].as_ref().unwrap().handle
     };
-
-    let addr_buf = unsafe { core::slice::from_raw_parts(addr_ptr, addr_len) };
-    let endpoint = match parse_sockaddr(addr_buf) { Some(e) => e, None => return -22 };
 
     unsafe {
         let net_ptr = core::ptr::addr_of_mut!(stack::NET);
@@ -450,12 +467,13 @@ pub unsafe fn sys_connect(sfd: i64, addr_ptr: *const u8, addr_len: usize) -> i64
         let sock    = state.sockets.get_mut::<TcpSocket>(handle);
         let ctx     = state.iface.context();
         match sock.connect(ctx, endpoint, next_ephemeral_port()) {
-            Ok(_)  => 0,
+            Ok(_)  => { entry(sfd).unwrap().started = true; 0 }
             Err(_) => -111,
         }
     }
 }
 
+/// Send on a connected socket.
 pub unsafe fn sys_send(sfd: i64, buf_ptr: *const u8, len: usize, _flags: u32) -> i64 {
     let slot = match slot_from_fd(sfd) { Some(s) => s, None => return -9 };
 
@@ -463,7 +481,14 @@ pub unsafe fn sys_send(sfd: i64, buf_ptr: *const u8, len: usize, _flags: u32) ->
         let table = &*core::ptr::addr_of!(SOCK_TABLE);
         match table[slot].as_ref() {
             Some(e) if e.sock_type == SOCK_STREAM => e.handle,
-            _ => return -38,
+            Some(SocketEntry { peer: Some(IpEndpoint { addr: IpAddress::Ipv4(ip), port }), .. }) => {
+                let mut to = [0u8; 16];
+                to[0] = AF_INET as u8;
+                to[2..4].copy_from_slice(&port.to_be_bytes());
+                to[4..8].copy_from_slice(&ip.0);
+                return sys_sendto(sfd, buf_ptr, len, 0, to.as_ptr(), 16);
+            }
+            _ => return -89, // EDESTADDRREQ
         }
     };
 

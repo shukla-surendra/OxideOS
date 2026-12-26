@@ -34,9 +34,6 @@ const EADDRINUSE:   i64 = -98;
 const NONBLOCK: u64 = 0x800;
 const CLOEXEC:  u64 = 0x8_0000;
 
-/// First descriptor of an internet socket; those are outside the table.
-const INTERNET: i32 = 200;
-
 /// Make the call `c` asks for. `None`: it is not one of these.
 ///
 /// Must run in the calling program's address space.
@@ -52,7 +49,6 @@ pub unsafe fn call(c: &TaskContext) -> Option<i64> {
             1  => send_from(fd, One(b, d), 0, 0, 0).unwrap_or_else(|| pipe_error(fd, forward())),
             19 => receive_into(fd, Many(b, d), 0, 0, 0).unwrap_or_else(|| pipe_error(fd, forward())),
             20 => send_from(fd, Many(b, d), 0, 0, 0).unwrap_or_else(|| pipe_error(fd, forward())),
-            3 if fd >= INTERNET => internet::sys_close_socket(fd as i64),
             7  => poll(a, b, ms(d as i32)),
             16 => ioctl(fd, b as u32, d)?,
             23 => select(a, b, d, e, match f { 0 => None, _ => match timeout(f, 1_000) { Ok(t) => Some(t), Err(e) => return Some(e) } }),
@@ -68,13 +64,13 @@ pub unsafe fn call(c: &TaskContext) -> Option<i64> {
             46 => send_message(fd, b, d),
             47 => receive_message(fd, b, d),
             48 => match unix(fd) {
-                _ if fd >= INTERNET => 0, // closed when the program closes it
+                _ if internet_socket(fd).is_some() => 0, // closed when the program closes it
                 Ok(_) if b > 2 => EINVAL,
                 Ok(id) => kobj::shutdown(id, b != 1, b != 0),
                 Err(e) => e,
             },
-            49 if fd < INTERNET => bind(fd, b, d),
-            50 if fd < INTERNET => unix(fd).map_or_else(|e| e, |id| kobj::listen(id, (b as i32).clamp(0, 4096) as usize)),
+            49 if internet_socket(fd).is_none() => bind(fd, b, d),
+            50 if internet_socket(fd).is_none() => unix(fd).map_or_else(|e| e, |id| kobj::listen(id, (b as i32).clamp(0, 4096) as usize)),
             51 | 52 => name_of(fd, c.rax == 52, b, d),
             53 => socket_pair(a, b, d, e),
             54 => set_option(fd, b, d, e, f),
@@ -99,11 +95,13 @@ pub unsafe fn call(c: &TaskContext) -> Option<i64> {
             288 => accept(fd, b, d, e),
             290 if b & !(NONBLOCK | CLOEXEC | 1) != 0 => EINVAL,
             290 => install(kobj::event(a as u32 as u64, b & 1 != 0), b),
+            25  => crate::kernel::proc::vm::remap(a, b, d, e, f),
+            26  => crate::kernel::proc::vm::sync(a, b),
             22  => pipe(a, 0),
             293 => pipe(a, b),
             319 => memory_file(a, b),
             436 => close_range(a, b, d),
-            _ => return super::files::call(c),
+            _ => return super::files::call(c).or_else(|| super::process::call(c)),
         })
     }
 }
@@ -237,8 +235,12 @@ fn unix(fd: i32) -> Result<Id, i64> {
     if e.backend == FdBackend::Object && kobj::is_socket(e.raw_fd) { Ok(e.raw_fd) } else { Err(ENOTSOCK) }
 }
 
+/// The number of the internet socket that `fd` stands for.
+fn internet_socket(fd: i32) -> Option<i64> {
+    entry(fd).ok().filter(|e| e.backend == FdBackend::Internet).map(|e| e.raw_fd as i64)
+}
+
 fn source(fd: i32) -> Option<Source> {
-    if fd >= INTERNET { return internet::is_open(fd as i64).then_some(Source::Internet(fd)); }
     entry(fd).ok().map(|e| Source::of(&e))
 }
 
@@ -249,7 +251,7 @@ fn install(object: Result<Id, i64>, flags: u64) -> i64 {
     insert(FdEntry { cloexec: flags & CLOEXEC != 0, ..FdEntry::new(FdBackend::Object, id, true) }, 3)
 }
 
-fn insert(entry: FdEntry, first: usize) -> i64 {
+pub(super) fn insert(entry: FdEntry, first: usize) -> i64 {
     // An empty slot among the first three is not free: it is the terminal.
     match table().insert(entry, first.max(3)) {
         Some(fd) => fd as i64,
@@ -311,15 +313,11 @@ unsafe fn pipe(fds: u64, flags: u64) -> i64 {
 }
 
 unsafe fn fcntl(fd: i32, command: u64, arg: u64) -> i64 {
-    if fd >= INTERNET {
-        if !internet::is_open(fd as i64) { return EBADF; }
-        // These never wait, and are not in the table.
-        return match command { 1 | 2 | 4 => 0, 3 => 2, _ => EINVAL };
-    }
     let e = match entry(fd) { Ok(e) => e, Err(e) => return e };
     let nonblock = match e.backend {
         FdBackend::Pipe   => unsafe { crate::kernel::pipe::is_nonblock(e.raw_fd) },
         FdBackend::Object => kobj::is_nonblock(e.raw_fd),
+        FdBackend::Internet => internet::is_nonblock(e.raw_fd as i64),
         _ => false,
     };
     match command {
@@ -345,6 +343,7 @@ unsafe fn fcntl(fd: i32, command: u64, arg: u64) -> i64 {
             match e.backend {
                 FdBackend::Pipe   => unsafe { crate::kernel::pipe::set_nonblock(e.raw_fd, on) },
                 FdBackend::Object => kobj::set_nonblock(e.raw_fd, on),
+                FdBackend::Internet => internet::set_nonblock(e.raw_fd as i64, on),
                 _ => {}
             }
             0
@@ -365,16 +364,13 @@ unsafe fn ioctl(fd: i32, request: u32, arg: u64) -> Option<i64> {
     const FIONREAD: u32 = 0x541B;
     const FIONBIO:  u32 = 0x5421;
     let written = |r: Result<(), i64>| Some(r.err().unwrap_or(0));
-    if fd >= INTERNET {
-        return Some(if !internet::is_open(fd as i64) { EBADF } else if request == FIONBIO { 0 } else { ENOTTY });
-    }
     let e = match entry(fd) { Ok(e) => e, Err(e) => return Some(e) };
     match (request, e.backend) {
         (0x5450 | 0x5451, _) => { // FIONCLEX and FIOCLEX
             if let Some(e) = &mut table().entries[fd as usize] { e.cloexec = request == 0x5451; }
             Some(0)
         }
-        (FIONBIO, FdBackend::Pipe | FdBackend::Object) => match unsafe { get::<i32>(arg) } {
+        (FIONBIO, FdBackend::Pipe | FdBackend::Object | FdBackend::Internet) => match unsafe { get::<i32>(arg) } {
             Ok(on) => Some(unsafe { fcntl(fd, 4, if on != 0 { NONBLOCK } else { 0 }) }),
             Err(e) => Some(e),
         },
@@ -406,7 +402,11 @@ unsafe fn socket(family: u64, kind: u64, protocol: u64) -> i64 {
     match family {
         AF_UNIX if protocol > 1 => -93, // EPROTONOSUPPORT
         AF_UNIX => install(socket_type(kind).and_then(kobj::socket), kind),
-        AF_INET => unsafe { handle_syscall(41, family, kind & 0xF, protocol, 0, 0).value },
+        AF_INET => unsafe {
+            let fd = handle_syscall(41, family, kind & 0xF, protocol, 0, 0).value;
+            set_up_internet(fd, kind);
+            fd
+        },
         _ => EAFNOSUPPORT,
     }
 }
@@ -483,7 +483,7 @@ unsafe fn bind(fd: i32, address: u64, len: u64) -> i64 {
 }
 
 unsafe fn connect(fd: i32, address: u64, len: u64) -> i64 {
-    if fd >= INTERNET { return unsafe { handle_syscall(42, fd as u64, address, len, 0, 0).value }; }
+    if let Some(socket) = internet_socket(fd) { return unsafe { internet_connect(socket, address, len) }; }
     let id = match unix(fd) { Ok(id) => id, Err(e) => return e };
     let r = match unsafe { unix_address(address, len) } {
         Err(e) => e,
@@ -497,10 +497,11 @@ unsafe fn connect(fd: i32, address: u64, len: u64) -> i64 {
 }
 
 unsafe fn accept(fd: i32, address: u64, len_ptr: u64, flags: u64) -> i64 {
-    if fd >= INTERNET {
-        let new = unsafe { internet::sys_accept(fd as i64) };
-        if new >= 0 && address != 0 { let _ = unsafe { put(len_ptr, 0u32) }; }
-        return new;
+    if let Some(socket) = internet_socket(fd) {
+        let new = unsafe { handle_syscall(43, fd as u64, 0, 0, 0, 0).value };
+        set_up_internet(new, flags);
+        if new >= 0 && address != 0 { unsafe { name_of(new as i32, true, address, len_ptr); } }
+        return unsafe { or_wait_internet(socket, new, 0) };
     }
     let id = match unix(fd) { Ok(id) => id, Err(e) => return e };
     if flags & !(NONBLOCK | CLOEXEC) != 0 { return EINVAL; }
@@ -531,9 +532,7 @@ unsafe fn wait_for_socket(id: Id, flags: u64, sending: bool, done: usize) {
 
 /// Send what is in `data`, to `address` if that is not 0. `None`: not a socket.
 unsafe fn send_from(fd: i32, data: Buffers, flags: u64, address: u64, len: u64) -> Option<i64> {
-    if fd >= INTERNET {
-        return Some(unsafe { internet_send(fd, data, address) });
-    }
+    if let Some(socket) = internet_socket(fd) { return Some(unsafe { internet_send(socket, data, address, flags) }); }
     let id = match unix(fd) { Ok(id) => id, Err(e) => return (flags | address != 0 || fd < 0).then_some(e) };
     Some(unsafe { send(id, data, 0, 0, address, len, flags) })
 }
@@ -631,7 +630,7 @@ struct MessageHeader {
 unsafe fn send_message(fd: i32, header: u64, flags: u64) -> i64 {
     let h: MessageHeader = match unsafe { get(header) } { Ok(h) => h, Err(e) => return e };
     let data = Many(h.parts, h.part_count);
-    if fd >= INTERNET { return unsafe { internet_send(fd, data, h.name) }; }
+    if let Some(socket) = internet_socket(fd) { return unsafe { internet_send(socket, data, h.name, flags) }; }
     match unix(fd) {
         Ok(id) => unsafe { send(id, data, h.control, h.control_len, h.name, h.name_len as u64, flags) },
         Err(e) => e,
@@ -643,7 +642,7 @@ const WAITALL: u64 = 0x100;
 
 /// Fill `data` with what a socket received. `None`: not a socket.
 unsafe fn receive_into(fd: i32, data: Buffers, flags: u64, address: u64, len_ptr: u64) -> Option<i64> {
-    if fd >= INTERNET { return Some(unsafe { internet_receive(fd, data, address, len_ptr) }); }
+    if let Some(socket) = internet_socket(fd) { return Some(unsafe { internet_receive(socket, data, address, len_ptr, flags) }); }
     let id = match unix(fd) { Ok(id) => id, Err(e) => return (flags | address != 0 || fd < 0).then_some(e) };
     let r = match unsafe { receive_once(id, data, flags) } {
         Ok(message) => {
@@ -673,9 +672,9 @@ unsafe fn receive_once(id: Id, data: Buffers, flags: u64) -> Result<kobj::Messag
 unsafe fn receive_message(fd: i32, header: u64, flags: u64) -> i64 {
     let mut h: MessageHeader = match unsafe { get(header) } { Ok(h) => h, Err(e) => return e };
     let data = Many(h.parts, h.part_count);
-    if fd >= INTERNET {
+    if let Some(socket) = internet_socket(fd) {
         // `name_len` lies in the header as a length of its own would.
-        let r = unsafe { internet_receive(fd, data, h.name, header + 8) };
+        let r = unsafe { internet_receive(socket, data, h.name, header + 8, flags) };
         if r >= 0 { let _ = unsafe { put(header + 40, [0u64; 2]) }; }
         return r;
     }
@@ -733,10 +732,8 @@ unsafe fn receive_message_once(id: Id, data: Buffers, h: &mut MessageHeader, fla
 }
 
 unsafe fn name_of(fd: i32, peer: bool, address: u64, len_ptr: u64) -> i64 {
-    if fd >= INTERNET {
-        let Some(name) = (unsafe { internet::address(fd as i64, peer) }) else {
-            return if internet::is_open(fd as i64) { ENOTCONN } else { EBADF };
-        };
+    if let Some(socket) = internet_socket(fd) {
+        let Some(name) = (unsafe { internet::address(socket, peer) }) else { return ENOTCONN };
         let room: u32 = match unsafe { get(len_ptr) } { Ok(r) => r, Err(e) => return e };
         let n = room.min(16) as usize;
         return match unsafe { bytes(address, n as u64) } {
@@ -766,7 +763,10 @@ const SO_PROTOCOL:   u64 = 38;
 const SO_DOMAIN:     u64 = 39;
 
 unsafe fn set_option(fd: i32, level: u64, option: u64, value: u64, len: u64) -> i64 {
-    if fd >= INTERNET { return if internet::is_open(fd as i64) { 0 } else { EBADF }; }
+    if internet_socket(fd).is_some() {
+        // Everything about UDP would have to be done if it were accepted.
+        return if level == 17 { ENOPROTOOPT } else { 0 };
+    }
     let id = match unix(fd) { Ok(id) => id, Err(e) => return e };
     if level != SOL_SOCKET as u64 { return EOPNOTSUPP; }
     let Some(options) = kobj::socket_options(id) else { return ENOTSOCK };
@@ -804,12 +804,11 @@ unsafe fn get_option(fd: i32, level: u64, option: u64, value: u64, len_ptr: u64)
         let timeval = ((ticks % 100 * 10_000) as u128) << 64 | (ticks / 100) as u128;
         answer(&timeval.to_le_bytes())
     };
-    if fd >= INTERNET {
-        if !internet::is_open(fd as i64) { return EBADF; }
-        let (bits, _) = unsafe { internet::readiness(fd as i64) };
+    if let Some(socket) = internet_socket(fd) {
+        let (bits, _) = unsafe { internet::readiness(socket) };
         return match (level, option) {
             (1, SO_ERROR)  => number(if bits & kobj::ERR != 0 { 111 } else { 0 }),
-            (1, SO_TYPE)   => number(internet::kind(fd as i64) as i32),
+            (1, SO_TYPE)   => number(internet::kind(socket) as i32),
             (1, SO_DOMAIN) => number(AF_INET as i32),
             _ => number(0),
         };
@@ -835,29 +834,69 @@ unsafe fn get_option(fd: i32, level: u64, option: u64, value: u64, len_ptr: u64)
     }
 }
 
-// ── Internet sockets: what the calls above do for them. They never wait. ────
+// ── Internet sockets: what the calls above do for them. ────────────────
 
-unsafe fn internet_send(fd: i32, data: Buffers, address: u64) -> i64 {
-    unsafe {
-        let whole = match data.get() { Ok(parts) => parts.concat(), Err(e) => return e };
-        if address == 0 { return internet::sys_send(fd as i64, whole.as_ptr(), whole.len(), 0); }
-        if let Err(e) = bytes(address, 16) { return e; }
-        internet::sys_sendto(fd as i64, whole.as_ptr(), whole.len(), 0, address as *const u8, 16)
+fn set_up_internet(fd: i64, flags: u64) {
+    if let Some(socket) = internet_socket(fd as i32) {
+        internet::set_nonblock(socket, flags & NONBLOCK != 0);
+        set_cloexec(fd as i32, flags & CLOEXEC != 0);
     }
 }
 
-unsafe fn internet_receive(fd: i32, data: Buffers, address: u64, len_ptr: u64) -> i64 {
+/// `result`, unless it is `EAGAIN` and the socket may be waited for.
+unsafe fn or_wait_internet(socket: i64, result: i64, flags: u64) -> i64 {
+    if result == EAGAIN && flags & DONTWAIT == 0 && !internet::is_nonblock(socket) {
+        unsafe { wait(None, kobj::readiness(Source::Internet(socket as i32)).look_at, 0); }
+    }
+    result
+}
+
+unsafe fn internet_connect(socket: i64, address: u64, len: u64) -> i64 {
+    use internet::Connection::*;
+    unsafe {
+        if let Err(e) = bytes(address, len) { return e; }
+        let start = || internet::sys_connect(socket, address as *const u8, len as usize);
+        if internet::kind(socket) != internet::SOCK_STREAM { return start(); }
+        match internet::connection(socket) {
+            Idle => {
+                let r = start();
+                if r < 0 { return r; }
+                if internet::is_nonblock(socket) { return -115; } // EINPROGRESS
+            }
+            Connecting if internet::is_nonblock(socket) => return -114, // EALREADY
+            Connecting => {}
+            Connected => return if resumed().is_some() { 0 } else { -106 }, // EISCONN
+            Failed => return kobj::ECONNREFUSED,
+        }
+        or_wait_internet(socket, EAGAIN, 0)
+    }
+}
+
+unsafe fn internet_send(socket: i64, data: Buffers, address: u64, flags: u64) -> i64 {
+    unsafe {
+        let whole = match data.get() { Ok(parts) => parts.concat(), Err(e) => return e };
+        let r = if address == 0 || internet::kind(socket) == internet::SOCK_STREAM {
+            internet::sys_send(socket, whole.as_ptr(), whole.len(), 0)
+        } else {
+            if let Err(e) = bytes(address, 16) { return e; }
+            internet::sys_sendto(socket, whole.as_ptr(), whole.len(), 0, address as *const u8, 16)
+        };
+        or_wait_internet(socket, r, flags)
+    }
+}
+
+unsafe fn internet_receive(socket: i64, data: Buffers, address: u64, len_ptr: u64, flags: u64) -> i64 {
     unsafe {
         let mut parts = match data.get() { Ok(parts) => parts, Err(e) => return e };
         let mut whole = alloc::vec![0u8; parts.iter().map(|p| p.len()).sum::<usize>().min(256 * 1024)];
         let mut from = [0u8; 16];
         let mut from_len = 0u32;
-        let r = if internet::kind(fd as i64) == internet::SOCK_STREAM {
-            internet::sys_recv(fd as i64, whole.as_mut_ptr(), whole.len(), 0)
+        let r = if internet::kind(socket) == internet::SOCK_STREAM {
+            internet::sys_recv(socket, whole.as_mut_ptr(), whole.len(), 0)
         } else {
-            internet::sys_recvfrom(fd as i64, whole.as_mut_ptr(), whole.len(), 0, from.as_mut_ptr(), &mut from_len)
+            internet::sys_recvfrom(socket, whole.as_mut_ptr(), whole.len(), 0, from.as_mut_ptr(), &mut from_len)
         };
-        if r < 0 { return r; }
+        if r < 0 { return or_wait_internet(socket, r, flags); }
         let mut rest = &whole[..r as usize];
         for part in &mut parts {
             let n = part.len().min(rest.len());

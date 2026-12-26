@@ -75,6 +75,8 @@ pub use arch::aarch64::rtc;
 pub use arch::aarch64::psci as shutdown;
 
 #[cfg(target_arch = "aarch64")]
+pub use stubs::page_cache;
+#[cfg(target_arch = "aarch64")]
 pub use stubs::{
     ata, disk_store, diskfs, ext2, fat, fs, interrupts,
     kobj, mbr, net, pipe, programs, random, scheduler, stdin, syscall, user_mode,
@@ -84,7 +86,7 @@ pub use stubs::{compositor, gui_proc};
 
 // mem/
 #[cfg(target_arch = "x86_64")]
-pub use mem::paging_allocator;
+pub use mem::{page_cache, paging_allocator};
 
 // fs/ (individual submodules)
 #[cfg(target_arch = "x86_64")]

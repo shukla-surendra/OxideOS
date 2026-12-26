@@ -197,6 +197,10 @@ def run(args):
         s.send(b"signaltest\r")
         s.expect(b"signaltest: ALL OK", 60, "signaltest to pass")
         s.expect(PROMPT, 10, "prompt after signaltest")
+        step("memory of large programs: vmtest passes")
+        s.send(b"vmtest\r")
+        s.expect(b"vmtest: ALL OK", 60, "vmtest to pass")
+        s.expect(PROMPT, 10, "prompt after vmtest")
 
         step("threads: threadtest passes, Ctrl+C ends a program with threads")
         s.send(b"threadtest\r")

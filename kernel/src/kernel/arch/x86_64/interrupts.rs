@@ -96,6 +96,13 @@ pub extern "C" fn isr_common_handler(frame: *mut InterruptFrame) {
         // Dispatch to specific handlers
         match int_no {
             0..=31 => {
+                // The first use of a page: it gets its memory now. That can be
+                // the kernel's doing, too.
+                if int_no == 14 && err_code & 1 == 0 {
+                    let cr2: u64;
+                    asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
+                    if crate::kernel::proc::vm::fault_in(cr2) { return; }
+                }
                 // Page fault (#PF) on a write to a present page may be a
                 // copy-on-write fault from fork(). Resolve it and retry the
                 // faulting instruction instead of killing the task. The write

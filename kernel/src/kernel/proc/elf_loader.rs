@@ -13,7 +13,7 @@ extern crate alloc;
 use alloc::{borrow::Cow, vec, vec::Vec};
 
 use crate::kernel::paging_allocator;
-use super::mmap::MmapTable;
+use super::mmap::{Access, Backing, MmapTable};
 
 const PAGE_SIZE: u64 = 4096;
 const ELFMAG: [u8; 4] = [0x7F, b'E', b'L', b'F'];
@@ -142,10 +142,10 @@ impl<'a> Elf<'a> {
         let pages = (end - first).div_ceil(PAGE_SIZE);
 
         let base = if self.ehdr.e_type == ET_DYN {
-            area.reserve(pages).ok_or(LoadError::NoMemory)?
+            area.place(pages, Access::ALL, Backing::Anonymous).ok_or(LoadError::NoMemory)?
         } else {
             // Usually outside the area; if not, `mmap` must stay clear of it.
-            area.reserve_at(first, pages);
+            area.insert(first, pages, Access::ALL, Backing::Anonymous);
             first
         };
         let bias = base.wrapping_sub(first);

@@ -10,6 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::kernel::{keyboard, syscall, timer};
+use crate::kernel::scheduler::Pid;
 use crate::kernel::fs::rootfs;
 
 use super::colors;
@@ -193,7 +194,7 @@ pub struct TerminalApp {
     /// True while a user program owns the terminal (fork/exec).
     passthrough_mode: bool,
     /// PID of the currently-running foreground program, if any.
-    fg_pid:           Option<u8>,
+    fg_pid:           Option<Pid>,
     /// Characters typed while a program is running (for visual echo only).
     passthrough_input: String,
     /// The last line of the history is output that may go on.
@@ -325,7 +326,7 @@ impl TerminalApp {
 
     /// Called by the main loop when a task exits.
     /// Drains any remaining stdout and shows the exit status.
-    pub fn on_task_exit(&mut self, pid: u8, exit_code: i64) {
+    pub fn on_task_exit(&mut self, pid: Pid, exit_code: i64) {
         let was_compositor_fg = self.compositor_mode && self.fg_pid == Some(pid);
 
         // Final drain of any buffered output
@@ -361,9 +362,9 @@ impl TerminalApp {
     }
 
     /// Attach a spawned process as the foreground program for this terminal.
-    pub fn attach_foreground(&mut self, pid: u8) { self.enter_passthrough(pid); }
+    pub fn attach_foreground(&mut self, pid: Pid) { self.enter_passthrough(pid); }
 
-    fn enter_passthrough(&mut self, pid: u8) {
+    fn enter_passthrough(&mut self, pid: Pid) {
         // Every key typed at our own prompt also went to stdin. Without this the
         // program would read the command that started it as its first input.
         crate::kernel::stdin::clear();
@@ -1152,7 +1153,7 @@ impl TerminalApp {
             }
 
             "kill" => {
-                match parts.next().and_then(|s| s.parse::<u8>().ok()) {
+                match parts.next().and_then(|s| s.parse::<Pid>().ok()) {
                     None      => self.push_line("usage: kill <pid>"),
                     Some(pid) => {
                         if unsafe { crate::kernel::scheduler::kill(pid) } {

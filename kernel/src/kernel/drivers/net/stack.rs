@@ -250,6 +250,7 @@ pub unsafe fn poll() {
         let now = timestamp();
         let mut nic = NicDevice;
         state.iface.poll(now, &mut nic, &mut state.sockets);
+        finish_closing(state);
 
         // Keep processing DHCP events (renewal, reconfiguration).
         if let Some(h) = state.dhcp_handle {
@@ -296,8 +297,8 @@ pub unsafe fn udp_socket_new() -> Option<SocketHandle> {
         let state = match &mut *ptr { Some(s) => s, None => return None };
 
         let rx = udp::PacketBuffer::new(
-            alloc::vec![udp::PacketMetadata::EMPTY; 16],
-            alloc::vec![0u8; 4096],
+            alloc::vec![udp::PacketMetadata::EMPTY; 64],
+            alloc::vec![0u8; 64 * 1024],
         );
         let tx = udp::PacketBuffer::new(
             alloc::vec![udp::PacketMetadata::EMPTY; 16],
@@ -307,13 +308,29 @@ pub unsafe fn udp_socket_new() -> Option<SocketHandle> {
     }
 }
 
+/// TCP sockets that nobody has any more, and until when they may still send
+/// what is left and say goodbye.
+static mut CLOSING: alloc::vec::Vec<(SocketHandle, Instant)> = alloc::vec::Vec::new();
+
 pub unsafe fn socket_close(handle: SocketHandle) {
     unsafe {
         let ptr = core::ptr::addr_of_mut!(NET);
-        if let Some(state) = &mut *ptr {
-            state.sockets.remove(handle);
-        }
+        let Some(state) = &mut *ptr else { return };
+        let is_tcp = state.sockets.iter().any(|(h, s)| h == handle && matches!(s, smoltcp::socket::Socket::Tcp(_)));
+        if !is_tcp { state.sockets.remove(handle); return; }
+        state.sockets.get_mut::<TcpSocket>(handle).close();
+        (*core::ptr::addr_of_mut!(CLOSING)).push((handle, timestamp() + smoltcp::time::Duration::from_secs(10)));
     }
+}
+
+fn finish_closing(state: &mut NetState) {
+    let closing = unsafe { &mut *core::ptr::addr_of_mut!(CLOSING) };
+    let now = timestamp();
+    closing.retain(|&(handle, until)| {
+        let keep = now < until && state.sockets.get_mut::<TcpSocket>(handle).is_open();
+        if !keep { state.sockets.remove(handle); }
+        keep
+    });
 }
 
 /// Returns the current IP address (from DHCP or static fallback).

@@ -113,7 +113,9 @@ fn populate() {
     for dir in ["/bin", "/dev", "/disk", "/etc", "/home", "/lib", "/proc", "/store", "/tmp"] {
         unsafe { ext2::mkdir(dir.as_bytes()); }
     }
-    for path in ["/etc/hostname", "/etc/motd", "/etc/version"] {
+    // Fails if there is one.
+    unsafe { ext2::symlink(b"/proc/net/pnp", b"/etc/resolv.conf"); }
+    for path in ["/etc/hostname", "/etc/hosts", "/etc/motd", "/etc/version"] {
         let Some(wanted) = unsafe { RAMFS.get() }.and_then(|fs| fs.read_file(path)) else { continue };
         let keep = match read(path) {
             Some(cur) => path != "/etc/version" || cur == wanted,

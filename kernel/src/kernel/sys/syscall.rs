@@ -240,29 +240,23 @@ impl SyscallRuntime for KernelRuntime {
         use crate::kernel::scheduler as sched;
         if signum > 64 { return -22; }
         unsafe {
-            let slot = u8::try_from(tid).ok().and_then(|t| sched::find_live(t));
+            let slot = u16::try_from(tid).ok().and_then(|t| sched::find_live(t));
             let Some(slot) = slot else { return -3 }; // ESRCH
             let tasks = &raw const (*(&raw const sched::SCHED)).tasks;
             if pid.is_some_and(|p| (*tasks)[(*tasks)[slot].leader].pid as u64 != p) { return -3; }
             if signum == 0 { return 0; } // only asks whether it is there
-            let sent = sched::send_signal_to_thread(tid as u8, signum as u8);
+            let sent = sched::send_signal_to_thread(tid as crate::kernel::scheduler::Pid, signum as u8);
             stop_if_killed();
             if sent { 0 } else { -22 }
         }
     }
 
     fn mprotect_impl(&mut self, addr: u64, len: u64, prot: u64) -> i64 {
-        // "No access" and "no code here" are enforced, and only for mmap
-        // memory. Read-only is not: the kernel writes to a program's buffers
-        // without checking, so it would fault on such a page itself.
-        use crate::kernel::proc::mmap::{BASE, LIMIT};
-        if addr % 4096 != 0 { return -22; }
-        let end = addr.saturating_add(len).min(LIMIT);
-        if addr >= BASE && addr < end {
-            let pages = (end - addr).div_ceil(4096) as usize;
-            unsafe { crate::kernel::paging_allocator::set_access_current(addr, pages, prot != 0, prot & PROT_EXEC != 0); }
-        }
-        0
+        unsafe { crate::kernel::proc::vm::protect(addr, len, prot) }
+    }
+
+    fn madvise_impl(&mut self, addr: u64, len: u64, advice: u32) -> i64 {
+        unsafe { crate::kernel::proc::vm::advise(addr, len, advice as u64) }
     }
 
     // ── Filesystem ──────────────────────────────────────────────────────────
@@ -307,16 +301,16 @@ impl SyscallRuntime for KernelRuntime {
 
     fn waitpid_impl(&mut self, pid: u64) -> i64 {
         unsafe {
-            use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX, MAX_TASKS, TaskState};
+            use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX, slots, TaskState};
             use crate::kernel::user_mode::CURRENT_SYSCALL_CTX;
 
-            let target_pid = pid as u8;
+            let target_pid = pid as crate::kernel::scheduler::Pid;
             let parent_idx = CURRENT_TASK_IDX;
-            let parent_pid = self.current_pid() as u8; // any thread may wait
+            let parent_pid = self.current_pid() as crate::kernel::scheduler::Pid; // any thread may wait
 
             // Check if the child is already dead.
             let sched = &raw mut SCHED;
-            for i in 0..MAX_TASKS {
+            for i in slots() {
                 if (*sched).tasks[i].pid        == target_pid
                 && (*sched).tasks[i].parent_pid == parent_pid
                 {
@@ -344,7 +338,8 @@ impl SyscallRuntime for KernelRuntime {
             use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
             use crate::kernel::paging_allocator as pa;
 
-            const USER_HEAP_BASE: u64 = 0x0100_0000; // 16 MB — well above code+stack
+            const USER_HEAP_BASE: u64 = 0x0100_0000; // 16 MB — well above code
+            const USER_HEAP_END:  u64 = 0x2000_0000; // shared memory segments
             const PAGE_SIZE:      u64 = 4096;
 
             let sched   = &raw mut SCHED;
@@ -360,7 +355,7 @@ impl SyscallRuntime for KernelRuntime {
                 return cur_end as i64;
             }
             // Refuse to shrink below heap base or to move backwards (keep it simple).
-            if new_end < USER_HEAP_BASE || new_end <= cur_end {
+            if new_end > USER_HEAP_END || new_end <= cur_end {
                 return cur_end as i64;
             }
 
@@ -380,44 +375,15 @@ impl SyscallRuntime for KernelRuntime {
     }
 
     fn mmap_anon(&mut self, _hint: u64, len: u64) -> i64 {
-        if len == 0 { return -22; } // EINVAL
-        unsafe {
-            use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
-            use crate::kernel::paging_allocator as pa;
-
-            let task  = &raw mut (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX];
-            let pages = len.div_ceil(4096);
-            let Some(base) = (*task).mmap.reserve(pages) else { return -12 }; // ENOMEM
-            if pa::map_user_region_in((*task).cr3, base, pages as usize, true, false).is_err() {
-                pa::unmap_user_region_in((*task).cr3, base, pages as usize);
-                (*task).mmap.release(base, pages);
-                return -12;
-            }
-            base as i64
-        }
+        unsafe { crate::kernel::proc::vm::map_anonymous(len) }
     }
 
     fn munmap_impl(&mut self, addr: u64, len: u64) -> i64 {
-        if len == 0 || addr % 4096 != 0 { return -22; } // EINVAL
-        // Only mmap memory can be unmapped here; this also bounds the walk.
-        use crate::kernel::proc::mmap::{BASE, LIMIT};
-        let end = addr.saturating_add(len).min(LIMIT);
-        let addr = addr.max(BASE);
-        if addr >= end { return 0; }
-        unsafe {
-            use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
-            use crate::kernel::paging_allocator as pa;
-
-            let task  = &raw mut (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX];
-            let pages = (end - addr).div_ceil(4096);
-            pa::unmap_user_region_in((*task).cr3, addr, pages as usize);
-            (*task).mmap.release(addr, pages);
-            0
-        }
+        unsafe { crate::kernel::proc::vm::unmap(addr, len) }
     }
 
     fn kill_pid_sig(&mut self, pid: u64, signum: u8) -> i64 {
-        let ok = unsafe { crate::kernel::scheduler::send_signal(pid as u8, signum) };
+        let ok = unsafe { crate::kernel::scheduler::send_signal(pid as crate::kernel::scheduler::Pid, signum) };
         unsafe { stop_if_killed(); }
         if ok { 0 } else { -3 }
     }
@@ -439,8 +405,8 @@ impl SyscallRuntime for KernelRuntime {
                 idx
             } else {
                 let mut found = idx;
-                for i in 0..crate::kernel::scheduler::MAX_TASKS {
-                    if (*sched).tasks[i].pid == pid as u8 { found = i; break; }
+                for i in crate::kernel::scheduler::slots() {
+                    if (*sched).tasks[i].pid == pid as crate::kernel::scheduler::Pid { found = i; break; }
                 }
                 found
             };
@@ -457,9 +423,9 @@ impl SyscallRuntime for KernelRuntime {
             let cur_idx = crate::kernel::scheduler::CURRENT_PROC_IDX;
             let cur_pid = (*sched).tasks[cur_idx].pid;
             let target_pid = if pid == 0 { cur_pid as u32 } else { pid };
-            let new_pgid   = if pgid == 0 { target_pid as u8 } else { pgid as u8 };
-            for i in 0..crate::kernel::scheduler::MAX_TASKS {
-                if (*sched).tasks[i].pid == target_pid as u8 {
+            let new_pgid   = if pgid == 0 { target_pid as crate::kernel::scheduler::Pid } else { pgid as crate::kernel::scheduler::Pid };
+            for i in crate::kernel::scheduler::slots() {
+                if (*sched).tasks[i].pid == target_pid as crate::kernel::scheduler::Pid {
                     (*sched).tasks[i].pgid = new_pgid;
                     return 0;
                 }
@@ -473,67 +439,22 @@ impl SyscallRuntime for KernelRuntime {
     }
 
     fn arch_prctl_impl(&mut self, code: u64, addr: u64) -> i64 {
-        const ARCH_SET_GS: u64 = 0x1001;
-        const ARCH_SET_FS: u64 = 0x1002;
-        const ARCH_GET_FS: u64 = 0x1003;
-        const ARCH_GET_GS: u64 = 0x1004;
-        const IA32_FS_BASE: u32 = 0xC000_0100;
-        const IA32_GS_BASE: u32 = 0xC000_0101;
-
-        match code {
-            ARCH_SET_FS => {
-                let idx = unsafe { crate::kernel::scheduler::CURRENT_TASK_IDX };
-                unsafe { crate::kernel::scheduler::SCHED.tasks[idx].fs_base = addr; }
-                unsafe {
-                    core::arch::asm!(
-                        "wrmsr",
-                        in("ecx") IA32_FS_BASE,
-                        in("eax") addr as u32,
-                        in("edx") (addr >> 32) as u32,
-                        options(nostack, nomem)
-                    );
-                }
-                0
+        use crate::kernel::scheduler::{set_segment_bases, CURRENT_TASK_IDX, SCHED};
+        unsafe {
+            let task = &raw mut (*(&raw mut SCHED)).tasks[CURRENT_TASK_IDX];
+            let slot = match code {
+                0x1001 | 0x1004 => &raw mut (*task).gs_base,
+                0x1002 | 0x1003 => &raw mut (*task).fs_base,
+                _ => return -22, // EINVAL
+            };
+            if code >= 0x1003 {
+                return super::linux::put(addr, *slot).err().unwrap_or(0);
             }
-            ARCH_GET_FS => {
-                if addr == 0 { return -14; } // EFAULT
-                let idx = unsafe { crate::kernel::scheduler::CURRENT_TASK_IDX };
-                let fs = unsafe { crate::kernel::scheduler::SCHED.tasks[idx].fs_base };
-                unsafe { core::ptr::write_unaligned(addr as *mut u64, fs); }
-                0
-            }
-            ARCH_SET_GS => {
-                unsafe {
-                    core::arch::asm!(
-                        "wrmsr",
-                        in("ecx") IA32_GS_BASE,
-                        in("eax") addr as u32,
-                        in("edx") (addr >> 32) as u32,
-                        options(nostack, nomem)
-                    );
-                }
-                0
-            }
-            ARCH_GET_GS => {
-                if addr == 0 { return -14; } // EFAULT
-                let gs: u64;
-                unsafe {
-                    let lo: u32;
-                    let hi: u32;
-                    core::arch::asm!(
-                        "rdmsr",
-                        in("ecx") IA32_GS_BASE,
-                        out("eax") lo,
-                        out("edx") hi,
-                        options(nostack, nomem)
-                    );
-                    gs = (lo as u64) | ((hi as u64) << 32);
-                    core::ptr::write_unaligned(addr as *mut u64, gs);
-                }
-                0
-            }
-            _ => -22, // EINVAL
+            if addr >= 1 << 47 { return -1; } // EPERM
+            *slot = addr;
+            set_segment_bases((*task).fs_base, (*task).gs_base);
         }
+        0
     }
 
     fn uname_impl(&mut self, buf_ptr: u64) -> i64 {
@@ -619,41 +540,41 @@ impl SyscallRuntime for KernelRuntime {
     // ── Socket syscalls ────────────────────────────────────────────────────
 
     fn socket_impl(&mut self, domain: u32, type_: u32, proto: u32) -> i64 {
-        unsafe { crate::kernel::net::socket::sys_socket(domain, type_, proto) }
+        descriptor(unsafe { crate::kernel::net::socket::sys_socket(domain, type_, proto) })
     }
 
     unsafe fn bind_impl(&mut self, sfd: u64, addr_ptr: u64, addr_len: usize) -> i64 {
-        unsafe { crate::kernel::net::socket::sys_bind(sfd as i64, addr_ptr as *const u8, addr_len) }
+        unsafe { crate::kernel::net::socket::sys_bind(raw_socket(sfd), addr_ptr as *const u8, addr_len) }
     }
 
     unsafe fn connect_impl(&mut self, sfd: u64, addr_ptr: u64, addr_len: usize) -> i64 {
-        unsafe { crate::kernel::net::socket::sys_connect(sfd as i64, addr_ptr as *const u8, addr_len) }
+        unsafe { crate::kernel::net::socket::sys_connect(raw_socket(sfd), addr_ptr as *const u8, addr_len) }
     }
 
     fn listen_impl(&mut self, sfd: u64, backlog: i32) -> i64 {
-        unsafe { crate::kernel::net::socket::sys_listen(sfd as i64, backlog) }
+        unsafe { crate::kernel::net::socket::sys_listen(raw_socket(sfd), backlog) }
     }
 
     fn accept_impl(&mut self, sfd: u64) -> i64 {
-        unsafe { crate::kernel::net::socket::sys_accept(sfd as i64) }
+        descriptor(unsafe { crate::kernel::net::socket::sys_accept(raw_socket(sfd)) })
     }
 
     unsafe fn send_impl(&mut self, sfd: u64, buf_ptr: u64, len: usize, flags: u32) -> i64 {
-        unsafe { crate::kernel::net::socket::sys_send(sfd as i64, buf_ptr as *const u8, len, flags) }
+        unsafe { crate::kernel::net::socket::sys_send(raw_socket(sfd), buf_ptr as *const u8, len, flags) }
     }
 
     unsafe fn recv_impl(&mut self, sfd: u64, buf_ptr: u64, len: usize, flags: u32) -> i64 {
-        unsafe { crate::kernel::net::socket::sys_recv(sfd as i64, buf_ptr as *mut u8, len, flags) }
+        unsafe { crate::kernel::net::socket::sys_recv(raw_socket(sfd), buf_ptr as *mut u8, len, flags) }
     }
 
     fn close_socket_impl(&mut self, sfd: u64) -> i64 {
-        unsafe { crate::kernel::net::socket::sys_close_socket(sfd as i64) }
+        if raw_socket(sfd) < 0 { -9 } else { self.fs_close(sfd as i32) }
     }
 
     unsafe fn sendto_impl(&mut self, sfd: u64, buf_ptr: u64, len: usize, flags: u32,
                           addr_ptr: u64, addr_len: usize) -> i64 {
         unsafe { crate::kernel::net::socket::sys_sendto(
-            sfd as i64, buf_ptr as *const u8, len, flags,
+            raw_socket(sfd), buf_ptr as *const u8, len, flags,
             addr_ptr as *const u8, addr_len,
         )}
     }
@@ -661,7 +582,7 @@ impl SyscallRuntime for KernelRuntime {
     unsafe fn recvfrom_impl(&mut self, sfd: u64, buf_ptr: u64, len: usize, flags: u32,
                             addr_ptr: u64, addr_len_ptr: u64) -> i64 {
         unsafe { crate::kernel::net::socket::sys_recvfrom(
-            sfd as i64, buf_ptr as *mut u8, len, flags,
+            raw_socket(sfd), buf_ptr as *mut u8, len, flags,
             addr_ptr as *mut u8, addr_len_ptr as *mut u32,
         )}
     }
@@ -677,7 +598,7 @@ impl SyscallRuntime for KernelRuntime {
             if fd < 0 || fd as usize >= crate::kernel::fs::ramfs::MAX_FD { return -9; }
             let sched = &raw mut SCHED;
             let idx = CURRENT_PROC_IDX;
-            let entry = match (*sched).tasks[idx].fd_table.entries[fd as usize] {
+            let entry = match (&(*sched).tasks[idx].fd_table.entries)[fd as usize] {
                 None => return -9,
                 Some(e) => e,
             };
@@ -773,7 +694,7 @@ impl SyscallRuntime for KernelRuntime {
             if fd < 0 || fd as usize >= crate::kernel::fs::ramfs::MAX_FD { return -9; }
             let sched = &raw mut SCHED;
             let idx   = CURRENT_PROC_IDX;
-            let entry = match (*sched).tasks[idx].fd_table.entries[fd as usize] {
+            let entry = match (&(*sched).tasks[idx].fd_table.entries)[fd as usize] {
                 None    => return -9, // EBADF
                 Some(e) => e,
             };
@@ -864,16 +785,16 @@ impl SyscallRuntime for KernelRuntime {
             if fd < 0 || fd as usize >= MAX_FD { return -9; }
             let sched = &raw mut SCHED;
             let idx = CURRENT_PROC_IDX;
-            let entry = match (*sched).tasks[idx].fd_table.entries[fd as usize] {
+            let entry = match (&(*sched).tasks[idx].fd_table.entries)[fd as usize] {
                 None => return -9,
                 Some(e) => e,
             };
             // Lowest unused fd. An empty slot among the first three isn't: it is
             // the terminal.
             for new_fd in 3..MAX_FD {
-                if (*sched).tasks[idx].fd_table.entries[new_fd].is_none() {
+                if (&(*sched).tasks[idx].fd_table.entries)[new_fd].is_none() {
                     entry.addref();
-                    (*sched).tasks[idx].fd_table.entries[new_fd] = Some(FdEntry { cloexec: false, ..entry });
+                    (&mut (*sched).tasks[idx].fd_table.entries)[new_fd] = Some(FdEntry { cloexec: false, ..entry });
                     return new_fd as i64;
                 }
             }
@@ -919,15 +840,25 @@ impl SyscallRuntime for KernelRuntime {
 
     fn getrlimit_impl(&mut self, resource: u32, rlim_ptr: u64) -> i64 {
         // struct rlimit { rlim_cur: u64, rlim_max: u64 } = 16 bytes
-        // Return RLIM_INFINITY for all resources
         if rlim_ptr == 0 { return -22; }
         const RLIM_INF: u64 = u64::MAX;
+        let limit = match resource {
+            3 => crate::kernel::scheduler::USER_STACK_SIZE,      // RLIMIT_STACK
+            7 => crate::kernel::fs::ramfs::MAX_FD as u64, // RLIMIT_NOFILE
+            _ => RLIM_INF,
+        };
         unsafe {
-            core::ptr::write_unaligned(rlim_ptr as *mut u64, RLIM_INF);
-            core::ptr::write_unaligned((rlim_ptr + 8) as *mut u64, RLIM_INF);
+            core::ptr::write_unaligned(rlim_ptr as *mut u64, limit);
+            core::ptr::write_unaligned((rlim_ptr + 8) as *mut u64, limit);
         }
-        let _ = resource;
         0
+    }
+
+    fn prlimit64_impl(&mut self, _pid: u32, resource: u32, _new_ptr: u64, old_ptr: u64) -> i64 {
+        // Setting one is accepted, but changes nothing.
+        if old_ptr == 0 { return 0; }
+        if !unsafe { crate::kernel::paging_allocator::user_can_access(old_ptr, 16) } { return -14; }
+        self.getrlimit_impl(resource, old_ptr)
     }
 
     fn getrusage_impl(&mut self, _who: i32, buf_ptr: u64) -> i64 {
@@ -986,7 +917,7 @@ impl SyscallRuntime for KernelRuntime {
             if fd < 0 || fd as usize >= crate::kernel::fs::ramfs::MAX_FD { return -9; }
             let sched = &raw const SCHED;
             let idx   = CURRENT_PROC_IDX;
-            let entry = match (*sched).tasks[idx].fd_table.entries[fd as usize] {
+            let entry = match (&(*sched).tasks[idx].fd_table.entries)[fd as usize] {
                 None    => return -9,
                 Some(e) => e,
             };
@@ -1022,6 +953,12 @@ impl SyscallRuntime for KernelRuntime {
                 }
                 FdBackend::Dir => {
                     *out = LinuxStat::fill_dir(600 + fd as u64);
+                    0
+                }
+                FdBackend::Internet => {
+                    *out = LinuxStat::fill_file(0, entry.raw_fd as u64);
+                    (*out).st_dev  = 7;
+                    (*out).st_mode = 0o140777; // a socket
                     0
                 }
                 FdBackend::Object => {
@@ -1064,18 +1001,6 @@ impl SyscallRuntime for KernelRuntime {
                 let fd = pfd.fd;
                 if fd < 0 { continue; }
 
-                // Socket FDs (fd >= 200)
-                if fd >= 200 {
-                    if (pfd.events & POLLIN) != 0
-                        && crate::kernel::net::socket::socket_read_ready(fd as i64)
-                    {
-                        pfd.revents |= POLLIN;
-                    }
-                    if (pfd.events & POLLOUT) != 0 { pfd.revents |= POLLOUT; }
-                    if pfd.revents != 0 { ready += 1; }
-                    continue;
-                }
-
                 if fd as usize >= MAX_FD { continue; }
 
                 let entry = match task.fd_table.entries[fd as usize] {
@@ -1107,9 +1032,9 @@ impl SyscallRuntime for KernelRuntime {
                             }
                         }
                     }
-                    FdBackend::Object => {
+                    FdBackend::Object | FdBackend::Internet => {
                         use crate::kernel::kobj::{readiness, Source};
-                        let bits = readiness(Source::Object(entry.raw_fd)).bits as i16;
+                        let bits = readiness(Source::of(&entry)).bits as i16;
                         pfd.revents = bits & (pfd.events | POLLHUP | 0x8);
                     }
                     FdBackend::RamFS | FdBackend::Fat16 | FdBackend::Ext2 | FdBackend::Dir => {
@@ -1315,7 +1240,7 @@ impl SyscallRuntime for KernelRuntime {
             if fd < 0 || fd as usize >= crate::kernel::fs::ramfs::MAX_FD { return -9; }
             let sched = &raw const SCHED;
             let idx   = CURRENT_PROC_IDX;
-            let entry = match (*sched).tasks[idx].fd_table.entries[fd as usize] {
+            let entry = match (&(*sched).tasks[idx].fd_table.entries)[fd as usize] {
                 None    => return -9,
                 Some(e) => e,
             };
@@ -1661,9 +1586,6 @@ fn fd_read_ready(fd: usize) -> bool {
     use crate::kernel::fs::ramfs::{FdBackend, MAX_FD};
     use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
 
-    if fd >= 200 {
-        return unsafe { crate::kernel::net::socket::socket_read_ready(fd as i64) };
-    }
     if fd >= MAX_FD { return false; }
     unsafe {
         let sched = &raw const SCHED;
@@ -1675,9 +1597,9 @@ fn fd_read_ready(fd: usize) -> bool {
                     crate::kernel::stdin::available() > 0,
                 FdBackend::Pipe if !e.writable =>
                     crate::kernel::pipe::read_ready(e.raw_fd),
-                FdBackend::Object => {
+                FdBackend::Object | FdBackend::Internet => {
                     use crate::kernel::kobj::{readiness, Source, HUP, IN};
-                    readiness(Source::Object(e.raw_fd)).bits & (IN | HUP) != 0
+                    readiness(Source::of(&e)).bits & (IN | HUP) != 0
                 }
                 _ => true, // regular files, /dev/null, dirs always ready
             }
@@ -1707,6 +1629,19 @@ fn object_id(fd: i32) -> Option<crate::kernel::kobj::Id> {
     let task  = unsafe { &(*(&raw const SCHED)).tasks[CURRENT_PROC_IDX] };
     let entry = (*task.fd_table.entries.get(usize::try_from(fd).ok()?)?)?;
     (entry.backend == FdBackend::Object).then_some(entry.raw_fd)
+}
+
+/// The number of the internet socket behind the calling task's `fd`, or -1.
+fn raw_socket(fd: u64) -> i64 {
+    use crate::kernel::fs::ramfs::FdBackend;
+    super::linux::entry(fd as i32).ok().filter(|e| e.backend == FdBackend::Internet).map_or(-1, |e| e.raw_fd as i64)
+}
+
+/// Give a new internet socket a descriptor. Errors pass through.
+fn descriptor(socket: i64) -> i64 {
+    use crate::kernel::fs::ramfs::{FdBackend, FdEntry};
+    if socket < 0 { return socket; }
+    super::linux::insert(FdEntry::new(FdBackend::Internet, socket as i32, true), 3)
 }
 
 /// Do not go back to a process that has just killed itself.
@@ -1842,6 +1777,13 @@ impl KernelRuntime {
                 exe.set(&path);
                 return Ok((binary, argv));
             };
+            // The interpreter does not search for the script.
+            if !path.contains(&b'/') {
+                for dir in PROGRAM_DIRS {
+                    let full = alloc::format!("{dir}/{}", core::str::from_utf8(&path).unwrap_or("")).into_bytes();
+                    if crate::kernel::fs::rootfs::read(core::str::from_utf8(&full).unwrap_or("")).is_some() { path = full; break; }
+                }
+            }
             let line = &line[..line.len().min(255)];
             let line = line.split(|&b| b == b'\n').next().unwrap().trim_ascii();
             // What follows the interpreter is one argument, blanks and all.
@@ -1864,7 +1806,6 @@ impl KernelRuntime {
         use alloc::format;
         use crate::kernel::fs::rootfs;
         use crate::kernel::programs::find as built_in;
-        const DIRS: [&str; 5] = ["/bin", "/usr/bin", "/sbin", "/usr/sbin", "/usr/local/bin"];
         let path = core::str::from_utf8(path).ok()?.trim_end_matches('\0');
         let installed = |path: &str| rootfs::read(path).filter(|d| !d.is_empty()).map(Into::into);
 
@@ -1875,7 +1816,7 @@ impl KernelRuntime {
             let name = name.strip_prefix("usr/").unwrap_or(name);
             installed(&abs).or_else(|| built_in(name.strip_prefix("bin/").unwrap_or(name)).map(Into::into))
         } else {
-            built_in(path).map(Into::into).or_else(|| DIRS.iter().find_map(|d| installed(&format!("{d}/{path}"))))
+            built_in(path).map(Into::into).or_else(|| PROGRAM_DIRS.iter().find_map(|d| installed(&format!("{d}/{path}"))))
         };
         if found.is_some() { return found; }
 
@@ -1947,18 +1888,12 @@ impl KernelRuntime {
         // Nothing can fail from here on. The other threads end now.
         unsafe { crate::kernel::scheduler::become_only_thread(); }
 
-        // Capture old CR3 before overwriting.
-        let old_cr3 = unsafe {
-            let s = &raw const SCHED;
-            (*s).tasks[CURRENT_PROC_IDX].cr3
-        };
-
         // Update current task: new image, and the open files that it inherits.
-        unsafe {
+        let (old_cr3, old_mmap) = unsafe {
             let s    = &raw mut SCHED;
             let idx  = CURRENT_PROC_IDX;
             let task = &raw mut (*s).tasks[idx];
-            (*task).cr3         = image.cr3;
+            let old = (core::mem::replace(&mut (*task).cr3, image.cr3), core::mem::replace(&mut (*task).mmap, image.mmap));
             (*task).entry       = image.entry;
             (*task).set_exe(exe);
             (*task).first_run   = true;
@@ -1968,16 +1903,17 @@ impl KernelRuntime {
             // The new image has none of the old one's memory or registers.
             (*task).heap_end    = 0;
             (*task).fs_base     = 0;
-            (*task).mmap        = image.mmap;
+            (*task).gs_base     = 0;
             (*task).fpu         = crate::kernel::proc::fpu::FpuState::new();
             for a in &mut (*task).signal_actions { *a = a.after_exec(); }
             (*task).alt_stack   = crate::kernel::proc::signals::AltStack::NONE;
             (*task).fault       = None;
-        }
+            old
+        };
 
         // Free old page table (user half only; kernel half is shared).
         if old_cr3 != 0 {
-            unsafe { pa::free_user_page_table(old_cr3); }
+            unsafe { crate::kernel::proc::vm::free(old_cr3, old_mmap); }
         }
 
         // Non-local goto back to tick().  tick() will see EXIT_PREEMPTED,
@@ -1988,6 +1924,9 @@ impl KernelRuntime {
         }
     }
 }
+
+/// Where a program with a bare name is looked for.
+const PROGRAM_DIRS: [&str; 5] = ["/bin", "/usr/bin", "/sbin", "/usr/sbin", "/usr/local/bin"];
 
 /// A program's path, kept off the heap because a successful exec never frees.
 struct ProgramName { bytes: [u8; 256], len: usize }
@@ -2034,45 +1973,96 @@ pub unsafe fn linux_execve(path: u64, argv: u64, envp: u64) -> i64 {
     }
 }
 
+const ECHILD: i64 = -10;
+
+/// The slot of a child that has ended. `None`: they all still run. `pid` is
+/// which one; process groups are not told apart, so 0 and below mean any.
+unsafe fn ended_child(pid: i32) -> Result<Option<usize>, i64> {
+    use crate::kernel::scheduler::{SCHED, slots, TaskState};
+    let me = KernelRuntime.current_pid() as crate::kernel::scheduler::Pid;
+    let mut any = false;
+    for slot in slots() {
+        let task = unsafe { &(*(&raw const SCHED)).tasks[slot] };
+        let wanted = task.leader == slot && task.parent_pid == me && task.state != TaskState::Empty
+            && (pid <= 0 || task.pid as i32 == pid);
+        any |= wanted;
+        // One that still has its memory is about to be cleaned up.
+        if wanted && task.cr3 == 0 && matches!(task.state, TaskState::Dead(_)) { return Ok(Some(slot)); }
+    }
+    if any { Ok(None) } else { Err(ECHILD) }
+}
+
+/// Forget the child in `slot`, which was waited for.
+unsafe fn forget_child(slot: usize) {
+    let task = unsafe { &raw mut (*(&raw mut crate::kernel::scheduler::SCHED)).tasks[slot] };
+    unsafe {
+        (*task).state      = crate::kernel::scheduler::TaskState::Empty;
+        (*task).pid        = 0;
+        (*task).parent_pid = 0;
+    }
+}
+
 /// `wait4` as Linux programs call it: returns the child's pid and describes its
 /// end in `*status`. (The native call returns the exit code instead.)
 pub unsafe fn linux_wait4(pid: i32, status: u64, options: u64) -> i64 {
-    use crate::kernel::scheduler::{SCHED, MAX_TASKS, TaskState};
+    use crate::kernel::scheduler::SCHED;
     const WNOHANG: u64  = 1;
     const EFAULT:  i64  = -14;
-    const ECHILD:  i64  = -10;
-    let me = KernelRuntime.current_pid() as u8;
-
-    let mut any = false;
-    for slot in 0..MAX_TASKS {
-        let task = unsafe { &raw mut (*(&raw mut SCHED)).tasks[slot] };
-        unsafe {
-            // Process groups are not told apart: 0 and below mean any child.
-            let wanted = (*task).leader == slot && (*task).parent_pid == me && (*task).state != TaskState::Empty
-                && (pid <= 0 || (*task).pid as i32 == pid);
-            if !wanted { continue; }
-            any = true;
-            // One that still has its memory is about to be cleaned up.
-            let TaskState::Dead(code) = (*task).state else { continue };
-            if (*task).cr3 != 0 { continue; }
-            let word = match (*task).killed_by {
-                0      => (code as u32 & 0xFF) << 8,
-                signal => signal as u32,
-            };
-            if status != 0 && !crate::kernel::paging_allocator::put_user_u32(status, word) { return EFAULT; }
-            let ended = (*task).pid;
-            (*task).state      = TaskState::Empty;
-            (*task).pid        = 0;
-            (*task).parent_pid = 0;
-            return ended as i64;
+    unsafe {
+        match ended_child(pid) {
+            Err(e) => e,
+            Ok(None) if options & WNOHANG != 0 => 0,
+            Ok(None) => {
+                wait_and_restart_syscall();
+                -11 // EAGAIN: could not wait
+            }
+            Ok(Some(slot)) => {
+                let task = &(*(&raw const SCHED)).tasks[slot];
+                let (ended, code) = (task.pid, task.state.exit_code().unwrap_or(0));
+                let word = match task.killed_by {
+                    0      => (code as u32 & 0xFF) << 8,
+                    signal => signal as u32,
+                };
+                if status != 0 && !crate::kernel::paging_allocator::put_user_u32(status, word) { return EFAULT; }
+                forget_child(slot);
+                ended as i64
+            }
         }
     }
-    if !any { return ECHILD; }
-    if options & WNOHANG == 0 {
-        unsafe { wait_and_restart_syscall(); }
-        return -11; // EAGAIN: could not wait
+}
+
+/// `waitid(which, id, info, options)`. Only children that end are reported.
+pub unsafe fn linux_waitid(which: u64, id: i32, info: u64, options: u64) -> i64 {
+    use crate::kernel::scheduler::{SCHED, SIGCHLD};
+    const WNOHANG: u64 = 1;
+    const WEXITED: u64 = 4;
+    const WNOWAIT: u64 = 0x100_0000;
+    if which > 2 || options & WEXITED == 0 { return -22; }
+    let pid = if which == 1 { id } else { 0 };
+    unsafe {
+        let (slot, fields) = match ended_child(pid) {
+            Err(e) => return e,
+            Ok(None) if options & WNOHANG != 0 => (None, [0; 7]),
+            Ok(None) => {
+                wait_and_restart_syscall();
+                return -11;
+            }
+            Ok(Some(slot)) => {
+                let task = &(*(&raw const SCHED)).tasks[slot];
+                let (code, status) = match task.killed_by {
+                    0      => (1, task.state.exit_code().unwrap_or(0) as i32 & 0xFF), // CLD_EXITED
+                    signal => (2, signal as i32),                                     // CLD_KILLED
+                };
+                // si_signo, si_errno, si_code, padding, si_pid, si_uid, si_status
+                (Some(slot), [SIGCHLD as i32, 0, code, 0, task.pid as i32, 1000, status])
+            }
+        };
+        if info != 0 {
+            if let Err(e) = super::linux::put(info, fields) { return e; }
+        }
+        if let Some(slot) = slot.filter(|_| options & WNOWAIT == 0) { forget_child(slot); }
+        0
     }
-    0
 }
 
 /// A NUL-terminated string of the running program, or `None` if the pointer
@@ -2108,110 +2098,6 @@ unsafe fn user_strings(array: u64) -> Option<alloc::vec::Vec<&'static [u8]>> {
         }
     }
     Some(list)
-}
-
-const PROT_WRITE: u64 = 2;
-const PROT_EXEC:  u64 = 4;
-
-/// `mmap` as Linux programs call it (native ones use `mmap_anon`).
-///
-/// A mapped file is a copy: its bytes are read in now, and nothing the program
-/// writes goes back. That is what MAP_PRIVATE means; a shared mapping is
-/// allowed only when it cannot be written. Files in memory (memfd) are the
-/// exception: those are really shared.
-///
-/// Must run in the calling program's address space.
-pub unsafe fn linux_mmap(hint: u64, len: u64, prot: u64, flags: u64, fd: i32, offset: u64) -> i64 {
-    use crate::kernel::{kobj, paging_allocator as pa};
-    use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
-    use crate::kernel::fs::{EBADF, EEXIST, EINVAL};
-    const MAP_SHARED:          u64 = 0x01;
-    const MAP_FIXED:           u64 = 0x10;
-    const MAP_ANONYMOUS:       u64 = 0x20;
-    const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
-    const ENOMEM: i64 = -12;
-    const ENODEV: i64 = -19;
-
-    let from_file = flags & MAP_ANONYMOUS == 0;
-    let no_replace = flags & MAP_FIXED_NOREPLACE != 0;
-    let fixed = no_replace || flags & MAP_FIXED != 0;
-    if len == 0 || (fixed && hint % 4096 != 0) { return EINVAL; }
-
-    let mut runtime = KernelRuntime;
-    let memory = if from_file { super::linux::memory_object(fd) } else { None };
-    if from_file {
-        if offset % 4096 != 0 || offset > i64::MAX as u64 { return EINVAL; }
-        // Pipes, terminals and directories have no position, and no pages.
-        match runtime.lseek_impl(fd, 0, 1) {
-            EBADF           => return EBADF,
-            e if e < 0      => return ENODEV,
-            _ => {}
-        }
-        let writable = flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0;
-        match memory {
-            Some(id) if writable && kobj::seals(id).unwrap_or(0) & kobj::SEAL_WRITE != 0 => return kobj::EPERM,
-            None if writable => return ENODEV,
-            _ => {}
-        }
-    }
-    // Pages of a file in memory are mapped themselves if they are shared.
-    let memory = memory.filter(|_| flags & MAP_SHARED != 0);
-
-    unsafe {
-        let task  = &raw mut (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX];
-        let cr3   = (*task).cr3;
-        let table = &mut (*task).mmap;
-        let pages = len.div_ceil(4096);
-
-        let base = if fixed {
-            if no_replace && !table.is_free(hint, pages) { return EEXIST; }
-            if !table.reserve_at(hint, pages) { return ENOMEM; }
-            pa::unmap_user_region_in(cr3, hint, pages as usize);
-            hint
-        } else if table.is_free(hint, pages) && table.reserve_at(hint, pages) {
-            hint
-        } else {
-            let Some(base) = table.reserve(pages) else { return ENOMEM };
-            base
-        };
-        let undo = |error| {
-            pa::unmap_user_region_in(cr3, base, pages as usize);
-            (*task).mmap.release(base, pages);
-            error
-        };
-        let execute = prot & PROT_EXEC != 0;
-        if let Some(id) = memory {
-            // Pages past the end of the file stay out of reach, as on Linux.
-            for i in 0..pages {
-                let frame = match kobj::page_frame(id, offset / 4096 + i) {
-                    Ok(Some(frame)) => frame,
-                    Ok(None) => break,
-                    Err(()) => return undo(ENOMEM),
-                };
-                if pa::map_shared_frame_in(cr3, base + i * 4096, frame, execute).is_err() { return undo(ENOMEM); }
-            }
-            if prot == 0 { pa::set_access_current(base, pages as usize, false, false); }
-            return base as i64;
-        }
-        if pa::map_user_region_in(cr3, base, pages as usize, true, execute).is_err() {
-            return undo(ENOMEM);
-        }
-        // Children that are forked see what is written here, and the reverse.
-        if !from_file && flags & MAP_SHARED != 0 { pa::mark_shared_current(base, pages as usize); }
-
-        // What the file does not cover stays zero.
-        let mut done = 0;
-        while from_file && done < len {
-            match runtime.pread64_impl(fd, base + done, len - done, (offset + done) as i64) {
-                0          => break,
-                e if e < 0 => return undo(crate::kernel::fs::EIO),
-                n          => done += n as u64,
-            }
-        }
-
-        if prot == 0 { pa::set_access_current(base, pages as usize, false, false); }
-        base as i64
-    }
 }
 
 /// Main system call entry used by the interrupt dispatcher.
