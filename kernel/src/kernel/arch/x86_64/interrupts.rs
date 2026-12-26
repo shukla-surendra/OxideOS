@@ -1,5 +1,6 @@
 // src/kernel/interrupts.rs - Complete 64-bit interrupt handling with mouse support
 use core::arch::asm;
+use crate::kernel::cpu;
 use crate::kernel::serial::SERIAL_PORT;
 use crate::kernel::pic;
 use crate::kernel::syscall;
@@ -266,14 +267,21 @@ unsafe fn handle_mouse_interrupt() {
     }
 }
 
+/// Polling fallback for PS/2 mouse data, called from the GUI loop each frame.
+///
+/// Each iteration runs with interrupts masked so IRQ12 (or IRQ1) cannot take
+/// the byte between the status check and the data read, which would feed a
+/// stale byte into the packet decoder and desynchronise it.
 pub unsafe fn poll_mouse_data() -> bool {
     let mut processed = false;
 
     loop {
+        let irq = cpu::irq_save();
         let status: u8;
         asm!("in al, 0x64", out("al") status, options(nostack, nomem));
 
         if (status & 0x01) == 0 || (status & 0x20) == 0 {
+            cpu::irq_restore(irq);
             break;
         }
 
@@ -289,11 +297,13 @@ pub unsafe fn poll_mouse_data() -> bool {
             asm!("in al, 0x60", out("al") _data, options(nostack, nomem));
         }
 
+        cpu::irq_restore(irq);
         processed = true;
     }
 
     processed
 }
+
 /// Handle other hardware IRQs
 unsafe fn handle_hardware_irq(int_no: u64) {
     let irq_num = int_no - 32;
