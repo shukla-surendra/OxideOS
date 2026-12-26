@@ -21,6 +21,22 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+// musl has statx() from 1.2.5 on; Ubuntu's is older.
+struct kernel_statx {
+    uint32_t stx_mask, stx_blksize;
+    uint64_t stx_attributes;
+    uint32_t stx_nlink, stx_uid, stx_gid;
+    uint16_t stx_mode, pad;
+    uint64_t stx_ino, stx_size, stx_blocks, stx_attributes_mask;
+    struct { int64_t tv_sec; uint32_t tv_nsec; int32_t pad; } stx_atime, stx_btime, stx_ctime, stx_mtime;
+    uint32_t stx_rdev_major, stx_rdev_minor, stx_dev_major, stx_dev_minor;
+    uint64_t rest[14];
+};
+_Static_assert(sizeof(struct kernel_statx) == 256, "as in the kernel");
+static int kernel_statx(int dir, const char *path, int flags, unsigned mask, struct kernel_statx *to) {
+    return syscall(332, dir, path, flags, mask, to);
+}
+
 static volatile int failures; /* also counted right before an expected fault */
 #define CHECK(x) do { if (!(x)) { failures++; \
     printf("  line %d: %s (errno %d)\n", __LINE__, #x, errno); } } while (0)
@@ -115,11 +131,11 @@ static void files(void)
     CHECK(pread(fd, buf, 1, 10 * PAGE) == 1 && buf[0] == 'k');
     close(fd);
 
-    struct statx x;
+    struct kernel_statx x;
     struct stat s;
-    CHECK(statx(AT_FDCWD, name, 0, STATX_BASIC_STATS, &x) == 0 && stat(name, &s) == 0);
+    CHECK(kernel_statx(AT_FDCWD, name, 0, 0x7ff /* the basic ones */, &x) == 0 && stat(name, &s) == 0);
     CHECK(x.stx_size == 20 * PAGE && x.stx_ino == s.st_ino && x.stx_mode == s.st_mode && x.stx_mtime.tv_sec == s.st_mtime);
-    CHECK(unlink(name) == 0 && statx(AT_FDCWD, name, 0, STATX_SIZE, &x) == -1 && errno == ENOENT);
+    CHECK(unlink(name) == 0 && kernel_statx(AT_FDCWD, name, 0, 0x200 /* the size */, &x) == -1 && errno == ENOENT);
 }
 
 static void sharing(void)
