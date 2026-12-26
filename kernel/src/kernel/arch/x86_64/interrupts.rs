@@ -449,6 +449,10 @@ fn handle_cpu_exception_64(int_no: u64, err_code: u64, frame: *mut InterruptFram
                 11 | 12     => -11, // SIGSEGV (stack fault)
                 _           => -11, // SIGSEGV (default)
             };
+            {
+                use crate::kernel::scheduler::{CURRENT_PROC_IDX, SCHED};
+                (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX].killed_by = -sig as u8;
+            }
             crate::kernel::user_mode::CURRENT_SYSCALL_CTX = None;
             crate::kernel::user_mode::exit_to_kernel(sig);
         }

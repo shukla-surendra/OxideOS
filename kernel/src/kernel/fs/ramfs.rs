@@ -430,6 +430,7 @@ impl RamFs {
         let _ = fs.create_dir("/tmp");
         let _ = fs.create_dir("/home");
         let _ = fs.create_dir("/bin");
+        let _ = fs.create_dir("/lib");
 
         // Pre-populated files
         let _ = fs.write_file("/etc/hostname", b"oxideos\n");
@@ -456,6 +457,17 @@ impl RamFs {
             cur = self.find_child(cur, component)?;
         }
         Some(cur)
+    }
+
+    /// The absolute path of an inode.
+    pub fn path_of(&self, mut idx: usize) -> String {
+        let mut path = String::new();
+        while self.inodes[idx].parent_idx != ROOT_PARENT {
+            path.insert_str(0, &self.inodes[idx].name);
+            path.insert(0, '/');
+            idx = self.inodes[idx].parent_idx;
+        }
+        path
     }
 
     fn find_child(&self, parent_idx: usize, name: &str) -> Option<usize> {

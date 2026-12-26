@@ -53,7 +53,7 @@ pub unsafe fn mount() {
 fn populate() {
     if !ext2::is_ready() { return; }
     // The empty ones are mount points, there so `ls /` shows them.
-    for dir in ["/bin", "/dev", "/disk", "/etc", "/home", "/proc", "/store", "/tmp"] {
+    for dir in ["/bin", "/dev", "/disk", "/etc", "/home", "/lib", "/proc", "/store", "/tmp"] {
         unsafe { ext2::mkdir(dir.as_bytes()); }
     }
     for path in ["/etc/hostname", "/etc/motd", "/etc/version"] {

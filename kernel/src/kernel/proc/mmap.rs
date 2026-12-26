@@ -1,9 +1,12 @@
-//! Per-process bookkeeping of anonymous `mmap` memory.
+//! Per-process bookkeeping of the address range that `mmap` hands out.
 //!
 //! Regions are kept sorted by address and merged with their neighbours, so a
 //! program that maps and unmaps all day reuses its address space instead of
-//! walking up to the shared-memory window. Every mapping is anonymous and
-//! read-write, which is what makes merging neighbours safe.
+//! walking up to the shared-memory window. Only which addresses are taken is
+//! recorded: a file mapping is a private copy made when it is mapped, and
+//! protection lives in the page tables, so any two neighbours can be merged.
+//!
+//! Position-independent programs and the dynamic linker are loaded here too.
 
 const PAGE: u64 = 4096;
 
@@ -41,18 +44,40 @@ impl MmapTable {
         let end = start.checked_add(len)?;
         if end > LIMIT { return None; }
 
-        let joins_prev = at > 0 && self.regions[at - 1].end == start;
-        let joins_next = at < self.count && self.regions[at].start == end;
-        match (joins_prev, joins_next) {
-            (true, true) => {
-                self.regions[at - 1].end = self.regions[at].end;
-                self.remove(at);
-            }
-            (true, false) => self.regions[at - 1].end = end,
-            (false, true) => self.regions[at].start = start,
-            (false, false) => if !self.insert(at, Region { start, end }) { return None; },
-        }
-        Some(start)
+        self.add(start, end).then_some(start)
+    }
+
+    /// Reserve `pages` pages at `addr`, whether or not some of them already
+    /// are. False if that is outside the area or the table is full.
+    pub fn reserve_at(&mut self, addr: u64, pages: u64) -> bool {
+        Self::range(addr, pages).is_some_and(|(start, end)| self.add(start, end))
+    }
+
+    /// Whether `pages` pages at `addr` are inside the area and all free.
+    pub fn is_free(&self, addr: u64, pages: u64) -> bool {
+        Self::range(addr, pages).is_some_and(|(start, end)| {
+            self.regions[..self.count].iter().all(|r| r.end <= start || r.start >= end)
+        })
+    }
+
+    fn range(addr: u64, pages: u64) -> Option<(u64, u64)> {
+        let end = addr.checked_add(pages.checked_mul(PAGE)?)?;
+        (addr % PAGE == 0 && addr >= BASE && end > addr && end <= LIMIT).then_some((addr, end))
+    }
+
+    /// Mark `[start, end)` as taken, merging every region it touches.
+    fn add(&mut self, start: u64, end: u64) -> bool {
+        let first = self.regions[..self.count].iter().take_while(|r| r.end < start).count();
+        let touching = self.regions[first..self.count].iter().take_while(|r| r.start <= end).count();
+        if touching == 0 { return self.insert(first, Region { start, end }); }
+        let last = first + touching - 1;
+        self.regions[first] = Region {
+            start: start.min(self.regions[first].start),
+            end:   end.max(self.regions[last].end),
+        };
+        self.regions.copy_within(last + 1..self.count, first + 1);
+        self.count -= touching - 1;
+        true
     }
 
     /// Give back `[addr, addr + pages)`. Parts that were never reserved are
@@ -123,6 +148,27 @@ mod tests {
         ]);
         t.release(0, u64::MAX / PAGE);
         assert_eq!(t.count, 0);
+    }
+
+    #[test]
+    fn fixed_addresses() {
+        let mut t = MmapTable::new();
+        assert!(t.reserve_at(BASE + 8 * PAGE, 2));
+        assert!(t.reserve_at(BASE + 2 * PAGE, 2));
+        assert_eq!(t.count, 2);
+        assert!(!t.is_free(BASE + 3 * PAGE, 1));
+        assert!(!t.is_free(BASE, 9));
+        assert!(t.is_free(BASE + 4 * PAGE, 4));
+        // Inside a region, then over the gap and both regions.
+        assert!(t.reserve_at(BASE + 8 * PAGE, 1));
+        assert_eq!(t.count, 2);
+        assert!(t.reserve_at(BASE + 3 * PAGE, 6));
+        assert_eq!(&t.regions[..t.count], &[Region { start: BASE + 2 * PAGE, end: BASE + 10 * PAGE }]);
+        assert_eq!(t.reserve(2), Some(BASE));
+        assert_eq!(t.reserve(1), Some(BASE + 10 * PAGE));
+        for (addr, pages) in [(BASE - PAGE, 2), (LIMIT - PAGE, 2), (BASE + 1, 1), (BASE, 0), (BASE, u64::MAX)] {
+            assert!(!t.reserve_at(addr, pages) && !t.is_free(addr, pages));
+        }
     }
 
     #[test]

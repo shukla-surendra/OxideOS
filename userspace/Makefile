@@ -17,6 +17,12 @@ CC_LINUX_GNU := x86_64-linux-gnu-gcc
 MUSL_GCC     := /usr/bin/musl-gcc
 endif
 
+# musl's shared C library, which is also the dynamic linker. The kernel carries
+# a copy for programs that use shared libraries. Ubuntu's musl-gcc is a wrapper
+# that answers -print-file-name with glibc's, so look in musl's own place first.
+MUSL_LIBC = $(firstword $(wildcard /usr/lib/x86_64-linux-musl/libc.so /lib/ld-musl-x86_64.so.1 \
+                                   $(shell $(MUSL_GCC) -print-file-name=libc.so)))
+
 SRCS := hello.asm counter.asm sysinfo.asm input.asm \
         fib.asm primes.asm countdown.asm spinner.asm filetest.asm
 BINS := $(SRCS:%.asm=$(BINDIR)/%.bin)
@@ -48,6 +54,9 @@ musl-programs: $(BINDIR)
 	$(MUSL_GCC) -static -O2 -o $(BINDIR)/hello_musl.elf hello_musl/hello_musl.c
 	$(MUSL_GCC) -static -O2 -o $(BINDIR)/musl_test.elf  hello_musl/musl_test.c
 	$(MUSL_GCC) -static -O2 -o $(BINDIR)/threadtest.elf hello_musl/threadtest.c
+	$(MAKE) -C sharedtest CC=$(MUSL_GCC) OUT=$(abspath $(BINDIR))
+	cp $(or $(MUSL_LIBC),$(error musl's libc.so not found next to $(MUSL_GCC))) $(BINDIR)/musl-libc.so
+	chmod 644 $(BINDIR)/musl-libc.so
 
 # ── Lua 5.4 interpreter (pre-built, copy from source tree) ───────────────────
 lua: $(BINDIR)

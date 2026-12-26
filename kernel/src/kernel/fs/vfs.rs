@@ -104,7 +104,12 @@ pub unsafe fn vfs_open(path: &str, flags: u32) -> i64 {
             if raw_fd < 0 { return raw_fd; }
             let writable = (flags & crate::kernel::fs::O_WRONLY != 0)
                         || (flags & crate::kernel::fs::O_RDWR   != 0);
-            (*fdt).open_fat(raw_fd as i32, writable)
+            let fd = (*fdt).open_fat(raw_fd as i32, writable);
+            if fd >= 0 {
+                // Unused by this backend: remembers which file it is, for fstat.
+                (*fdt).entries[fd as usize].as_mut().unwrap().inode_idx = path_id(fat_path, true) as usize;
+            }
+            fd
         }
 
         Resolved::Ext2 { path: ext2_path } => {
@@ -317,6 +322,12 @@ pub struct LinuxStat {
 /// `st_dev` of the FAT disk; the others are 1 (devices), 2 (ext2), 4 (RamFS), 5 (/proc).
 const DEV_FAT: u64 = 3;
 
+fn path_id(path: &[u8], fold_case: bool) -> u64 {
+    path.iter().fold(0xCBF2_9CE4_8422_2325, |h: u64, b| {
+        (h ^ if fold_case { b.to_ascii_uppercase() } else { *b } as u64).wrapping_mul(0x100_0000_01B3)
+    })
+}
+
 impl LinuxStat {
     pub fn zeroed() -> Self { unsafe { core::mem::zeroed() } }
     pub fn fill_file(size: u64, ino: u64) -> Self {
@@ -336,12 +347,20 @@ impl LinuxStat {
     /// These have no hard links, so a hash of the resolved path identifies the
     /// file. FAT names ignore case, hence the uppercasing.
     fn identify(mut self, dev: u64, path: &[u8]) -> Self {
-        let fold_case = dev == DEV_FAT;
         self.st_dev = dev;
-        self.st_ino = path.iter().fold(0xCBF2_9CE4_8422_2325, |h: u64, b| {
-            (h ^ if fold_case { b.to_ascii_uppercase() } else { *b } as u64).wrapping_mul(0x100_0000_01B3)
-        });
+        self.st_ino = path_id(path, dev == DEV_FAT);
         self
+    }
+    /// For an open FAT file; `id` is the `path_id` kept in its fd entry.
+    pub fn open_fat(size: u64, id: u64) -> Self {
+        let mut s = Self::fill_file(size, id);
+        s.st_dev = DEV_FAT;
+        s
+    }
+    /// For an open RamFS file, in /proc or elsewhere.
+    pub fn open_ramfs(size: u64, path: &str) -> Self {
+        let dev = if path.starts_with("/proc/") { 5 } else { 4 };
+        Self::fill_file(size, 0).identify(dev, path.as_bytes())
     }
     pub fn from_ext2(st: &crate::kernel::ext2::Stat) -> Self {
         let mut s = Self::zeroed();

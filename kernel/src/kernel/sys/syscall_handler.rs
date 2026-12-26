@@ -25,6 +25,7 @@ use core::arch::naked_asm;
 use crate::kernel::serial::SERIAL_PORT;
 use crate::kernel::user_mode::{TaskContext, CURRENT_SYSCALL_CTX};
 use super::syscall::handle_syscall;
+use super::syscall_core::{Syscall, SyscallResult};
 
 const IA32_STAR:  u32 = 0xC000_0081;
 const IA32_LSTAR: u32 = 0xC000_0082;
@@ -170,28 +171,37 @@ unsafe extern "C" fn syscall_handler_wrapper(ctx: *const TaskContext) -> i64 {
         CURRENT_SYSCALL_CTX = Some(c);
         // Linux's sleep calls take a timespec; see `Syscall::Nanosleep`.
         const NANOSLEEP: u64 = 440;
-        // Files cannot be mapped, and a program must be told: it would read
-        // zeros otherwise. (ENODEV makes most fall back to reading.)
-        const MAP_ANONYMOUS: u64 = 0x20;
-        if c.rax == 9 && c.r10 & MAP_ANONYMOUS == 0 {
+        if c.rax == 9 {
+            // Six arguments, one more than `handle_syscall` takes.
+            let addr = super::syscall::linux_mmap(c.rdi, c.rsi, c.rdx, c.r10, c.r8 as i32, c.r9);
             CURRENT_SYSCALL_CTX = None;
-            return -19;
+            return addr;
         }
         let result = match c.rax {
             // pipe(int fds[2]) and pipe2(fds, flags); ours takes two pointers
             22  => handle_syscall(22, c.rdi, c.rdi.wrapping_add(4), 0, 0, 0),
             293 => handle_syscall(293, c.rdi, c.rdi.wrapping_add(4), c.rsi, 0, 0),
+            // chdir(path) and mkdir(path, mode); ours take the path's length
+            80 | 83 => match super::syscall::user_string(c.rdi) {
+                Some(path) => handle_syscall(c.rax, c.rdi, path.len() as u64, 0, 0, 0),
+                None       => SyscallResult::err(-14), // EFAULT
+            },
+            61 => SyscallResult::ok(super::syscall::linux_wait4(c.rdi as i32, c.rsi, c.rdx)),
+            // membarrier(command): make every thread see memory the same way.
+            // With one processor a task switch does that. 0 asks what there
+            // is: the global, private and register-private commands.
+            324 => SyscallResult::ok(if c.rdi == 0 { 0x19 } else { 0 }),
+            59 => SyscallResult::err(super::syscall::linux_execve(c.rdi, c.rsi, c.rdx)),
             35 => handle_syscall(NANOSLEEP, c.rdi, 0, 0, 0, 0),
             // clock_nanosleep(clock, flags, request, _), relative times only
             230 if c.rsi == 0 => handle_syscall(NANOSLEEP, c.rdx, 0, 0, 0, 0),
+            n if Syscall::from(n) == Syscall::Invalid => {
+                handle_syscall(n, 0, 0, 0, 0, 0); // logs it
+                SyscallResult::err(-38) // ENOSYS
+            }
             _ => handle_syscall(c.rax, c.rdi, c.rsi, c.rdx, c.r10, c.r8),
         };
         CURRENT_SYSCALL_CTX = None;
-        if c.rax == 9 && c.rdx == 0 && result.value > 0 {
-            // PROT_NONE: a guard page, or room that mprotect opens later.
-            let pages = c.rsi.div_ceil(4096) as usize;
-            crate::kernel::paging_allocator::set_user_access_current(result.value as u64, pages, false);
-        }
         result.value
     }
 }

@@ -26,10 +26,11 @@ use super::fpu::FpuState;
 use super::mmap::MmapTable;
 
 pub const MAX_TASKS:       usize = 64;
-const  PAGE_SIZE:          usize = 4096;
-const  USER_CODE_ADDR:     u64   = 0x0040_0000;
-const  USER_STACK_TOP:     u64   = 0x0080_0000;
-const  USER_STACK_PAGES:   usize = 64; // 256 KB — Rust programs need deep stacks
+pub(super) const PAGE_SIZE: usize = 4096;
+/// Where flat binaries go; most programs linked at a fixed address do too.
+pub(super) const USER_CODE_ADDR: u64 = 0x0040_0000;
+pub(super) const USER_STACK_TOP: u64 = 0x0080_0000;
+pub(super) const USER_STACK_PAGES: usize = 64; // 256 KB — Rust programs need deep stacks
 const  TASK_OUTPUT_CAP:    usize = 2048;
 
 /// Timer ticks a task runs before being preempted (100 Hz → 20 ms).
@@ -142,6 +143,8 @@ pub struct Task {
     pub pid:        u8,
     /// Slot of the first thread of this task's process; its own if it is that.
     pub leader:     usize,
+    /// Signal that ended the process, or 0; the exit code alone can't tell.
+    pub killed_by:  u8,
     /// Where to store 0 and wake a waiter when the thread ends; 0 = nowhere.
     pub clear_tid:  u64,
     /// For a task in `TaskState::Futex`: when it came, and its wake-up bits.
@@ -163,6 +166,9 @@ pub struct Task {
     /// Current working directory (null-terminated UTF-8 path).
     pub cwd:        [u8; CWD_MAX],
     pub cwd_len:    usize,
+    /// Path of the program being run, cut short if it is very long.
+    exe:            [u8; CWD_MAX],
+    exe_len:        usize,
     /// Bitmask of pending signals (bit N = signal N+1 is pending).
     pub pending_signals: u32,
     /// Bitmask of blocked signals (sigprocmask). SIGKILL/SIGSTOP can't be blocked.
@@ -201,6 +207,7 @@ impl Task {
             cr3:        0,
             pid:        0,
             leader:     0,
+            killed_by:  0,
             clear_tid:  0,
             futex_seq:  0,
             futex_bits: 0,
@@ -213,6 +220,8 @@ impl Task {
             fd_table:   FdTable::new(),
             cwd,
             cwd_len:    1, // "/"
+            exe:        [0u8; CWD_MAX],
+            exe_len:    0,
             pending_signals: 0,
             signal_mask: 0,
             saved_signal_mask: 0,
@@ -291,112 +300,6 @@ pub fn output_drain_task(idx: usize, mut f: impl FnMut(&str)) {
     }
 }
 
-// ── argv/argc helpers ──────────────────────────────────────────────────────
-
-/// Build a System V AMD64 ABI argv+envp block at the top of the user stack
-/// and copy it into the page table at `cr3`.
-///
-/// Stack layout (little-endian u64 values):
-///   [rsp +  0]                        = argc
-///   [rsp +  8 .. 8+argc*8]            = argv[0..argc] ptrs
-///   [rsp +  8+argc*8]                 = NULL  (end of argv)
-///   [rsp +  8+(argc+1)*8 .. ...]      = envp[0..envc] ptrs
-///   [rsp +  8+(argc+1+envc)*8]        = NULL  (end of envp)
-///   then the auxiliary vector: (type, value) pairs, ended by (0, 0)
-///   [rsp + ptr_section_size]          = 16 random bytes, argv strings, then
-///                                       envp "K=V\0" strings
-///
-/// `stack_top` is the first byte **above** the mapped stack region.
-/// `phdrs` is what `elf_loader::program_headers` says about the program.
-pub unsafe fn write_argv_to_stack(
-    cr3: u64, stack_top: u64, args: &[&str], phdrs: Option<(u64, u64, u64)>,
-) -> u64 {
-    let argc = args.len().min(31);
-
-    // Collect all env vars as "KEY=VALUE\0" strings into a temporary buffer.
-    let mut env_raw = [0u8; 1024];
-    let (envc, env_raw_len) = crate::kernel::env::write_env_strings(&mut env_raw);
-
-    // Auxiliary vector (Linux numbers).
-    const AT_PHDR: u64 = 3;
-    const AT_PHENT: u64 = 4;
-    const AT_PHNUM: u64 = 5;
-    const AT_PAGESZ: u64 = 6;
-    const AT_RANDOM: u64 = 25;
-    let mut random = [0u8; 16];
-    let mut aux = [(0u64, 0u64); 6];
-    aux[0] = (AT_PAGESZ, PAGE_SIZE as u64);
-    let mut auxc = 1;
-    if let Some((addr, size, count)) = phdrs {
-        aux[1..4].copy_from_slice(&[(AT_PHDR, addr), (AT_PHENT, size), (AT_PHNUM, count)]);
-        auxc = 4;
-    }
-    let random_aux = crate::kernel::random::fill(&mut random).then_some(auxc);
-    if random_aux.is_some() { auxc += 1; } // its address is not known yet
-
-    // Pointer table: [argc] + [argv*argc] + [NULL] + [envp*envc] + [NULL] + aux + (0, 0)
-    let aux_off = 8 * (1 + argc + 1 + envc + 1);
-    let ptr_table_bytes = aux_off + 16 * (auxc + 1);
-
-    let mut argv_str_bytes = 0usize;
-    for a in &args[..argc] { argv_str_bytes += a.len() + 1; }
-
-    // Total = pointer table + argv strings + envp strings, aligned.
-    let raw_total = ptr_table_bytes + random.len() + argv_str_bytes + env_raw_len;
-    let total = ((raw_total + 15) & !15) + 8;
-
-    if total > 2048 { return stack_top - 8; }
-
-    let initial_rsp = stack_top - total as u64;
-    let mut buf = [0u8; 2048];
-
-    // argc
-    buf[0..8].copy_from_slice(&(argc as u64).to_le_bytes());
-
-    if let Some(i) = random_aux { aux[i] = (AT_RANDOM, initial_rsp + ptr_table_bytes as u64); }
-    for (i, (kind, value)) in aux[..auxc].iter().enumerate() {
-        let at = aux_off + 16 * i;
-        buf[at..at + 8].copy_from_slice(&kind.to_le_bytes());
-        buf[at + 8..at + 16].copy_from_slice(&value.to_le_bytes());
-    }
-    buf[ptr_table_bytes..ptr_table_bytes + random.len()].copy_from_slice(&random);
-
-    // argv pointers + argv strings
-    let mut str_off = ptr_table_bytes + random.len();
-    for i in 0..argc {
-        let va = initial_rsp + str_off as u64;
-        let slot = 8 + i * 8;
-        buf[slot..slot + 8].copy_from_slice(&va.to_le_bytes());
-        let b = args[i].as_bytes();
-        buf[str_off..str_off + b.len()].copy_from_slice(b);
-        buf[str_off + b.len()] = 0;
-        str_off += b.len() + 1;
-    }
-    // argv[argc] = NULL: slot = 8 + argc*8, already 0
-
-    // Copy raw env strings after argv strings
-    buf[str_off..str_off + env_raw_len].copy_from_slice(&env_raw[..env_raw_len]);
-
-    // envp pointers: scan env_raw to find each "KEY=VAL\0" entry
-    let envp_str_base_off = str_off; // buf offset where env strings begin
-    let mut scan = 0usize;
-    let mut ei   = 0usize;
-    while scan < env_raw_len && ei < envc {
-        // VA of the start of this env string
-        let va = initial_rsp + (envp_str_base_off + scan) as u64;
-        let slot = 8 + (argc + 1 + ei) * 8;
-        buf[slot..slot + 8].copy_from_slice(&va.to_le_bytes());
-        // Advance past this NUL-terminated string
-        while scan < env_raw_len && env_raw[scan] != 0 { scan += 1; }
-        scan += 1; // skip NUL
-        ei   += 1;
-    }
-    // envp[envc] = NULL: slot = 8 + (argc+1+envc)*8, already 0
-
-    unsafe { paging_allocator::copy_to_region_in(cr3, initial_rsp, &buf[..total]); }
-    initial_rsp
-}
-
 // ── Public API ─────────────────────────────────────────────────────────────
 
 /// Snapshot used by the `ps` terminal command.
@@ -434,37 +337,12 @@ pub fn task_infos() -> [TaskInfo; MAX_TASKS] {
 /// Finds a free slot, creates a per-process page table, maps code + stack,
 /// and marks the task Ready.  Returns the 1-based PID on success.
 pub unsafe fn spawn(code: &[u8], name: &str) -> Result<u8, &'static str> {
-    if code.is_empty() { return Err("empty binary"); }
-
     let sched = &raw mut SCHED;
 
     // Find a free slot.
     let slot = free_slot().ok_or("too many programs and threads are running")?;
 
-    // Create per-process page table (copies kernel higher-half entries).
-    let cr3 = paging_allocator::create_user_page_table()
-        .ok_or("OOM: cannot allocate page table")?;
-
-    // Map user stack in the new page table.
-    let stack_base = USER_STACK_TOP - (USER_STACK_PAGES * PAGE_SIZE) as u64;
-    unsafe {
-        paging_allocator::map_user_region_in(cr3, stack_base, USER_STACK_PAGES, true, false)
-            .map_err(|_| "OOM: stack")?;
-    }
-
-    // Map code / load ELF — all into `cr3` without switching the kernel CR3.
-    let entry = if crate::kernel::elf_loader::is_elf(code) {
-        unsafe { crate::kernel::elf_loader::load_in(code, cr3)? }
-    } else {
-        let program_pages = code.len().div_ceil(PAGE_SIZE);
-        unsafe {
-            paging_allocator::map_user_region_in(
-                cr3, USER_CODE_ADDR, program_pages, true, true)
-                .map_err(|_| "OOM: code")?;
-            paging_allocator::copy_to_region_in(cr3, USER_CODE_ADDR, code);
-        }
-        USER_CODE_ADDR
-    };
+    let image = unsafe { super::image::build_native(code, &[name.as_bytes()]) }.map_err(|e| e.message())?;
 
     // Initialise the task slot.
     let pid  = (slot + 1) as u8;
@@ -473,10 +351,12 @@ pub unsafe fn spawn(code: &[u8], name: &str) -> Result<u8, &'static str> {
     (*task).state           = TaskState::Ready;
     (*task).first_run       = true;
     (*task).ctx             = TaskContext::zeroed();
-    (*task).entry           = entry;
-    (*task).cr3             = cr3;
+    (*task).entry           = image.entry;
+    (*task).cr3             = image.cr3;
+    (*task).initial_rsp     = image.rsp;
     (*task).pid             = pid;
     (*task).leader          = slot;
+    (*task).killed_by       = 0;
     (*task).clear_tid       = 0;
     (*task).parent_pid      = 0;
     (*task).pgid            = 0;
@@ -487,6 +367,7 @@ pub unsafe fn spawn(code: &[u8], name: &str) -> Result<u8, &'static str> {
     (*task).cwd                 = [0u8; CWD_MAX];
     (*task).cwd[0]              = b'/';
     (*task).cwd_len             = 1;
+    (*task).set_exe(name.as_bytes());
     (*task).pending_signals     = 0;
     (*task).signal_mask         = 0;
     (*task).saved_signal_mask   = 0;
@@ -494,20 +375,8 @@ pub unsafe fn spawn(code: &[u8], name: &str) -> Result<u8, &'static str> {
     (*task).alarm_deadline      = 0;
     (*task).signal_handlers     = [0u64; NSIG];
     (*task).shm_attaches    = [const { crate::kernel::shm::ShmAttach::empty() }; crate::kernel::shm::MAX_ATTACH];
-    (*task).mmap            = MmapTable::new();
+    (*task).mmap            = image.mmap;
     (*task).fpu             = FpuState::new();
-
-    // Map the signal-return trampoline page as writable so copy_to_region_in
-    // can write to it in supervisor mode (CR0.WP faults on non-writable pages
-    // regardless of privilege level).  User-writable is acceptable here.
-    if paging_allocator::map_user_region_in(cr3, USER_SIGTRAMP, 1, true, true).is_ok() {
-        paging_allocator::copy_to_region_in(cr3, USER_SIGTRAMP, SIGTRAMP_BYTES);
-    }
-
-    // Build the System V AMD64 argv block on the user stack (argv[0] = name).
-    let initial_rsp = unsafe { write_argv_to_stack(cr3, USER_STACK_TOP, &[name],
-        crate::kernel::elf_loader::program_headers(code)) };
-    (*task).initial_rsp = initial_rsp;
 
     let bytes = name.as_bytes();
     let len   = bytes.len().min(16);
@@ -523,7 +392,7 @@ pub unsafe fn spawn(code: &[u8], name: &str) -> Result<u8, &'static str> {
         SERIAL_PORT.write_str(" slot=");
         SERIAL_PORT.write_decimal(slot as u32);
         SERIAL_PORT.write_str(" entry=");
-        SERIAL_PORT.write_hex64(entry as u64);
+        SERIAL_PORT.write_hex64(image.entry);
         SERIAL_PORT.write_str("\n");
     }
 
@@ -840,6 +709,7 @@ pub unsafe fn send_signal(pid: u8, signum: u8) -> bool {
         // SIGKILL cannot be caught or ignored — kill immediately. The memory
         // is still in use if the process did it to itself; `reap_killed` frees it.
         (*sched).tasks[proc].state = TaskState::Dead(128 + signum as i64);
+        (*sched).tasks[proc].killed_by = signum;
         drop_threads(proc);
         close_files(proc);
         return true;
@@ -943,7 +813,10 @@ unsafe fn deliver_pending_signals(idx: usize) -> Option<i64> {
             // Default action: most signals terminate the process.
             match signum {
                 SIGCHLD | SIGCONT => continue, // default = ignore
-                _ => return Some(128 + signum as i64),
+                _ => {
+                    (*sched).tasks[(*task).leader].killed_by = signum;
+                    return Some(128 + signum as i64);
+                }
             }
         }
 
@@ -1058,6 +931,7 @@ pub unsafe fn fork_task(
     (*child).cr3        = child_cr3;
     (*child).pid        = child_pid;
     (*child).leader     = child_slot;
+    (*child).killed_by  = 0;
     (*child).clear_tid  = 0;
     (*child).parent_pid = parent_pid;
     (*child).pgid       = (*sched).tasks[parent_idx].pgid; // inherit parent's pgid
@@ -1070,6 +944,8 @@ pub unsafe fn fork_task(
     (*child).fd_table   = parent_fd;
     (*child).cwd             = parent_cwd;
     (*child).cwd_len         = parent_cwdl;
+    (*child).exe             = (*sched).tasks[parent_idx].exe;
+    (*child).exe_len         = (*sched).tasks[parent_idx].exe_len;
     // Children inherit signal handlers but start with clean pending mask, mask, alarm, and shm.
     (*child).pending_signals   = 0;
     (*child).signal_mask       = 0;
@@ -1109,6 +985,7 @@ pub unsafe fn spawn_thread(ctx: TaskContext, fs_base: u64, clear_tid: u64) -> Op
     (*thread).cr3               = 0;     // the leader's is used
     (*thread).pid               = (slot + 1) as u8;
     (*thread).leader            = CURRENT_PROC_IDX;
+    (*thread).killed_by         = 0;
     (*thread).clear_tid         = clear_tid;
     (*thread).parent_pid        = 0;
     (*thread).pgid              = 0;
@@ -1170,6 +1047,20 @@ pub unsafe fn become_only_thread() {
     }
     (*first).clear_tid = 0;
     drop_threads(proc);
+}
+
+impl Task {
+    /// Remember which program this is. A bare name is one in /bin.
+    pub fn set_exe(&mut self, path: &[u8]) {
+        let dir: &[u8] = if path.starts_with(b"/") { b"" } else { b"/bin/" };
+        self.exe_len = 0;
+        for (slot, &b) in self.exe.iter_mut().zip(dir.iter().chain(path)) {
+            *slot = b;
+            self.exe_len += 1;
+        }
+    }
+
+    pub fn exe(&self) -> &[u8] { &self.exe[..self.exe_len] }
 }
 
 /// True while the process of the running task has not been killed.

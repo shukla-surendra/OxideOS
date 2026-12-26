@@ -252,13 +252,15 @@ impl SyscallRuntime for KernelRuntime {
     }
 
     fn mprotect_impl(&mut self, addr: u64, len: u64, prot: u64) -> i64 {
-        // Only "no access" is enforced so far, and only for mmap memory.
+        // "No access" and "no code here" are enforced, and only for mmap
+        // memory. Read-only is not: the kernel writes to a program's buffers
+        // without checking, so it would fault on such a page itself.
         use crate::kernel::proc::mmap::{BASE, LIMIT};
         if addr % 4096 != 0 { return -22; }
         let end = addr.saturating_add(len).min(LIMIT);
         if addr >= BASE && addr < end {
             let pages = (end - addr).div_ceil(4096) as usize;
-            unsafe { crate::kernel::paging_allocator::set_user_access_current(addr, pages, prot != 0); }
+            unsafe { crate::kernel::paging_allocator::set_access_current(addr, pages, prot != 0, prot & PROT_EXEC != 0); }
         }
         0
     }
@@ -274,12 +276,11 @@ impl SyscallRuntime for KernelRuntime {
     }
 
     fn exec_program(&mut self, path: &[u8]) -> i64 {
-        self.exec_resolve(path, "")
+        self.exec_native(path, b"")
     }
 
     fn exec_program_args(&mut self, path: &[u8], args: &[u8]) -> i64 {
-        let args_str = core::str::from_utf8(args).unwrap_or("");
-        self.exec_resolve(path, args_str)
+        self.exec_native(path, args)
     }
 
     fn fork_child(&mut self) -> i64 {
@@ -925,9 +926,25 @@ impl SyscallRuntime for KernelRuntime {
         self.truncate_impl(fd, length)
     }
 
+    /// There are no symbolic links but this one, which tells a program where it
+    /// is. The dynamic linker needs that for libraries in the same directory.
+    fn readlink_impl(&mut self, path: &[u8], buf_ptr: u64, size: u64) -> i64 {
+        if path != b"/proc/self/exe" { return -22; } // EINVAL: not a link
+        let exe = unsafe { (*(&raw const crate::kernel::scheduler::SCHED)).tasks[crate::kernel::scheduler::CURRENT_PROC_IDX].exe() };
+        let n = exe.len().min(size as usize);
+        if super::syscall_core::validate_user_range(buf_ptr, n as u64).is_err() { return -14; } // EFAULT
+        unsafe { core::ptr::copy_nonoverlapping(exe.as_ptr(), buf_ptr as *mut u8, n); }
+        n as i64
+    }
+
     fn rmdir_impl(&mut self, path: &[u8]) -> i64 {
-        // FAT16 rmdir — for now alias to unlink (FAT16 treats empty dirs like files for removal)
-        self.unlink_impl(path)
+        let Ok(name) = core::str::from_utf8(path) else { return -22 };
+        let name = &crate::kernel::vfs::absolute(name);
+        if matches!(crate::kernel::vfs::resolve(name), crate::kernel::vfs::Resolved::Fat16 { .. }) {
+            // The FAT driver removes empty directories like files.
+            return self.unlink_impl(path);
+        }
+        match crate::kernel::fs::rootfs::remove_dir(name) { Ok(()) => 0, Err(e) => e }
     }
 
     fn fchdir_impl(&mut self, fd: i32) -> i64 {
@@ -1019,15 +1036,13 @@ impl SyscallRuntime for KernelRuntime {
                 }
                 FdBackend::Fat16 => {
                     let size = crate::kernel::fat::file_size(entry.raw_fd) as u64;
-                    *out = LinuxStat::fill_file(size, 100 + entry.raw_fd as u64);
+                    *out = LinuxStat::open_fat(size, entry.inode_idx as u64);
                     0
                 }
                 FdBackend::RamFS => {
-                    let size = match crate::kernel::fs::ramfs::RAMFS.get() {
-                        Some(fs) => fs.inodes[entry.inode_idx].data.len() as u64,
-                        None => 0,
-                    };
-                    *out = LinuxStat::fill_file(size, 300 + entry.inode_idx as u64);
+                    let Some(fs) = crate::kernel::fs::ramfs::RAMFS.get() else { return -5 };
+                    let size = fs.inodes[entry.inode_idx].data.len() as u64;
+                    *out = LinuxStat::open_ramfs(size, &fs.path_of(entry.inode_idx));
                     0
                 }
                 FdBackend::Pipe => {
@@ -1900,73 +1915,53 @@ impl KernelRuntime {
         }
     }
 
-    /// Resolve path → binary bytes, then hand off to `exec_binary`.
-    /// `extra_args` is the space-separated argument string (argv[1..]).
-    fn exec_resolve(&mut self, path: &[u8], extra_args: &str) -> i64 {
-        extern crate alloc;
+    /// exec for native programs: `args` is separated by blanks, argv[0] is the
+    /// program's name, and the environment is the system's.
+    fn exec_native(&mut self, path: &[u8], args: &[u8]) -> i64 {
+        let Some(binary) = Self::find_program(path) else { return -2 }; // ENOENT
+        let path = path.trim_ascii_end();
+        let name = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
+        let mut argv = alloc::vec![name];
+        argv.extend(args.split(u8::is_ascii_whitespace).filter(|a| !a.is_empty()));
+        let image = unsafe { crate::kernel::proc::image::build_native(&binary, &argv) };
+        // `exec_image` does not return on success: nothing would free these later.
+        drop(binary);
+        drop(argv);
+        self.exec_image(path, image)
+    }
 
-        let path_str = match core::str::from_utf8(path) {
-            Ok(s)  => s,
-            Err(_) => return -1,
-        };
-        let path_str = path_str.trim_end_matches('\0');
-
-        // Derive argv[0] from the path (basename without leading slashes).
-        let prog_name = path_str
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .unwrap_or(path_str);
+    /// The bytes of the program that `path` names.
+    fn find_program(path: &[u8]) -> Option<alloc::borrow::Cow<'static, [u8]>> {
+        use alloc::format;
+        use crate::kernel::fs::rootfs;
+        let path = core::str::from_utf8(path).ok()?.trim_end_matches('\0');
 
         // 1. Built-in registry (embedded binaries — no disk needed).
-        let short = path_str.trim_start_matches('/').trim_start_matches("bin/");
-        if let Some(b) = crate::kernel::programs::find(short) {
-            return self.exec_binary(b.into(), prog_name, extra_args);
-        }
+        let short = path.trim_start_matches('/').trim_start_matches("bin/");
+        if let Some(b) = crate::kernel::programs::find(short) { return Some(b.into()); }
 
         // 2. A file on the root filesystem: the path as given, or for a bare
         // name, a program installed in /bin.
-        let abs = if path_str.contains('/') {
-            crate::kernel::vfs::absolute(path_str)
-        } else {
-            alloc::format!("/bin/{path_str}")
-        };
-        if let Some(data) = crate::kernel::fs::rootfs::read(&abs) {
-            if !data.is_empty() {
-                drop(abs);
-                return self.exec_binary(data.into(), prog_name, extra_args);
-            }
-        }
+        let abs = if path.contains('/') { crate::kernel::vfs::absolute(path) } else { format!("/bin/{path}") };
+        if let Some(data) = rootfs::read(&abs).filter(|d| !d.is_empty()) { return Some(data.into()); }
 
         // 3. FAT16
-        if abs.starts_with("/disk/") {
-            return self.exec_fat(abs.as_bytes(), extra_args);
-        }
+        if abs.starts_with("/disk/") { return Self::read_fat(&abs).map(Into::into); }
 
         // 4. PATH fallback: bare names (e.g. "python3") are looked up on the
         // FAT disk as `/disk/<name>` and `/disk/<name>.elf`. This lets large
         // optional interpreters (CPython, etc.) ship as plain files on the
         // disk image instead of being baked into the kernel binary.
-        if !path_str.contains('/') {
-            use alloc::format;
-            let plain = format!("/disk/{path_str}");
-            let r = self.exec_fat(plain.as_bytes(), extra_args);
-            if r != -2 { return r; }
-
-            let with_elf = format!("/disk/{path_str}.elf");
-            let r = self.exec_fat(with_elf.as_bytes(), extra_args);
-            if r != -2 { return r; }
-        }
-
-        -2 // ENOENT
+        if path.contains('/') { return None; }
+        Self::read_fat(&format!("/disk/{path}"))
+            .or_else(|| Self::read_fat(&format!("/disk/{path}.elf")))
+            .map(Into::into)
     }
 
-    fn exec_fat(&mut self, path: &[u8], extra_args: &str) -> i64 {
-        extern crate alloc;
-        use alloc::vec::Vec;
-        let fd = unsafe { crate::kernel::fat::open(path, 0) };
-        if fd < 0 { return -2; }
-        let mut buf: Vec<u8> = Vec::new();
+    fn read_fat(path: &str) -> Option<alloc::vec::Vec<u8>> {
+        let fd = unsafe { crate::kernel::fat::open(path.as_bytes(), 0) };
+        if fd < 0 { return None; }
+        let mut buf = alloc::vec::Vec::new();
         let mut tmp = [0u8; 512];
         loop {
             let n = unsafe { crate::kernel::fat::read_fd(fd as i32, &mut tmp) };
@@ -1974,71 +1969,46 @@ impl KernelRuntime {
             buf.extend_from_slice(&tmp[..n as usize]);
         }
         let _ = unsafe { crate::kernel::fat::close(fd as i32) };
-        if buf.is_empty() { return -2; }
-        let path_str = core::str::from_utf8(path).unwrap_or("");
-        let prog_name = path_str.trim_end_matches('/').rsplit('/').next().unwrap_or(path_str);
-        self.exec_binary(buf.into(), prog_name, extra_args)
+        (!buf.is_empty()).then_some(buf)
     }
 
-    /// Load `binary` into a fresh address space and replace the current task.
-    /// `prog_name` is the argv[0] string; `extra_args` is the space-separated
-    /// argument string (argv[1..]).  On success this never returns.
-    fn exec_binary(&mut self, binary: alloc::borrow::Cow<'_, [u8]>, prog_name: &str, extra_args: &str) -> i64 {
-        extern crate alloc;
-        use alloc::vec::Vec;
-        use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX, EXIT_PREEMPTED,
-                                       USER_SIGTRAMP, SIGTRAMP_BYTES, write_argv_to_stack};
+    /// Replace the current program with `image`. On success this never returns.
+    fn exec_image(
+        &mut self, path: &[u8],
+        image: Result<crate::kernel::proc::image::Image, crate::kernel::elf_loader::LoadError>,
+    ) -> i64 {
+        use crate::kernel::elf_loader::LoadError;
+        use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX, EXIT_PREEMPTED};
         use crate::kernel::paging_allocator as pa;
         use crate::kernel::fs::ramfs::FdTable;
 
-        const PAGE_SIZE:        usize = 4096;
-        const USER_STACK_TOP:   u64   = 0x0080_0000;
-        const USER_STACK_PAGES: usize = 64; // 256 KB
-        const USER_CODE_ADDR:   u64   = 0x0040_0000;
-        let stack_base = USER_STACK_TOP - (USER_STACK_PAGES * PAGE_SIZE) as u64;
-
-        // Create a fresh page table.
-        let new_cr3 = match unsafe { pa::create_user_page_table() } {
-            Some(cr3) => cr3,
-            None      => return -4,
+        let image = match image {
+            Ok(image) => image,
+            Err(e) => {
+                unsafe {
+                    SERIAL_PORT.write_str("exec: cannot start '");
+                    SERIAL_PORT.write_str(core::str::from_utf8(path).unwrap_or("?"));
+                    SERIAL_PORT.write_str("': ");
+                    SERIAL_PORT.write_str(e.message());
+                    SERIAL_PORT.write_str("\n");
+                }
+                return match e {
+                    LoadError::Invalid(_)       => -1,
+                    LoadError::NoMemory         => -4,
+                    LoadError::NoInterpreter    => -2, // ENOENT, as on Linux
+                    LoadError::TooManyArguments => -7, // E2BIG, as on Linux
+                };
+            }
         };
 
-        // Map user stack.
-        if unsafe { pa::map_user_region_in(new_cr3, stack_base, USER_STACK_PAGES, true, false) }.is_err() {
-            return -4;
-        }
-
-        // Map signal trampoline.
-        if unsafe { pa::map_user_region_in(new_cr3, USER_SIGTRAMP, 1, true, true) }.is_ok() {
-            unsafe { pa::copy_to_region_in(new_cr3, USER_SIGTRAMP, SIGTRAMP_BYTES); }
-        }
-
-        // Load ELF or flat binary into the new CR3.
-        let entry = if crate::kernel::elf_loader::is_elf(&binary) {
-            match unsafe { crate::kernel::elf_loader::load_in(&binary, new_cr3) } {
-                Ok(e)  => e,
-                Err(_) => return -1,
-            }
-        } else {
-            let npages = binary.len().div_ceil(PAGE_SIZE);
-            if unsafe { pa::map_user_region_in(new_cr3, USER_CODE_ADDR, npages, true, true) }.is_err() {
-                return -4;
-            }
-            unsafe { pa::copy_to_region_in(new_cr3, USER_CODE_ADDR, &binary); }
-            USER_CODE_ADDR
+        let mut exe = [0u8; crate::kernel::scheduler::CWD_MAX];
+        let exe = {
+            let path = core::str::from_utf8(path).unwrap_or("").trim_end_matches('\0');
+            let abs = if path.contains('/') { crate::kernel::vfs::absolute(path) } else { path.into() };
+            let len = abs.len().min(exe.len());
+            exe[..len].copy_from_slice(&abs.as_bytes()[..len]);
+            &exe[..len]
         };
-        let phdrs = crate::kernel::elf_loader::program_headers(&binary);
-        // On success this function never returns, so nothing would free it later.
-        drop(binary);
-
-        // Build argv: argv[0] = prog_name, then split extra_args by whitespace.
-        let mut argv_buf: Vec<&str> = Vec::new();
-        argv_buf.push(prog_name);
-        for token in extra_args.split_ascii_whitespace() {
-            if argv_buf.len() >= 31 { break; }
-            argv_buf.push(token);
-        }
-        let initial_rsp = unsafe { write_argv_to_stack(new_cr3, USER_STACK_TOP, &argv_buf, phdrs) };
 
         // Nothing can fail from here on. The other threads end now.
         unsafe { crate::kernel::scheduler::become_only_thread(); }
@@ -2060,10 +2030,11 @@ impl KernelRuntime {
                 (*task).fd_table.entries[1],
                 (*task).fd_table.entries[2],
             ];
-            (*task).cr3         = new_cr3;
-            (*task).entry       = entry;
+            (*task).cr3         = image.cr3;
+            (*task).entry       = image.entry;
+            (*task).set_exe(exe);
             (*task).first_run   = true;
-            (*task).initial_rsp = initial_rsp;
+            (*task).initial_rsp = image.rsp;
             (*task).fd_table.close_from(3);
             (*task).fd_table    = FdTable::new();
             (*task).fd_table.entries[0] = saved_std[0];
@@ -2073,7 +2044,7 @@ impl KernelRuntime {
             // The new image has none of the old one's memory or registers.
             (*task).heap_end    = 0;
             (*task).fs_base     = 0;
-            (*task).mmap        = crate::kernel::proc::mmap::MmapTable::new();
+            (*task).mmap        = image.mmap;
             (*task).fpu         = crate::kernel::proc::fpu::FpuState::new();
         }
 
@@ -2088,6 +2059,183 @@ impl KernelRuntime {
             crate::kernel::user_mode::CURRENT_SYSCALL_CTX = None;
             crate::kernel::user_mode::exit_to_kernel(EXIT_PREEMPTED);
         }
+    }
+}
+
+/// `execve` as Linux programs call it: `argv` and `envp` are arrays of string
+/// pointers, ended by a null one. Returns only if it fails.
+pub unsafe fn linux_execve(path: u64, argv: u64, envp: u64) -> i64 {
+    const EFAULT: i64 = -14;
+    let mut runtime = KernelRuntime;
+    // The strings stay readable where they are until the old memory is freed.
+    let strings = unsafe { (user_string(path), user_strings(argv), user_strings(envp)) };
+    let (Some(path), Some(args), Some(env)) = strings else { return EFAULT };
+
+    let Some(binary) = KernelRuntime::find_program(path) else { return crate::kernel::fs::ENOENT };
+    let image = unsafe { crate::kernel::proc::image::build(&binary, &args, &env) };
+    // As in `exec_native`: what follows does not return.
+    drop(binary);
+    drop(args);
+    drop(env);
+    match runtime.exec_image(path, image) {
+        -1 => -8,  // ENOEXEC
+        -4 => -12, // ENOMEM
+        e  => e,
+    }
+}
+
+/// `wait4` as Linux programs call it: returns the child's pid and describes its
+/// end in `*status`. (The native call returns the exit code instead.)
+pub unsafe fn linux_wait4(pid: i32, status: u64, options: u64) -> i64 {
+    use crate::kernel::scheduler::{SCHED, MAX_TASKS, TaskState};
+    const WNOHANG: u64  = 1;
+    const EFAULT:  i64  = -14;
+    const ECHILD:  i64  = -10;
+    let me = KernelRuntime.current_pid() as u8;
+
+    let mut any = false;
+    for slot in 0..MAX_TASKS {
+        let task = unsafe { &raw mut (*(&raw mut SCHED)).tasks[slot] };
+        unsafe {
+            // Process groups are not told apart: 0 and below mean any child.
+            let wanted = (*task).leader == slot && (*task).parent_pid == me && (*task).state != TaskState::Empty
+                && (pid <= 0 || (*task).pid as i32 == pid);
+            if !wanted { continue; }
+            any = true;
+            // One that still has its memory is about to be cleaned up.
+            let TaskState::Dead(code) = (*task).state else { continue };
+            if (*task).cr3 != 0 { continue; }
+            let word = match (*task).killed_by {
+                0      => (code as u32 & 0xFF) << 8,
+                signal => signal as u32,
+            };
+            if status != 0 && !crate::kernel::paging_allocator::put_user_u32(status, word) { return EFAULT; }
+            let ended = (*task).pid;
+            (*task).state      = TaskState::Empty;
+            (*task).pid        = 0;
+            (*task).parent_pid = 0;
+            return ended as i64;
+        }
+    }
+    if !any { return ECHILD; }
+    if options & WNOHANG == 0 {
+        unsafe { wait_and_restart_syscall(); }
+        return -11; // EAGAIN: could not wait
+    }
+    0
+}
+
+/// A NUL-terminated string of the running program, or `None` if the pointer
+/// is bad. One that never ends is cut at 64 KB, which is too long for `exec`.
+pub unsafe fn user_string(ptr: u64) -> Option<&'static [u8]> {
+    use crate::kernel::paging_allocator::is_page_mapped_current;
+    super::syscall_core::validate_user_range(ptr, 1).ok()?;
+    if !unsafe { is_page_mapped_current(ptr) } { return None; }
+    let mut len = 0;
+    while len < 64 * 1024 {
+        let at = ptr + len;
+        if at % 4096 == 0 && !unsafe { is_page_mapped_current(at) } { return None; }
+        if unsafe { *(at as *const u8) } == 0 { break; }
+        len += 1;
+    }
+    Some(unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) })
+}
+
+/// The strings of an `argv` or `envp` array. A null array is an empty one.
+unsafe fn user_strings(array: u64) -> Option<alloc::vec::Vec<&'static [u8]>> {
+    use crate::kernel::paging_allocator::is_page_mapped_current;
+    let mut list = alloc::vec::Vec::new();
+    if array == 0 { return Some(list); }
+    if array % 8 != 0 { return None; }
+    // More pointers than this cannot fit on the new stack anyway.
+    while list.len() <= 8192 {
+        let at = array.checked_add(list.len() as u64 * 8)?;
+        super::syscall_core::validate_user_range(at, 8).ok()?;
+        if !unsafe { is_page_mapped_current(at) } { return None; }
+        match unsafe { *(at as *const u64) } {
+            0 => break,
+            s => list.push(unsafe { user_string(s)? }),
+        }
+    }
+    Some(list)
+}
+
+const PROT_WRITE: u64 = 2;
+const PROT_EXEC:  u64 = 4;
+
+/// `mmap` as Linux programs call it (native ones use `mmap_anon`).
+///
+/// A mapped file is a copy: its bytes are read in now, and nothing the program
+/// writes goes back. That is what MAP_PRIVATE means; a shared mapping is
+/// allowed only when it cannot be written.
+///
+/// Must run in the calling program's address space.
+pub unsafe fn linux_mmap(hint: u64, len: u64, prot: u64, flags: u64, fd: i32, offset: u64) -> i64 {
+    use crate::kernel::paging_allocator as pa;
+    use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
+    use crate::kernel::fs::{EBADF, EEXIST, EINVAL};
+    const MAP_SHARED:          u64 = 0x01;
+    const MAP_FIXED:           u64 = 0x10;
+    const MAP_ANONYMOUS:       u64 = 0x20;
+    const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
+    const ENOMEM: i64 = -12;
+    const ENODEV: i64 = -19;
+
+    let from_file = flags & MAP_ANONYMOUS == 0;
+    let no_replace = flags & MAP_FIXED_NOREPLACE != 0;
+    let fixed = no_replace || flags & MAP_FIXED != 0;
+    if len == 0 || (fixed && hint % 4096 != 0) { return EINVAL; }
+
+    let mut runtime = KernelRuntime;
+    if from_file {
+        if offset % 4096 != 0 || offset > i64::MAX as u64 { return EINVAL; }
+        // Pipes, terminals and directories have no position, and no pages.
+        match runtime.lseek_impl(fd, 0, 1) {
+            EBADF           => return EBADF,
+            e if e < 0      => return ENODEV,
+            _ => {}
+        }
+        if flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 { return ENODEV; }
+    }
+
+    unsafe {
+        let task  = &raw mut (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX];
+        let cr3   = (*task).cr3;
+        let table = &mut (*task).mmap;
+        let pages = len.div_ceil(4096);
+
+        let base = if fixed {
+            if no_replace && !table.is_free(hint, pages) { return EEXIST; }
+            if !table.reserve_at(hint, pages) { return ENOMEM; }
+            pa::unmap_user_region_in(cr3, hint, pages as usize);
+            hint
+        } else if table.is_free(hint, pages) && table.reserve_at(hint, pages) {
+            hint
+        } else {
+            let Some(base) = table.reserve(pages) else { return ENOMEM };
+            base
+        };
+        let undo = |error| {
+            pa::unmap_user_region_in(cr3, base, pages as usize);
+            (*task).mmap.release(base, pages);
+            error
+        };
+        if pa::map_user_region_in(cr3, base, pages as usize, true, prot & PROT_EXEC != 0).is_err() {
+            return undo(ENOMEM);
+        }
+
+        // What the file does not cover stays zero.
+        let mut done = 0;
+        while from_file && done < len {
+            match runtime.pread64_impl(fd, base + done, len - done, (offset + done) as i64) {
+                0          => break,
+                e if e < 0 => return undo(crate::kernel::fs::EIO),
+                n          => done += n as u64,
+            }
+        }
+
+        if prot == 0 { pa::set_access_current(base, pages as usize, false, false); }
+        base as i64
     }
 }
 

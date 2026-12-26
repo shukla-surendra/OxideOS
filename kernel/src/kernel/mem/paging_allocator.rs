@@ -949,6 +949,7 @@ pub unsafe fn map_user_region_in(
         if let Err(e) = unsafe {
             ptm.map(page_virt, phys, flags, &mut inner.frame_allocator)
         } {
+            inner.frame_allocator.free_frame(phys);
             result = Err(e); break;
         }
     }
@@ -1375,14 +1376,16 @@ pub unsafe fn with_page_table<T>(cr3_phys: u64, f: impl FnOnce() -> T) -> T {
     }
 }
 
-/// Let the running program use its pages from `addr` on, or not at all: the
-/// PROT_NONE kind of protection, which thread libraries put below each stack.
-pub unsafe fn set_user_access_current(addr: u64, num_pages: usize, allowed: bool) {
+/// Set what the running program may do with `num_pages` pages at `addr`:
+/// nothing at all, or read and write, and run code there if `execute`.
+/// Pages that are not mapped are skipped.
+pub unsafe fn set_access_current(addr: u64, num_pages: usize, access: bool, execute: bool) {
     for page in 0..num_pages {
         let virt = addr + (page * 4096) as u64;
         let Some(entry) = (unsafe { leaf_entry_current(virt) }) else { continue };
         unsafe {
-            if allowed { *entry |= PageTableFlags::USER } else { *entry &= !PageTableFlags::USER }
+            if access { *entry |= PageTableFlags::USER } else { *entry &= !PageTableFlags::USER }
+            if execute { *entry &= !PageTableFlags::NO_EXECUTE } else { *entry |= PageTableFlags::NO_EXECUTE & entry_flags_mask() }
             core::arch::asm!("invlpg [{}]", in(reg) virt);
         }
     }
