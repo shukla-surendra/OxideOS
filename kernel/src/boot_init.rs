@@ -67,8 +67,7 @@ pub unsafe fn init_interrupt_system() {
 pub unsafe fn init_memory_and_fs(
     memory_map: &limine::request::MemoryMapRequest,
 ) {
-    use crate::kernel::{fs::{ramfs::RAMFS, rootfs}, procfs, env, ata, disk_store, diskfs, mbr, fat, ext2, net};
-    use crate::kernel::mbr::PTYPE_LINUX;
+    use crate::kernel::{fs::{ramfs::RAMFS, rootfs}, procfs, env, ata, disk_store, diskfs, mbr, fat, net};
 
     paging_allocator::init_paging_heap(memory_map);
     SERIAL_PORT.write_str("✓ Paging allocator initialized\n");
@@ -89,23 +88,7 @@ pub unsafe fn init_memory_and_fs(
     mbr::init();
     fat::init();
 
-    // Root filesystem: a whole-disk ext2 on the secondary slave (what the
-    // Makefile attaches), else a Linux partition on the primary disk.
-    let mut mounted = ext2::init(3, 0);
-    if !mounted {
-        let mbr = unsafe { &*core::ptr::addr_of!(mbr::MBR) };
-        if !mbr.whole_disk {
-            if let Some(p) = mbr.entries.iter().find(|p| p.partition_type == PTYPE_LINUX && p.start_lba > 0) {
-                mounted = ext2::init(0, p.start_lba);
-            }
-        }
-    }
-    if mounted {
-        rootfs::populate();
-        SERIAL_PORT.write_str("✓ Root filesystem: ext2 (persistent)\n");
-    } else {
-        SERIAL_PORT.write_str("! Root filesystem: RamFS — files will be lost at power-off\n");
-    }
+    unsafe { rootfs::mount(); }
     diskfs::populate();
     SERIAL_PORT.write_str("✓ diskfs populated\n");
 

@@ -93,11 +93,11 @@ pub mod stdin {
     pub fn clear() {}
 }
 
-// ── ata + disk_store + diskfs: REAL storage stack over virtio-blk ────────────
-// The virtio-blk driver exposes the exact drivers/ata.rs API, so the portable
+// ── ata + disk_store + diskfs: REAL storage stack over disks.rs ──────────────
+// disks.rs exposes the drivers/ata.rs API, so the portable
 // x86 storage modules compile here unchanged (`super::ata` / flat-path uses
 // resolve to the re-exports below, same #[path] trick as ramfs).
-pub use crate::kernel::arch::aarch64::virtio_blk as ata;
+pub use crate::kernel::arch::aarch64::disks as ata;
 
 #[path = "drivers/disk_store.rs"]
 pub mod disk_store;
@@ -116,19 +116,8 @@ pub mod pipe {
     pub unsafe fn close(_fd: i32) -> i64 { 0 }
 }
 
-/// ext2 is never mounted here, so `/` stays on RamFS (see fs/rootfs.rs).
-pub mod ext2 {
-    pub fn is_ready() -> bool { false }
-    pub unsafe fn is_dir(_path: &[u8]) -> bool { false }
-    pub unsafe fn open(_path: &[u8], _flags: u32) -> i64 { -1 }
-    pub unsafe fn mkdir(_path: &[u8]) -> i64 { -1 }
-    pub unsafe fn unlink(_path: &[u8]) -> i64 { -1 }
-    pub unsafe fn list_dir_raw(_path: &[u8], _out: &mut [u8]) -> i64 { -1 }
-    pub unsafe fn read_fd(_fd: i32, _buf: &mut [u8]) -> i64 { -1 }
-    pub unsafe fn write_fd(_fd: i32, _buf: &[u8]) -> i64 { -1 }
-    pub unsafe fn addref(_fd: i32) {}
-    pub unsafe fn close(_fd: i32) -> i64 { 0 }
-}
+#[path = "fs/ext2.rs"]
+pub mod ext2;
 
 pub mod user_mode {
     /// Console bytes from (future) user processes — nowhere to go yet.
@@ -236,7 +225,8 @@ pub mod interrupts {
     /// Drain pending virtio-input events (mouse *and* keyboard — one queue
     /// drain services every device).  Returns true if anything arrived.
     pub unsafe fn poll_mouse_data() -> bool {
-        unsafe { crate::kernel::arch::aarch64::virtio_input::poll() }
+        use crate::kernel::arch::aarch64::{virtio_input, xhci};
+        unsafe { virtio_input::poll() | xhci::poll() }
     }
 }
 

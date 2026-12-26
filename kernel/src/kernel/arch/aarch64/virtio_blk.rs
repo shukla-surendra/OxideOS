@@ -9,13 +9,7 @@
 //! of the aarch64 port until the GIC lands; QEMU completes requests in
 //! microseconds, so the spin is short.
 //!
-//! The public API mirrors `drivers/ata.rs` exactly, and this module is
-//! re-exported as the flat `crate::kernel::ata` path on aarch64 — so the
-//! portable storage stack (mbr, fat, disk_store, diskfs) and its GUI
-//! callers compile and run unchanged on top of it.  Following the x86
-//! convention, the first block device found is logical disk 0 (FAT16 /
-//! record store) and the second is logical disk 3 (the "secondary" slot
-//! the ext2/installer path uses).
+//! `disks.rs` numbers the disks and gives the filesystem code its interface.
 //!
 //! Registers are reached through the Limine HHDM; ring and request buffers
 //! come from the kernel heap (also in the HHDM), so `phys = virt - hhdm`.
@@ -91,7 +85,7 @@ struct VirtqDesc {
 }
 
 /// One initialised virtio-blk device with a single reusable request chain.
-struct BlkDev {
+pub struct BlkDev {
     regs: u64, // virtual base of the MMIO register block
     desc: *mut VirtqDesc,
     avail: *mut u8, // flags u16, idx u16, ring[QUEUE_SIZE] u16
@@ -99,14 +93,8 @@ struct BlkDev {
     req: *mut u8,   // request page: header @0, status @16, data @512
     avail_idx: u16,
     last_used: u16,
-    capacity: u64, // device size in 512-byte sectors
+    pub capacity: u64, // device size in 512-byte sectors
 }
-
-/// Logical disk table with ata.rs index semantics: slot 0 = primary data
-/// disk (FAT16 + record store), slot 3 = secondary disk.  Probe order maps
-/// the first device found to 0, the second to 3, then 1 and 2.
-static mut DISKS: [Option<BlkDev>; 4] = [None, None, None, None];
-const PROBE_TO_LOGICAL: [usize; 4] = [0, 3, 1, 2];
 
 // Request-page offsets.
 const REQ_HDR: usize = 0; // 16-byte {type u32, reserved u32, sector u64}
@@ -131,21 +119,17 @@ unsafe fn write_u16(p: *mut u8, v: u16) {
     unsafe { (p as *mut u16).write_volatile(v) }
 }
 
-fn disks() -> &'static mut [Option<BlkDev>; 4] {
-    unsafe { &mut *core::ptr::addr_of_mut!(DISKS) }
-}
-
 // ── Initialisation ───────────────────────────────────────────────────────────
 
 /// Probe the virtio-mmio window and bring up every block device found.
 /// Requires the heap and the Limine HHDM.  Call once during boot.
 pub unsafe fn init() {
+    if !super::platform::is_qemu_virt() { return; }
     let Some(hhdm) = crate::HHDM_REQUEST.get_response().map(|r| r.offset()) else {
         unsafe { SERIAL_PORT.write_str("virtio-blk: no HHDM response, skipping\n"); }
         return;
     };
 
-    let mut found = 0usize;
     for slot in 0..MMIO_SLOTS {
         let base = hhdm + MMIO_BASE + slot * MMIO_STRIDE;
         unsafe {
@@ -159,24 +143,10 @@ pub unsafe fn init() {
             if version != 1 && version != 2 {
                 continue;
             }
-            if found >= PROBE_TO_LOGICAL.len() {
-                break;
-            }
             if let Some(dev) = init_device(base, version, hhdm) {
-                let logical = PROBE_TO_LOGICAL[found];
-                SERIAL_PORT.write_str("virtio-blk: disk");
-                SERIAL_PORT.write_decimal(logical as u32);
-                SERIAL_PORT.write_str(" ready, ");
-                SERIAL_PORT.write_decimal((dev.capacity / 2048) as u32);
-                SERIAL_PORT.write_str(" MB\n");
-                disks()[logical] = Some(dev);
-                found += 1;
+                super::disks::add(super::disks::Disk::Virtio(dev));
             }
         }
-    }
-
-    if found == 0 {
-        unsafe { SERIAL_PORT.write_str("virtio-blk: no block devices found\n"); }
     }
 }
 
@@ -355,103 +325,23 @@ unsafe fn request(dev: &mut BlkDev, write: bool, lba: u64) -> bool {
     }
 }
 
-// ── Public API (mirrors drivers/ata.rs) ──────────────────────────────────────
+// ── Transfers, one 512-byte sector at a time (called by disks.rs) ────────────
 
-pub fn is_present() -> bool {
-    disks()[0].is_some()
-}
-pub fn is_present_sec() -> bool {
-    disks()[3].is_some()
-}
-pub fn is_present_at(idx: usize) -> bool {
-    idx < 4 && disks()[idx].is_some()
-}
-pub fn sector_count() -> u32 {
-    disks()[0].as_ref().map(|d| d.capacity as u32).unwrap_or(0)
-}
-pub fn sector_count_sec() -> u32 {
-    disks()[3].as_ref().map(|d| d.capacity as u32).unwrap_or(0)
-}
-pub fn disk_count() -> usize {
-    disks().iter().filter(|d| d.is_some()).count()
-}
-/// (sectors, slave, lba48) — the last two only exist for ATA; report
-/// not-slave and full-LBA so diskfs prints sensible values.
-pub fn disk_info(idx: usize) -> Option<(u64, bool, bool)> {
-    if idx >= 4 {
-        return None;
+impl BlkDev {
+    pub unsafe fn read(&mut self, lba: u64, buf: &mut [u8]) -> bool {
+        unsafe {
+            if !request(self, false, lba) { return false; }
+            fence(Ordering::Acquire);
+            core::ptr::copy_nonoverlapping(self.req.add(REQ_DATA), buf.as_mut_ptr(), 512);
+        }
+        true
     }
-    disks()[idx].as_ref().map(|d| (d.capacity, false, true))
-}
 
-/// Read one 512-byte sector from logical disk `idx` at the given LBA.
-pub unsafe fn read_sector(idx: usize, lba: u32, buf: &mut [u8; 512]) -> bool {
-    if idx >= 4 {
-        return false;
-    }
-    let Some(dev) = disks()[idx].as_mut() else {
-        return false;
-    };
-    if (lba as u64) >= dev.capacity {
-        return false;
-    }
-    if !unsafe { request(dev, false, lba as u64) } {
-        return false;
-    }
-    unsafe {
-        fence(Ordering::Acquire);
-        core::ptr::copy_nonoverlapping(dev.req.add(REQ_DATA), buf.as_mut_ptr(), 512);
-    }
-    true
-}
-
-/// Write one 512-byte sector to logical disk `idx` at the given LBA.
-pub unsafe fn write_sector(idx: usize, lba: u32, buf: &[u8; 512]) -> bool {
-    if idx >= 4 {
-        return false;
-    }
-    let Some(dev) = disks()[idx].as_mut() else {
-        return false;
-    };
-    if (lba as u64) >= dev.capacity {
-        return false;
-    }
-    unsafe {
-        core::ptr::copy_nonoverlapping(buf.as_ptr(), dev.req.add(REQ_DATA), 512);
-        fence(Ordering::Release);
-        request(dev, true, lba as u64)
-    }
-}
-
-// ── Legacy per-bus wrappers (ata.rs parity) ──────────────────────────────────
-
-pub unsafe fn read_sector_sec(lba: u32, buf: &mut [u8; 512]) -> bool {
-    unsafe { read_sector(3, lba, buf) }
-}
-pub unsafe fn write_sector_sec(lba: u32, buf: &[u8; 512]) -> bool {
-    unsafe { write_sector(3, lba, buf) }
-}
-
-/// Read `count` consecutive sectors into `buf` (must hold count*512 bytes).
-pub unsafe fn read_sectors(idx: usize, lba: u32, count: u32, buf: &mut [u8]) -> bool {
-    for i in 0..count {
-        let chunk = &mut buf[(i as usize) * 512..][..512];
-        let chunk: &mut [u8; 512] = chunk.try_into().unwrap();
-        if !unsafe { read_sector(idx, lba + i, chunk) } {
-            return false;
+    pub unsafe fn write(&mut self, lba: u64, buf: &[u8]) -> bool {
+        unsafe {
+            core::ptr::copy_nonoverlapping(buf.as_ptr(), self.req.add(REQ_DATA), 512);
+            fence(Ordering::Release);
+            request(self, true, lba)
         }
     }
-    true
-}
-
-/// Write `count` consecutive sectors from `buf` (must hold count*512 bytes).
-pub unsafe fn write_sectors(idx: usize, lba: u32, count: u32, buf: &[u8]) -> bool {
-    for i in 0..count {
-        let chunk = &buf[(i as usize) * 512..][..512];
-        let chunk: &[u8; 512] = chunk.try_into().unwrap();
-        if !unsafe { write_sector(idx, lba + i, chunk) } {
-            return false;
-        }
-    }
-    true
 }

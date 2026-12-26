@@ -93,6 +93,12 @@ impl MouseCursor {
         self.y = self.y.max(0).min((screen_height - 1) as i64);
     }
 
+    /// Jump to a position; the caller keeps it on the screen.
+    pub fn move_to(&mut self, x: i64, y: i64) {
+        self.x = x;
+        self.y = y;
+    }
+
     pub fn get_position(&self) -> (i64, i64) {
         (self.x, self.y)
     }

@@ -25,7 +25,7 @@ pub const BUILD_DATE:  &str = env!("OXIDE_BUILD_DATE");
 
 // ── Stable metadata ───────────────────────────────────────────────────────────
 pub const NAME:        &str = "OxideOS";
-pub const ARCH:        &str = "x86_64";
+pub const ARCH:        &str = if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" };
 pub const BOOTLOADER:  &str = "Limine v9";
 pub const KERNEL_LANG: &str = "Rust (no_std)";
 
@@ -56,4 +56,7 @@ pub const ETC_VERSION:  &str = env!("OXIDE_ETC_VERSION");
 pub const DISPLAY_NAME_VER: &str = concat!("OxideOS  v", env!("OXIDE_VERSION"));
 
 /// Architecture + bootloader line for the sysinfo panel.
+#[cfg(target_arch = "x86_64")]
 pub const DISPLAY_ARCH_LINE: &str = concat!("x86_64  ", env!("OXIDE_CODENAME"), " release");
+#[cfg(target_arch = "aarch64")]
+pub const DISPLAY_ARCH_LINE: &str = concat!("aarch64  ", env!("OXIDE_CODENAME"), " release");
