@@ -1378,7 +1378,7 @@ impl Browser {
             lines.extend(msg_lines);
             add(lines, "", C_TEXT);
             if cert_err {
-                add(lines, "OxideBrowser checks every HTTPS site's certificate against Mozilla's list of", C_TEXT);
+                add(lines, "OxideBrowser checks every HTTPS site's certificate against a built-in list of", C_TEXT);
                 add(lines, "trusted authorities. This one failed, so someone could be impersonating the site,", C_TEXT);
                 add(lines, "and the page was not loaded.", C_TEXT);
                 if clock_hint {
@@ -1711,7 +1711,7 @@ fn make_home_page() -> PageContent {
     add("Limitations", C_H2, None);
     add("", C_TEXT, None);
     add("* Text only: no images, CSS or JavaScript", C_TEXT, None);
-    add("* HTTPS needs TLS 1.3; certificates are checked against Mozilla's trusted roots", C_TEXT, None);
+    add("* HTTPS needs TLS 1.3; certificates are checked against built-in trusted roots", C_TEXT, None);
     add("* No compression, cookies or forms", C_TEXT, None);
 
     PageContent { lines, links, title: FixStr::new() }

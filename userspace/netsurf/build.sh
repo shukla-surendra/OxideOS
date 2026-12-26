@@ -39,6 +39,7 @@ step() { # name function: run once, output to a log
     touch "$B/.done-$1"
 }
 
+[ -f "$HERE/../browser/certs/ca-roots.der" ] || python3 "$HERE/../browser/certs/update-roots.py"
 fetch https://download.netsurf-browser.org/netsurf/releases/source-full/netsurf-all-3.11.tar.gz 4dea880ff3c2f698bfd62c982b259340f9abcd7f67e6c8eb2b32c61f71644b7b netsurf-all-3.11
 fetch https://zlib.net/fossils/zlib-1.3.1.tar.gz 9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23 zlib
 fetch https://download.sourceforge.net/libpng/libpng-1.6.44.tar.gz 8c25a7792099a0089fa1cc76c94260d0bb3f1ec52b93671b572f8bb61577b732 libpng
@@ -132,7 +133,7 @@ blobs() { # assembly file with the files that are linked into the program
     blob oxide_font_serif_bold "$fonts/DejaVuSerif-Bold.ttf"
     blob oxide_font_mono "$fonts/DejaVuSansMono.ttf"
     blob oxide_font_mono_bold "$fonts/DejaVuSansMono-Bold.ttf"
-    blob oxide_ca_roots "$HERE/../browser/certs/mozilla-roots.der"
+    blob oxide_ca_roots "$HERE/../browser/certs/ca-roots.der"
     for f in Messages adblock.css credits.html default.css favicon.png internal.css licence.html \
              netsurf.png quirks.css welcome.html; do
         local src=$res/$f
