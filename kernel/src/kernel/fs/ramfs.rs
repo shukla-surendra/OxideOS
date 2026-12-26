@@ -589,7 +589,19 @@ impl RamFs {
     pub fn remove_file(&mut self, path: &str) -> Result<usize, i64> {
         let idx = self.resolve(path).ok_or(ENOENT)?;
         if self.inodes[idx].kind == NodeKind::Directory { return Err(EISDIR); }
+        Ok(self.remove_inode(idx))
+    }
 
+    /// Remove an empty directory. Returns its inode index, like `remove_file`.
+    pub fn remove_dir(&mut self, path: &str) -> Result<usize, i64> {
+        let idx = self.resolve(path).ok_or(ENOENT)?;
+        if self.inodes[idx].kind != NodeKind::Directory { return Err(ENOTDIR); }
+        if idx == 0 { return Err(EINVAL); }
+        if self.inodes.iter().any(|n| n.parent_idx == idx) { return Err(super::ENOTEMPTY); }
+        Ok(self.remove_inode(idx))
+    }
+
+    fn remove_inode(&mut self, idx: usize) -> usize {
         // Shift all inode parent references that are above the removed index.
         for inode in self.inodes.iter_mut() {
             if inode.parent_idx != ROOT_PARENT && inode.parent_idx > idx {
@@ -597,7 +609,7 @@ impl RamFs {
             }
         }
         self.inodes.remove(idx);
-        Ok(idx)
+        idx
     }
 
     /// Rename a file from `old_path` to `new_path`.

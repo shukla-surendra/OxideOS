@@ -76,18 +76,20 @@ pub fn irq_restore(was_enabled: bool) {
 
 /// Sleep the CPU until the next interrupt.
 ///
-/// Both arches now genuinely idle: `hlt` on x86, `wfi` on aarch64.  aarch64
-/// used `wfe` plus a generic-timer event stream during bring-up, because
-/// without a programmed GIC no interrupt could ever become pending and `wfi`
-/// would sleep forever — that stopgap went away with the GIC (docs/arm/
-/// 05-gic-timer-psci.md).
+/// `hlt` on x86, `wfi` on aarch64. If the aarch64 timer interrupt never arrived
+/// at boot (an interrupt controller we can't drive), nothing would end a `wfi`,
+/// so it spins until the next tick instead (docs/arm/05-gic-timer-psci.md).
 #[inline(always)]
 pub fn wait_for_interrupt() {
     unsafe {
         #[cfg(target_arch = "x86_64")]
         asm!("hlt", options(nostack, nomem, preserves_flags));
         #[cfg(target_arch = "aarch64")]
-        asm!("wfi", options(nostack, nomem, preserves_flags));
+        if super::aarch64::timer::irqs_arrive() {
+            asm!("wfi", options(nostack, nomem, preserves_flags));
+        } else {
+            super::aarch64::timer::spin_until_next_tick();
+        }
     }
 }
 

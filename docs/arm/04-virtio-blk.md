@@ -1,4 +1,4 @@
-# 04 — Persistent storage: virtio-blk + the portable FAT16 stack
+# 04 — Persistent storage: virtio-blk, SATA, ext2 and FAT16
 
 **Status: done.** Files written on aarch64 survive reboots. `/disk` (FAT16)
 works in the GUI terminal (`ls /disk`, `cat`, `mkdir`, redirects) and in
@@ -12,9 +12,9 @@ Notepad (open/save), backed by a QEMU virtio-blk disk.
    `fs/mbr.rs`, `fs/diskfs.rs`, `drivers/disk_store.rs` replace their
    `stubs.rs` stand-ins via the same `#[path]` include trick already used
    for ramfs. Zero changes to those files.
-3. **Boot wiring** (`main.rs` Stage 4.5): RamFS init → virtio-blk probe →
-   record-store mount attempt → `diskfs::populate()` → MBR parse → FAT16
-   mount. Same order as the x86 `boot_init` path.
+3. **Boot wiring** (`main.rs` Stage 4.5): RamFS init → disk probe →
+   record-store mount attempt → MBR parse → FAT16 mount → ext2 root →
+   `diskfs::populate()`. Same order as the x86 `boot_init` path.
 4. **Makefile**: `VBLK_FLAG` attaches `oxide_disk.img` to every aarch64 run
    target as a `virtio-blk-device`; the `disk` target now creates a true
    FAT16 image (see "bugs found" below).
@@ -50,23 +50,47 @@ Limine HHDM, so `phys = virt − hhdm_offset` — no page tables needed.
 
 `fat.rs`, `mbr.rs` and `disk_store.rs` call `crate::kernel::ata::…`
 (`read_sector(idx, lba, buf)`, `write_sector`, `is_present*`, `disk_info`).
-The driver exports **exactly that API**, and on aarch64 the flat path is
+`disks.rs` exports **exactly that API** over both disk drivers, and on aarch64 the flat path is
 re-pointed in `stubs.rs`:
 
 ```rust
-pub use crate::kernel::arch::aarch64::virtio_blk as ata;
+pub use crate::kernel::arch::aarch64::disks as ata;
 
 #[path = "drivers/disk_store.rs"] pub mod disk_store;
 #[path = "fs/diskfs.rs"]          pub mod diskfs;
 #[path = "fs/mbr.rs"]             pub mod mbr;
 #[path = "fs/fat.rs"]             pub mod fat;
+#[path = "fs/ext2.rs"]            pub mod ext2;
 ```
 
-Logical disk indices keep ATA semantics: the first virtio-blk device found
+Logical disk indices keep ATA semantics: the first disk found
 is disk **0** (FAT16 `/disk`), the second maps to disk **3** — the
-"secondary" slot the x86 ext2/installer path expects (`PROBE_TO_LOGICAL =
+"secondary" slot the x86 ext2/installer path expects (`ORDER =
 [0, 3, 1, 2]`). GUI callers (terminal, Notepad, File Manager, diskinfo)
 needed no changes at all.
+
+## The ext2 root and SATA
+
+As on x86, `/` is on ext2 when there is an ext2 disk and in RAM otherwise.
+`rootfs::mount()` looks for it on both: a whole-disk ext2 on any disk, then a
+Linux partition on disk 0.
+
+`ahci.rs` drives SATA disks, which is what VMware Fusion has. It is polled,
+runs one command at a time and flushes the disk's cache after every write, so
+a finished write survives a power cut. CD-ROM drives are skipped.
+
+`make vmware` gives the VM a 1 GB ext2 disk and never replaces an existing
+one. `files-flat.vmdk` is a plain disk image, so with the VM shut down you can
+check it or copy a file out from the Mac (tools from `brew install e2fsprogs`):
+
+```bash
+e2fsck -fn oxide_os.vmwarevm/files-flat.vmdk
+debugfs -R 'cat /home/note.txt' oxide_os.vmwarevm/files-flat.vmdk
+```
+
+To use the SATA driver in QEMU, add `-device ich9-ahci,id=a -drive
+if=none,id=d,format=raw,file=disk.img -device ide-hd,drive=d,bus=a.0` to a
+`-M virt,highmem=off` machine.
 
 ## Bugs found in shared code (fixed for both arches)
 
@@ -96,8 +120,6 @@ read proven end to end. The FAT guard logs
 
 ## Not yet done
 
-- **ext2 on aarch64** — `fs/ext2.rs` stays stubbed; it follows the same
-  facade once ext2 write support (plan M1) stabilises.
 - **Interrupt-driven I/O** — polled until the GIC feature lands.
 - **Multi-sector requests** — `read_sectors`/`write_sectors` loop over
   single-sector requests; a single chained request per batch is a easy

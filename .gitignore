@@ -5,6 +5,7 @@
 *.img
 *.log
 *.vdi
+*.vmwarevm/
 .idea/
 .vscode/settings.json
 userspace/bin/

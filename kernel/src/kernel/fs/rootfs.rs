@@ -10,7 +10,8 @@
 extern crate alloc;
 use alloc::{string::String, vec, vec::Vec};
 
-use crate::kernel::{ext2, fs::ramfs::{RAMFS, NodeKind}};
+use crate::kernel::{ata, ext2, mbr, fs::ramfs::{RAMFS, NodeKind}};
+use crate::kernel::serial::SERIAL_PORT;
 use crate::kernel::fs::{EIO, ENOENT, O_CREAT, O_TRUNC, O_WRONLY};
 
 /// True if `path`, already known not to be under another mount point such as
@@ -30,10 +31,26 @@ fn under(path: &str, dir: &str) -> bool {
 
 fn use_ext2(path: &str) -> bool { on_ext2(path) && !is_other_mount(path) }
 
+/// Find an ext2 root and mount it: a whole disk (the secondary slave first,
+/// where the Makefile attaches it), else a Linux partition on the first disk.
+/// Call after `RAMFS`, the disks and `mbr` are initialised.
+pub unsafe fn mount() {
+    let whole = [3, 0, 1, 2].into_iter().any(|d| ata::is_present_at(d) && unsafe { ext2::init(d, 0) });
+    let mounted = whole || unsafe { mbr::ext2_lba_offset() }.is_some_and(|lba| lba > 0 && unsafe { ext2::init(0, lba) });
+    if mounted { populate(); }
+    unsafe {
+        SERIAL_PORT.write_str(if mounted {
+            "✓ Root filesystem: ext2 (persistent)\n"
+        } else {
+            "! Root filesystem: RamFS — files will be lost at power-off\n"
+        });
+    }
+}
+
 /// Prepare a freshly mounted ext2 root: create the standard directories and
 /// the default `/etc` files. Existing files are the user's and stay as they
 /// are, except `/etc/version`, which describes the running kernel.
-pub fn populate() {
+fn populate() {
     if !ext2::is_ready() { return; }
     // The empty ones are mount points, there so `ls /` shows them.
     for dir in ["/bin", "/dev", "/disk", "/etc", "/home", "/proc", "/store", "/tmp"] {
@@ -131,4 +148,38 @@ pub fn remove(path: &str) -> Result<(), i64> {
         return Ok(());
     }
     match unsafe { ext2::unlink(path.as_bytes()) } { 0 => Ok(()), e => Err(e) }
+}
+
+/// Remove an empty directory.
+pub fn remove_dir(path: &str) -> Result<(), i64> {
+    if !use_ext2(path) {
+        let idx = unsafe { RAMFS.get() }.ok_or(ENOENT)?.remove_dir(path)?;
+        crate::kernel::scheduler::on_ramfs_inode_removed(idx);
+        return Ok(());
+    }
+    match unsafe { ext2::unlink(path.as_bytes()) } { 0 => Ok(()), e => Err(e) }
+}
+
+/// `(is_dir, size, mtime)`. RamFS keeps no times, so its `mtime` is 0.
+pub fn stat(path: &str) -> Option<(bool, u64, u32)> {
+    if use_ext2(path) {
+        let st = unsafe { ext2::stat(path.as_bytes()) }?;
+        return Some((st.mode & 0xF000 == 0x4000, st.size as u64, st.mtime));
+    }
+    let fs = unsafe { RAMFS.get() }?;
+    if fs.is_dir(path) { return Some((true, 0, 0)); }
+    fs.file_size(path).map(|n| (false, n as u64, 0))
+}
+
+/// Rename within one filesystem. `None` means it can't be done in place (the
+/// paths are on different filesystems, or it is a RamFS directory).
+pub fn rename(from: &str, to: &str) -> Option<Result<(), i64>> {
+    match (use_ext2(from), use_ext2(to)) {
+        (true, true) => Some(match unsafe { ext2::rename(from.as_bytes(), to.as_bytes()) } {
+            0 => Ok(()),
+            e => Err(e),
+        }),
+        (false, false) if !is_dir(from) => Some(unsafe { RAMFS.get() }.ok_or(ENOENT).and_then(|fs| fs.rename(from, to))),
+        _ => None,
+    }
 }

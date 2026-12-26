@@ -28,12 +28,13 @@ const CONTENT_PADDING_Y: u64 = 8;
 const INPUT_HEIGHT: u64 = 24;
 
 // ── Special key events ─────────────────────────────────────────────────────
-const EVENT_ARROW_UP:    u16 = 0x100;
-const EVENT_ARROW_DOWN:  u16 = 0x101;
-const EVENT_ARROW_LEFT:  u16 = 0x102;
-const EVENT_ARROW_RIGHT: u16 = 0x103;
-const EVENT_PAGE_UP:     u16 = 0x104;
-const EVENT_PAGE_DOWN:   u16 = 0x105;
+pub const EVENT_ARROW_UP:    u16 = 0x100;
+pub const EVENT_ARROW_DOWN:  u16 = 0x101;
+pub const EVENT_ARROW_LEFT:  u16 = 0x102;
+pub const EVENT_ARROW_RIGHT: u16 = 0x103;
+pub const EVENT_PAGE_UP:     u16 = 0x104;
+pub const EVENT_PAGE_DOWN:   u16 = 0x105;
+pub const EVENT_DELETE:      u16 = 0x106;
 // Shift+arrow variants (used by notepad for selection)
 pub const EVENT_SHIFT_UP:    u16 = 0x108;
 pub const EVENT_SHIFT_DOWN:  u16 = 0x109;
@@ -159,6 +160,7 @@ unsafe fn terminal_arrow_callback(key: keyboard::ArrowKey) {
         keyboard::ArrowKey::Right => if shift { EVENT_SHIFT_RIGHT } else { EVENT_ARROW_RIGHT },
         keyboard::ArrowKey::PageUp   => EVENT_PAGE_UP,
         keyboard::ArrowKey::PageDown => EVENT_PAGE_DOWN,
+        keyboard::ArrowKey::Delete   => EVENT_DELETE,
     };
     unsafe { queue_event(event); }
 }
@@ -711,6 +713,7 @@ impl TerminalApp {
             // Plain Ctrl+V also pastes in the built-in shell (there is no
             // program here that would want a literal ^V).
             0x16              => self.paste_to_input(),
+            EVENT_DELETE      => false,
             _                 => self.handle_key(event as u8),
         }
     }
@@ -1164,8 +1167,12 @@ impl TerminalApp {
                 let labels = ["disk0 (primary master)",  "disk1 (primary slave)",
                               "disk2 (secondary master)","disk3 (secondary slave)"];
                 let ext2 = crate::kernel::ext2::is_ready();
-                let mounts = ["/disk (FAT16)", "(unmounted)", "(unmounted)",
-                              if ext2 { "/ (ext2)" } else { "(unmounted)" }];
+                let root = crate::kernel::ext2::mounted_disk();
+                let mount = |i| match i {
+                    _ if root == Some(i) => "/ (ext2)",
+                    0 => "/disk (FAT16)",
+                    _ => "(unmounted)",
+                };
                 self.push_line("ATA Disks:");
                 for i in 0..4usize {
                     if ata::is_present_at(i) {
@@ -1173,7 +1180,7 @@ impl TerminalApp {
                             let mb = secs / 2048;
                             let mode = if lba48 { "LBA48" } else { "LBA28" };
                             self.push_line(&format!("  {} : {} MB  {}  mount={}",
-                                labels[i], mb, mode, mounts[i]));
+                                labels[i], mb, mode, mount(i)));
                         }
                     } else {
                         self.push_line(&format!("  {} : not present", labels[i]));
@@ -1196,8 +1203,12 @@ impl TerminalApp {
                 } else {
                     self.push_line("  /       ramfs   (volatile, no ext2 disk)");
                 }
-                self.push_line("  /disk   fat16   (persistent, disk0)");
-                self.push_line("  /store  oxds    (record store, disk0)");
+                if unsafe { crate::kernel::fat::is_directory(b"/disk") } {
+                    self.push_line("  /disk   fat16   (persistent, disk0)");
+                }
+                if disk_store::is_mounted(0) {
+                    self.push_line("  /store  oxds    (record store, disk0)");
+                }
                 self.push_line("  /proc   procfs  (runtime info)");
                 self.push_line("  /dev    devfs   (devices)");
             }

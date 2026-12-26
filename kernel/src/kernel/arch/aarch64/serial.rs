@@ -27,6 +27,26 @@ const UARTICR: u64 = 0x44; // interrupt clear
 const FR_TXFF: u32 = 1 << 5; // transmit FIFO full
 const FR_RXFE: u32 = 1 << 4; // receive FIFO empty
 
+/// Without a UART, output goes to this buffer until it is full. To read it,
+/// suspend the VM and search its memory file for "OXIDE-BOOT-LOG".
+static mut LOG: [u8; 16384] = [0; 16384];
+static mut LOG_LEN: usize = 0;
+
+unsafe fn log_byte(byte: u8) {
+    unsafe {
+        let log = &mut *(&raw mut LOG);
+        if LOG_LEN == 0 {
+            const MARK: &[u8] = b"OXIDE-BOOT-LOG\n";
+            log[..MARK.len()].copy_from_slice(MARK);
+            LOG_LEN = MARK.len();
+        }
+        if let Some(b) = log.get_mut(LOG_LEN) {
+            (b as *mut u8).write_volatile(byte);
+            LOG_LEN += 1;
+        }
+    }
+}
+
 pub struct SerialPort {
     /// Virtual address of the UART register block.
     base: AtomicU64,
@@ -44,6 +64,7 @@ impl SerialPort {
     /// Configure 8N1 + FIFO and enable TX/RX.  Re-bases the register block
     /// onto the Limine HHDM so MMIO works from the higher half.
     pub unsafe fn init(&self) {
+        if !super::platform::is_qemu_virt() { return; }
         if let Some(resp) = crate::HHDM_REQUEST.get_response() {
             self.base.store(resp.offset() + UART0_PHYS, Ordering::Relaxed);
         }
@@ -60,6 +81,10 @@ impl SerialPort {
 
     /// Write a byte to the serial port
     pub unsafe fn write_byte(&self, byte: u8) {
+        if !super::platform::is_qemu_virt() {
+            unsafe { log_byte(byte) };
+            return;
+        }
         unsafe {
             while self.reg(UARTFR).read_volatile() & FR_TXFF != 0 {
                 core::hint::spin_loop();
@@ -147,6 +172,7 @@ impl SerialPort {
 
     /// Read a byte from the serial port (if available)
     pub unsafe fn read_byte(&self) -> Option<u8> {
+        if !super::platform::is_qemu_virt() { return None; }
         unsafe {
             if self.reg(UARTFR).read_volatile() & FR_RXFE == 0 {
                 Some((self.reg(UARTDR).read_volatile() & 0xFF) as u8)

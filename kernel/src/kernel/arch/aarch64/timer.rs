@@ -83,6 +83,15 @@ pub unsafe fn init_irq() {
     }
 }
 
+/// Wait for the next tick without any interrupt controller, by watching the
+/// counter. This keeps a CPU busy, so it is only the fallback.
+pub fn spin_until_next_tick() {
+    let interval = interval_ticks();
+    if interval == 0 { return; }
+    let tick = counter() / interval;
+    while counter() / interval == tick { core::hint::spin_loop(); }
+}
+
 /// Counter ticks between two timer interrupts.
 fn interval_ticks() -> u64 {
     let frq = frequency();
@@ -136,6 +145,11 @@ pub unsafe fn handle_irq() {
         next = now + interval;
     }
     unsafe { set_deadline(next) };
+}
+
+/// True if timer interrupts arrive, so that `wfi` can be relied on to return.
+pub fn irqs_arrive() -> bool {
+    irq_count() > 0
 }
 
 /// Timer interrupts delivered since boot.

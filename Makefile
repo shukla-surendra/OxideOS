@@ -224,6 +224,37 @@ install-vdi: install-image
 clean-install:
 	rm -f $(INSTALL_IMAGE) oxide_install.vdi
 
+# A VM for VMware Fusion on an Apple Silicon Mac, which only runs ARM guests.
+# Running it again puts the new build in the VM and keeps the VM's files, which
+# are on a 1 GB ext2 disk (files-flat.vmdk is a plain disk image).
+# Usage: make vmware && open oxide_os.vmwarevm
+VMWARE_VM := oxide_os.vmwarevm
+# Fusion makes the VM window as wide as the guest's screen, so 1920 runs off a
+# MacBook display; under 760 high cuts off the Activities menu. Bigger monitor: make vmware VMWARE_RESOLUTION=1920x1080
+VMWARE_RESOLUTION ?= 1280x800
+.PHONY: vmware
+vmware:
+	@if ls $(VMWARE_VM)/*.vmss >/dev/null 2>&1; then \
+		echo "The VM is suspended (closing its window does that) and would resume the old build."; \
+		echo "Open it, choose Activities > Shut Down, then run this again."; \
+		exit 1; \
+	fi
+	@test -n "$(MKE2FS)" || { echo "mke2fs not found: install e2fsprogs (brew install e2fsprogs)"; exit 1; }
+	$(MAKE) KARCH=aarch64 oxide_os-aarch64.iso RESOLUTION=$(VMWARE_RESOLUTION)
+	mkdir -p $(VMWARE_VM)
+	cp oxide_os-aarch64.iso $(VMWARE_VM)/oxide_os.iso
+	test -f $(VMWARE_VM)/oxide_os.vmx || cp tools/vmware-arm.vmx $(VMWARE_VM)/oxide_os.vmx
+	@# VMs made before there was a disk
+	grep -q '^sata0:0\.' $(VMWARE_VM)/oxide_os.vmx || grep '^sata0:0\.' tools/vmware-arm.vmx >> $(VMWARE_VM)/oxide_os.vmx
+	@if [ ! -f $(VMWARE_VM)/files-flat.vmdk ]; then \
+		set -e; echo "Creating the VM's disk"; \
+		dd if=/dev/zero of=$(VMWARE_VM)/files.tmp bs=1048576 count=0 seek=1024 2>/dev/null; \
+		$(MKE2FS) -q -F -t ext2 -b 4096 -L OXIDEROOT $(VMWARE_VM)/files.tmp; \
+		cp tools/vmware-files.vmdk $(VMWARE_VM)/files.vmdk; \
+		mv $(VMWARE_VM)/files.tmp $(VMWARE_VM)/files-flat.vmdk; \
+	fi
+	@echo "✓  Open it with:  open $(VMWARE_VM)"
+
 # MODE selects the QEMU launch style for `make run`.
 # Options: gui (default), headless, bios, uefi, kvm, hdd, hdd-bios
 # Example: make run MODE=bios
@@ -573,6 +604,9 @@ $(IMAGE_NAME).iso: limine/limine kernel
 	cp -v kernel/kernel iso_root/boot/
 	mkdir -p iso_root/boot/limine
 	cp -v limine.conf iso_root/boot/limine/
+ifneq ($(RESOLUTION),)
+	sed 's/^\( *resolution:\).*/\1 $(RESOLUTION)/' limine.conf > iso_root/boot/limine/limine.conf
+endif
 	mkdir -p iso_root/EFI/BOOT
 ifeq ($(KARCH),x86_64)
 	cp -v limine/limine-bios.sys limine/limine-bios-cd.bin limine/limine-uefi-cd.bin iso_root/boot/limine/

@@ -87,6 +87,7 @@ unsafe fn on_arrow(k: KbArrow) {
         KbArrow::Right    => Dir::Right,
         KbArrow::PageUp   => Dir::PageUp,
         KbArrow::PageDown => Dir::PageDown,
+        KbArrow::Delete   => return, // this queue has no such key
     };
     push(RawEv::Arrow(dir));
 }
