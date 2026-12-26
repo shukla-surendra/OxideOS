@@ -1,0 +1,127 @@
+//! Building the memory of a new program, for both `spawn` and `exec`.
+
+extern crate alloc;
+use alloc::{vec, vec::Vec};
+
+use crate::kernel::paging_allocator as pa;
+use super::elf_loader::{self, LoadError};
+use super::mmap::MmapTable;
+use super::scheduler::{
+    PAGE_SIZE, SIGTRAMP_BYTES, USER_CODE_ADDR, USER_SIGTRAMP, USER_STACK_PAGES, USER_STACK_TOP,
+};
+
+/// Most that arguments and environment may take of the stack.
+const MAX_STRINGS: usize = 64 * 1024;
+
+/// A complete address space that no task owns yet.
+pub struct Image {
+    pub cr3:   u64,
+    /// First instruction to run, and the stack pointer to run it with.
+    pub entry: u64,
+    pub rsp:   u64,
+    pub mmap:  MmapTable,
+}
+
+/// Load `code`, an ELF file or a flat binary, into a new address space, with a
+/// stack holding `args` and `env`. Nothing is left behind when that fails.
+pub unsafe fn build(code: &[u8], args: &[&[u8]], env: &[&[u8]]) -> Result<Image, LoadError> {
+    if code.is_empty() { return Err(LoadError::Invalid("empty file")); }
+    let cr3 = unsafe { pa::create_user_page_table() }.ok_or(LoadError::NoMemory)?;
+    let image = unsafe { fill(cr3, code, args, env) };
+    if image.is_err() { unsafe { pa::free_user_page_table(cr3); } }
+    image
+}
+
+/// `build` with the system's environment variables.
+pub unsafe fn build_native(code: &[u8], args: &[&[u8]]) -> Result<Image, LoadError> {
+    let mut buf = [0u8; 1024];
+    let (_, len) = crate::kernel::env::write_env_strings(&mut buf);
+    let env: Vec<&[u8]> = buf[..len].split(|&b| b == 0).filter(|s| !s.is_empty()).collect();
+    unsafe { build(code, args, &env) }
+}
+
+unsafe fn fill(cr3: u64, code: &[u8], args: &[&[u8]], env: &[&[u8]]) -> Result<Image, LoadError> {
+    let mut mmap = MmapTable::new();
+    // Everything is mapped writable: the kernel fills it in through the same
+    // mapping, and it faults on read-only pages like a program does.
+    let map = |at: u64, pages: usize, executable: bool| unsafe {
+        pa::map_user_region_in(cr3, at, pages, true, executable).map_err(|_| LoadError::NoMemory)
+    };
+
+    map(USER_STACK_TOP - (USER_STACK_PAGES * PAGE_SIZE) as u64, USER_STACK_PAGES, false)?;
+    map(USER_SIGTRAMP, 1, true)?;
+    unsafe { pa::copy_to_region_in(cr3, USER_SIGTRAMP, SIGTRAMP_BYTES); }
+
+    let mut program = if elf_loader::is_elf(code) {
+        unsafe { elf_loader::load_in(code, cr3, &mut mmap)? }
+    } else {
+        map(USER_CODE_ADDR, code.len().div_ceil(PAGE_SIZE), true)?;
+        unsafe { pa::copy_to_region_in(cr3, USER_CODE_ADDR, code); }
+        elf_loader::Loaded { start: USER_CODE_ADDR, aux: Vec::new() }
+    };
+
+    // Linux numbers. Without the user ids musl takes the program for one that
+    // runs with raised rights, and ignores LD_LIBRARY_PATH.
+    const AT_PAGESZ: u64 = 6;
+    const AT_UID:    u64 = 11;
+    const AT_EUID:   u64 = 12;
+    const AT_GID:    u64 = 13;
+    const AT_EGID:   u64 = 14;
+    const USER:      u64 = 1000; // what getuid and getgid say
+    program.aux.extend([
+        (AT_PAGESZ, PAGE_SIZE as u64), (AT_UID, USER), (AT_EUID, USER), (AT_GID, USER), (AT_EGID, USER),
+    ]);
+    let mut random = [0u8; 16];
+    let random = crate::kernel::random::fill(&mut random).then_some(random);
+    let (rsp, stack) = initial_stack(args, env, program.aux, random).ok_or(LoadError::TooManyArguments)?;
+    unsafe { pa::copy_to_region_in(cr3, rsp, &stack); }
+    Ok(Image { cr3, entry: program.start, rsp, mmap })
+}
+
+/// What a program finds on its stack (System V AMD64 ABI): the stack pointer
+/// and the bytes from there up. `None` if the strings are too long.
+///
+///   argc, argv[0..argc], NULL, envp[..], NULL    one 64-bit word each
+///   auxiliary vector: (type, value) pairs, ended by (0, 0)
+///   16 random bytes, if there are any, then the NUL-terminated strings
+fn initial_stack(
+    args: &[&[u8]], env: &[&[u8]], mut aux: Vec<(u64, u64)>, random: Option<[u8; 16]>,
+) -> Option<(u64, Vec<u8>)> {
+    const AT_RANDOM: u64 = 25;
+    if random.is_some() { aux.push((AT_RANDOM, 0)); } // its address follows
+    let random = random.as_ref().map_or(&[][..], |r| &r[..]);
+
+    let words   = 1 + args.len() + 1 + env.len() + 1 + 2 * (aux.len() + 1);
+    let strings = args.iter().chain(env).map(|s| s.len() + 1).sum::<usize>();
+    let used    = words * 8 + random.len() + strings;
+    if used > MAX_STRINGS { return None; }
+    // Programs start as if they had been called: 8 below a multiple of 16.
+    let total = used.next_multiple_of(16) + 8;
+    let rsp   = USER_STACK_TOP - total as u64;
+
+    if let Some(last) = aux.last_mut().filter(|a| a.0 == AT_RANDOM) { last.1 = rsp + words as u64 * 8; }
+    aux.push((0, 0));
+
+    let mut table = Vec::with_capacity(words);
+    let mut next  = words * 8 + random.len();
+    table.push(args.len() as u64);
+    for list in [args, env] {
+        for s in list {
+            table.push(rsp + next as u64);
+            next += s.len() + 1;
+        }
+        table.push(0);
+    }
+    table.extend(aux.iter().flat_map(|&(kind, value)| [kind, value]));
+
+    let mut bytes = vec![0u8; total];
+    for (slot, word) in bytes.chunks_exact_mut(8).zip(&table) { slot.copy_from_slice(&word.to_le_bytes()); }
+    let mut at = words * 8;
+    bytes[at..at + random.len()].copy_from_slice(random);
+    at += random.len();
+    for s in args.iter().chain(env) {
+        bytes[at..at + s.len()].copy_from_slice(s);
+        at += s.len() + 1;
+    }
+    Some((rsp, bytes))
+}

@@ -59,17 +59,36 @@ many page tables currently point at that frame.
   address space up front would make every `fork()` pay for memory the
   child usually never even touches before calling `exec()`.
 
-## No swap, no file-backed mmap
+## Files are mapped by copying; no swap
 
-All memory is anonymous (`brk`/`sbrk`, `mmap` anonymous). There's no swap
-device and no demand-paged file-backed `mmap` yet (Phase 11.3/11.4 in
-`docs/plan.md`).
+`mmap` of a file reads the bytes in at once, into memory of the program's own.
+That is all `MAP_PRIVATE` promises. What it does not give: programs that use
+the same library do not share its memory, and mapping a large file costs its
+full size at once. A `MAP_SHARED` mapping that can be written is refused
+(`ENODEV`), because the changes would never reach the file.
 
-- This means physical memory pressure has no fallback — a workload that
-  exceeds available frames gets `ENOMEM`, not slow disk-backed paging.
-  For a hobby/learning OS targeting VMs with generous RAM this trade is
-  fine; it would not be for a real deployment target.
-- File-backed `mmap` (mapping an executable's segments lazily instead of
-  reading them eagerly at `exec()` time) is the more valuable of the two
-  missing pieces and is the explicit prerequisite for dynamic linking
-  (Phase 15), since a dynamic loader needs to map `.so` files on demand.
+`PROT_NONE` and missing `PROT_EXEC` are enforced. Read-only is not: the kernel
+writes to program buffers without checking them first, and would fault itself.
+
+There is no swap: a workload that exceeds the available frames gets `ENOMEM`.
+
+## How a program with shared libraries starts
+
+`proc/image.rs` builds the memory of every new program, for `spawn` and `exec`.
+
+1. `elf_loader` maps the program. One linked at a fixed address goes there; a
+   position-independent one goes into the `mmap` area
+   (`0x0800_0000`-`0x2000_0000`).
+2. If it has a `PT_INTERP` header, the dynamic linker named there is mapped
+   too. `/lib/ld-musl-x86_64.so.1` is built into the kernel (it is musl's
+   `libc.so`, taken from the build machine's toolchain); a file with that name
+   on the root disk is used instead.
+3. The stack gets the arguments, the environment and the auxiliary vector,
+   which says where the program (`AT_PHDR`, `AT_ENTRY`) and the linker
+   (`AT_BASE`) are.
+4. The program starts in the linker, which opens and maps the libraries with
+   ordinary system calls and then jumps to the program.
+
+The linker recognises a library it already has by `st_dev` and `st_ino`, so
+`fstat` must give every file its own pair. `$ORIGIN` in a library path comes
+from `readlink("/proc/self/exe")`.

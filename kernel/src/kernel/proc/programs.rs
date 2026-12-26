@@ -172,6 +172,15 @@ pub static MUSL_TEST: &[u8] =
 pub static THREADTEST: &[u8] =
     include_bytes!("../../../../userspace/bin/threadtest.elf");
 
+/// sharedtest — exercises shared libraries: dynamic linking and dlopen.
+pub static SHAREDTEST: &[u8] =
+    include_bytes!("../../../../userspace/bin/sharedtest.elf");
+
+/// musl's C library, which is also its dynamic linker. Copied from the
+/// toolchain that builds the C programs.
+pub static MUSL_LIBC: &[u8] =
+    include_bytes!("../../../../userspace/bin/musl-libc.so");
+
 /// lua — Lua 5.4.7 interpreter compiled with musl-gcc -static (optional).
 #[cfg(has_lua)]
 pub static LUA: &[u8] =
@@ -249,6 +258,7 @@ pub fn find(name: &str) -> Option<&'static [u8]> {
         "hello_musl" => Some(HELLO_MUSL),
         "musl_test"  => Some(MUSL_TEST),
         "threadtest" => Some(THREADTEST),
+        "sharedtest" => Some(SHAREDTEST),
         #[cfg(has_lua)]
         "lua"        => Some(LUA),
         #[cfg(has_busybox)]
@@ -280,6 +290,7 @@ pub const NAMES: &[&str] = &[
     "hello_musl",
     "musl_test",
     "threadtest",
+    "sharedtest",
     "lua",
     "busybox",
     "bash",

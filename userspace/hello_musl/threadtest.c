@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -38,8 +39,12 @@ static struct timespec in_ms(long ms) {
     return t;
 }
 
-/* OxideOS has its own wait call: wait(pid) returns the exit code. */
-static long wait_code(pid_t pid) { return syscall(61, (long)pid, 0, 0, 0); }
+/* How a child ended: its exit code, or minus the signal that killed it. */
+static long wait_code(pid_t pid) {
+    int status;
+    if (waitpid(pid, &status, 0) != pid) return -1000;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
+}
 
 /* ── mutex, thread-local storage, floating point ── */
 #define N 4
@@ -109,8 +114,7 @@ static void *fwait(void *arg) {
     long r = syscall(SYS_futex, &word, FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG, 0, NULL, NULL, (long)arg);
     return (void *)(r == 0 ? (long)arg : -1L);
 }
-/* exec(path, length) is OxideOS's own call as well. */
-static void *run_false(void *arg) { usleep(20000); syscall(59, "false", 5L); return arg; }
+static void *run_false(void *arg) { usleep(20000); execl("/bin/false", "false", NULL); return arg; }
 static void *overflow(void *arg) { ((volatile char *)arg)[-1] = 1; return NULL; }
 static void *fork_here(void *arg) {
     long me = mine = 42;
@@ -234,7 +238,7 @@ int main(int argc, char **argv) {
     CHECK("the process lives on after main's pthread_exit", w == 0 && now_ms() - t0 >= 30);
 
     if ((p = fork()) == 0) { pthread_create(&u, NULL, spin, NULL); usleep(20000); kill(getpid(), SIGKILL); _exit(1); }
-    CHECK("SIGKILL ends all threads", wait_code(p) == 128 + SIGKILL);
+    CHECK("SIGKILL ends all threads", wait_code(p) == -SIGKILL);
 
     if ((p = fork()) == 0) {
         pthread_create(&t[0], NULL, spin, NULL);
@@ -254,7 +258,7 @@ int main(int argc, char **argv) {
         _exit(1);
     }
     errno = 0;
-    CHECK("touching a guard page ends the process", wait_code(p) == -1 && errno == SIGSEGV);
+    CHECK("touching a guard page ends the process", wait_code(p) == -SIGSEGV);
 
     printf(failed ? "threadtest: %d FAILED\n" : "threadtest: ALL OK\n", failed);
     return failed;

@@ -32,7 +32,7 @@ OxideOS is a fully preemptive, multi-process operating system written from scrat
 | **Web browser** | A port of [NetSurf](https://www.netsurf-browser.org/): HTML, CSS, pictures and simple JavaScript over HTTPS ([build it](#web-browser-netsurf)) |
 | **Full TCP/IP stack** | RTL8139 / Intel e1000 / AMD PCnet NIC (auto-detected) + smoltcp — TCP, UDP, ICMP, DHCP (auto), ARP, DNS |
 | **Linux syscall ABI** | 80+ syscalls at Linux x86-64 numbers — musl programs just work |
-| **musl libc** | Compile any C program with `musl-gcc -static` and run it |
+| **musl libc** | Compile C and C++ programs with `musl-gcc` and run them, static or with shared libraries |
 | **Bash** | Full Bash shell, embedded in the kernel |
 | **Python 3** | CPython 3 interpreter, loaded from the FAT disk at runtime via PATH fallback (not embedded) |
 | **Lua 5.4.7** | Full REPL and script execution, embedded in the kernel |
@@ -134,7 +134,8 @@ Prefer to install manually? See `install_dep.sh` or the [dependency table](#depe
 - **Scheduler**: Preemptive round-robin, up to 64 programs and threads, per-process CR3
 - **Threads**: Linux-compatible `clone` and `futex`, so pthreads from musl work (test: `threadtest`)
 - **Processes**: copy-on-write `fork` / `exec` / `waitpid` / `exit`, ELF64 loader, argv/envp (SysV ABI)
-- **Memory**: Physical frame allocator, `mmap(MAP_ANONYMOUS)`, real `munmap`, `brk/sbrk`
+- **Shared libraries**: position-independent programs, `.so` files and `dlopen`, through musl's own dynamic linker (test: `sharedtest`)
+- **Memory**: Physical frame allocator, `mmap` of memory and files (private copies), `mprotect`, real `munmap`, `brk/sbrk`
 - **Signals**: `sigaction`, `sigreturn`, trampoline page
 
 ### Filesystems
@@ -158,7 +159,7 @@ Network:      wget nc (netcat — TCP/UDP), ping
 Editor:       edit (nano-like)
 GUI apps:     terminal filemanager notepad sysmon browser textbrowser
 System:       install (live disk installer)
-musl/C:       hello_musl musl_test threadtest
+musl/C:       hello_musl musl_test threadtest sharedtest
 Interpreters: lua busybox (embedded), python3 (loaded from /disk at runtime)
 ```
 
@@ -255,6 +256,19 @@ musl-gcc -static -O2 -o myprogram myprogram.c
 # Add to kernel/src/kernel/programs.rs
 # make && make run-bios
 ```
+
+Without `-static` the program uses shared libraries. OxideOS brings musl's C
+library and dynamic linker; put any other `.so` files in `/lib` on the root
+disk, or next to the program if it was linked with `-rpath '$ORIGIN'`:
+
+```bash
+musl-gcc -O2 -o myprogram myprogram.c -L. -lmylib
+# On OxideOS: /bin/myprogram, /lib/libmylib.so
+```
+
+Programs built for glibc (most desktop distributions) need glibc's dynamic
+linker instead and do not run. Symbolic links are not followed yet, so copy a
+library under the name the program asks for (`libz.so.1`, not `libz.so.1.3`).
 
 ---
 

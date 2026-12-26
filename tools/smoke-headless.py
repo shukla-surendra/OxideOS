@@ -179,6 +179,11 @@ def run(args):
         # the SIGINT reached the child.
         s.expect(PROMPT, 15, "prompt after Ctrl+C")
 
+        step("shared libraries: sharedtest passes")
+        s.send(b"sharedtest\r")
+        s.expect(b"sharedtest: ALL OK", 60, "sharedtest to pass")
+        s.expect(PROMPT, 10, "prompt after sharedtest")
+
         step("threads: threadtest passes, Ctrl+C ends a program with threads")
         s.send(b"threadtest\r")
         s.expect(b"threadtest: ALL OK", 60, "threadtest to pass")

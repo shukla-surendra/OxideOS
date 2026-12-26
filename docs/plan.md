@@ -241,10 +241,10 @@ guard-page stack smash is caught, not silently corrupting.
 > libc, and users install software with one command.
 
 Work items:
-- **File-backed mmap** (P11.3): MAP_PRIVATE COW / MAP_SHARED write-through
-  — prerequisite for everything below, and lets CPython mmap its image.
-- **Dynamic linking** (P15): `PT_INTERP`, `/lib/ld-oxide.so`, PLT/GOT lazy
-  binding, `dlopen`/`dlsym`.
+- **File-backed mmap** (P11.3): private copies work; still to do are loading
+  on demand, sharing pages between programs and MAP_SHARED write-through.
+- ~~**Dynamic linking** (P15)~~: done, with musl's dynamic linker
+  (see `memory.md`).
 - **oxide-libc** (P20.2): shared minimal libc (malloc, stdio, string,
   process, `libm` math) — complements static musl, shrinks every binary.
 - **Package manager `opkg`** (P21.2): gzip'd tar packages via `miniz_oxide`,
