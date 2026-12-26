@@ -35,7 +35,7 @@ use crate::gui::window_manager::WindowManager;
 use crate::gui::terminal::{EVENT_SHIFT_UP, EVENT_SHIFT_DOWN, EVENT_SHIFT_LEFT, EVENT_SHIFT_RIGHT,
                            EVENT_COPY, EVENT_PASTE};
 use crate::gui::file_dialog::{FileDialog, Mode, Outcome};
-use crate::gui::file_view::Rect;
+use crate::gui::file_view::{fit, Answer, Prompt, Rect};
 use crate::gui::fileops;
 
 // ── Layout ─────────────────────────────────────────────────────────────────────
@@ -74,6 +74,10 @@ const UNDO_ZERO: UndoOp = UndoOp::Char { row: 0, col: 0, ch: 0, insert: false };
 // ── Find bar mode ─────────────────────────────────────────────────────────────
 #[derive(Copy, Clone, PartialEq)]
 enum BarMode { None, Find }
+
+/// What to do after asking about unsaved text.
+#[derive(Clone, Copy, PartialEq)]
+enum Next { New, Open, Exit }
 
 // Copy/paste goes through the system-wide clipboard (super::clipboard), so
 // text moves freely between Notepad, the Terminal and userspace apps.
@@ -133,6 +137,11 @@ pub struct NotepadApp {
     sel_anchor_col:  usize,
     // Browsing for a file to open or save
     dialog:          Option<FileDialog>,
+    /// Asking whether to save before doing something that drops the text.
+    ask_save:        Option<(Prompt, Next)>,
+    /// What to do once the text has been saved.
+    after_save:      Option<Next>,
+    exit:            bool,
     /// Why the last open or save failed.
     error:           Option<&'static str>,
     // Inline find bar
@@ -176,6 +185,9 @@ impl NotepadApp {
             sel_anchor_row:  0,
             sel_anchor_col:  0,
             dialog:          None,
+            ask_save:        None,
+            after_save:      None,
+            exit:            false,
             error:           None,
             bar_mode:        BarMode::None,
             bar_text:        [0u8; 64],
@@ -244,6 +256,11 @@ impl NotepadApp {
         while let Some(ev) = crate::gui::terminal::pop_key_event() {
             changed = true;
 
+            if let Some((p, _)) = &mut self.ask_save {
+                let answer = p.key(ev);
+                self.ask_save_done(answer);
+                continue;
+            }
             if let Some(d) = &mut self.dialog {
                 let outcome = d.key(ev);
                 self.dialog_done(outcome);
@@ -312,8 +329,8 @@ impl NotepadApp {
                     }
                 }
                 // Ctrl shortcuts
-                0x0F => self.browse(Mode::Open), // Ctrl+O
-                0x0E => self.new_file(),       // Ctrl+N
+                0x0F => self.save_then(Next::Open), // Ctrl+O
+                0x0E => self.save_then(Next::New), // Ctrl+N
                 0x13 => self.save(),           // Ctrl+S
                 0x1A => self.undo(),           // Ctrl+Z
                 0x19 => self.redo(),           // Ctrl+Y
@@ -356,6 +373,7 @@ impl NotepadApp {
     // ── Menu mouse handling ────────────────────────────────────────────────────
 
     pub fn handle_mouse_move(&mut self, mx: u64, my: u64, held: bool, wm: &WindowManager) -> bool {
+        if let Some((p, _)) = &mut self.ask_save { return p.mouse_move(mx, my); }
         if let Some(d) = &mut self.dialog { return d.mouse_move(mx, my, held); }
         let Some((bx, by, bw)) = self.menu_bar_coords(wm) else { return false; };
         self.menu.handle_mouse_move(mx, my, bx, by, bw)
@@ -364,14 +382,17 @@ impl NotepadApp {
     pub fn handle_click(&mut self, mx: u64, my: u64, wm: &WindowManager) -> MenuAction {
         let Some((bx, by, bw)) = self.menu_bar_coords(wm) else { return MenuAction::None; };
 
-        if self.dialog.is_some() {
+        if self.dialog.is_some() || self.ask_save.is_some() {
             // The first click on a window behind others only brings it forward,
             // and the window manager keeps the title bar and resize edges.
             let inside = self.dialog_area(wm).is_some_and(|r| r.has(mx, my));
             if !inside || wm.get_focused() != Some(self.window_id) || wm.window_at(mx, my) != Some(self.window_id) {
                 return MenuAction::None;
             }
-            if let Some(d) = &mut self.dialog {
+            if let Some((p, _)) = &self.ask_save {
+                let answer = p.click(mx, my);
+                self.ask_save_done(answer);
+            } else if let Some(d) = &mut self.dialog {
                 let outcome = d.click(mx, my);
                 self.dialog_done(outcome);
             }
@@ -388,9 +409,7 @@ impl NotepadApp {
         }
 
         let action = self.menu.handle_click(mx, my, bx, by, bw);
-        if action != MenuAction::FileExit {
-            self.apply_action(action);
-        }
+        self.apply_action(action);
         if action == MenuAction::None && was_open {
             return MenuAction::Consumed;
         }
@@ -408,11 +427,11 @@ impl NotepadApp {
     fn apply_action(&mut self, action: MenuAction) {
         match action {
             MenuAction::None | MenuAction::Consumed => {}
-            MenuAction::FileOpen      => self.browse(Mode::Open),
-            MenuAction::FileNew       => self.new_file(),
+            MenuAction::FileOpen      => self.save_then(Next::Open),
+            MenuAction::FileNew       => self.save_then(Next::New),
             MenuAction::FileSave      => self.save(),
             MenuAction::FileSaveAs    => self.browse(Mode::Save),
-            MenuAction::FileExit      => {}
+            MenuAction::FileExit      => self.save_then(Next::Exit),
             MenuAction::EditUndo      => self.undo(),
             MenuAction::EditRedo      => self.redo(),
             MenuAction::EditCut       => { self.copy_selection(); self.delete_selection(); }
@@ -445,6 +464,54 @@ impl NotepadApp {
     }
 
     // ── File operations ────────────────────────────────────────────────────────
+
+    /// Whether closing now would lose text. An empty new file doesn't count.
+    pub fn has_unsaved_work(&self) -> bool {
+        self.dirty && !(self.path.is_empty() && self.num_lines == 1 && self.line_lens[0] == 0)
+    }
+
+    pub fn wants_exit(&self) -> bool { self.exit }
+
+    /// The user is closing the window.
+    pub fn request_exit(&mut self) {
+        self.dialog = None;
+        self.save_then(Next::Exit);
+    }
+
+    /// Do `next`, first asking about text that isn't saved.
+    fn save_then(&mut self, next: Next) {
+        self.after_save = None;
+        if !self.has_unsaved_work() { return self.go_on(next); }
+        let name = if self.path.is_empty() { "Untitled" } else { fileops::file_name(&self.path) };
+        let message = format!("\"{}\" has changes that will be lost if you don't save them.", fit(name, 24 * CHAR_W));
+        let mut prompt = Prompt::confirm("Save your changes?", message, "Save");
+        prompt.danger = false;
+        prompt.other  = Some("Don't save");
+        self.ask_save = Some((prompt, next));
+    }
+
+    fn ask_save_done(&mut self, answer: Answer) {
+        if answer == Answer::None { return; }
+        let Some((_, next)) = self.ask_save.take() else { return };
+        match answer {
+            Answer::Other => self.go_on(next),
+            Answer::Ok if self.path.is_empty() => {
+                self.browse(Mode::Save);
+                self.after_save = Some(next);
+            }
+            // If it can't be saved, stay so that nothing is lost.
+            Answer::Ok => if self.write() { self.go_on(next); },
+            _ => {}
+        }
+    }
+
+    fn go_on(&mut self, next: Next) {
+        match next {
+            Next::New  => self.new_file(),
+            Next::Open => self.browse(Mode::Open),
+            Next::Exit => self.exit = true,
+        }
+    }
 
     fn new_file(&mut self) {
         self.clear();
@@ -485,7 +552,7 @@ impl NotepadApp {
     fn dialog_done(&mut self, outcome: Outcome) {
         match outcome {
             Outcome::Pending   => {}
-            Outcome::Cancelled => self.dialog = None,
+            Outcome::Cancelled => { self.dialog = None; self.after_save = None; }
             Outcome::Chosen(path) => {
                 let Some(d) = self.dialog.take() else { return };
                 if d.mode == Mode::Open {
@@ -493,7 +560,9 @@ impl NotepadApp {
                 } else {
                     // Keep the old path if the new one can't be written.
                     let old = core::mem::replace(&mut self.path, path);
+                    let next = self.after_save.take();
                     if !self.write() { self.path = old; }
+                    else if let Some(next) = next { self.go_on(next); }
                 }
             }
         }
@@ -1104,6 +1173,7 @@ impl NotepadApp {
 
         if let Some(area) = self.dialog_area(wm) {
             if let Some(d) = &mut self.dialog { d.draw(graphics, area, is_focused); }
+            if let Some((p, _)) = &mut self.ask_save { p.draw(graphics, area); }
         }
     }
 
