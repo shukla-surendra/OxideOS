@@ -19,6 +19,9 @@ struct Pipe {
     /// Reference counts: how many FD-table entries (or raw fds) reference each end.
     write_refs:  u8,
     read_refs:   u8,
+    /// O_NONBLOCK, per end. Shared by every fd that refers to the end, as on Linux.
+    write_nonblock: bool,
+    read_nonblock:  bool,
 }
 
 impl Pipe {
@@ -31,6 +34,8 @@ impl Pipe {
             write_open: false,
             write_refs: 0,
             read_refs:  0,
+            write_nonblock: false,
+            read_nonblock:  false,
         }
     }
 
@@ -55,11 +60,12 @@ pub fn is_read_fd(fd: i32) -> bool { (fd - PIPE_FD_BASE) % 2 == 0 }
 
 // ── Public API ─────────────────────────────────────────────────────────────
 
-/// Returns true if the read end of a pipe has data available (for poll).
+/// Returns true if a read would not have to wait: there is data, or every
+/// writer is gone and the read reports end of file (for poll/select).
 pub fn read_ready(raw_fd: i32) -> bool {
     if !is_pipe_fd(raw_fd) || !is_read_fd(raw_fd) { return false; }
     let idx = pipe_index(raw_fd);
-    unsafe { !PIPES[idx].is_empty() }
+    unsafe { !PIPES[idx].is_empty() || PIPES[idx].write_refs == 0 }
 }
 
 /// Allocate a new pipe. Returns `(read_fd, write_fd)` on success.
@@ -74,6 +80,8 @@ pub unsafe fn alloc() -> Option<(i32, i32)> {
             (*p).write_open = true;
             (*p).read_refs  = 1;
             (*p).write_refs = 1;
+            (*p).write_nonblock = false;
+            (*p).read_nonblock  = false;
             let read_fd  = PIPE_FD_BASE + (i as i32) * 2;
             let write_fd = read_fd + 1;
             return Some((read_fd, write_fd));
@@ -94,12 +102,52 @@ pub unsafe fn addref(fd: i32) {
     }
 }
 
+/// Set or clear O_NONBLOCK on one end of a pipe.
+pub unsafe fn set_nonblock(fd: i32, on: bool) {
+    if !is_pipe_fd(fd) { return; }
+    let pipes = &raw mut PIPES;
+    let p = &raw mut (*pipes)[pipe_index(fd)];
+    if is_read_fd(fd) { (*p).read_nonblock = on } else { (*p).write_nonblock = on }
+}
+
+pub unsafe fn is_nonblock(fd: i32) -> bool {
+    if !is_pipe_fd(fd) { return false; }
+    let pipes = &raw const PIPES;
+    let p = &raw const (*pipes)[pipe_index(fd)];
+    if is_read_fd(fd) { (*p).read_nonblock } else { (*p).write_nonblock }
+}
+
+/// True if a write of `len` bytes to pipe end `fd` should wait: a reader still
+/// exists but there isn't room. Writes that fit in an empty pipe are
+/// all-or-nothing, so callers that ignore short writes don't lose data; larger
+/// ones wait only while the pipe is completely full.
+pub unsafe fn write_would_block(fd: i32, len: usize) -> bool {
+    if !is_pipe_fd(fd) || is_read_fd(fd) || len == 0 { return false; }
+    let pipes = &raw const PIPES;
+    let p = &raw const (*pipes)[pipe_index(fd)];
+    if !(*p).write_open || !(*p).read_open || (*p).write_nonblock { return false; }
+    let avail = (*p).available_write();
+    avail == 0 || (len < PIPE_BUF && avail < len)
+}
+
+/// True if a read from pipe end `fd` should wait: the pipe is empty but a
+/// writer still holds it open.
+pub unsafe fn read_would_block(fd: i32) -> bool {
+    if !is_pipe_fd(fd) || !is_read_fd(fd) { return false; }
+    let pipes = &raw const PIPES;
+    let p = &raw const (*pipes)[pipe_index(fd)];
+    (*p).read_open && !(*p).read_nonblock && (*p).is_empty() && (*p).write_refs > 0
+}
+
 /// Write bytes to a pipe's write end. Returns bytes written or negative error.
+/// Never waits: the syscall layer does that, using `write_would_block`.
 pub unsafe fn write(fd: i32, data: &[u8]) -> i64 {
     if !is_pipe_fd(fd) || is_read_fd(fd) { return -5; } // EBADF
     let pipes = &raw mut PIPES;
     let p = &raw mut (*pipes)[pipe_index(fd)];
     if !(*p).write_open { return -5; }
+    if !(*p).read_open { return -32; } // EPIPE: no reader left
+    if !data.is_empty() && (*p).available_write() == 0 { return -6; } // EAGAIN
 
     let mut written = 0usize;
     for &byte in data {

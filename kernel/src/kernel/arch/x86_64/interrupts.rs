@@ -96,13 +96,16 @@ pub extern "C" fn isr_common_handler(frame: *mut InterruptFrame) {
         // Dispatch to specific handlers
         match int_no {
             0..=31 => {
-                // Page fault (#PF) on a user-mode write to a present page may
-                // be a copy-on-write fault from fork(). Resolve it and retry
-                // the faulting instruction instead of killing the task.
-                if int_no == 14 && (*frame).cs & 3 == 3 && err_code & 0x3 == 0x3 {
+                // Page fault (#PF) on a write to a present page may be a
+                // copy-on-write fault from fork(). Resolve it and retry the
+                // faulting instruction instead of killing the task. The write
+                // can also come from the kernel, when a syscall fills a buffer
+                // the program still shares with its parent or child.
+                if int_no == 14 && err_code & 0x3 == 0x3 {
                     let cr2: u64;
                     asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
-                    if paging_allocator::try_resolve_cow_fault(cr2) {
+                    const USER_SPACE_END: u64 = 0x0000_8000_0000_0000;
+                    if cr2 < USER_SPACE_END && paging_allocator::try_resolve_cow_fault(cr2) {
                         return; // retry the faulting instruction
                     }
                 }

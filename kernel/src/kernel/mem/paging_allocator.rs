@@ -40,7 +40,16 @@ impl PageTableFlags {
     fn kernel_flags() -> Self { Self(Self::PRESENT | Self::WRITABLE) }
 
     fn mmio_flags() -> Self {
-        Self(Self::PRESENT | Self::WRITABLE | Self::WRITE_THROUGH | Self::CACHE_DISABLE)
+        Self(Self::PRESENT | Self::WRITABLE | Self::WRITE_THROUGH | Self::CACHE_DISABLE
+             | Self::NO_EXECUTE)
+    }
+
+    /// Supervisor-only leaf flags (no USER bit).
+    fn kernel_region_flags(writable: bool, executable: bool) -> Self {
+        let mut f = Self(Self::PRESENT);
+        if writable    { f.0 |= Self::WRITABLE; }
+        if !executable { f.0 |= Self::NO_EXECUTE; }
+        f
     }
 
     fn user_flags(writable: bool, executable: bool) -> Self {
@@ -70,6 +79,45 @@ impl PageTableFlags {
     fn as_writable_no_cow(&self) -> Self { Self((self.0 | Self::WRITABLE) & !Self::COW) }
 }
 
+/// Flag bits of a page-table entry: the low 12 bits plus NX (bit 63).
+const ENTRY_FLAGS_MASK: u64 = 0xFFF | PageTableFlags::NO_EXECUTE;
+
+/// Set once EFER.NXE has been enabled.  Bit 63 is reserved (and causes a
+/// reserved-bit page fault) when NXE is clear, so NO_EXECUTE is only stored
+/// in entries when this is true.
+static NX_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Mask to apply to flags written into an entry.
+#[inline]
+fn entry_flags_mask() -> u64 {
+    if NX_ENABLED.load(Ordering::Relaxed) { ENTRY_FLAGS_MASK } else { 0xFFF }
+}
+
+/// Enable IA32_EFER.NXE if the CPU supports NX (CPUID 0x8000_0001 EDX[20]).
+/// Limine normally does this already; setting it again is harmless.
+unsafe fn enable_nxe() {
+    use core::arch::x86_64::__cpuid;
+    const IA32_EFER: u32 = 0xC000_0080;
+    const EFER_NXE:  u64 = 1 << 11;
+
+    let max_ext = __cpuid(0x8000_0000).eax;
+    if max_ext < 0x8000_0001 || __cpuid(0x8000_0001).edx & (1 << 20) == 0 {
+        unsafe { SERIAL_PORT.write_str("[paging] NX not supported; pages stay executable\n") };
+        return;
+    }
+    unsafe {
+        let (lo, hi): (u32, u32);
+        core::arch::asm!("rdmsr", in("ecx") IA32_EFER, out("eax") lo, out("edx") hi,
+                         options(nomem, nostack, preserves_flags));
+        let efer = ((hi as u64) << 32) | lo as u64 | EFER_NXE;
+        core::arch::asm!("wrmsr", in("ecx") IA32_EFER,
+                         in("eax") efer as u32, in("edx") (efer >> 32) as u32,
+                         options(nomem, nostack, preserves_flags));
+    }
+    NX_ENABLED.store(true, Ordering::Relaxed);
+    unsafe { SERIAL_PORT.write_str("[paging] EFER.NXE enabled\n") };
+}
+
 #[derive(Debug, Clone, Copy)]
 #[repr(transparent)]
 struct PageTableEntry(u64);
@@ -77,10 +125,10 @@ struct PageTableEntry(u64);
 impl PageTableEntry {
     fn new() -> Self { Self(0) }
     fn is_present(&self) -> bool { self.0 & PageTableFlags::PRESENT != 0 }
-    fn flags(&self) -> PageTableFlags { PageTableFlags(self.0 & 0xFFF) }
+    fn flags(&self) -> PageTableFlags { PageTableFlags(self.0 & ENTRY_FLAGS_MASK) }
     fn addr(&self)  -> u64 { self.0 & 0x000F_FFFF_FFFF_F000 }
     fn set(&mut self, addr: u64, flags: PageTableFlags) {
-        self.0 = (addr & 0x000F_FFFF_FFFF_F000) | (flags.0 & 0xFFF);
+        self.0 = (addr & 0x000F_FFFF_FFFF_F000) | (flags.0 & entry_flags_mask());
     }
     fn clear(&mut self) { self.0 = 0; }
 }
@@ -538,6 +586,7 @@ impl PagingAllocator {
         let inner = unsafe { &mut *self.inner.get() };
 
         unsafe { SERIAL_PORT.write_str("=== INITIALIZING PAGING ALLOCATOR ===\n") };
+        unsafe { enable_nxe() };
         unsafe { inner.frame_allocator.init(memory_map) };
 
         inner.page_table_manager = Some(PageTableManager::new(0xFFFF800000000000));
@@ -721,7 +770,7 @@ pub unsafe fn map_kernel_region(
         return Err("Paging allocator not initialized");
     }
     let ptm   = inner.page_table_manager.as_mut().ok_or("PTM unavailable")?;
-    let flags = PageTableFlags::user_flags(writable, executable);
+    let flags = PageTableFlags::kernel_region_flags(writable, executable);
 
     for i in 0..num_pages {
         let page_phys = phys_addr + (i * 4096) as u64;
@@ -1030,7 +1079,7 @@ pub unsafe fn cow_fork_user_page_table(
         let dst_l3    = (dst_l3_pa + hho) as *mut u64;
         unsafe {
             core::ptr::write_bytes(dst_l3 as *mut u8, 0, 4096);
-            *dst_l4.add(l4i) = dst_l3_pa | (l4e & 0xFFF);
+            *dst_l4.add(l4i) = dst_l3_pa | (l4e & ENTRY_FLAGS_MASK);
         }
 
         for l3i in 0..512usize {
@@ -1041,7 +1090,7 @@ pub unsafe fn cow_fork_user_page_table(
             let dst_l2    = (dst_l2_pa + hho) as *mut u64;
             unsafe {
                 core::ptr::write_bytes(dst_l2 as *mut u8, 0, 4096);
-                *dst_l3.add(l3i) = dst_l2_pa | (l3e & 0xFFF);
+                *dst_l3.add(l3i) = dst_l2_pa | (l3e & ENTRY_FLAGS_MASK);
             }
 
             for l2i in 0..512usize {
@@ -1052,7 +1101,7 @@ pub unsafe fn cow_fork_user_page_table(
                 let dst_l1    = (dst_l1_pa + hho) as *mut u64;
                 unsafe {
                     core::ptr::write_bytes(dst_l1 as *mut u8, 0, 4096);
-                    *dst_l2.add(l2i) = dst_l1_pa | (l2e & 0xFFF);
+                    *dst_l2.add(l2i) = dst_l1_pa | (l2e & ENTRY_FLAGS_MASK);
                 }
 
                 for l1i in 0..512usize {
@@ -1064,7 +1113,7 @@ pub unsafe fn cow_fork_user_page_table(
                              | ((l2i as u64) << 21)
                              | ((l1i as u64) << 12);
                     let src_frame = l1e & 0x000F_FFFF_FFFF_F000;
-                    let flags     = PageTableFlags(l1e & 0xFFF);
+                    let flags     = PageTableFlags(l1e & ENTRY_FLAGS_MASK);
 
                     if shm_ranges.iter().any(|&r| in_range(virt, r)) {
                         // Shared memory: share the frame verbatim, untouched
@@ -1080,18 +1129,18 @@ pub unsafe fn cow_fork_user_page_table(
                                 (dst_frame_pa + hho) as *mut u8,
                                 4096,
                             );
-                            *dst_l1.add(l1i) = dst_frame_pa | (l1e & 0xFFF);
+                            *dst_l1.add(l1i) = dst_frame_pa | (l1e & ENTRY_FLAGS_MASK);
                         }
                     } else {
                         // Private page: share with COW.
                         fa.inc_refcount(src_frame);
                         let new_flags = if flags.is_writable() { flags.as_cow() } else { flags };
-                        unsafe { *dst_l1.add(l1i) = src_frame | (new_flags.0 & 0xFFF); }
+                        unsafe { *dst_l1.add(l1i) = src_frame | (new_flags.0 & ENTRY_FLAGS_MASK); }
                         if new_flags.0 != flags.0 {
                             // Downgrade the parent's live mapping to match and
                             // flush it — the parent is the running CR3 here.
                             unsafe {
-                                *src_l1.add(l1i) = src_frame | (new_flags.0 & 0xFFF);
+                                *src_l1.add(l1i) = src_frame | (new_flags.0 & ENTRY_FLAGS_MASK);
                                 core::arch::asm!("invlpg [{}]", in(reg) virt);
                             }
                         }
@@ -1328,7 +1377,7 @@ pub unsafe fn try_resolve_cow_fault(fault_addr: u64) -> bool {
         let l1e = *l1.add(l1i);
         if l1e & 1 == 0 { return false; }
 
-        let flags = PageTableFlags(l1e & 0xFFF);
+        let flags = PageTableFlags(l1e & ENTRY_FLAGS_MASK);
         if !flags.is_cow() { return false; }
 
         let frame     = l1e & 0x000F_FFFF_FFFF_F000;
@@ -1339,7 +1388,7 @@ pub unsafe fn try_resolve_cow_fault(fault_addr: u64) -> bool {
 
         if fa.get_refcount(frame) <= 1 {
             // Sole remaining owner — just reclaim write access in place.
-            *l1.add(l1i) = frame | (new_flags.0 & 0xFFF);
+            *l1.add(l1i) = frame | (new_flags.0 & ENTRY_FLAGS_MASK);
         } else {
             let new_frame = match fa.allocate_frame() {
                 Some(f) => f,
@@ -1350,7 +1399,7 @@ pub unsafe fn try_resolve_cow_fault(fault_addr: u64) -> bool {
                 (new_frame + HHO) as *mut u8,
                 4096,
             );
-            *l1.add(l1i) = new_frame | (new_flags.0 & 0xFFF);
+            *l1.add(l1i) = new_frame | (new_flags.0 & ENTRY_FLAGS_MASK);
             fa.free_frame(frame);
         }
         core::arch::asm!("invlpg [{}]", in(reg) fault_addr);
