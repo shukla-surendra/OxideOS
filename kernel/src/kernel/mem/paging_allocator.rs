@@ -94,14 +94,27 @@ impl PageTable {
 }
 
 // ============================================================================
-// PHYSICAL FRAME ALLOCATOR  (bitmap, 256 MB range)
+// PHYSICAL FRAME ALLOCATOR  (bitmap, sized from the Limine memory map)
 // ============================================================================
 
+/// Physical frames below this index are never handed out (first 32 MB).
+const LOW_GUARD_FRAMES: usize = 8192; // 8192 * 4096 = 32 MB
+/// Devices with 32-bit DMA addresses can only reach frames below this (4 GB).
+const DMA_FRAMES: usize = 1 << 20;
+const HHDM_BASE: u64 = 0xFFFF_8000_0000_0000;
+
+/// Bitmap + per-frame refcount covering physical frames `0..max_frames`,
+/// where `max_frames` is derived from the highest usable address in the
+/// Limine memory map.  The two arrays live in physical memory taken from
+/// a usable region during `init` and are accessed through the HHDM.
 struct PhysicalFrameAllocator {
-    bitmap:           [u64; 1024],   // 1024×64 = 65536 frames = 256 MB
+    /// One bit per frame (1 = used). `max_frames / 64` words.
+    bitmap:           *mut u64,
     /// Reference count per frame. 0 = free, 1 = normally owned, >1 = shared
     /// (e.g. COW pages shared between a forked parent and child).
-    refcount:         [u16; 65536],
+    refcount:         *mut u16,
+    /// Number of frames covered by `bitmap` / `refcount` (multiple of 64).
+    max_frames:       usize,
     next_frame:       AtomicUsize,
     total_frames:     usize,
     allocated_frames: AtomicUsize,
@@ -110,61 +123,116 @@ struct PhysicalFrameAllocator {
 impl PhysicalFrameAllocator {
     const fn new() -> Self {
         Self {
-            bitmap:           [0; 1024],
-            refcount:         [0; 65536],
+            bitmap:           ptr::null_mut(),
+            refcount:         ptr::null_mut(),
+            max_frames:       0,
             next_frame:       AtomicUsize::new(0),
             total_frames:     0,
             allocated_frames: AtomicUsize::new(0),
         }
     }
 
+    #[inline]
+    fn refcount_mut(&mut self, frame: usize) -> &mut u16 {
+        debug_assert!(frame < self.max_frames);
+        unsafe { &mut *self.refcount.add(frame) }
+    }
+
     unsafe fn init(&mut self, memory_map: &MemoryMapRequest) {
         unsafe { SERIAL_PORT.write_str("=== INITIALIZING PHYSICAL FRAME ALLOCATOR ===\n") };
 
-        if let Some(map) = memory_map.get_response() {
-            for word in &mut self.bitmap { *word = u64::MAX; } // all used initially
+        let Some(map) = memory_map.get_response() else { return };
 
-            for entry in map.entries() {
-                if entry.entry_type == EntryType::USABLE {
-                    let start = (entry.base   as usize) / 4096;
-                    let count = (entry.length as usize) / 4096;
-                    // Skip the first 32 MB to protect the kernel binary,
-                    // Limine's page-table frames, and other boot structures
-                    // that Limine may have placed below that boundary.
-                    let safe  = core::cmp::max(start, 8192); // 8192 * 4096 = 32 MB
+        // ── 1. Size the tracking arrays from the highest usable frame ────
+        let mut highest = 0usize;
+        for entry in map.entries() {
+            if entry.entry_type == EntryType::USABLE {
+                let end = ((entry.base + entry.length) / 4096) as usize;
+                if end > highest { highest = end; }
+            }
+        }
+        let max_frames   = (highest + 63) & !63;
+        let words        = max_frames / 64;
+        let bitmap_bytes = words * 8;
+        let meta_bytes   = bitmap_bytes + max_frames * 2;
+        let meta_frames  = (meta_bytes + 4095) / 4096;
 
-                    let end = core::cmp::min(start + count, 65536);
-                    // Regions that lie entirely below the 32 MB guard (or
-                    // above the 256 MB tracking limit) contribute nothing.
-                    if safe < end {
-                        for frame in safe..end {
-                            self.mark_free(frame);
-                            self.total_frames += 1;
-                        }
-                        unsafe {
-                            SERIAL_PORT.write_str("  Tracked frames ");
-                            SERIAL_PORT.write_decimal(safe as u32);
-                            SERIAL_PORT.write_str(" - ");
-                            SERIAL_PORT.write_decimal(end as u32);
-                            SERIAL_PORT.write_str("\n");
-                        }
-                    }
+        // ── 2. Carve the arrays out of the first usable region (above the
+        //       low guard) that can hold them ───────────────────────────
+        let mut meta_start = None;
+        for entry in map.entries() {
+            if entry.entry_type != EntryType::USABLE { continue; }
+            let start = core::cmp::max(((entry.base + 4095) / 4096) as usize, LOW_GUARD_FRAMES);
+            let end   = ((entry.base + entry.length) / 4096) as usize;
+            if end > start && end - start >= meta_frames {
+                meta_start = Some(start);
+                break;
+            }
+        }
+        let Some(meta_start) = meta_start else {
+            unsafe { SERIAL_PORT.write_str("  FATAL: no region for frame allocator metadata\n") };
+            return;
+        };
+        let meta_virt = HHDM_BASE + (meta_start as u64) * 4096;
+        self.bitmap     = meta_virt as *mut u64;
+        self.refcount   = (meta_virt + bitmap_bytes as u64) as *mut u16;
+        self.max_frames = max_frames;
+        unsafe {
+            // All frames start "used"; refcounts start at zero.
+            ptr::write_bytes(self.bitmap, 0xFF, words);
+            ptr::write_bytes(self.refcount, 0, max_frames);
+        }
+
+        // ── 3. Free every usable frame above the low guard ─────────────
+        for entry in map.entries() {
+            if entry.entry_type != EntryType::USABLE { continue; }
+            let start = ((entry.base + 4095) / 4096) as usize;
+            let end   = core::cmp::min(((entry.base + entry.length) / 4096) as usize, max_frames);
+            // Skip the first 32 MB to protect the kernel binary,
+            // Limine's page-table frames, and other boot structures
+            // that Limine may have placed below that boundary.
+            let safe  = core::cmp::max(start, LOW_GUARD_FRAMES);
+            if safe < end {
+                for frame in safe..end {
+                    self.mark_free(frame);
+                    self.total_frames += 1;
+                }
+                unsafe {
+                    SERIAL_PORT.write_str("  Tracked frames ");
+                    SERIAL_PORT.write_decimal(safe as u32);
+                    SERIAL_PORT.write_str(" - ");
+                    SERIAL_PORT.write_decimal(end as u32);
+                    SERIAL_PORT.write_str("\n");
                 }
             }
+        }
 
-            // Walk the existing Limine page-table hierarchy from CR3 and
-            // mark every intermediate table frame as used.  This prevents
-            // the allocator from handing out a frame that Limine already
-            // uses for an L4/L3/L2/L1 entry and corrupting kernel mappings.
-            unsafe { self.protect_page_table_frames(); }
+        // ── 4. Reserve the metadata frames themselves ──────────────────
+        for frame in meta_start..meta_start + meta_frames {
+            self.mark_frame_used((frame as u64) * 4096);
+        }
+        unsafe {
+            SERIAL_PORT.write_str("  Frame metadata: ");
+            SERIAL_PORT.write_decimal(meta_frames as u32);
+            SERIAL_PORT.write_str(" frames at phys ");
+            SERIAL_PORT.write_hex64((meta_start as u64) * 4096);
+            SERIAL_PORT.write_str(", covering ");
+            SERIAL_PORT.write_decimal(max_frames as u32);
+            SERIAL_PORT.write_str(" frames\n");
+        }
 
-            unsafe {
-                SERIAL_PORT.write_str("Total trackable frames: ");
-                SERIAL_PORT.write_decimal(self.total_frames as u32);
-                SERIAL_PORT.write_str(" (");
-                SERIAL_PORT.write_decimal((self.total_frames * 4) as u32);
-                SERIAL_PORT.write_str(" KB)\n");
-            }
+        // Walk the existing Limine page-table hierarchy from CR3 and
+        // mark every intermediate table frame as used.  This prevents
+        // the allocator from handing out a frame that Limine already
+        // uses for an L4/L3/L2/L1 entry and corrupting kernel mappings.
+        unsafe { self.protect_page_table_frames(); }
+
+        unsafe {
+            SERIAL_PORT.write_str("Total trackable frames: ");
+            SERIAL_PORT.write_decimal(self.total_frames as u32);
+            SERIAL_PORT.write_str(" (");
+            SERIAL_PORT.write_decimal((self.total_frames / 256) as u32);
+            SERIAL_PORT.write_str(" MB)\n");
         }
     }
 
@@ -205,7 +273,7 @@ impl PhysicalFrameAllocator {
 
     fn mark_frame_used(&mut self, phys: u64) {
         let frame = (phys / 4096) as usize;
-        if frame < 65536 {
+        if frame < self.max_frames {
             // If this frame was previously marked free, remove it from the count.
             if self.is_free(frame) {
                 self.total_frames = self.total_frames.saturating_sub(1);
@@ -215,23 +283,29 @@ impl PhysicalFrameAllocator {
     }
 
     fn mark_free(&mut self, frame: usize) {
-        if frame < 65536 { self.bitmap[frame / 64] &= !(1u64 << (frame % 64)); }
+        if frame < self.max_frames {
+            unsafe { *self.bitmap.add(frame / 64) &= !(1u64 << (frame % 64)); }
+        }
     }
     fn mark_used(&mut self, frame: usize) {
-        if frame < 65536 { self.bitmap[frame / 64] |=   1u64 << (frame % 64);  }
+        if frame < self.max_frames {
+            unsafe { *self.bitmap.add(frame / 64) |= 1u64 << (frame % 64); }
+        }
     }
     fn is_free(&self, frame: usize) -> bool {
-        frame < 65536 && (self.bitmap[frame / 64] & (1u64 << (frame % 64))) == 0
+        frame < self.max_frames
+            && unsafe { *self.bitmap.add(frame / 64) } & (1u64 << (frame % 64)) == 0
     }
 
     fn allocate_frame(&mut self) -> Option<u64> {
+        if self.max_frames == 0 { return None; }
         let start = self.next_frame.load(Ordering::Relaxed);
-        for off in 0..self.total_frames {
-            let frame = (start + off) % 65536;
+        for off in 0..self.max_frames {
+            let frame = (start + off) % self.max_frames;
             if self.is_free(frame) {
                 self.mark_used(frame);
-                self.refcount[frame] = 1;
-                self.next_frame.store((frame + 1) % 65536, Ordering::Relaxed);
+                *self.refcount_mut(frame) = 1;
+                self.next_frame.store((frame + 1) % self.max_frames, Ordering::Relaxed);
                 self.allocated_frames.fetch_add(1, Ordering::Relaxed);
                 return Some((frame * 4096) as u64);
             }
@@ -246,14 +320,14 @@ impl PhysicalFrameAllocator {
         if count == 0 { return None; }
         let mut run_start = 0usize;
         let mut run_len   = 0usize;
-        for frame in 0..65536usize {
+        for frame in 0..self.max_frames.min(DMA_FRAMES) {
             if self.is_free(frame) {
                 if run_len == 0 { run_start = frame; }
                 run_len += 1;
                 if run_len == count {
                     for f in run_start..run_start + count {
                         self.mark_used(f);
-                        self.refcount[f] = 1;
+                        *self.refcount_mut(f) = 1;
                     }
                     self.allocated_frames.fetch_add(count, Ordering::Relaxed);
                     return Some((run_start * 4096) as u64);
@@ -270,9 +344,10 @@ impl PhysicalFrameAllocator {
     /// decremented — shared (COW) frames stay alive for their other owners.
     fn free_frame(&mut self, addr: u64) {
         let frame = (addr / 4096) as usize;
-        if frame < 65536 {
-            self.refcount[frame] = self.refcount[frame].saturating_sub(1);
-            if self.refcount[frame] == 0 {
+        if frame < self.max_frames {
+            let rc = self.refcount_mut(frame);
+            *rc = rc.saturating_sub(1);
+            if *rc == 0 {
                 self.mark_free(frame);
                 self.allocated_frames.fetch_sub(1, Ordering::Relaxed);
             }
@@ -283,14 +358,15 @@ impl PhysicalFrameAllocator {
     /// page between parent and child).
     fn inc_refcount(&mut self, addr: u64) {
         let frame = (addr / 4096) as usize;
-        if frame < 65536 {
-            self.refcount[frame] = self.refcount[frame].saturating_add(1);
+        if frame < self.max_frames {
+            let rc = self.refcount_mut(frame);
+            *rc = rc.saturating_add(1);
         }
     }
 
     fn get_refcount(&self, addr: u64) -> u16 {
         let frame = (addr / 4096) as usize;
-        if frame < 65536 { self.refcount[frame] } else { 0 }
+        if frame < self.max_frames { unsafe { *self.refcount.add(frame) } } else { 0 }
     }
 }
 
