@@ -11,11 +11,16 @@ shell over serial the way a user would and checks what comes back:
   3. Ctrl+C interrupts a long-running program and the prompt returns
   4. `exit` makes the console respawn the shell
 
+With --root-disk IMG it runs a persistence test instead: write files to the
+ext2 root, cut the power, boot the same disk again and read them back. IMG must
+be a fresh ext2 image; the test writes to it.
+
 Any kernel panic or CPU exception banner fails the run immediately.  The full
 serial transcript is written to the log file so a CI failure can be read
 afterwards.
 
 Usage: smoke-headless.py ISO [--log FILE] [--qemu BIN] [--nic MODEL] [--boot-timeout SECS]
+                         [--root-disk IMG]
 """
 
 import argparse
@@ -87,7 +92,7 @@ class Serial:
         self.log.close()
 
 
-def run(args):
+def qemu_cmd(args):
     cmd = [
         args.qemu,
         "-M", "pc", "-cpu", "max", "-m", "2G",
@@ -96,7 +101,56 @@ def run(args):
         # Pin the NIC so the DHCP check below tests a known driver.
         "-netdev", "user,id=net0", "-device", args.nic + ",netdev=net0",
     ]
-    s = Serial(cmd, args.log)
+    if args.root_disk:
+        cmd += ["-drive", "file=%s,format=raw,if=ide,index=3" % args.root_disk]
+    return cmd
+
+
+def run_persistence(args):
+    def boot(log):
+        s = Serial(qemu_cmd(args), log)
+        try:
+            s.expect(b"Root filesystem: ext2", args.boot_timeout, "the ext2 root to mount")
+            s.expect(b"headless console", args.boot_timeout, "the headless console banner")
+            s.expect(PROMPT, 30, "the first shell prompt")
+        except BaseException:
+            s.close()
+            raise
+        return s
+
+    def command(s, line, output=None):
+        s.send(line + b"\r")
+        s.expect(line, 10, "the shell echoing the command")
+        if output:
+            s.expect(output, 10, "the output of %r" % line.decode())
+        s.expect(PROMPT, 10, "prompt after %r" % line.decode())
+
+    step("first boot: write files")
+    s = boot(args.log)
+    try:
+        # $W keeps the expected text out of the echoed command line.
+        command(s, b"export W=survived")
+        command(s, b"echo builtin-$W > /home/a.txt")
+        command(s, b"echo appended-$W >> /home/a.txt")
+        # A child process writing through an inherited descriptor.
+        command(s, b"cat /home/a.txt > /home/b.txt")
+        command(s, b"echo volatile-$W > /tmp/c.txt")
+    finally:
+        s.close()  # kills QEMU: no clean shutdown
+
+    step("second boot: read them back")
+    s = boot(args.log + ".boot2.log")
+    try:
+        for path in (b"/home/a.txt", b"/home/b.txt"):
+            command(s, b"cat " + path, b"builtin-survived\nappended-survived"
+                    if b"\r\n" not in s.buf else b"builtin-survived\r\nappended-survived")
+        command(s, b"cat /tmp/c.txt", b"not found")
+    finally:
+        s.close()
+
+
+def run(args):
+    s = Serial(qemu_cmd(args), args.log)
     try:
         step("boot: NIC up and DHCP lease (%s)" % args.nic)
         # A lease proves frames go out and come back through the driver's DMA
@@ -146,11 +200,13 @@ def main():
                    help="QEMU NIC model: e1000, rtl8139 or pcnet")
     p.add_argument("--boot-timeout", type=float, default=180,
                    help="seconds to reach the console (TCG in CI is slow)")
+    p.add_argument("--root-disk", metavar="IMG",
+                   help="run the persistence test on this fresh ext2 image")
     args = p.parse_args()
 
     start = time.monotonic()
     try:
-        run(args)
+        (run_persistence if args.root_disk else run)(args)
     except Failure as e:
         print("smoke: FAIL: %s" % e, file=sys.stderr)
         print("smoke: serial transcript in %s" % args.log, file=sys.stderr)

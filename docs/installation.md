@@ -123,47 +123,48 @@ Controller: IDE
 
 Start the VM. OxideOS boots from the ISO.
 
-In the terminal window (or open a shell from the start menu), type:
+In the terminal window (or open a shell from the start menu), type `run install` (`install` in the headless shell):
 
 ```
-install
+run install
 ```
 
 The installer detects the blank second disk and shows:
 
 ```
-╔═══════════════════════════════════════════╗
-║          OxideOS Installer  v0.1          ║
-╚═══════════════════════════════════════════╝
++-------------------------------------------+
+|          OxideOS Installer  v0.1          |
++-------------------------------------------+
 
 Target disk: 256 MB  (524288 sectors)
 
 This will write OxideOS to the second disk:
-  Partition 1  (64 MB, FAT32) — boot partition
-  Partition 2  (64 MB, FAT16) — data partition
+  Partition 1  (64 MB, FAT32) - boot partition
+  Partition 2  (64 MB, FAT16) - data partition (/disk)
+  Partition 3  (the rest, ext2) - your files (/)
 
 WARNING: ALL existing data on the target disk will be permanently erased!
 
 Type YES to continue, anything else to abort:
 ```
 
-Type `YES` and press Enter. The installer runs all steps (takes 10–30 seconds in a VM):
+Type `YES` and press Enter. It takes a few seconds in a VM:
 
 ```
-  [1/4] Formatting EFI boot partition (FAT32)...
-  [2/4] Formatting data partition (FAT16)...
-  [3/4] Writing Limine + kernel to boot partition...
-  [4/4] Writing MBR partition table...
+Installing OxideOS...
+  Boot partition written (Limine + kernel)
+  /disk and / created (FAT16, ext2)
+  Partition table + BIOS boot code written
 
-╔═══════════════════════════════════════════╗
-║     Installation complete!                ║
-╚═══════════════════════════════════════════╝
++-------------------------------------------+
+|     Done! OxideOS is on the disk.         |
++-------------------------------------------+
 
 Next steps:
   1. Shut down this VM
   2. Remove the OxideOS ISO/CD from the VM settings
   3. Ensure the target disk is set as the primary boot device
-  4. Start the VM — OxideOS will boot from disk
+  4. Start the VM - OxideOS will boot from disk
 ```
 
 #### 6. Remove the ISO
@@ -205,7 +206,7 @@ qemu-system-x86_64 \
 
 # Step 5: Boot from the installed disk (UEFI)
 qemu-system-x86_64 \
-    -M q35 \
+    -M pc \
     -serial stdio \
     -drive if=pflash,unit=0,format=raw,file=ovmf/ovmf-code-x86_64.fd,readonly=on \
     -drive if=pflash,unit=1,format=raw,file=ovmf/ovmf-vars-x86_64.fd \
@@ -222,26 +223,31 @@ qemu-system-x86_64 \
 The installer always writes this exact layout:
 
 ```
-Disk (192 MB minimum)
+Disk (145 MB minimum)
 │
 ├── LBA 0       MBR
-│               ├── Limine BIOS bootstrap code (bytes 0–439)
+│               ├── Limine BIOS stage 1 (bytes 0–439)
 │               ├── Partition 1: LBA 2048,   131072 sectors, type 0xEF (EFI)
-│               └── Partition 2: LBA 133120, 131072 sectors, type 0x06 (FAT16)
+│               ├── Partition 2: LBA 133120, 131072 sectors, type 0x06 (FAT16)
+│               └── Partition 3: LBA 264192, rest of the disk, type 0x83 (ext2)
+│
+├── LBA 1       Limine BIOS stage 2
 │
 ├── LBA 2048    Partition 1 — FAT32, 64 MB (EFI System Partition)
 │               ├── EFI/BOOT/BOOTX64.EFI          ← UEFI boot entry (Limine)
-│               ├── boot/limine/limine-bios.sys   ← BIOS boot stage 2
+│               ├── boot/limine/limine-bios.sys   ← BIOS boot stage 3
 │               ├── boot/limine/limine.conf        ← boot configuration
 │               └── boot/kernel                    ← OxideOS kernel binary
 │
-└── LBA 133120  Partition 2 — FAT16, 64 MB (OxideOS data)
-                └── (empty — mounted at /disk/ after boot)
+├── LBA 133120  Partition 2 — FAT16, 64 MB, mounted at /disk
+│
+└── LBA 264192  Partition 3 — ext2, up to 4 GB, mounted at /
+                └── your files; everything except /tmp survives a reboot
 ```
 
 Both UEFI and legacy BIOS boot are supported:
 - **UEFI:** Firmware finds `EFI/BOOT/BOOTX64.EFI` on the ESP automatically
-- **BIOS:** Limine bootstrap in the MBR loads `limine-bios.sys` from the ESP
+- **BIOS:** Limine's boot code in the MBR and the sectors after it loads `limine-bios.sys` from the ESP
 
 ---
 
@@ -249,10 +255,16 @@ Both UEFI and legacy BIOS boot are supported:
 
 ### "No secondary disk detected"
 
-The installer only sees the **second** ATA disk. If you only have one disk attached, the installer aborts.
+The installer only writes to the disk at the secondary slave position. If you only have one disk attached, the installer aborts.
 
 - **VirtualBox:** Make sure you have two storage devices — the ISO (optical) and the blank HDD. The HDD must be attached to an IDE controller, not SATA.
 - **QEMU:** Use `-drive file=...,if=ide,index=3` (secondary slave) for the blank disk — not `index=2`, since QEMU's `-cdrom` boot path auto-attaches at secondary master. `index=0` is reserved for `oxide_disk.img`.
+
+### "The second disk holds the files of the system you are running now"
+
+`make run` attaches `oxide_ext2.img`, your root disk, where the installer looks
+for its target. The installer won't erase it. Start QEMU by hand as shown above,
+with a different disk at `index=3`.
 
 ### Installer stalls / no progress
 
@@ -262,7 +274,7 @@ If the installer hangs for more than 60 seconds, the ATA controller may not be i
 
 ### Installed disk doesn't boot — "No bootable device"
 
-The installer writes the MBR **last**. If the OS crashed or was killed before step 4, the disk has no MBR and will not attempt to boot. Re-run the installer.
+The installer writes the MBR **last**. If a fresh install was interrupted, the disk has no MBR and will not attempt to boot. Re-run the installer.
 
 Check that:
 - The correct disk is selected as boot device in BIOS/UEFI/VirtualBox boot order
@@ -276,7 +288,7 @@ VirtualBox caches the boot order. After removing the ISO:
 
 ### UEFI vs BIOS: which to use?
 
-Both work. UEFI is more reliable on modern VMs and real hardware. Legacy BIOS boot requires the Limine bootstrap code in the MBR, which the installer writes automatically from the embedded `limine-bios.sys`.
+Both work. UEFI is more reliable on modern VMs and real hardware. The installer writes the boot code for both.
 
 ---
 
@@ -286,8 +298,9 @@ The kernel binary written to disk is a snapshot of the kernel at install time. A
 
 1. Build the new kernel: `make`
 2. Boot the ISO (new kernel) with the installed disk still attached
-3. Run `install` again and type `YES`
-4. The installer overwrites the kernel on the installed disk with the new build
+3. Run `install` again and type `UPDATE`
+4. The installer replaces the boot partition with the new build and leaves `/` and `/disk` alone.
+   (`YES` would erase the whole disk and your files.)
 5. Reboot from disk
 
 Alternatively, just rebuild the install image: `make install-image` and write it again.

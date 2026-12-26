@@ -67,7 +67,7 @@ pub unsafe fn init_interrupt_system() {
 pub unsafe fn init_memory_and_fs(
     memory_map: &limine::request::MemoryMapRequest,
 ) {
-    use crate::kernel::{fs::ramfs::RAMFS, procfs, env, ata, disk_store, diskfs, mbr, fat, ext2, net};
+    use crate::kernel::{fs::{ramfs::RAMFS, rootfs}, procfs, env, ata, disk_store, diskfs, mbr, fat, ext2, net};
     use crate::kernel::mbr::PTYPE_LINUX;
 
     paging_allocator::init_paging_heap(memory_map);
@@ -86,28 +86,28 @@ pub unsafe fn init_memory_and_fs(
     if ata::is_present()     { unsafe { disk_store::mount(0); } }
     if ata::is_present_sec() { unsafe { disk_store::mount(3); } }
 
-    diskfs::populate();
-    SERIAL_PORT.write_str("✓ diskfs populated\n");
-
     mbr::init();
     fat::init();
 
-    // ext2 on secondary disk — look for the Linux partition type
-    {
-        let part_lba = unsafe {
-            use crate::kernel::mbr::MBR;
-            if !(*core::ptr::addr_of!(MBR)).whole_disk {
-                let mut lba = 0u32;
-                for entry in &(*core::ptr::addr_of!(MBR)).entries {
-                    if entry.partition_type == PTYPE_LINUX && entry.start_lba > 0 {
-                        lba = entry.start_lba; break;
-                    }
-                }
-                lba
-            } else { 0 }
-        };
-        ext2::init(part_lba);
+    // Root filesystem: a whole-disk ext2 on the secondary slave (what the
+    // Makefile attaches), else a Linux partition on the primary disk.
+    let mut mounted = ext2::init(3, 0);
+    if !mounted {
+        let mbr = unsafe { &*core::ptr::addr_of!(mbr::MBR) };
+        if !mbr.whole_disk {
+            if let Some(p) = mbr.entries.iter().find(|p| p.partition_type == PTYPE_LINUX && p.start_lba > 0) {
+                mounted = ext2::init(0, p.start_lba);
+            }
+        }
     }
+    if mounted {
+        rootfs::populate();
+        SERIAL_PORT.write_str("✓ Root filesystem: ext2 (persistent)\n");
+    } else {
+        SERIAL_PORT.write_str("! Root filesystem: RamFS — files will be lost at power-off\n");
+    }
+    diskfs::populate();
+    SERIAL_PORT.write_str("✓ diskfs populated\n");
 
     net::init();
 }

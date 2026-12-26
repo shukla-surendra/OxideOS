@@ -8,8 +8,11 @@
 pub mod ramfs;
 pub mod fat;
 pub mod ext2;
+#[cfg(target_arch = "x86_64")]
+pub mod mkfs_ext2;
 pub mod mbr;
 pub mod vfs;
+pub mod rootfs;
 pub mod procfs;
 pub mod diskfs;
 
@@ -25,6 +28,7 @@ pub const O_APPEND: u32 = 0x400;
 
 // ── Error codes ───────────────────────────────────────────────────────────
 pub const ENOENT:  i64 = -2;
+pub const EIO:     i64 = -5;
 pub const EEXIST:  i64 = -17;
 pub const EISDIR:  i64 = -21;
 pub const ENOTDIR: i64 = -20;

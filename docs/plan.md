@@ -46,7 +46,7 @@ These are the gaps a user hits within minutes, in the order they hit them:
 
 | # | Gap | User experience today | Old phase |
 |---|-----|----------------------|-----------|
-| 1 | **No persistent root** — ext2 is read-only + partial overwrite; root is RamFS | Edit a file, reboot, *your work is gone* | P12.1 |
+| 1 | ✅ **Persistent root** — `/` is ext2, under `make run` and on installed disks | — | P12.1 |
 | 2 | **No real users/login** — uid hardcoded to 1000, permissions stored but never enforced | No accounts, no passwords, everything runs as one user | P18.1, P21.1 |
 | 3 | **Clipboard is per-app** — Notepad's Ctrl+C/V doesn't reach Terminal | Can't copy an error message into a note | P16.4 |
 | 4 | **`ps`/`top` are approximations** — no `/proc/PID/*` | Can't see what a process is doing or how much memory it uses | P12.3b |
@@ -85,28 +85,27 @@ items, then an acceptance test — a concrete action a user (not a kernel
 developer) performs to confirm it's done. Milestones are ordered by how
 quickly a user hits the gap they close.
 
-### M1 — Your files survive a reboot 🔥 *(current priority)*
+### M1 — Your files survive a reboot *(mostly done, December 2026: ext2 is `/`)*
 
 > **Outcome:** save a file in Notepad or the shell, power off, boot again —
 > it's still there. OxideOS graduates from live-demo to actual tool.
 
 Work items:
-- **ext2 write completion** (P12.1): block/inode allocation via bitmaps,
+- ✅ **ext2 write completion** (P12.1): block/inode allocation via bitmaps,
   directory entry insert/delete, file create/truncate/append (`O_TRUNC`,
   `O_APPEND`), inode time updates, dirty write-back on `close()`, `sync`
   syscall (162). Files: `kernel/src/kernel/fs/ext2.rs`, `vfs.rs`.
   (Low-level `write_block_from_scratch` and in-place overwrite already exist.)
-- **Block cache** (P12.2): 64-entry LRU keyed by (device, block); dirty
-  blocks flushed on eviction/`sync`. Benefits FAT16 and ext2 alike, and
-  hides most of the ATA PIO latency (gap #5) before AHCI lands.
-- **Symbolic + hard links** (P12.4/12.5): `symlink`(88)/`readlink`(89)
+- ✅ **Block cache** (P12.2): 64-block write-through cache for ext2. FAT16
+  still reads the disk every time.
+- ⬜ **Symbolic + hard links** (P12.4/12.5): `symlink`(88)/`readlink`(89)
   (currently EINVAL stubs), `link`(86) with inode refcounts, VFS follows up
   to 8 hops, `ls -l` shows `->`.
-- **FHS completion** (P12.7): add `/sbin /usr/bin /usr/lib /var /mnt`;
+- ⬜ **FHS completion** (P12.7): add `/sbin /usr/bin /usr/lib /var /mnt`;
   seed `/etc/hostname`, `/etc/hosts`, `/etc/resolv.conf`.
 
-**Acceptance:** `echo hello > /ext2/note.txt`, reboot, `cat /ext2/note.txt`
-prints `hello`. `ln -s` and `ln` behave as on Linux. Second `cat` of a large
+**Acceptance:** `echo hello > /home/note.txt`, reboot, `cat /home/note.txt`
+prints `hello` (✅ `make smoke-persist`). `ln -s` and `ln` behave as on Linux. Second `cat` of a large
 file is near-instant (cache hit).
 
 ### M2 — The system tells you the truth
@@ -323,7 +322,7 @@ Crossed off when a user can verify it without reading source:
 | Run each app in its own movable window | — | ✅ |
 | Install to a disk image and boot from it | — | ✅ |
 | Boot the same OS on ARM with working input | B (partial) | ✅ |
-| Keep files across a reboot | M1 | ⬡ |
+| Keep files across a reboot | M1 | ✅ |
 | See honest `ps`/`top` output | M2 | ⬡ |
 | Copy-paste between windows; read Unicode | M3 | ⬡ |
 | Log in with a password; be protected from other users | M4 | ⬡ |

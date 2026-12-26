@@ -8,13 +8,13 @@ behind the choices.
 ## A real VFS layer, not one hardcoded filesystem
 
 `kernel/src/kernel/fs/vfs.rs` resolves every path to one of several
-independent backends by prefix — RamFS (`/`), FAT16 (`/disk`), ext2
-(`/ext2`), procfs (`/proc`), a custom record store (`/store`) — rather than
+independent backends by prefix — ext2 (`/`), RamFS (`/tmp`), FAT16
+(`/disk`), procfs (`/proc`), a custom record store (`/store`) — rather than
 the kernel committing to a single on-disk format.
 
-- RamFS exists first because it has zero hardware dependency (no disk
-  needed to boot and get a working `/bin`, `/etc`, `/tmp`) and is trivially
-  fast — most of the FHS-lite layout the OS needs at boot lives there.
+- RamFS came first because it has zero hardware dependency: no disk is
+  needed to boot and get a working `/bin`, `/etc`, `/tmp`. It is still what
+  `/` falls back to when no ext2 disk is attached.
 - FAT16 was added before ext2 specifically because it's the simpler format
   to implement write support for (a flat cluster-chain table, fixed
   32-byte directory entries) — it proved out the open/create/write/mkdir/
@@ -27,25 +27,50 @@ the kernel committing to a single on-disk format.
   variable-length dirents) that a shared abstraction would have been
   thinner than the duplication it replaced.
 
-## ext2 write support: write-through, no block cache, no indirect blocks
+## ext2 is the root filesystem
 
-The ext2 driver (`kernel/src/kernel/fs/ext2.rs`) writes every bitmap, inode,
-and directory-entry change straight to disk synchronously — there's no
-dirty-buffer cache. `sync`/`fsync` are correct no-ops as a direct
-consequence: there's nothing buffered to flush.
+At boot the kernel looks for ext2 on the whole secondary-slave disk
+(`oxide_ext2.img` under QEMU), then in a Linux partition on the primary disk,
+which is where the installer puts it (`fs/mkfs_ext2.rs` formats it).
+If it finds one, `/` lives there and files survive a reboot. If not, `/` is
+RamFS, the boot log says so, and nothing else changes.
 
-- This was a deliberate scope cut, not an oversight. A block cache (Phase
-  12.2) is valuable purely for performance (every read currently re-hits
-  ATA PIO, ~1 ms/sector) — it doesn't change correctness, so it was left
-  for later rather than entangling cache-invalidation logic with getting
-  the on-disk format right first.
-- Files are capped at 12 direct blocks (48 KB at 4 KB blocks) — no
-  indirect/double-indirect block support. Writes or creates needing a
-  13th block fail with `EFBIG`, a capability-limit error, deliberately
-  distinct from `ENOSPC` (disk full) so userspace can tell the two apart.
-  Indirect blocks are a contained, well-understood addition later; cutting
-  them kept the bitmap-allocator-plus-directory-entry work (the actually
-  novel part) reviewable on its own.
+- `fs/rootfs.rs` holds the single decision about which backend owns a path.
+  `vfs::resolve` uses it for programs; Notepad and the desktop terminal use
+  its whole-file helpers. They used to write to RamFS directly, which would
+  have given the desktop and the shell two different root directories.
+- `/tmp` stays in RAM, as on most Unix systems.
+- First boot creates the standard directories and default `/etc` files.
+  Later boots leave existing files alone, except `/etc/version`, which
+  describes the running kernel.
+- `/ext2` still works, as another name for `/`.
+- Filesystems with features the driver doesn't know (ext3/ext4 journals,
+  extents) are refused rather than mounted, because writing would corrupt them.
+
+## ext2 writes: write-through, with a read cache
+
+Every bitmap, inode, directory and data change goes straight to disk. A
+64-block direct-mapped cache serves repeated reads, since resolving any path
+re-reads the same inode-table and directory blocks. The cache never holds
+data the disk doesn't, so `sync`/`fsync` have nothing to flush and killing
+the VM loses nothing that was already written.
+
+- Direct, single- and double-indirect blocks are supported: 64 MB per file
+  with 1 KB blocks, 4 GB with 4 KB. Beyond that, writes fail with `EFBIG`.
+- Open files don't cache the size or block list; the inode is read on every
+  operation. Two descriptors for the same file therefore always agree.
+- Open files are reference counted across `dup`, `fork` and `exec`, and
+  released when a task exits. A file deleted while open is freed when its
+  last descriptor closes.
+
+## Nothing writes to a disk it doesn't recognise
+
+`/store` used to format any disk that wasn't obviously something else. On a
+partitioned disk its sectors (LBA 2048 onwards) are the start of the first
+partition, so booting an installed OxideOS destroyed its own boot files. It now
+formats only a disk that is blank where a partition table, boot sector,
+superblock or store header would be. Likewise, the installer refuses to write
+to the disk that holds the running system's root.
 
 ## Two subsystems silently claimed the same disk slot
 
@@ -74,6 +99,10 @@ ext2 filesystem, corrupting it.
 
 - No symbolic links, hard links, or file locking on ext2 (separate, later
   plan phases).
+- ext2 has no journal. Writes are ordered so that losing power mid-operation
+  should leak space rather than cross-link files in the common cases, but run
+  `e2fsck` on the image after a crash.
+- An ext2 root is limited to 4 GB (32 block groups).
 - No per-process `/proc/PID/*` yet — procfs is system-wide only
   (`/proc/version`, `/proc/meminfo`, etc.).
 - File permissions (uid/gid/mode) are stored but not enforced —

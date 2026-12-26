@@ -34,7 +34,7 @@ use crate::gui::menu::{MenuBar, MenuAction, Menu, MenuItem, MENUBAR_H};
 use crate::gui::window_manager::WindowManager;
 use crate::gui::terminal::{EVENT_SHIFT_UP, EVENT_SHIFT_DOWN, EVENT_SHIFT_LEFT, EVENT_SHIFT_RIGHT,
                            EVENT_COPY, EVENT_PASTE};
-use crate::kernel::fs::ramfs::RAMFS;
+use crate::kernel::fs::rootfs;
 
 // ── Persistent disk helpers ──────────────────────────────────────────────────
 
@@ -494,16 +494,10 @@ impl NotepadApp {
             return;
         }
 
-        unsafe {
-            if let Some(fs) = RAMFS.get() {
-                let _ = fs.create_file(path_str);
-                if let Some(idx) = fs.resolve(path_str) {
-                    fs.inodes[idx].data.clear();
-                    fs.inodes[idx].data.extend_from_slice(&buf[..pos]);
-                }
-            }
+        // Stay marked as modified if the save failed, e.g. on a full disk.
+        if rootfs::write(path_str, &buf[..pos]).is_ok() {
+            self.dirty = false;
         }
-        self.dirty = false;
     }
 
     fn open_bar(&mut self) {
@@ -522,9 +516,7 @@ impl NotepadApp {
         let data: Option<Vec<u8>> = if is_disk_path(path_str) {
             unsafe { load_from_disk(path_str.as_bytes()) }
         } else {
-            unsafe { RAMFS.get() }
-                .and_then(|fs| fs.resolve(path_str))
-                .map(|idx| unsafe { RAMFS.get().unwrap().inodes[idx].data.clone() })
+            rootfs::read(path_str)
         };
 
         if let Some(data) = data {
