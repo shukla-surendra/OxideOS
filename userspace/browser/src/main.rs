@@ -24,6 +24,7 @@ use oxide_rt::{
     GuiWindow, GuiEvent,
     fork, getpid,
     pipe  as os_pipe,
+    set_nonblocking,
     close as fd_close,
     read  as fd_read,
     write as fd_write,
@@ -1305,6 +1306,7 @@ impl Browser {
         }
 
         fd_close(pipe_w); // parent only reads
+        set_nonblocking(pipe_r); // poll_fetch must not hold up the UI
         self.set_status("Loading...", C_WARN);
         self.fetch_state = FetchState::Loading {
             pipe_r,

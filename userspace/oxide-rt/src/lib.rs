@@ -240,6 +240,7 @@ pub mod sys {
     pub const WAIT:     u64 = 61;
     pub const KILL:     u64 = 62;
     pub const SHMDT:    u64 = 67;
+    pub const FCNTL:    u64 = 72;
     pub const TRUNCATE: u64 = 76;
     pub const FTRUNCATE: u64 = 77;
     pub const READDIR:  u64 = 78;
@@ -608,6 +609,14 @@ pub fn pipe(r: *mut i32, w: *mut i32) -> i64 {
     unsafe { raw::syscall2(sys::PIPE, r as u64, w as u64) }
 }
 
+/// Make reads and writes on a pipe `fd` return EAGAIN (-6) instead of waiting.
+#[inline]
+pub fn set_nonblocking(fd: i32) -> i64 {
+    const F_SETFL:    u64 = 4;
+    const O_NONBLOCK: u64 = 0x800;
+    unsafe { raw::syscall3(sys::FCNTL, fd as u64, F_SETFL, O_NONBLOCK) }
+}
+
 /// Read directory entries from `path` into `buf`.
 /// Each entry is `<name>\n` for files, `<name>/\n` for directories.
 /// Returns bytes written, or negative on error.
@@ -689,10 +698,13 @@ pub fn chdir(path: &str) -> i64 {
     with_c_path(path, |p| unsafe { raw::syscall1(sys::CHDIR, p) })
 }
 
-/// Get the current working directory into `buf`. Returns bytes written.
+/// Get the current working directory into `buf`, which needs one byte more
+/// than the path. Returns the path's length.
 #[inline]
 pub fn getcwd(buf: &mut [u8]) -> i64 {
-    unsafe { raw::syscall2(sys::GETCWD, buf.as_mut_ptr() as u64, buf.len() as u64) }
+    // The kernel's count includes the terminating NUL, as on Linux.
+    let n = unsafe { raw::syscall2(sys::GETCWD, buf.as_mut_ptr() as u64, buf.len() as u64) };
+    if n > 0 { n - 1 } else { n }
 }
 
 /// Minimal file metadata returned by `stat` / `fstat`.
