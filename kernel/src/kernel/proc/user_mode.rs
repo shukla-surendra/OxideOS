@@ -53,7 +53,7 @@ const USER_STACK_PAGES: usize = 64;
 
 /// Append bytes to the currently-running task's output buffer.
 pub fn output_write(bytes: &[u8]) {
-    let idx = unsafe { crate::kernel::scheduler::CURRENT_TASK_IDX };
+    let idx = unsafe { crate::kernel::scheduler::CURRENT_PROC_IDX };
     crate::kernel::scheduler::output_write_for_task(idx, bytes);
 }
 const USER_PROGRAM: [u8; 23] = [

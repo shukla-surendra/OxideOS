@@ -93,6 +93,7 @@ pub enum Syscall {
     Listen        = 50,
     Fork          = 57,
     Exec          = 59,  // execve
+    Clone         = 56,  // new thread or process
     Exit          = 60,
     Wait          = 61,  // wait4
     Kill          = 62,
@@ -123,8 +124,10 @@ pub enum Syscall {
     Setgid        = 106, // stub → 0
     Geteuid       = 107, // → 0 (same as uid)
     Getegid       = 108, // → 0 (same as gid)
-    Gettid        = 186, // → getpid (single-threaded)
-    Futex         = 202, // stub → 0
+    Gettid        = 186,
+    Futex         = 202,
+    Tkill         = 200,
+    Tgkill        = 234,
     ArchPrctl     = 158,
     SetTidAddress = 218,
     ClockGettime  = 228,
@@ -190,6 +193,7 @@ pub enum Syscall {
 impl Syscall {
     pub const fn name(self) -> &'static str {
         match self {
+            Self::Clone         => "clone",
             Self::Exit          => "exit",
             Self::Fork          => "fork",
             Self::Wait          => "wait",
@@ -240,6 +244,8 @@ impl Syscall {
             Self::Getegid       => "getegid",
             Self::Gettid        => "gettid",
             Self::Futex         => "futex",
+            Self::Tkill         => "tkill",
+            Self::Tgkill        => "tgkill",
             Self::Openat        => "openat",
             Self::Pipe2         => "pipe2",
             Self::Mprotect      => "mprotect",
@@ -376,6 +382,7 @@ impl From<u64> for Syscall {
             45  => Self::Recvfrom,
             49  => Self::Bind,
             50  => Self::Listen,
+            56  => Self::Clone,
             57  => Self::Fork,
             58  => Self::Vfork,
             59  => Self::Exec,
@@ -456,10 +463,12 @@ impl From<u64> for Syscall {
             110 => Self::Getppid,
             158 => Self::ArchPrctl,
             186 => Self::Gettid,
+            200 => Self::Tkill,
             202 => Self::Futex,
             218 => Self::SetTidAddress,
             228 => Self::ClockGettime,
             231 => Self::ExitGroup,
+            234 => Self::Tgkill,
             257 => Self::Openat,
             293 => Self::Pipe2,
             // ── OxideOS-specific ─────────────────────────────────────────
@@ -613,8 +622,14 @@ pub trait SyscallRuntime {
     /// Write kernel version info into a `utsname`-like struct at `buf_ptr`.
     fn uname_impl(&mut self, _buf_ptr: u64) -> i64 { ENOSYS }
 
-    /// Set the clear-child-tid address (Linux threading).  Returns current PID.
-    fn set_tid_address_impl(&mut self) -> i64 { self.current_pid() as i64 }
+    /// Where to store 0 when the calling thread ends.  Returns its thread id.
+    fn set_tid_address_impl(&mut self, _addr: u64) -> i64 { self.gettid_impl() }
+
+    /// clone — start a thread or a process, by `flags` (Linux ABI).
+    fn clone_impl(&mut self, _flags: u64, _stack: u64, _ptid: u64, _ctid: u64, _tls: u64) -> i64 { -38 }
+
+    /// tkill, and tgkill if `pid` is given — signal one thread.
+    fn tgkill_impl(&mut self, _pid: Option<u64>, _tid: u64, _signum: u64) -> i64 { -38 }
 
     /// arch_prctl — stub returning EINVAL (no TLS support yet).
     fn arch_prctl_impl(&mut self, _code: u64, _addr: u64) -> i64 { -22 }
@@ -628,7 +643,7 @@ pub trait SyscallRuntime {
     /// lseek — reposition file offset.  Returns new offset or negative error.
     fn lseek_impl(&mut self, _fd: i32, _offset: i64, _whence: u32) -> i64 { -29 } // ESPIPE
 
-    /// exit_group — terminate all threads (musl uses this).  Identical to exit.
+    /// exit_group — terminate all threads (musl uses this).
     fn exit_group(&mut self, code: i32) -> ! { self.exit(code) }
 
     /// sigprocmask — stub returns 0 (no signals blocked, single-threaded).
@@ -652,11 +667,11 @@ pub trait SyscallRuntime {
     /// setuid — stub returns 0 (success, single-user OS).
     fn setuid_impl(&mut self, _uid: u32) -> i64 { 0 }
 
-    /// gettid — returns current PID (single-threaded, tid == pid).
+    /// gettid — thread id; the first thread's is the process id.
     fn gettid_impl(&mut self) -> i64 { self.current_pid() as i64 }
 
-    /// futex — stub returns 0 (no contention in single-threaded processes).
-    fn futex_impl(&mut self, _uaddr: u64, _op: u32, _val: u32) -> i64 { 0 }
+    /// futex — wait for, or wake, the threads interested in an address.
+    fn futex_impl(&mut self, _uaddr: u64, _op: u32, _val: u32, _arg4: u64, _uaddr2: u64) -> i64 { -38 }
 
     /// pipe2 — like pipe but with flags; ignore flags, delegate to pipe_alloc.
     fn pipe2_impl(&mut self, read_fd_ptr: u64, write_fd_ptr: u64, _flags: u32) -> i64 {
@@ -1247,7 +1262,7 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
             let r = runtime.uname_impl(request.arg1);
             if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
         }
-        Syscall::SetTidAddress => SyscallResult::ok(runtime.set_tid_address_impl()),
+        Syscall::SetTidAddress => SyscallResult::ok(runtime.set_tid_address_impl(request.arg1)),
         Syscall::ArchPrctl => {
             let r = runtime.arch_prctl_impl(request.arg1, request.arg2);
             if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
@@ -1291,9 +1306,14 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
         Syscall::Setgid    => SyscallResult::ok(0),
         Syscall::Gettid    => SyscallResult::ok(runtime.gettid_impl()),
         Syscall::Futex     => {
-            let r = runtime.futex_impl(request.arg1, request.arg2 as u32, request.arg3 as u32);
-            if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
+            let r = runtime.futex_impl(request.arg1, request.arg2 as u32, request.arg3 as u32,
+                                       request.arg4, request.arg5);
+            result(r)
         }
+        Syscall::Clone => result(runtime.clone_impl(request.arg1, request.arg2, request.arg3,
+                                                    request.arg4, request.arg5)),
+        Syscall::Tkill  => result(runtime.tgkill_impl(None, request.arg1, request.arg2)),
+        Syscall::Tgkill => result(runtime.tgkill_impl(Some(request.arg1), request.arg2, request.arg3)),
         Syscall::Openat => unsafe {
             // openat(dirfd, path_ptr, flags[, mode])
             // AT_FDCWD = -100; we ignore dirfd for now and treat as open().

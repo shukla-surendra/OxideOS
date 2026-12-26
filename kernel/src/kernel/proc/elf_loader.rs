@@ -2,6 +2,9 @@
 //!
 //! Supports ET_EXEC (statically linked executable) for x86-64.
 //! Maps every PT_LOAD segment, copies file data, zeros BSS, returns e_entry.
+//!
+//! The file data can start at any address (programs embedded in the kernel
+//! do), so headers are read unaligned.
 
 use crate::kernel::paging_allocator;
 use core::arch::asm;
@@ -47,6 +50,25 @@ struct Elf64Phdr {
     _p_align: u64,
 }
 
+/// Where a program finds its own program headers in memory: address, size of
+/// one, how many. A C library needs them to set up thread-local variables.
+/// `None` for a flat binary, or when no segment holds them.
+pub fn program_headers(data: &[u8]) -> Option<(u64, u64, u64)> {
+    let u16_at = |at: usize| Some(u16::from_le_bytes(data.get(at..at + 2)?.try_into().ok()?));
+    let u64_at = |at: usize| Some(u64::from_le_bytes(data.get(at..at.checked_add(8)?)?.try_into().ok()?));
+    if !is_elf(data) { return None; }
+    let (phoff, size, count) = (u64_at(32)?, u16_at(54)? as u64, u16_at(56)? as u64);
+    for i in 0..count {
+        let ph = usize::try_from(phoff.checked_add(i * size)?).ok()?;
+        let kind = u32::from_le_bytes(data.get(ph..ph.checked_add(4)?)?.try_into().ok()?);
+        let (offset, vaddr, filesz) = (u64_at(ph + 8)?, u64_at(ph + 16)?, u64_at(ph + 32)?);
+        if kind == PT_LOAD && phoff >= offset && phoff - offset + size * count <= filesz {
+            return Some((vaddr.checked_add(phoff - offset)?, size, count));
+        }
+    }
+    None
+}
+
 /// Load an ELF64 binary from `data`.
 ///
 /// Maps each PT_LOAD segment into user virtual memory, copies the file
@@ -55,7 +77,7 @@ pub unsafe fn load(data: &[u8]) -> Result<u64, &'static str> {
     let ehdr_size = core::mem::size_of::<Elf64Ehdr>();
     if data.len() < ehdr_size { return Err("file too small"); }
 
-    let ehdr = unsafe { &*(data.as_ptr() as *const Elf64Ehdr) };
+    let ehdr = unsafe { (data.as_ptr() as *const Elf64Ehdr).read_unaligned() };
 
     if ehdr.e_ident[..4] != ELFMAG      { return Err("bad ELF magic"); }
     if ehdr.e_ident[4] != ELFCLASS64    { return Err("not ELF64"); }
@@ -74,7 +96,7 @@ pub unsafe fn load(data: &[u8]) -> Result<u64, &'static str> {
         if ph_off + core::mem::size_of::<Elf64Phdr>() > data.len() {
             return Err("phdr out of bounds");
         }
-        let ph = unsafe { &*(data[ph_off..].as_ptr() as *const Elf64Phdr) };
+        let ph = unsafe { (data[ph_off..].as_ptr() as *const Elf64Phdr).read_unaligned() };
 
         if ph.p_type != PT_LOAD || ph.p_memsz == 0 { continue; }
 
@@ -124,7 +146,7 @@ pub unsafe fn load_in(data: &[u8], cr3: u64) -> Result<u64, &'static str> {
     let ehdr_size = core::mem::size_of::<Elf64Ehdr>();
     if data.len() < ehdr_size { return Err("file too small"); }
 
-    let ehdr = unsafe { &*(data.as_ptr() as *const Elf64Ehdr) };
+    let ehdr = unsafe { (data.as_ptr() as *const Elf64Ehdr).read_unaligned() };
     if ehdr.e_ident[..4] != ELFMAG    { return Err("bad ELF magic"); }
     if ehdr.e_ident[4] != ELFCLASS64  { return Err("not ELF64"); }
     if ehdr.e_ident[5] != ELFDATA2LSB { return Err("not little-endian"); }
@@ -152,7 +174,7 @@ pub unsafe fn load_in(data: &[u8], cr3: u64) -> Result<u64, &'static str> {
         for i in 0..phnum {
             let ph_off = phoff + i * ph_size;
             if ph_off + core::mem::size_of::<Elf64Phdr>() > data.len() { continue; }
-            let ph = unsafe { &*(data[ph_off..].as_ptr() as *const Elf64Phdr) };
+            let ph = unsafe { (data[ph_off..].as_ptr() as *const Elf64Phdr).read_unaligned() };
             if ph.p_type != PT_LOAD || ph.p_memsz == 0 { continue; }
             let va_start = ph.p_vaddr & !0xFFF;
             let va_end   = (ph.p_vaddr + ph.p_memsz + 0xFFF) & !0xFFF;
@@ -176,7 +198,7 @@ pub unsafe fn load_in(data: &[u8], cr3: u64) -> Result<u64, &'static str> {
 
     for i in 0..phnum {
         let ph_off = phoff + i * ph_size;
-        let ph = unsafe { &*(data[ph_off..].as_ptr() as *const Elf64Phdr) };
+        let ph = unsafe { (data[ph_off..].as_ptr() as *const Elf64Phdr).read_unaligned() };
         if ph.p_type != PT_LOAD || ph.p_memsz == 0 { continue; }
 
         // Copy file image only (BSS tail is already zeroed by pre-zeroed frames).

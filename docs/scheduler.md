@@ -4,17 +4,17 @@ For the process-lifecycle walkthrough, see
 [study/05_processes.md](study/05_processes.md). This doc covers the *why*
 behind the choices, grounded in `kernel/src/kernel/proc/scheduler.rs`.
 
-## Fixed 8-task array, not a dynamic list
+## Fixed 64-task array, not a dynamic list
 
-`MAX_TASKS = 8`: the task table is a fixed-size `[Task; 8]` array, not a
-heap-allocated list. Creating a 9th process simply fails rather than
+`MAX_TASKS = 64`: the task table is a fixed-size `[Task; 64]` array, not a
+heap-allocated list. Creating a 65th process or thread simply fails rather than
 growing the table.
 
 - A fixed array means the scheduler's hot path (find the next `Ready` task)
   never allocates and never needs a lock around a resizable structure —
   it's a bounded loop over a known-size array, which is exactly the kind
   of code you want in an interrupt context.
-- The cost is an arbitrary, low ceiling on concurrent processes. Raising it
+- The cost is an arbitrary ceiling on concurrent processes and threads. Raising it
   is a one-line constant change today (no design barrier), but doing it
   "properly" (a growable table) would mean deciding how task-table growth
   interacts with code that currently assumes a fixed array size end to end
@@ -58,3 +58,36 @@ interrupts to multiple cores at all, and SMP (Phase 17) is scoped as its
 own phase precisely because moving the scheduler to per-CPU run queues
 and locking the shared task table properly is a substantial change, not
 an incremental one on top of today's single global index.
+
+## Threads
+
+A thread is a task of its own (registers, TLS pointer, FPU state, signal mask,
+kernel id) that shares everything else with the other threads of its process:
+page table, open files, working directory, heap and mmap bookkeeping, signal
+handlers, output. The shared part lives in the slot of the process's first
+thread. `Task::leader` names that slot; `CURRENT_PROC_IDX` is the running task's
+leader, `CURRENT_TASK_IDX` the running task itself. Code that touches shared
+state must use the first.
+
+| Call | What it does here |
+|---|---|
+| `clone` | With `CLONE_THREAD`: a thread. Otherwise a new process, as `fork`; `CLONE_VM` alone gets a copy of the memory. |
+| `futex` | `WAIT`, `WAKE`, `REQUEUE`, `CMP_REQUEUE` and the `BITSET` forms, with timeouts. Longest-waiting first. No `WAKE_OP`, no priority inheritance. |
+| `exit` | Ends the calling thread; the last one ends the process. |
+| `exit_group` | Ends the process. So do a fault, a fatal signal and `SIGKILL` in any thread. |
+| `sched_yield` | Runs the other ready tasks first. |
+
+The first thread may end before the others: its slot stays, as
+`TaskState::ThreadDone`, until the process is over. A thread that calls `exec`
+moves to the first thread's slot, so the process keeps its id.
+
+When a task blocks before its slice is over, `tick()` runs the next one right
+away, for up to a timer tick, before going back to the main loop. Otherwise
+threads that hand work to each other would wait for a screen frame every time.
+
+`mmap` with `PROT_NONE` and `mprotect` make pages inaccessible, which is how
+thread libraries guard the end of each stack. Other protection changes are
+accepted and ignored.
+
+Not done: running threads on more than one processor core, and
+`pthread_cancel`, which needs real-time signals.

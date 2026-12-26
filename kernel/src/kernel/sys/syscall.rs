@@ -91,12 +91,8 @@ impl SyscallRuntime for KernelRuntime {
 
     fn exit(&mut self, code: i32) -> ! {
         if crate::kernel::user_mode::is_active() {
-            unsafe {
-                SERIAL_PORT.write_str("User task exiting (code ");
-                SERIAL_PORT.write_decimal(code as u32);
-                SERIAL_PORT.write_str(")\n");
-                crate::kernel::user_mode::exit_to_kernel(code as i64);
-            }
+            // The scheduler reports the end of a process.
+            unsafe { crate::kernel::scheduler::exit_thread(code as i64); }
         }
         unsafe {
             SERIAL_PORT.write_str("Process exiting with code: ");
@@ -106,12 +102,173 @@ impl SyscallRuntime for KernelRuntime {
         loop { unsafe { asm!("hlt"); } }
     }
 
+    fn exit_group(&mut self, code: i32) -> ! {
+        if crate::kernel::user_mode::is_active() {
+            // The scheduler ends every thread of the process.
+            unsafe { crate::kernel::user_mode::exit_to_kernel(code as i64); }
+        }
+        self.exit(code)
+    }
+
+    // ── Threads ─────────────────────────────────────────────────────────────
+
+    fn gettid_impl(&mut self) -> i64 {
+        use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX};
+        unsafe { (*(&raw const SCHED)).tasks[CURRENT_TASK_IDX].pid as i64 }
+    }
+
+    fn set_tid_address_impl(&mut self, addr: u64) -> i64 {
+        use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX};
+        unsafe { (*(&raw mut SCHED)).tasks[CURRENT_TASK_IDX].clear_tid = addr; }
+        self.gettid_impl()
+    }
+
+    fn sched_yield_impl(&mut self) -> i64 {
+        unsafe {
+            if let Some(ctx) = crate::kernel::user_mode::CURRENT_SYSCALL_CTX {
+                crate::kernel::scheduler::yield_now(ctx);
+            }
+        }
+        0
+    }
+
+    fn clone_impl(&mut self, flags: u64, stack: u64, parent_tid: u64, child_tid: u64, tls: u64) -> i64 {
+        use crate::kernel::scheduler::{self, SCHED, CURRENT_TASK_IDX};
+        use crate::kernel::paging_allocator as pa;
+        const VM:             u64 = 0x100;
+        const FS:             u64 = 0x200;
+        const FILES:          u64 = 0x400;
+        const SIGHAND:        u64 = 0x800;
+        const THREAD:         u64 = 0x1_0000;
+        const SETTLS:         u64 = 0x8_0000;
+        const PARENT_SETTID:  u64 = 0x10_0000;
+        const CHILD_CLEARTID: u64 = 0x20_0000;
+        const CHILD_SETTID:   u64 = 0x100_0000;
+        const NAMESPACES:     u64 = 0x7E02_0000;
+
+        if flags & NAMESPACES != 0 { return -1; } // EPERM
+        let shares = flags & (VM | FS | FILES | SIGHAND);
+        let thread = flags & THREAD != 0;
+        // A thread shares all of these here; anything in between is not offered.
+        if thread && (shares != VM | FS | FILES | SIGHAND || stack == 0) { return -22; }
+        if flags & SETTLS != 0 && tls >= 1 << 47 { return -1; }
+
+        unsafe {
+            let Some(mut ctx) = crate::kernel::user_mode::CURRENT_SYSCALL_CTX else { return -38 };
+            ctx.rax = 0;
+            if stack != 0 { ctx.rsp = stack; }
+
+            let sched = &raw mut SCHED;
+            let clear = if flags & CHILD_CLEARTID != 0 { child_tid } else { 0 };
+            let tid = if thread {
+                let fs = if flags & SETTLS != 0 { tls } else { (*sched).tasks[CURRENT_TASK_IDX].fs_base };
+                let Some(tid) = scheduler::spawn_thread(ctx, fs, clear) else { return -11 }; // EAGAIN
+                if flags & CHILD_SETTID != 0 { pa::put_user_u32(child_tid, tid as u32); }
+                tid
+            } else {
+                // A new process. With CLONE_VM (vfork, posix_spawn) it gets a
+                // copy of the memory all the same, as `vfork` does here.
+                let Ok(pid) = scheduler::fork_task(CURRENT_TASK_IDX, ctx) else { return -11 };
+                let child = &raw mut (*sched).tasks[pid as usize - 1];
+                if flags & SETTLS != 0 { (*child).fs_base = tls; }
+                (*child).clear_tid = clear;
+                if flags & CHILD_SETTID != 0 {
+                    // In the child's memory only.
+                    pa::with_page_table((*child).cr3, || pa::put_user_u32(child_tid, pid as u32));
+                }
+                pid
+            };
+            if flags & PARENT_SETTID != 0 { pa::put_user_u32(parent_tid, tid as u32); }
+            tid as i64
+        }
+    }
+
+    fn futex_impl(&mut self, addr: u64, op: u32, val: u32, arg4: u64, addr2: u64) -> i64 {
+        use crate::kernel::scheduler as sched;
+        use crate::kernel::paging_allocator::get_user_u32;
+        const REALTIME: u32 = 256;
+        const PRIVATE:  u32 = 128; // only a hint: the key says what is shared
+        if addr % 4 != 0 { return -22; }
+        unsafe {
+            let ctx  = crate::kernel::user_mode::CURRENT_SYSCALL_CTX;
+            let val3 = ctx.map_or(0, |c| c.r9 as u32); // the sixth argument
+            let Some(now_val) = get_user_u32(addr) else { return -14 }; // EFAULT
+            let key = sched::futex_key(addr);
+            match op & !(REALTIME | PRIVATE) {
+                // WAIT, with a time to wait, and WAIT_BITSET, with a time of day
+                cmd @ (0 | 9) => {
+                    let bits = if cmd == 9 { val3 } else { !0 };
+                    if bits == 0 { return -22; }
+                    let now = crate::kernel::timer::get_ticks();
+                    let mut until = u64::MAX;
+                    if arg4 != 0 {
+                        if crate::kernel::syscall_core::validate_user_range(arg4, 16).is_err()
+                            || !crate::kernel::paging_allocator::is_page_mapped_current(arg4)
+                            || !crate::kernel::paging_allocator::is_page_mapped_current(arg4 + 15) { return -14; }
+                        let [sec, nsec] = core::ptr::read_unaligned(arg4 as *const [i64; 2]);
+                        if sec < 0 || !(0..1_000_000_000).contains(&nsec) { return -22; }
+                        let ticks = (sec as u64).saturating_mul(100).saturating_add((nsec as u64).div_ceil(10_000_000));
+                        until = if cmd == 0 {
+                            // Part of the current tick is over already.
+                            now.saturating_add(ticks).saturating_add((ticks > 0) as u64)
+                        } else if op & REALTIME != 0 {
+                            ticks.saturating_sub(realtime_base(now) * 100)
+                        } else { ticks };
+                    }
+                    if now_val != val { return -11; } // EAGAIN
+                    if until <= now { return -110; }  // ETIMEDOUT
+                    let Some(ctx) = ctx else { return -11 };
+                    sched::futex_wait(key, bits, until, ctx)
+                }
+                1 => sched::futex_wake(key, val, !0),
+                10 if val3 == 0 => -22,
+                10 => sched::futex_wake(key, val, val3),
+                // REQUEUE and CMP_REQUEUE: wake some, move the rest
+                cmd @ (3 | 4) => {
+                    if addr2 % 4 != 0 { return -22; }
+                    if get_user_u32(addr2).is_none() { return -14; }
+                    if cmd == 4 && now_val != val3 { return -11; }
+                    let woken = sched::futex_wake(key, val, !0);
+                    woken + sched::futex_requeue(key, sched::futex_key(addr2), arg4 as u32)
+                }
+                _ => -38, // ENOSYS
+            }
+        }
+    }
+
+    fn tgkill_impl(&mut self, pid: Option<u64>, tid: u64, signum: u64) -> i64 {
+        use crate::kernel::scheduler as sched;
+        if signum > 64 { return -22; }
+        unsafe {
+            let slot = u8::try_from(tid).ok().and_then(|t| sched::find_live(t));
+            let Some(slot) = slot else { return -3 }; // ESRCH
+            let tasks = &raw const (*(&raw const sched::SCHED)).tasks;
+            if pid.is_some_and(|p| (*tasks)[(*tasks)[slot].leader].pid as u64 != p) { return -3; }
+            if signum == 0 { return 0; } // only asks whether it is there
+            let sent = sched::send_signal_to_thread(tid as u8, signum as u8);
+            stop_if_killed();
+            if sent { 0 } else { -22 }
+        }
+    }
+
+    fn mprotect_impl(&mut self, addr: u64, len: u64, prot: u64) -> i64 {
+        // Only "no access" is enforced so far, and only for mmap memory.
+        use crate::kernel::proc::mmap::{BASE, LIMIT};
+        if addr % 4096 != 0 { return -22; }
+        let end = addr.saturating_add(len).min(LIMIT);
+        if addr >= BASE && addr < end {
+            let pages = (end - addr).div_ceil(4096) as usize;
+            unsafe { crate::kernel::paging_allocator::set_user_access_current(addr, pages, prot != 0); }
+        }
+        0
+    }
+
     // ── Filesystem ──────────────────────────────────────────────────────────
 
     fn current_pid(&self) -> u64 {
         unsafe {
             let sched = &raw const crate::kernel::scheduler::SCHED;
-            let idx   = crate::kernel::scheduler::CURRENT_TASK_IDX;
+            let idx   = crate::kernel::scheduler::CURRENT_PROC_IDX;
             (*sched).tasks[idx].pid as u64
         }
     }
@@ -154,7 +311,7 @@ impl SyscallRuntime for KernelRuntime {
 
             let target_pid = pid as u8;
             let parent_idx = CURRENT_TASK_IDX;
-            let parent_pid = (*(&raw const SCHED)).tasks[parent_idx].pid;
+            let parent_pid = self.current_pid() as u8; // any thread may wait
 
             // Check if the child is already dead.
             let sched = &raw mut SCHED;
@@ -183,14 +340,14 @@ impl SyscallRuntime for KernelRuntime {
 
     fn brk_program(&mut self, new_end: u64) -> i64 {
         unsafe {
-            use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX};
+            use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
             use crate::kernel::paging_allocator as pa;
 
             const USER_HEAP_BASE: u64 = 0x0100_0000; // 16 MB — well above code+stack
             const PAGE_SIZE:      u64 = 4096;
 
             let sched   = &raw mut SCHED;
-            let idx     = CURRENT_TASK_IDX;
+            let idx     = CURRENT_PROC_IDX;
             let cr3     = (*sched).tasks[idx].cr3;
             let cur_end = {
                 let h = (*sched).tasks[idx].heap_end;
@@ -224,10 +381,10 @@ impl SyscallRuntime for KernelRuntime {
     fn mmap_anon(&mut self, _hint: u64, len: u64) -> i64 {
         if len == 0 { return -22; } // EINVAL
         unsafe {
-            use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX};
+            use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
             use crate::kernel::paging_allocator as pa;
 
-            let task  = &raw mut (*(&raw mut SCHED)).tasks[CURRENT_TASK_IDX];
+            let task  = &raw mut (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX];
             let pages = len.div_ceil(4096);
             let Some(base) = (*task).mmap.reserve(pages) else { return -12 }; // ENOMEM
             if pa::map_user_region_in((*task).cr3, base, pages as usize, true, false).is_err() {
@@ -247,10 +404,10 @@ impl SyscallRuntime for KernelRuntime {
         let addr = addr.max(BASE);
         if addr >= end { return 0; }
         unsafe {
-            use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX};
+            use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
             use crate::kernel::paging_allocator as pa;
 
-            let task  = &raw mut (*(&raw mut SCHED)).tasks[CURRENT_TASK_IDX];
+            let task  = &raw mut (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX];
             let pages = (end - addr).div_ceil(4096);
             pa::unmap_user_region_in((*task).cr3, addr, pages as usize);
             (*task).mmap.release(addr, pages);
@@ -260,13 +417,14 @@ impl SyscallRuntime for KernelRuntime {
 
     fn kill_pid_sig(&mut self, pid: u64, signum: u8) -> i64 {
         let ok = unsafe { crate::kernel::scheduler::send_signal(pid as u8, signum) };
+        unsafe { stop_if_killed(); }
         if ok { 0 } else { -3 }
     }
 
     fn getppid_impl(&mut self) -> i64 {
         unsafe {
             let sched = &raw const crate::kernel::scheduler::SCHED;
-            let idx   = crate::kernel::scheduler::CURRENT_TASK_IDX;
+            let idx   = crate::kernel::scheduler::CURRENT_PROC_IDX;
             (*sched).tasks[idx].parent_pid as i64
         }
     }
@@ -274,7 +432,7 @@ impl SyscallRuntime for KernelRuntime {
     fn getpgid_impl(&mut self, pid: u32) -> i64 {
         unsafe {
             let sched = &raw const crate::kernel::scheduler::SCHED;
-            let idx   = crate::kernel::scheduler::CURRENT_TASK_IDX;
+            let idx   = crate::kernel::scheduler::CURRENT_PROC_IDX;
             // pid == 0 means calling process
             let target = if pid == 0 {
                 idx
@@ -295,7 +453,7 @@ impl SyscallRuntime for KernelRuntime {
     fn setpgid_impl(&mut self, pid: u32, pgid: u32) -> i64 {
         unsafe {
             let sched = &raw mut crate::kernel::scheduler::SCHED;
-            let cur_idx = crate::kernel::scheduler::CURRENT_TASK_IDX;
+            let cur_idx = crate::kernel::scheduler::CURRENT_PROC_IDX;
             let cur_pid = (*sched).tasks[cur_idx].pid;
             let target_pid = if pid == 0 { cur_pid as u32 } else { pid };
             let new_pgid   = if pgid == 0 { target_pid as u8 } else { pgid as u8 };
@@ -422,9 +580,9 @@ impl SyscallRuntime for KernelRuntime {
         match cmd {
             1 => { // F_DUPFD: dup fd to first available ≥ arg
                 unsafe {
-                    use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX};
+                    use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
                     let sched = &raw mut SCHED;
-                    let idx   = CURRENT_TASK_IDX;
+                    let idx   = CURRENT_PROC_IDX;
                     let table = &mut (*sched).tasks[idx].fd_table;
                     let src = fd as usize;
                     if src >= crate::kernel::fs::ramfs::MAX_FD { return -9; }
@@ -515,12 +673,12 @@ impl SyscallRuntime for KernelRuntime {
         const DT_REG: u8 = 8;
 
         unsafe {
-            use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX};
+            use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
             use crate::kernel::fs::ramfs::FdBackend;
 
             if fd < 0 || fd as usize >= crate::kernel::fs::ramfs::MAX_FD { return -9; }
             let sched = &raw mut SCHED;
-            let idx = CURRENT_TASK_IDX;
+            let idx = CURRENT_PROC_IDX;
             let entry = match (*sched).tasks[idx].fd_table.entries[fd as usize] {
                 None => return -9,
                 Some(e) => e,
@@ -623,7 +781,7 @@ impl SyscallRuntime for KernelRuntime {
     fn getcwd_impl(&mut self, buf: &mut [u8]) -> i64 {
         unsafe {
             let sched = &raw const crate::kernel::scheduler::SCHED;
-            let idx   = crate::kernel::scheduler::CURRENT_TASK_IDX;
+            let idx   = crate::kernel::scheduler::CURRENT_PROC_IDX;
             let task  = &(*sched).tasks[idx];
             // As on Linux: NUL-terminated, and the length counts the NUL.
             let len   = task.cwd_len;
@@ -650,12 +808,12 @@ impl SyscallRuntime for KernelRuntime {
 
     fn lseek_impl(&mut self, fd: i32, offset: i64, whence: u32) -> i64 {
         unsafe {
-            use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX};
+            use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
             use crate::kernel::fs::ramfs::FdBackend;
 
             if fd < 0 || fd as usize >= crate::kernel::fs::ramfs::MAX_FD { return -9; }
             let sched = &raw mut SCHED;
-            let idx   = CURRENT_TASK_IDX;
+            let idx   = CURRENT_PROC_IDX;
             let entry = match (*sched).tasks[idx].fd_table.entries[fd as usize] {
                 None    => return -9, // EBADF
                 Some(e) => e,
@@ -741,11 +899,11 @@ impl SyscallRuntime for KernelRuntime {
 
     fn dup_impl(&mut self, fd: i32) -> i64 {
         unsafe {
-            use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX};
+            use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
             use crate::kernel::fs::ramfs::MAX_FD;
             if fd < 0 || fd as usize >= MAX_FD { return -9; }
             let sched = &raw mut SCHED;
-            let idx = CURRENT_TASK_IDX;
+            let idx = CURRENT_PROC_IDX;
             let entry = match (*sched).tasks[idx].fd_table.entries[fd as usize] {
                 None => return -9,
                 Some(e) => e,
@@ -840,13 +998,13 @@ impl SyscallRuntime for KernelRuntime {
 
     fn fstat_impl(&mut self, fd: i32, buf_ptr: u64) -> i64 {
         unsafe {
-            use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX};
+            use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
             use crate::kernel::fs::ramfs::FdBackend;
             use crate::kernel::vfs::{LinuxStat, S_IFIFO};
 
             if fd < 0 || fd as usize >= crate::kernel::fs::ramfs::MAX_FD { return -9; }
             let sched = &raw const SCHED;
-            let idx   = CURRENT_TASK_IDX;
+            let idx   = CURRENT_PROC_IDX;
             let entry = match (*sched).tasks[idx].fd_table.entries[fd as usize] {
                 None    => return -9,
                 Some(e) => e,
@@ -893,7 +1051,7 @@ impl SyscallRuntime for KernelRuntime {
 
     fn poll_impl(&mut self, fds_ptr: u64, nfds: u64, timeout_ms: i64) -> i64 {
         use crate::kernel::fs::ramfs::{FdBackend, MAX_FD};
-        use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX};
+        use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
         use super::syscall_core::TIMER_HZ;
 
         #[repr(C)]
@@ -913,7 +1071,7 @@ impl SyscallRuntime for KernelRuntime {
         let mut ready = 0i64;
         unsafe {
             let sched = &raw const SCHED;
-            let task  = &(*sched).tasks[CURRENT_TASK_IDX];
+            let task  = &(*sched).tasks[CURRENT_PROC_IDX];
 
             for pfd in fds.iter_mut() {
                 pfd.revents = 0;
@@ -992,7 +1150,7 @@ impl SyscallRuntime for KernelRuntime {
     fn select_impl(&mut self, nfds: u64, read_ptr: u64, write_ptr: u64,
                    _except_ptr: u64, timeout_ptr: u64) -> i64 {
         use crate::kernel::fs::ramfs::{FdBackend, MAX_FD};
-        use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX};
+        use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
         use crate::kernel::syscall_core::TIMER_HZ;
 
         if nfds > 1024 { return -22; } // EINVAL
@@ -1059,7 +1217,7 @@ impl SyscallRuntime for KernelRuntime {
     fn dup2_impl(&mut self, old_fd: i32, new_fd: i32) -> i64 {
         unsafe {
             let sched = &raw mut crate::kernel::scheduler::SCHED;
-            let idx   = crate::kernel::scheduler::CURRENT_TASK_IDX;
+            let idx   = crate::kernel::scheduler::CURRENT_PROC_IDX;
             (*sched).tasks[idx].fd_table.dup2(old_fd, new_fd)
         }
     }
@@ -1181,12 +1339,12 @@ impl SyscallRuntime for KernelRuntime {
 
     fn truncate_impl(&mut self, fd: i32, length: u64) -> i64 {
         unsafe {
-            use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX};
+            use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
             use crate::kernel::fs::ramfs::{FdBackend, RAMFS};
 
             if fd < 0 || fd as usize >= crate::kernel::fs::ramfs::MAX_FD { return -9; }
             let sched = &raw const SCHED;
-            let idx   = CURRENT_TASK_IDX;
+            let idx   = CURRENT_PROC_IDX;
             let entry = match (*sched).tasks[idx].fd_table.entries[fd as usize] {
                 None    => return -9,
                 Some(e) => e,
@@ -1225,9 +1383,9 @@ impl SyscallRuntime for KernelRuntime {
 
     fn shmat_impl(&mut self, shmid: u32, _addr_hint: u64) -> i64 {
         unsafe {
-            use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX};
+            use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
             let sched = &raw mut SCHED;
-            let idx   = CURRENT_TASK_IDX;
+            let idx   = CURRENT_PROC_IDX;
             let cr3   = (*sched).tasks[idx].cr3;
             let att   = &raw mut (*sched).tasks[idx].shm_attaches;
             crate::kernel::shm::shmat(shmid, &mut *att, cr3)
@@ -1236,20 +1394,20 @@ impl SyscallRuntime for KernelRuntime {
 
     fn shmdt_impl(&mut self, addr: u64) -> i64 {
         unsafe {
-            use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX};
+            use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
             let sched = &raw mut SCHED;
-            let idx   = CURRENT_TASK_IDX;
+            let idx   = CURRENT_PROC_IDX;
             let att   = &raw mut (*sched).tasks[idx].shm_attaches;
             crate::kernel::shm::shmdt(addr, &mut *att)
         }
     }
 
     fn sigaction_impl(&mut self, signum: u32, handler: u64, old_ptr: u64) -> i64 {
-        use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX, NSIG};
+        use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX, NSIG};
         if signum == 0 || signum as usize >= NSIG { return -22; } // EINVAL
         unsafe {
             let sched = &raw mut SCHED;
-            let idx   = CURRENT_TASK_IDX;
+            let idx   = CURRENT_PROC_IDX;
             let prev  = (*sched).tasks[idx].signal_handlers[signum as usize];
             if old_ptr != 0 {
                 if let Err(_) = crate::kernel::syscall_core::validate_user_range(old_ptr, 8) {
@@ -1356,10 +1514,10 @@ impl SyscallRuntime for KernelRuntime {
     }
 
     fn alarm_impl(&mut self, seconds: u32) -> i64 {
-        use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX};
+        use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
         unsafe {
             let sched = &raw mut SCHED;
-            let idx   = CURRENT_TASK_IDX;
+            let idx   = CURRENT_PROC_IDX;
             let task  = &raw mut (*sched).tasks[idx];
             let now   = crate::kernel::timer::get_ticks();
 
@@ -1434,7 +1592,7 @@ impl SyscallRuntime for KernelRuntime {
         // FdTable::close dispatches to the right backend (pipe/FAT16/RamFS/dev).
         unsafe {
             let sched = &raw mut crate::kernel::scheduler::SCHED;
-            let idx   = crate::kernel::scheduler::CURRENT_TASK_IDX;
+            let idx   = crate::kernel::scheduler::CURRENT_PROC_IDX;
             (*sched).tasks[idx].fd_table.close(fd)
         }
     }
@@ -1464,7 +1622,7 @@ impl SyscallRuntime for KernelRuntime {
                 None       => return -6, // EAGAIN: out of raw pipes
             };
             let sched = &raw mut crate::kernel::scheduler::SCHED;
-            let idx   = crate::kernel::scheduler::CURRENT_TASK_IDX;
+            let idx   = crate::kernel::scheduler::CURRENT_PROC_IDX;
             let fdt   = &raw mut (*sched).tasks[idx].fd_table;
             match (*fdt).open_pipe(raw_r, raw_w) {
                 Some((rslot, wslot)) => {
@@ -1653,7 +1811,7 @@ fn set_fdset_bit(ptr: u64, fd: usize) {
 /// Returns true if the given fd has data available for reading right now.
 fn fd_read_ready(fd: usize) -> bool {
     use crate::kernel::fs::ramfs::{FdBackend, MAX_FD};
-    use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX};
+    use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
 
     if fd >= 200 {
         return unsafe { crate::kernel::net::socket::socket_read_ready(fd as i64) };
@@ -1661,7 +1819,7 @@ fn fd_read_ready(fd: usize) -> bool {
     if fd >= MAX_FD { return false; }
     unsafe {
         let sched = &raw const SCHED;
-        let task  = &(*sched).tasks[CURRENT_TASK_IDX];
+        let task  = &(*sched).tasks[CURRENT_PROC_IDX];
         match task.fd_table.entries[fd] {
             None    => true, // closed fd is "readable" (returns EOF)
             Some(e) => match e.backend {
@@ -1682,10 +1840,20 @@ const O_NONBLOCK: i64 = 0x800;
 /// The kernel pipe end behind the calling task's `fd`, if it is one.
 fn pipe_raw_fd(fd: i32) -> Option<i32> {
     use crate::kernel::fs::ramfs::FdBackend;
-    use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX};
-    let task  = unsafe { &(*(&raw const SCHED)).tasks[CURRENT_TASK_IDX] };
+    use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
+    let task  = unsafe { &(*(&raw const SCHED)).tasks[CURRENT_PROC_IDX] };
     let entry = (*task.fd_table.entries.get(usize::try_from(fd).ok()?)?)?;
     (entry.backend == FdBackend::Pipe).then_some(entry.raw_fd)
+}
+
+/// Do not go back to a process that has just killed itself.
+unsafe fn stop_if_killed() {
+    use crate::kernel::{scheduler, user_mode};
+    unsafe {
+        if user_mode::is_active() && !scheduler::current_process_alive() {
+            user_mode::exit_to_kernel(scheduler::EXIT_SLEEPING);
+        }
+    }
 }
 
 /// Put the calling task to sleep for one tick, then run its current syscall
@@ -1708,7 +1876,7 @@ impl KernelRuntime {
         // FdTable::read_fd handles all backends including pipes and FAT16.
         unsafe {
             let sched = &raw mut crate::kernel::scheduler::SCHED;
-            let idx   = crate::kernel::scheduler::CURRENT_TASK_IDX;
+            let idx   = crate::kernel::scheduler::CURRENT_PROC_IDX;
             let fdt   = &raw mut (*sched).tasks[idx].fd_table;
             match crate::kernel::fs::ramfs::RAMFS.get() {
                 Some(fs) => (*fdt).read_fd(fs, fd, buf),
@@ -1723,7 +1891,7 @@ impl KernelRuntime {
         // For fd=1/2 with no FdTable entry, returns EBADF; caller falls back to console.
         unsafe {
             let sched = &raw mut crate::kernel::scheduler::SCHED;
-            let idx   = crate::kernel::scheduler::CURRENT_TASK_IDX;
+            let idx   = crate::kernel::scheduler::CURRENT_PROC_IDX;
             let fdt   = &raw mut (*sched).tasks[idx].fd_table;
             match crate::kernel::fs::ramfs::RAMFS.get() {
                 Some(fs) => (*fdt).write_fd(fs, fd, buf),
@@ -1818,7 +1986,7 @@ impl KernelRuntime {
     fn exec_binary(&mut self, binary: alloc::borrow::Cow<'_, [u8]>, prog_name: &str, extra_args: &str) -> i64 {
         extern crate alloc;
         use alloc::vec::Vec;
-        use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX, EXIT_PREEMPTED,
+        use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX, EXIT_PREEMPTED,
                                        USER_SIGTRAMP, SIGTRAMP_BYTES, write_argv_to_stack};
         use crate::kernel::paging_allocator as pa;
         use crate::kernel::fs::ramfs::FdTable;
@@ -1859,6 +2027,7 @@ impl KernelRuntime {
             unsafe { pa::copy_to_region_in(new_cr3, USER_CODE_ADDR, &binary); }
             USER_CODE_ADDR
         };
+        let phdrs = crate::kernel::elf_loader::program_headers(&binary);
         // On success this function never returns, so nothing would free it later.
         drop(binary);
 
@@ -1869,18 +2038,21 @@ impl KernelRuntime {
             if argv_buf.len() >= 31 { break; }
             argv_buf.push(token);
         }
-        let initial_rsp = unsafe { write_argv_to_stack(new_cr3, USER_STACK_TOP, &argv_buf) };
+        let initial_rsp = unsafe { write_argv_to_stack(new_cr3, USER_STACK_TOP, &argv_buf, phdrs) };
+
+        // Nothing can fail from here on. The other threads end now.
+        unsafe { crate::kernel::scheduler::become_only_thread(); }
 
         // Capture old CR3 before overwriting.
         let old_cr3 = unsafe {
             let s = &raw const SCHED;
-            (*s).tasks[CURRENT_TASK_IDX].cr3
+            (*s).tasks[CURRENT_PROC_IDX].cr3
         };
 
         // Update current task: new image, reset FD table but inherit stdin/stdout/stderr.
         unsafe {
             let s    = &raw mut SCHED;
-            let idx  = CURRENT_TASK_IDX;
+            let idx  = CURRENT_PROC_IDX;
             let task = &raw mut (*s).tasks[idx];
             // Save fd 0/1/2 before wiping the table (Unix exec inherits these).
             let saved_std = [
