@@ -179,10 +179,11 @@ Key BPB fields read at mount time:
 | 0x11   | 2    | Root entry count   |
 | 0x16   | 2    | Sectors per FAT    |
 
-### File Descriptor Range
+### File Descriptors
 
-FAT files occupy FD slots **64–79** (16 slots). RAM-FS files use lower FDs; pipes use
-80–95. The dispatcher in `syscall.rs` routes based on FD value.
+A program's descriptors are slots of its own table (`FdTable`, 128 slots), whatever they
+stand for. The numbers 64–79 are what the FAT driver calls its open files; programs never
+see them. See [ipc.md](ipc.md).
 
 ### Path Routing
 

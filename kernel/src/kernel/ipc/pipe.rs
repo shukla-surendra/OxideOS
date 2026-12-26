@@ -1,33 +1,42 @@
 //! Anonymous in-kernel pipes for OxideOS.
 //!
-//! Provides up to 8 concurrent pipes. File descriptor assignment:
-//!   read  end of pipe N → FD  80 + N*2
-//!   write end of pipe N → FD  81 + N*2
-//!
-//! Range is therefore FDs 80-95 (16 FDs for 8 pipes).
+//! Provides up to 64 concurrent pipes. Their ends are known to the kernel as
+//!   read  end of pipe N → 80 + N*2
+//!   write end of pipe N → 81 + N*2
+//! which are not a program's descriptors: those are slots of its `FdTable`.
+
+extern crate alloc;
+use alloc::vec::Vec;
+use super::kobj::{self, Source};
 
 pub const PIPE_FD_BASE: i32 = 80;
-const PIPE_COUNT: usize = 8;
+const PIPE_COUNT: usize = 64;
+/// Bytes a pipe holds, less one.
+const PIPE_SIZE: usize = 64 * 1024;
+/// A write of up to this much is never split.
 const PIPE_BUF: usize = 4096;
 
 struct Pipe {
-    buf:         [u8; PIPE_BUF],
+    /// Allocated while the pipe is in use.
+    buf:         Vec<u8>,
     head:        usize, // next read position
     tail:        usize, // next write position
     read_open:   bool,
     write_open:  bool,
     /// Reference counts: how many FD-table entries (or raw fds) reference each end.
-    write_refs:  u8,
-    read_refs:   u8,
+    write_refs:  u32,
+    read_refs:   u32,
     /// O_NONBLOCK, per end. Shared by every fd that refers to the end, as on Linux.
     write_nonblock: bool,
     read_nonblock:  bool,
+    /// Counts what happened to the pipe, for edge-triggered epoll.
+    version:     u32,
 }
 
 impl Pipe {
     const fn new() -> Self {
         Self {
-            buf:        [0; PIPE_BUF],
+            buf:        Vec::new(),
             head:       0,
             tail:       0,
             read_open:  false,
@@ -36,14 +45,28 @@ impl Pipe {
             read_refs:  0,
             write_nonblock: false,
             read_nonblock:  false,
+            version:    0,
         }
     }
 
     fn is_empty(&self) -> bool { self.head == self.tail }
 
-    fn len(&self) -> usize { (self.tail + PIPE_BUF - self.head) % PIPE_BUF }
+    fn len(&self) -> usize { (self.tail + PIPE_SIZE - self.head) % PIPE_SIZE }
 
-    fn available_write(&self) -> usize { PIPE_BUF - 1 - self.len() }
+    fn available_write(&self) -> usize { PIPE_SIZE - 1 - self.len() }
+
+    /// Something changed: whoever waits for the pipe should look again.
+    fn changed(&mut self) {
+        self.version = self.version.wrapping_add(1);
+        crate::kernel::scheduler::wake_event_waiters();
+    }
+
+    /// One end was closed for good.
+    fn end_closed(&mut self, fd: i32) {
+        kobj::forget(Source::Pipe(fd));
+        if !self.read_open && !self.write_open { self.buf = Vec::new(); }
+        self.changed();
+    }
 }
 
 static mut PIPES: [Pipe; PIPE_COUNT] = [const { Pipe::new() }; PIPE_COUNT];
@@ -68,12 +91,33 @@ pub fn read_ready(raw_fd: i32) -> bool {
     unsafe { !PIPES[idx].is_empty() || PIPES[idx].write_refs == 0 }
 }
 
+/// Bytes that can be read now.
+pub fn available(fd: i32) -> usize {
+    if !is_pipe_fd(fd) { return 0; }
+    unsafe { (*(&raw const PIPES))[pipe_index(fd)].len() }
+}
+
+/// What `poll` says about a pipe end, and the count of changes to the pipe.
+pub fn readiness(fd: i32) -> (u32, u32) {
+    if !is_pipe_fd(fd) { return (kobj::NVAL, 0); }
+    let p = unsafe { &(*(&raw const PIPES))[pipe_index(fd)] };
+    let bits = if is_read_fd(fd) {
+        (if p.is_empty() { 0 } else { kobj::IN }) | (if p.write_refs == 0 { kobj::HUP } else { 0 })
+    } else if p.read_refs == 0 {
+        kobj::OUT | kobj::ERR
+    } else if p.available_write() >= PIPE_BUF {
+        kobj::OUT
+    } else { 0 };
+    (bits, p.version)
+}
+
 /// Allocate a new pipe. Returns `(read_fd, write_fd)` on success.
 pub unsafe fn alloc() -> Option<(i32, i32)> {
     let pipes = &raw mut PIPES;
     for i in 0..PIPE_COUNT {
         let p = &raw mut (*pipes)[i];
         if !(*p).read_open && !(*p).write_open {
+            (*p).buf        = alloc::vec![0; PIPE_SIZE];
             (*p).head       = 0;
             (*p).tail       = 0;
             (*p).read_open  = true;
@@ -127,7 +171,7 @@ pub unsafe fn write_would_block(fd: i32, len: usize) -> bool {
     let p = &raw const (*pipes)[pipe_index(fd)];
     if !(*p).write_open || !(*p).read_open || (*p).write_nonblock { return false; }
     let avail = (*p).available_write();
-    avail == 0 || (len < PIPE_BUF && avail < len)
+    avail == 0 || (len <= PIPE_BUF && avail < len)
 }
 
 /// True if a read from pipe end `fd` should wait: the pipe is empty but a
@@ -152,11 +196,13 @@ pub unsafe fn write(fd: i32, data: &[u8]) -> i64 {
     let mut written = 0usize;
     for &byte in data {
         if (*p).available_write() == 0 { break; }
-        let next = ((*p).tail + 1) % PIPE_BUF;
-        (*p).buf[(*p).tail] = byte;
+        let next = ((*p).tail + 1) % PIPE_SIZE;
+        let at = (*p).tail;
+        (&mut (*p).buf)[at] = byte;
         (*p).tail = next;
         written += 1;
     }
+    if written > 0 { (*p).changed(); }
     written as i64
 }
 
@@ -174,10 +220,11 @@ pub unsafe fn read(fd: i32, buf: &mut [u8]) -> i64 {
 
     let mut read = 0usize;
     while read < buf.len() && !(*p).is_empty() {
-        buf[read] = (*p).buf[(*p).head];
-        (*p).head = ((*p).head + 1) % PIPE_BUF;
+        buf[read] = (&(*p).buf)[(*p).head];
+        (*p).head = ((*p).head + 1) % PIPE_SIZE;
         read += 1;
     }
+    if read > 0 { (*p).changed(); }
     read as i64
 }
 
@@ -188,10 +235,10 @@ pub unsafe fn close(fd: i32) -> i64 {
     let p = &raw mut (*pipes)[pipe_index(fd)];
     if is_read_fd(fd) {
         if (*p).read_refs > 0 { (*p).read_refs -= 1; }
-        if (*p).read_refs == 0 { (*p).read_open = false; }
+        if (*p).read_refs == 0 { (*p).read_open = false; (*p).end_closed(fd); }
     } else {
         if (*p).write_refs > 0 { (*p).write_refs -= 1; }
-        if (*p).write_refs == 0 { (*p).write_open = false; }
+        if (*p).write_refs == 0 { (*p).write_open = false; (*p).end_closed(fd); }
     }
     0
 }

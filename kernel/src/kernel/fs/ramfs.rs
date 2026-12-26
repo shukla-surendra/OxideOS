@@ -25,7 +25,8 @@ use super::{
 
 // ── Constants ──────────────────────────────────────────────────────────────
 /// Maximum simultaneously open file descriptors per task (FDs 0–2 = stdin/stdout/stderr).
-pub const MAX_FD: usize = 32;
+/// Internet sockets are numbered from 200, outside the table.
+pub const MAX_FD: usize = 128;
 /// Sentinel: parent_idx of the root directory.
 pub const ROOT_PARENT: usize = usize::MAX;
 
@@ -69,9 +70,33 @@ pub enum FdBackend {
     DevNull,
     /// /dev/tty  — reads come from stdin ring; writes go to console.
     DevTty,
-    /// Open directory; `raw_fd` unused, `inode_idx` encodes filesystem+path hash.
-    /// `offset` tracks how many getdents64 entries have been returned.
+    /// Open directory; its position is how much of the listing was returned.
     Dir,
+    /// Socket, eventfd, timerfd, epoll or memfd; `raw_fd` is its id in `kobj`.
+    Object,
+}
+
+// ── Open files ────────────────────────────────────────────────────────────
+/// What descriptors made from one another by `dup` or `fork`, or sent through
+/// a socket, have in common. For RamFS files and directories; the other
+/// backends keep the like themselves.
+struct OpenFile {
+    refs:   u32,
+    offset: usize,
+    /// For a directory, its path.
+    path:   String,
+}
+
+static mut OPEN_FILES: Vec<OpenFile> = Vec::new();
+
+/// Record a new open file, held once. Returns the `raw_fd` that stands for it.
+fn new_open_file(offset: usize, path: String) -> i32 {
+    let files = unsafe { &mut *(&raw mut OPEN_FILES) };
+    let file = OpenFile { refs: 1, offset, path };
+    match files.iter().position(|f| f.refs == 0) {
+        Some(i) => { files[i] = file; i as i32 }
+        None    => { files.push(file); files.len() as i32 - 1 }
+    }
 }
 
 // ── Per-task file-descriptor entry ────────────────────────────────────────
@@ -81,17 +106,36 @@ pub struct FdEntry {
     pub backend:   FdBackend,
     /// RamFS: inode index.
     pub inode_idx: usize,
-    /// Fat16: internal FAT raw fd.  Pipe: raw pipe fd.
+    /// Which open file of the backend this is.
     pub raw_fd:    i32,
-    pub offset:    usize,
     pub writable:  bool,
     pub append:    bool,
-    /// Dir: null-terminated path (up to 63 bytes + NUL).
-    pub dir_path:  [u8; 64],
-    pub dir_path_len: u8,
+    /// Close it when the program is replaced by another one (FD_CLOEXEC).
+    /// Belongs to the descriptor, not to the open file.
+    pub cloexec:   bool,
 }
 
 impl FdEntry {
+    pub fn new(backend: FdBackend, raw_fd: i32, writable: bool) -> Self {
+        Self { backend, inode_idx: 0, raw_fd, writable, append: false, cloexec: false }
+    }
+
+    fn open_file(&self) -> Option<&'static mut OpenFile> {
+        if !matches!(self.backend, FdBackend::RamFS | FdBackend::Dir) { return None; }
+        let files = unsafe { &mut *(&raw mut OPEN_FILES) };
+        files.get_mut(self.raw_fd as usize)
+    }
+
+    /// Position in a RamFS file or directory listing.
+    pub fn offset(&self) -> usize { self.open_file().map_or(0, |f| f.offset) }
+
+    pub fn set_offset(&self, offset: usize) {
+        if let Some(f) = self.open_file() { f.offset = offset; }
+    }
+
+    /// Path of an open directory.
+    pub fn dir_path(&self) -> &'static str { self.open_file().map_or("", |f| &f.path) }
+
     /// Count another fd-table entry sharing this open file (dup, fork).
     pub fn addref(&self) {
         unsafe {
@@ -99,7 +143,11 @@ impl FdEntry {
                 FdBackend::Pipe  => crate::kernel::pipe::addref(self.raw_fd),
                 FdBackend::Fat16 => crate::kernel::fat::addref(self.raw_fd),
                 FdBackend::Ext2  => crate::kernel::ext2::addref(self.raw_fd),
-                _ => {}
+                FdBackend::Object => crate::kernel::kobj::addref(self.raw_fd),
+                FdBackend::RamFS | FdBackend::Dir => {
+                    if let Some(f) = self.open_file() { f.refs += 1; }
+                }
+                FdBackend::DevNull | FdBackend::DevTty => {}
             }
         }
     }
@@ -111,7 +159,14 @@ impl FdEntry {
                 FdBackend::Pipe  => { crate::kernel::pipe::close(self.raw_fd); }
                 FdBackend::Fat16 => { crate::kernel::fat::close(self.raw_fd); }
                 FdBackend::Ext2  => { crate::kernel::ext2::close(self.raw_fd); }
-                _ => {}
+                FdBackend::Object => crate::kernel::kobj::release(self.raw_fd),
+                FdBackend::RamFS | FdBackend::Dir => {
+                    if let Some(f) = self.open_file() {
+                        f.refs = f.refs.saturating_sub(1);
+                        if f.refs == 0 { f.path = String::new(); }
+                    }
+                }
+                FdBackend::DevNull | FdBackend::DevTty => {}
             }
         }
     }
@@ -166,100 +221,55 @@ impl FdTable {
 
         let initial_offset = if append { fs.inodes[inode_idx].data.len() } else { 0 };
         self.entries[fd] = Some(FdEntry {
-            backend:   FdBackend::RamFS,
             inode_idx,
-            raw_fd:    0,
-            offset:    initial_offset,
-            writable,
             append,
-            dir_path: [0u8; 64],
-            dir_path_len: 0,
+            ..FdEntry::new(FdBackend::RamFS, new_open_file(initial_offset, String::new()), writable)
         });
         fd as i64
     }
 
+    /// Give the open file `entry` the lowest free descriptor from `first` up.
+    pub fn insert(&mut self, entry: FdEntry, first: usize) -> Option<usize> {
+        let fd = (first..MAX_FD).find(|&i| self.entries[i].is_none())?;
+        self.entries[fd] = Some(entry);
+        Some(fd)
+    }
+
+    fn add(&mut self, entry: FdEntry) -> i64 {
+        self.insert(entry, 3).map_or(EMFILE, |fd| fd as i64)
+    }
+
     /// Allocate two FD slots backed by a raw pipe pair.  Returns `(read_slot, write_slot)`.
     pub fn open_pipe(&mut self, raw_read_fd: i32, raw_write_fd: i32) -> Option<(usize, usize)> {
-        let rslot = self.alloc_fd()?;
-        self.entries[rslot] = Some(FdEntry {
-            backend: FdBackend::Pipe,
-            inode_idx: 0, raw_fd: raw_read_fd, offset: 0, writable: false, append: false,
-            dir_path: [0u8; 64], dir_path_len: 0,
-        });
-        let wslot = self.alloc_fd()?;
-        self.entries[wslot] = Some(FdEntry {
-            backend: FdBackend::Pipe,
-            inode_idx: 0, raw_fd: raw_write_fd, offset: 0, writable: true, append: false,
-            dir_path: [0u8; 64], dir_path_len: 0,
-        });
+        let rslot = self.insert(FdEntry::new(FdBackend::Pipe, raw_read_fd, false), 3)?;
+        let Some(wslot) = self.insert(FdEntry::new(FdBackend::Pipe, raw_write_fd, true), 3) else {
+            self.entries[rslot] = None; // the caller closes both pipe ends
+            return None;
+        };
         Some((rslot, wslot))
     }
 
     /// Allocate one FD slot backed by an internal FAT16 raw fd.
     pub fn open_fat(&mut self, fat_raw_fd: i32, writable: bool) -> i64 {
-        match self.alloc_fd() {
-            None   => -24, // EMFILE
-            Some(fd) => {
-                self.entries[fd] = Some(FdEntry {
-                    backend: FdBackend::Fat16,
-                    inode_idx: 0, raw_fd: fat_raw_fd, offset: 0, writable, append: false,
-                    dir_path: [0u8; 64], dir_path_len: 0,
-                });
-                fd as i64
-            }
-        }
+        self.add(FdEntry::new(FdBackend::Fat16, fat_raw_fd, writable))
     }
 
     /// Allocate one FD slot backed by an ext2 raw fd.
     pub fn open_ext2(&mut self, ext2_raw_fd: i32, writable: bool) -> i64 {
-        match self.alloc_fd() {
-            None     => -24, // EMFILE
-            Some(fd) => {
-                self.entries[fd] = Some(FdEntry {
-                    backend: FdBackend::Ext2,
-                    inode_idx: 0, raw_fd: ext2_raw_fd, offset: 0,
-                    writable, append: false,
-                    dir_path: [0u8; 64], dir_path_len: 0,
-                });
-                fd as i64
-            }
-        }
+        self.add(FdEntry::new(FdBackend::Ext2, ext2_raw_fd, writable))
     }
 
     /// Allocate one FD slot for a /dev file.
     pub fn open_dev(&mut self, backend: FdBackend) -> i64 {
-        match self.alloc_fd() {
-            None   => -24, // EMFILE
-            Some(fd) => {
-                self.entries[fd] = Some(FdEntry {
-                    backend,
-                    inode_idx: 0, raw_fd: 0, offset: 0,
-                    writable: backend != FdBackend::DevNull,
-                    append: false,
-                    dir_path: [0u8; 64], dir_path_len: 0,
-                });
-                fd as i64
-            }
-        }
+        self.add(FdEntry::new(backend, 0, backend != FdBackend::DevNull))
     }
 
     /// Allocate one FD slot for an open directory.
     pub fn open_dir(&mut self, path: &[u8]) -> i64 {
-        match self.alloc_fd() {
-            None     => -24,
-            Some(fd) => {
-                let mut dp = [0u8; 64];
-                let n = path.len().min(63);
-                dp[..n].copy_from_slice(&path[..n]);
-                self.entries[fd] = Some(FdEntry {
-                    backend: FdBackend::Dir,
-                    inode_idx: 0, raw_fd: 0, offset: 0,
-                    writable: false, append: false,
-                    dir_path: dp, dir_path_len: n as u8,
-                });
-                fd as i64
-            }
-        }
+        let Some(fd) = self.alloc_fd() else { return EMFILE };
+        let path = String::from(core::str::from_utf8(path).unwrap_or(""));
+        self.entries[fd] = Some(FdEntry::new(FdBackend::Dir, new_open_file(0, path), false));
+        fd as i64
     }
 
     /// Close `fd`.  Runs backend-specific cleanup.
@@ -278,6 +288,13 @@ impl FdTable {
     pub fn close_from(&mut self, first: usize) {
         for slot in &mut self.entries[first..] {
             if let Some(e) = slot.take() { e.release(); }
+        }
+    }
+
+    /// Close every fd that is marked close-on-exec.
+    pub fn close_on_exec(&mut self) {
+        for slot in &mut self.entries {
+            if slot.is_some_and(|e| e.cloexec) { slot.take().unwrap().release(); }
         }
     }
 
@@ -307,18 +324,19 @@ impl FdTable {
                 };
             }
             FdBackend::Dir => return EISDIR,
+            FdBackend::Object => return unsafe { crate::kernel::kobj::read(entry.raw_fd, buf) },
             FdBackend::RamFS => {}
         }
         if entry.inode_idx >= fs.inodes.len() { return EBADF; }
         let inode = &fs.inodes[entry.inode_idx];
         if inode.kind != NodeKind::File { return EISDIR; }
 
-        let available = inode.data.len().saturating_sub(entry.offset);
+        let available = inode.data.len().saturating_sub(entry.offset());
         if available == 0 { return 0; } // EOF
 
         let n = available.min(buf.len());
-        buf[..n].copy_from_slice(&inode.data[entry.offset..entry.offset + n]);
-        if let Some(e) = &mut self.entries[fd as usize] { e.offset += n; }
+        buf[..n].copy_from_slice(&inode.data[entry.offset()..entry.offset() + n]);
+        entry.set_offset(entry.offset() + n);
         n as i64
     }
 
@@ -348,6 +366,7 @@ impl FdTable {
                 return buf.len() as i64;
             }
             FdBackend::Dir => return EISDIR,
+            FdBackend::Object => return unsafe { crate::kernel::kobj::write(entry.raw_fd, buf) },
             FdBackend::RamFS => {}
         }
         if !entry.writable { return EACCES; }
@@ -356,15 +375,16 @@ impl FdTable {
         let inode = &mut fs.inodes[entry.inode_idx];
         if inode.kind != NodeKind::File { return EISDIR; }
 
-        let offset = entry.offset;
-        if offset >= inode.data.len() {
+        let offset = if entry.append { inode.data.len() } else { entry.offset() };
+        let end = offset + buf.len();
+        if offset == inode.data.len() {
             inode.data.extend_from_slice(buf);
         } else {
-            let end = offset + buf.len();
+            // Writing past the end leaves a gap of zeros.
             if end > inode.data.len() { inode.data.resize(end, 0); }
             inode.data[offset..end].copy_from_slice(buf);
         }
-        if let Some(e) = &mut self.entries[fd as usize] { e.offset += buf.len(); }
+        entry.set_offset(end);
         buf.len() as i64
     }
 
@@ -379,7 +399,8 @@ impl FdTable {
                 // Addref first: old_fd and new_fd may be the same file.
                 e.addref();
                 if let Some(old) = self.entries[new_fd as usize] { old.release(); }
-                self.entries[new_fd as usize] = Some(e);
+                // The copy stays open across exec unless told otherwise.
+                self.entries[new_fd as usize] = Some(FdEntry { cloexec: e.cloexec && old_fd == new_fd, ..e });
                 new_fd as i64
             }
         }
@@ -393,6 +414,7 @@ impl FdTable {
             if let Some(e) = slot {
                 if e.backend != FdBackend::RamFS { continue; }
                 if e.inode_idx == removed_idx {
+                    e.release();
                     *slot = None;
                 } else if e.inode_idx > removed_idx {
                     e.inode_idx -= 1;

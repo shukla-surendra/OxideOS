@@ -1,6 +1,7 @@
 //! Per-process socket table and socket syscall implementations.
 //!
-//! Socket FDs start at 200 to avoid colliding with file FDs (0–31).
+//! Socket FDs start at 200 to avoid colliding with file FDs (0–127). Sockets
+//! between programs on this machine are something else: see `ipc/kobj.rs`.
 //!
 //! Syscall numbers:
 //!   Socket      = 100
@@ -71,6 +72,69 @@ static mut SOCK_TABLE: [Option<SocketEntry>; MAX_SOCKETS] = [
     None, None, None, None, None, None, None, None,
     None, None, None, None, None, None, None, None,
 ];
+
+/// Counts the calls that took data or found that they would have to wait. An
+/// edge-triggered epoll watch reports again after one.
+static mut CALLS: [u32; MAX_SOCKETS] = [0; MAX_SOCKETS];
+
+fn count_call(slot: usize) {
+    unsafe { CALLS[slot] = CALLS[slot].wrapping_add(1); }
+}
+
+pub fn is_open(sfd: i64) -> bool { slot_from_fd(sfd).is_some() }
+
+/// SOCK_STREAM or SOCK_DGRAM; 0 if there is no such socket.
+pub fn kind(sfd: i64) -> u32 {
+    slot_from_fd(sfd).map_or(0, |s| unsafe { (*core::ptr::addr_of!(SOCK_TABLE))[s].as_ref().unwrap().sock_type })
+}
+
+/// The socket's own address, or that of the other end, as a `sockaddr_in`.
+pub unsafe fn address(sfd: i64, peer: bool) -> Option<[u8; 16]> {
+    let slot = slot_from_fd(sfd)?;
+    let (end, port) = unsafe {
+        let entry = (*core::ptr::addr_of!(SOCK_TABLE))[slot].as_ref()?;
+        let net   = (*core::ptr::addr_of_mut!(stack::NET)).as_mut()?;
+        if entry.sock_type == SOCK_STREAM {
+            let sock = net.sockets.get_mut::<TcpSocket>(entry.handle);
+            (if peer { Some(sock.remote_endpoint()?) } else { sock.local_endpoint() }, entry.listen_port)
+        } else if peer { return None } else {
+            let bound = net.sockets.get_mut::<UdpSocket>(entry.handle).endpoint();
+            (bound.addr.map(|a| IpEndpoint::new(a, bound.port)), bound.port)
+        }
+    };
+    let mut out = [0u8; 16];
+    out[0] = AF_INET as u8;
+    out[2..4].copy_from_slice(&end.map_or(port, |e| e.port).to_be_bytes());
+    if let Some(IpEndpoint { addr: IpAddress::Ipv4(ip), .. }) = end { out[4..8].copy_from_slice(&ip.0); }
+    Some(out)
+}
+
+/// What `poll` says about a socket, and the count of calls for epoll.
+pub unsafe fn readiness(sfd: i64) -> (u32, u32) {
+    use crate::kernel::kobj::{ERR, HUP, IN, NVAL, OUT, RDHUP};
+    use smoltcp::socket::tcp::State;
+    let Some(slot) = slot_from_fd(sfd) else { return (NVAL, 0) };
+    unsafe {
+        let entry = (*core::ptr::addr_of!(SOCK_TABLE))[slot].as_ref().unwrap();
+        let Some(net) = &mut *core::ptr::addr_of_mut!(stack::NET) else { return (ERR, 0) };
+        let bits = if entry.sock_type == SOCK_STREAM {
+            let sock = net.sockets.get_mut::<TcpSocket>(entry.handle);
+            match sock.state() {
+                _ if entry.listening => if sock.is_active() { IN } else { 0 },
+                State::SynSent | State::SynReceived => 0,
+                // Refused, reset or closed by both sides
+                State::Closed | State::TimeWait => IN | OUT | HUP | RDHUP | if sock.can_recv() { 0 } else { ERR },
+                _ => (if sock.can_recv() { IN } else { 0 })
+                    | (if sock.may_recv() { 0 } else { IN | RDHUP })
+                    | (if sock.can_send() { OUT } else { 0 }),
+            }
+        } else {
+            let sock = net.sockets.get_mut::<UdpSocket>(entry.handle);
+            (if sock.can_recv() { IN } else { 0 }) | (if sock.can_send() || !sock.is_open() { OUT } else { 0 })
+        };
+        (bits, CALLS[slot])
+    }
+}
 
 fn alloc_slot() -> Option<usize> {
     unsafe {
@@ -208,6 +272,7 @@ pub unsafe fn sys_listen(sfd: i64, _backlog: i32) -> i64 {
 /// ready yet, or a negative error code.
 pub unsafe fn sys_accept(sfd: i64) -> i64 {
     let slot = match slot_from_fd(sfd) { Some(s) => s, None => return -9 };
+    count_call(slot);
 
     // Check there is an incoming connection.
     let handle = unsafe {
@@ -306,6 +371,7 @@ pub unsafe fn sys_recvfrom(
     _flags: u32, addr_ptr: *mut u8, addr_len_ptr: *mut u32,
 ) -> i64 {
     let slot = match slot_from_fd(sfd) { Some(s) => s, None => return -9 };
+    count_call(slot);
 
     let handle = unsafe {
         let table = &*core::ptr::addr_of!(SOCK_TABLE);
@@ -410,6 +476,7 @@ pub unsafe fn sys_send(sfd: i64, buf_ptr: *const u8, len: usize, _flags: u32) ->
         if !sock.can_send() {
             use smoltcp::socket::tcp::State;
             let connecting = matches!(sock.state(), State::SynSent | State::SynReceived);
+            count_call(slot);
             // Refused, reset or closed: it will never take data again.
             return if connecting || sock.may_send() { -11 } else { -32 };
         }
@@ -422,6 +489,7 @@ pub unsafe fn sys_send(sfd: i64, buf_ptr: *const u8, len: usize, _flags: u32) ->
 
 pub unsafe fn sys_recv(sfd: i64, buf_ptr: *mut u8, len: usize, _flags: u32) -> i64 {
     let slot = match slot_from_fd(sfd) { Some(s) => s, None => return -9 };
+    count_call(slot);
 
     let handle = unsafe {
         let table = &*core::ptr::addr_of!(SOCK_TABLE);
@@ -508,5 +576,6 @@ pub unsafe fn sys_close_socket(sfd: i64) -> i64 {
         let table = &mut *core::ptr::addr_of_mut!(SOCK_TABLE);
         table[slot] = None;
     }
+    crate::kernel::kobj::forget(crate::kernel::kobj::Source::Internet(sfd as i32));
     0
 }

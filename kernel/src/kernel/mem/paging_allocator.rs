@@ -31,6 +31,9 @@ impl PageTableFlags {
     /// (9-11), architecturally ignored by the MMU for all paging-structure
     /// entries, so it is safe to repurpose for OS bookkeeping.
     const COW:          u64 = 1 << 9;
+    /// The page belongs to more than one address space for good: a fork shares
+    /// it instead of copying it on the first write. (Ignored by the CPU.)
+    const SHARED:       u64 = 1 << 10;
     /// Page-level write-through and cache-disable: together they make the
     /// page strong-uncacheable (UC) under the default PAT, as MMIO requires.
     const WRITE_THROUGH: u64 = 1 << 3;
@@ -1120,6 +1123,9 @@ pub unsafe fn cow_fork_user_page_table(
                         // Shared memory: share the frame verbatim, untouched
                         // by COW refcounting.
                         unsafe { *dst_l1.add(l1i) = l1e; }
+                    } else if flags.0 & PageTableFlags::SHARED != 0 {
+                        fa.inc_refcount(src_frame);
+                        unsafe { *dst_l1.add(l1i) = l1e; }
                     } else if in_range(virt, stack_range) {
                         // Stack: deep-copy so kernel-side writes (signal
                         // frames) never land on a read-only COW page.
@@ -1374,6 +1380,70 @@ pub unsafe fn with_page_table<T>(cr3_phys: u64, f: impl FnOnce() -> T) -> T {
         core::arch::asm!("mov cr3, {}", in(reg) saved, options(nostack));
         r
     }
+}
+
+/// The frame behind `virt` in the running program, if processes share it.
+pub unsafe fn shared_frame_at(virt: u64) -> Option<u64> {
+    if virt >= 1 << 47 { return None; }
+    let entry = unsafe { *leaf_entry_current(virt)? };
+    (entry & PageTableFlags::SHARED != 0).then_some(entry & 0x000F_FFFF_FFFF_F000)
+}
+
+/// From now on the running program shares these pages with its forks.
+pub unsafe fn mark_shared_current(addr: u64, num_pages: usize) {
+    for page in 0..num_pages {
+        if let Some(entry) = unsafe { leaf_entry_current(addr + (page * 4096) as u64) } {
+            unsafe { *entry |= PageTableFlags::SHARED; }
+        }
+    }
+}
+
+/// True if the running program may use all of these bytes: they are mapped, for
+/// it and not only for the kernel.
+pub unsafe fn user_can_access(addr: u64, len: u64) -> bool {
+    let Some(end) = addr.checked_add(len) else { return false };
+    if addr < 4096 || end > 1 << 47 { return false; }
+    let mut page = addr & !0xFFF;
+    while page < end {
+        match unsafe { leaf_entry_current(page) } {
+            Some(entry) if unsafe { *entry } & PageTableFlags::USER != 0 => {}
+            _ => return false,
+        }
+        page += 4096;
+    }
+    true
+}
+
+/// A zeroed frame, held once.
+pub fn alloc_frame() -> Option<u64> {
+    let inner = unsafe { &mut *ALLOCATOR.inner.get() };
+    let hho   = inner.page_table_manager.as_ref()?.higher_half_offset;
+    let frame = inner.frame_allocator.allocate_frame()?;
+    unsafe { core::ptr::write_bytes((frame + hho) as *mut u8, 0, 4096); }
+    Some(frame)
+}
+
+/// Give up one hold on a frame; the last one frees it.
+pub fn release_frame(frame: u64) {
+    unsafe { (*ALLOCATOR.inner.get()).frame_allocator.free_frame(frame); }
+}
+
+/// The kernel's view of a frame.
+pub fn frame_bytes(frame: u64) -> &'static mut [u8; 4096] {
+    unsafe { &mut *((frame + 0xFFFF_8000_0000_0000) as *mut [u8; 4096]) }
+}
+
+/// Map `frame` at `virt` in the page table `cr3_phys`, shared for good and with
+/// a hold of its own. Nothing may be mapped there yet.
+pub unsafe fn map_shared_frame_in(cr3_phys: u64, virt: u64, frame: u64, execute: bool) -> Result<(), &'static str> {
+    let inner = unsafe { &mut *ALLOCATOR.inner.get() };
+    let hho   = inner.page_table_manager.as_ref().ok_or("PTM None")?.higher_half_offset;
+    let ptm   = PageTableManager { l4_table_phys: cr3_phys, higher_half_offset: hho };
+    let mut flags = PageTableFlags::user_flags(true, execute);
+    flags.0 |= PageTableFlags::SHARED;
+    unsafe { map_phys_leaf(&ptm, virt, frame, flags, &mut inner.frame_allocator)?; }
+    inner.frame_allocator.inc_refcount(frame);
+    Ok(())
 }
 
 /// Set what the running program may do with `num_pages` pages at `addr`:

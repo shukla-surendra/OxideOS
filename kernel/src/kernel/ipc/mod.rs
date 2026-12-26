@@ -5,6 +5,7 @@
 mod ipc;
 pub use self::ipc::*;
 
+pub mod kobj;
 pub mod pipe;
 pub mod shm;
 pub mod stdin;

@@ -181,7 +181,7 @@ Work items:
 - **`/bin/httpd`** (P13.6): single-threaded select-based server for
   `/var/www` — also the delivery channel for the M8 package manager.
 - **DHCP lease renewal**, TCP keepalive (P13.8).
-- Stretch: Unix domain sockets (P14.4) — cleaner IPC foundation for the
+- Done: Unix domain sockets (P14.4, see `ipc.md`) — cleaner IPC foundation for the
   window server and a future dbus-like bus.
 
 **Acceptance:** `httpd &` inside OxideOS; `curl http://localhost:<fwd-port>/`

@@ -14,7 +14,7 @@ use super::syscall_core::{dispatch, SyscallRuntime};
 /// slow, and a program like the browser makes thousands of calls a second.
 const SYSCALL_TRACE_LOGGING: bool = false;
 
-struct KernelRuntime;
+pub(in crate::kernel) struct KernelRuntime;
 
 impl SyscallRuntime for KernelRuntime {
     fn trace(&mut self, syscall: Syscall) {
@@ -592,7 +592,7 @@ impl SyscallRuntime for KernelRuntime {
                     for new_fd in start..crate::kernel::fs::ramfs::MAX_FD {
                         if table.entries[new_fd].is_none() {
                             entry.addref();
-                            table.entries[new_fd] = Some(entry);
+                            table.entries[new_fd] = Some(crate::kernel::fs::ramfs::FdEntry { cloexec: false, ..entry });
                             return new_fd as i64;
                         }
                     }
@@ -688,12 +688,7 @@ impl SyscallRuntime for KernelRuntime {
             if !matches!(entry.backend, FdBackend::Dir) { return -20; } // ENOTDIR
 
             // Get the directory path from the entry
-            let path_len = entry.dir_path_len as usize;
-            let path_bytes = &entry.dir_path[..path_len];
-            let path_str = match core::str::from_utf8(path_bytes) {
-                Ok(s) => s,
-                Err(_) => return -22,
-            };
+            let path_str = entry.dir_path();
 
             // Get directory entries as newline-separated names
             let mut name_buf = [0u8; 2048];
@@ -701,7 +696,7 @@ impl SyscallRuntime for KernelRuntime {
             if n < 0 { return n; }
 
             // `offset` tracks how many bytes of name_buf we've consumed
-            let start_off = entry.offset;
+            let start_off = entry.offset();
             let names_slice = &name_buf[..n as usize];
             let remaining = if start_off < n as usize { &names_slice[start_off..] } else { return 0; };
 
@@ -745,8 +740,7 @@ impl SyscallRuntime for KernelRuntime {
             }
 
             // Update offset so next call continues where we left off
-            (*sched).tasks[idx].fd_table.entries[fd as usize]
-                .as_mut().unwrap().offset = start_off + consumed;
+            entry.set_offset(start_off + consumed);
 
             buf_pos as i64
         }
@@ -800,10 +794,12 @@ impl SyscallRuntime for KernelRuntime {
         };
         let path_str = &crate::kernel::vfs::absolute(path_str);
         unsafe {
-            crate::kernel::vfs::vfs_stat_linux(
-                path_str,
-                buf_ptr as *mut crate::kernel::vfs::LinuxStat,
-            )
+            let out = buf_ptr as *mut crate::kernel::vfs::LinuxStat;
+            let r = crate::kernel::vfs::vfs_stat_linux(path_str, out);
+            if r == 0 && crate::kernel::kobj::is_bound(path_str.as_bytes()) {
+                (*out).st_mode = crate::kernel::kobj::S_IFSOCK | (*out).st_mode & 0o7777;
+            }
+            r
         }
     }
 
@@ -826,11 +822,12 @@ impl SyscallRuntime for KernelRuntime {
                     new_pos
                 }
                 FdBackend::Ext2 => crate::kernel::ext2::seek(entry.raw_fd, offset, whence),
+                FdBackend::Object => crate::kernel::kobj::seek(entry.raw_fd, offset, whence),
                 FdBackend::RamFS => {
                     if let Some(fs) = crate::kernel::fs::ramfs::RAMFS.get() {
                         let inode = &fs.inodes[entry.inode_idx];
                         let size = inode.data.len() as i64;
-                        let cur  = entry.offset as i64;
+                        let cur  = entry.offset() as i64;
                         let new_off = match whence {
                             0 => offset,          // SEEK_SET
                             1 => cur + offset,    // SEEK_CUR
@@ -838,8 +835,7 @@ impl SyscallRuntime for KernelRuntime {
                             _ => return -22,
                         };
                         if new_off < 0 { return -22; }
-                        (*sched).tasks[idx].fd_table.entries[fd as usize]
-                            .as_mut().unwrap().offset = new_off as usize;
+                        entry.set_offset(new_off as usize);
                         new_off
                     } else { -9 }
                 }
@@ -901,7 +897,7 @@ impl SyscallRuntime for KernelRuntime {
     fn dup_impl(&mut self, fd: i32) -> i64 {
         unsafe {
             use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
-            use crate::kernel::fs::ramfs::MAX_FD;
+            use crate::kernel::fs::ramfs::{FdEntry, MAX_FD};
             if fd < 0 || fd as usize >= MAX_FD { return -9; }
             let sched = &raw mut SCHED;
             let idx = CURRENT_PROC_IDX;
@@ -909,11 +905,12 @@ impl SyscallRuntime for KernelRuntime {
                 None => return -9,
                 Some(e) => e,
             };
-            // Find lowest unused fd ≥ 0
-            for new_fd in 0..MAX_FD {
+            // Lowest unused fd. An empty slot among the first three isn't: it is
+            // the terminal.
+            for new_fd in 3..MAX_FD {
                 if (*sched).tasks[idx].fd_table.entries[new_fd].is_none() {
                     entry.addref();
-                    (*sched).tasks[idx].fd_table.entries[new_fd] = Some(entry);
+                    (*sched).tasks[idx].fd_table.entries[new_fd] = Some(FdEntry { cloexec: false, ..entry });
                     return new_fd as i64;
                 }
             }
@@ -1060,6 +1057,13 @@ impl SyscallRuntime for KernelRuntime {
                     *out = LinuxStat::fill_dir(600 + fd as u64);
                     0
                 }
+                FdBackend::Object => {
+                    let (mode, size) = crate::kernel::kobj::mode_and_size(entry.raw_fd);
+                    *out = LinuxStat::fill_file(size, entry.raw_fd as u64 + 1);
+                    (*out).st_dev  = 6;
+                    (*out).st_mode = mode;
+                    0
+                }
             }
         }
     }
@@ -1135,6 +1139,11 @@ impl SyscallRuntime for KernelRuntime {
                                 pfd.revents |= POLLIN;
                             }
                         }
+                    }
+                    FdBackend::Object => {
+                        use crate::kernel::kobj::{readiness, Source};
+                        let bits = readiness(Source::Object(entry.raw_fd)).bits as i16;
+                        pfd.revents = bits & (pfd.events | POLLHUP | 0x8);
                     }
                     FdBackend::RamFS | FdBackend::Fat16 | FdBackend::Ext2 | FdBackend::Dir => {
                         if (pfd.events & POLLIN)  != 0 { pfd.revents |= POLLIN; }
@@ -1297,30 +1306,9 @@ impl SyscallRuntime for KernelRuntime {
     fn unlink_impl(&mut self, path: &[u8]) -> i64 {
         let path_str = match core::str::from_utf8(path) { Ok(s) => s, Err(_) => return -22 };
         let path_str = &crate::kernel::vfs::absolute(path_str);
-
-        if matches!(crate::kernel::vfs::resolve(path_str), crate::kernel::vfs::Resolved::Fat16 { .. }) {
-            if !crate::kernel::ata::is_present() { return -19; } // ENODEV
-            return unsafe { crate::kernel::fat::unlink(path_str.as_bytes()) };
-        }
-
-        if matches!(crate::kernel::vfs::resolve(path_str), crate::kernel::vfs::Resolved::Ext2 { .. }) {
-            if !crate::kernel::ext2::is_ready() { return -19; } // ENODEV
-            return unsafe { crate::kernel::ext2::unlink(path_str.as_bytes()) };
-        }
-
-        match unsafe { crate::kernel::fs::ramfs::RAMFS.get() } {
-            None => -2,
-            Some(fs) => {
-                match fs.remove_file(path_str) {
-                    Ok(removed_idx) => {
-                        // Fix up open FD tables in all tasks.
-                        crate::kernel::scheduler::on_ramfs_inode_removed(removed_idx);
-                        0
-                    }
-                    Err(e) => e,
-                }
-            }
-        }
+        let r = Self::unlink_file(path_str);
+        if r == 0 { crate::kernel::kobj::on_unlink(path_str); }
+        r
     }
 
     fn rename_impl(&mut self, old_path: &[u8], new_path: &[u8]) -> i64 {
@@ -1372,6 +1360,7 @@ impl SyscallRuntime for KernelRuntime {
                     } else { -2 }
                 }
                 FdBackend::Ext2 => crate::kernel::ext2::truncate(entry.raw_fd, length),
+                FdBackend::Object => crate::kernel::kobj::resize(entry.raw_fd, length),
                 _ => -38, // ENOTSOCK — not a regular file
             }
         }
@@ -1615,19 +1604,23 @@ impl SyscallRuntime for KernelRuntime {
     fn fs_read(&mut self, fd: i32, buf: &mut [u8]) -> i64 {
         if let Some(p) = pipe_raw_fd(fd) {
             if !buf.is_empty() && unsafe { crate::kernel::pipe::read_would_block(p) } {
-                unsafe { wait_and_restart_syscall(); }
+                unsafe { wait_for_change_and_restart_syscall(); }
             }
         }
-        self.read_now(fd, buf)
+        let r = self.read_now(fd, buf);
+        if let (EAGAIN, Some(id)) = (r, object_id(fd)) { unsafe { super::linux::wait_for_object(id); } }
+        r
     }
 
     fn fs_write_file(&mut self, fd: i32, buf: &[u8]) -> i64 {
         if let Some(p) = pipe_raw_fd(fd) {
             if unsafe { crate::kernel::pipe::write_would_block(p, buf.len()) } {
-                unsafe { wait_and_restart_syscall(); }
+                unsafe { wait_for_change_and_restart_syscall(); }
             }
         }
-        self.write_now(fd, buf)
+        let r = self.write_now(fd, buf);
+        if let (EAGAIN, Some(id)) = (r, object_id(fd)) { unsafe { super::linux::wait_for_object(id); } }
+        r
     }
 
     fn pipe_alloc(&mut self, read_fd_ptr: u64, write_fd_ptr: u64) -> i64 {
@@ -1842,6 +1835,10 @@ fn fd_read_ready(fd: usize) -> bool {
                     crate::kernel::stdin::available() > 0,
                 FdBackend::Pipe if !e.writable =>
                     crate::kernel::pipe::read_ready(e.raw_fd),
+                FdBackend::Object => {
+                    use crate::kernel::kobj::{readiness, Source, HUP, IN};
+                    readiness(Source::Object(e.raw_fd)).bits & (IN | HUP) != 0
+                }
                 _ => true, // regular files, /dev/null, dirs always ready
             }
         }
@@ -1859,6 +1856,17 @@ fn pipe_raw_fd(fd: i32) -> Option<i32> {
     let task  = unsafe { &(*(&raw const SCHED)).tasks[CURRENT_PROC_IDX] };
     let entry = (*task.fd_table.entries.get(usize::try_from(fd).ok()?)?)?;
     (entry.backend == FdBackend::Pipe).then_some(entry.raw_fd)
+}
+
+const EAGAIN: i64 = crate::kernel::kobj::EAGAIN;
+
+/// The kernel object behind the calling task's `fd`, if it is one.
+fn object_id(fd: i32) -> Option<crate::kernel::kobj::Id> {
+    use crate::kernel::fs::ramfs::FdBackend;
+    use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
+    let task  = unsafe { &(*(&raw const SCHED)).tasks[CURRENT_PROC_IDX] };
+    let entry = (*task.fd_table.entries.get(usize::try_from(fd).ok()?)?)?;
+    (entry.backend == FdBackend::Object).then_some(entry.raw_fd)
 }
 
 /// Do not go back to a process that has just killed itself.
@@ -1883,9 +1891,44 @@ unsafe fn wait_and_restart_syscall() {
     }
 }
 
+/// The same, but sleep until something happens to a pipe or kernel object.
+unsafe fn wait_for_change_and_restart_syscall() {
+    use crate::kernel::user_mode::CURRENT_SYSCALL_CTX;
+    if let Some(ctx) = unsafe { core::ptr::replace(&raw mut CURRENT_SYSCALL_CTX, None) } {
+        unsafe { crate::kernel::scheduler::wait_for_event(u64::MAX, u64::MAX, 0, ctx) };
+    }
+}
+
 // ── exec helpers (not part of the trait; called via exec_program) ─────────
 
 impl KernelRuntime {
+    /// Remove the file at an absolute path.
+    fn unlink_file(path_str: &str) -> i64 {
+        if matches!(crate::kernel::vfs::resolve(path_str), crate::kernel::vfs::Resolved::Fat16 { .. }) {
+            if !crate::kernel::ata::is_present() { return -19; } // ENODEV
+            return unsafe { crate::kernel::fat::unlink(path_str.as_bytes()) };
+        }
+
+        if matches!(crate::kernel::vfs::resolve(path_str), crate::kernel::vfs::Resolved::Ext2 { .. }) {
+            if !crate::kernel::ext2::is_ready() { return -19; } // ENODEV
+            return unsafe { crate::kernel::ext2::unlink(path_str.as_bytes()) };
+        }
+
+        match unsafe { crate::kernel::fs::ramfs::RAMFS.get() } {
+            None => -2,
+            Some(fs) => {
+                match fs.remove_file(path_str) {
+                    Ok(removed_idx) => {
+                        // Fix up open FD tables in all tasks.
+                        crate::kernel::scheduler::on_ramfs_inode_removed(removed_idx);
+                        0
+                    }
+                    Err(e) => e,
+                }
+            }
+        }
+    }
+
     /// Read without waiting for a pipe to fill.
     fn read_now(&mut self, fd: i32, buf: &mut [u8]) -> i64 {
         // FdTable::read_fd handles all backends including pipes and FAT16.
@@ -1927,7 +1970,7 @@ impl KernelRuntime {
         // `exec_image` does not return on success: nothing would free these later.
         drop(binary);
         drop(argv);
-        self.exec_image(path, image)
+        self.exec_image(path, image, false)
     }
 
     /// The bytes of the program that `path` names.
@@ -1976,11 +2019,11 @@ impl KernelRuntime {
     fn exec_image(
         &mut self, path: &[u8],
         image: Result<crate::kernel::proc::image::Image, crate::kernel::elf_loader::LoadError>,
+        keep_files: bool,
     ) -> i64 {
         use crate::kernel::elf_loader::LoadError;
         use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX, EXIT_PREEMPTED};
         use crate::kernel::paging_allocator as pa;
-        use crate::kernel::fs::ramfs::FdTable;
 
         let image = match image {
             Ok(image) => image,
@@ -2019,27 +2062,18 @@ impl KernelRuntime {
             (*s).tasks[CURRENT_PROC_IDX].cr3
         };
 
-        // Update current task: new image, reset FD table but inherit stdin/stdout/stderr.
+        // Update current task: new image, and the open files that it inherits.
         unsafe {
             let s    = &raw mut SCHED;
             let idx  = CURRENT_PROC_IDX;
             let task = &raw mut (*s).tasks[idx];
-            // Save fd 0/1/2 before wiping the table (Unix exec inherits these).
-            let saved_std = [
-                (*task).fd_table.entries[0],
-                (*task).fd_table.entries[1],
-                (*task).fd_table.entries[2],
-            ];
             (*task).cr3         = image.cr3;
             (*task).entry       = image.entry;
             (*task).set_exe(exe);
             (*task).first_run   = true;
             (*task).initial_rsp = image.rsp;
-            (*task).fd_table.close_from(3);
-            (*task).fd_table    = FdTable::new();
-            (*task).fd_table.entries[0] = saved_std[0];
-            (*task).fd_table.entries[1] = saved_std[1];
-            (*task).fd_table.entries[2] = saved_std[2];
+            (*task).fd_table.close_on_exec();
+            if !keep_files { (*task).fd_table.close_from(3); }
             (*task).output_len  = 0;
             // The new image has none of the old one's memory or registers.
             (*task).heap_end    = 0;
@@ -2071,13 +2105,19 @@ pub unsafe fn linux_execve(path: u64, argv: u64, envp: u64) -> i64 {
     let strings = unsafe { (user_string(path), user_strings(argv), user_strings(envp)) };
     let (Some(path), Some(args), Some(env)) = strings else { return EFAULT };
 
+    // The program that is running, under the name that Linux has for it.
+    let path = if path == b"/proc/self/exe" {
+        use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
+        unsafe { (*(&raw const SCHED)).tasks[CURRENT_PROC_IDX].exe() }
+    } else { path };
+
     let Some(binary) = KernelRuntime::find_program(path) else { return crate::kernel::fs::ENOENT };
     let image = unsafe { crate::kernel::proc::image::build(&binary, &args, &env) };
     // As in `exec_native`: what follows does not return.
     drop(binary);
     drop(args);
     drop(env);
-    match runtime.exec_image(path, image) {
+    match runtime.exec_image(path, image, true) {
         -1 => -8,  // ENOEXEC
         -4 => -12, // ENOMEM
         e  => e,
@@ -2167,11 +2207,12 @@ const PROT_EXEC:  u64 = 4;
 ///
 /// A mapped file is a copy: its bytes are read in now, and nothing the program
 /// writes goes back. That is what MAP_PRIVATE means; a shared mapping is
-/// allowed only when it cannot be written.
+/// allowed only when it cannot be written. Files in memory (memfd) are the
+/// exception: those are really shared.
 ///
 /// Must run in the calling program's address space.
 pub unsafe fn linux_mmap(hint: u64, len: u64, prot: u64, flags: u64, fd: i32, offset: u64) -> i64 {
-    use crate::kernel::paging_allocator as pa;
+    use crate::kernel::{kobj, paging_allocator as pa};
     use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
     use crate::kernel::fs::{EBADF, EEXIST, EINVAL};
     const MAP_SHARED:          u64 = 0x01;
@@ -2187,6 +2228,7 @@ pub unsafe fn linux_mmap(hint: u64, len: u64, prot: u64, flags: u64, fd: i32, of
     if len == 0 || (fixed && hint % 4096 != 0) { return EINVAL; }
 
     let mut runtime = KernelRuntime;
+    let memory = if from_file { super::linux::memory_object(fd) } else { None };
     if from_file {
         if offset % 4096 != 0 || offset > i64::MAX as u64 { return EINVAL; }
         // Pipes, terminals and directories have no position, and no pages.
@@ -2195,8 +2237,15 @@ pub unsafe fn linux_mmap(hint: u64, len: u64, prot: u64, flags: u64, fd: i32, of
             e if e < 0      => return ENODEV,
             _ => {}
         }
-        if flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 { return ENODEV; }
+        let writable = flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0;
+        match memory {
+            Some(id) if writable && kobj::seals(id).unwrap_or(0) & kobj::SEAL_WRITE != 0 => return kobj::EPERM,
+            None if writable => return ENODEV,
+            _ => {}
+        }
     }
+    // Pages of a file in memory are mapped themselves if they are shared.
+    let memory = memory.filter(|_| flags & MAP_SHARED != 0);
 
     unsafe {
         let task  = &raw mut (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX];
@@ -2220,9 +2269,25 @@ pub unsafe fn linux_mmap(hint: u64, len: u64, prot: u64, flags: u64, fd: i32, of
             (*task).mmap.release(base, pages);
             error
         };
-        if pa::map_user_region_in(cr3, base, pages as usize, true, prot & PROT_EXEC != 0).is_err() {
+        let execute = prot & PROT_EXEC != 0;
+        if let Some(id) = memory {
+            // Pages past the end of the file stay out of reach, as on Linux.
+            for i in 0..pages {
+                let frame = match kobj::page_frame(id, offset / 4096 + i) {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => break,
+                    Err(()) => return undo(ENOMEM),
+                };
+                if pa::map_shared_frame_in(cr3, base + i * 4096, frame, execute).is_err() { return undo(ENOMEM); }
+            }
+            if prot == 0 { pa::set_access_current(base, pages as usize, false, false); }
+            return base as i64;
+        }
+        if pa::map_user_region_in(cr3, base, pages as usize, true, execute).is_err() {
             return undo(ENOMEM);
         }
+        // Children that are forked see what is written here, and the reverse.
+        if !from_file && flags & MAP_SHARED != 0 { pa::mark_shared_current(base, pages as usize); }
 
         // What the file does not cover stays zero.
         let mut done = 0;
@@ -2407,7 +2472,7 @@ pub mod user {
 
 /// Unix time at tick 0, from the RTC on first use. Reading the CMOS for every
 /// call would be slow and would make the clock jump in 1-second steps.
-fn realtime_base(ticks_now: u64) -> u64 {
+pub(super) fn realtime_base(ticks_now: u64) -> u64 {
     use core::sync::atomic::{AtomicU64, Ordering};
     static BASE: AtomicU64 = AtomicU64::new(0);
     let b = BASE.load(Ordering::Relaxed);

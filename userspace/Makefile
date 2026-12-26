@@ -54,6 +54,7 @@ musl-programs: $(BINDIR)
 	$(MUSL_GCC) -static -O2 -o $(BINDIR)/hello_musl.elf hello_musl/hello_musl.c
 	$(MUSL_GCC) -static -O2 -o $(BINDIR)/musl_test.elf  hello_musl/musl_test.c
 	$(MUSL_GCC) -static -O2 -o $(BINDIR)/threadtest.elf hello_musl/threadtest.c
+	$(MUSL_GCC) -static -O2 -Wall -o $(BINDIR)/ipctest.elf hello_musl/ipctest.c
 	$(MAKE) -C sharedtest CC=$(MUSL_GCC) OUT=$(abspath $(BINDIR))
 	cp $(or $(MUSL_LIBC),$(error musl's libc.so not found next to $(MUSL_GCC))) $(BINDIR)/musl-libc.so
 	chmod 644 $(BINDIR)/musl-libc.so

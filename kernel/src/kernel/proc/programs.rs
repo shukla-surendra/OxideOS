@@ -172,6 +172,10 @@ pub static MUSL_TEST: &[u8] =
 pub static THREADTEST: &[u8] =
     include_bytes!("../../../../userspace/bin/threadtest.elf");
 
+/// ipctest — exercises Unix sockets, epoll, eventfd, timerfd and shared memory.
+pub static IPCTEST: &[u8] =
+    include_bytes!("../../../../userspace/bin/ipctest.elf");
+
 /// sharedtest — exercises shared libraries: dynamic linking and dlopen.
 pub static SHAREDTEST: &[u8] =
     include_bytes!("../../../../userspace/bin/sharedtest.elf");
@@ -259,6 +263,7 @@ pub fn find(name: &str) -> Option<&'static [u8]> {
         "musl_test"  => Some(MUSL_TEST),
         "threadtest" => Some(THREADTEST),
         "sharedtest" => Some(SHAREDTEST),
+        "ipctest"    => Some(IPCTEST),
         #[cfg(has_lua)]
         "lua"        => Some(LUA),
         #[cfg(has_busybox)]
@@ -291,6 +296,7 @@ pub const NAMES: &[&str] = &[
     "musl_test",
     "threadtest",
     "sharedtest",
+    "ipctest",
     "lua",
     "busybox",
     "bash",
