@@ -25,7 +25,7 @@ Two tracks run in parallel:
 ### What a user can already do (x86-64)
 
 - **Boot** from ISO or installed disk image (Limine v9, UEFI/BIOS), straight
-  into a graphical desktop with taskbar, start menu, and Activities overview.
+  into a graphical desktop with a dock, launcher, window overview and Settings.
 - **Use real software:** GNU Bash 5.2, BusyBox 1.36 (300+ applets), Lua
   5.4.7, CPython 3.12, plus native coreutils and a nano-like editor.
 - **Run desktop apps:** Notepad (find, word-wrap, clipboard), Terminal,

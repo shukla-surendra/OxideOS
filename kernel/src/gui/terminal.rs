@@ -13,20 +13,17 @@ use crate::kernel::{keyboard, syscall, timer};
 use crate::kernel::scheduler::Pid;
 use crate::kernel::fs::rootfs;
 
-use super::colors;
 use super::fonts;
 use super::graphics::Graphics;
+use super::theme::{self, TITLE_H};
 use super::window_manager::WindowManager;
 
 // ── Layout constants ───────────────────────────────────────────────────────
 const HISTORY_LIMIT:        usize = 160;
 const COMMAND_HISTORY_LIMIT: usize = 32;
 const INPUT_QUEUE_SIZE:     usize = 256;
-const CHAR_WIDTH:   u64 = 9;
-const LINE_HEIGHT:  u64 = 16;
-const CONTENT_PADDING_X: u64 = 10;
-const CONTENT_PADDING_Y: u64 = 8;
-const INPUT_HEIGHT: u64 = 24;
+const CHAR_WIDTH:   u64 = fonts::CHAR_W;
+const LINE_HEIGHT:  u64 = 18;
 
 // ── Special key events ─────────────────────────────────────────────────────
 pub const EVENT_ARROW_UP:    u16 = 0x100;
@@ -92,6 +89,14 @@ fn push_vt100(suffix: u8) {
     crate::kernel::stdin::push(suffix);
 }
 
+/// The start of `text`, at most `most` bytes and never half a character.
+fn cut(text: &str, most: usize) -> &str {
+    let mut end = most.min(text.len());
+    while !text.is_char_boundary(end) { end -= 1; }
+    // Always something, so that wrapping gets on.
+    if end == 0 { text.char_indices().nth(1).map_or(text, |(i, _)| &text[..i]) } else { &text[..end] }
+}
+
 /// Pick a colour for a terminal history line based on its prefix/content.
 fn line_color(line: &str) -> u32 {
     if line.starts_with("[info]") || line.starts_with("[ok]") {
@@ -101,7 +106,7 @@ fn line_color(line: &str) -> u32 {
     } else if line.starts_with("[warn]") {
         0xFFDDBB00  // amber
     } else if line.starts_with("> ") {
-        0xFF608060  // dim green — echoed command
+        0xFF7FA08A  // dim green — echoed command
     } else if line.starts_with("  ") && !line.trim().is_empty() {
         0xFF888888  // medium gray — indented output / ls entries
     } else if line.starts_with("exited") || line.starts_with("spawned") {
@@ -146,11 +151,9 @@ struct TextLayout {
     avail_rows: usize,
 }
 
-const SBAR_H: u64 = 18; // status bar height
+const TOP:    u64 = 8;  // free above and below the text
 const SB_W:   u64 = 6;  // scrollbar width
-const ACC_W:  u64 = 2;  // left focus accent width
-const MARGIN: u64 = 6;  // left text margin (after accent)
-const C_SELECTION: u32 = 0xFF264F78;
+const MARGIN: u64 = 12; // left of the text
 
 unsafe fn terminal_arrow_callback(key: keyboard::ArrowKey) {
     let shift = unsafe { keyboard::is_shift_pressed() };
@@ -185,6 +188,8 @@ pub fn pop_key_event() -> Option<u16> {
 pub struct TerminalApp {
     window_id:        usize,
     history:          Vec<String>,
+    /// Characters in a line, as last drawn.
+    columns: core::cell::Cell<usize>,
     input:            String,
     /// Byte-index of the cursor within `input` (0 = before first char).
     cursor_pos:       usize,
@@ -223,6 +228,7 @@ impl TerminalApp {
         let mut t = Self {
             window_id,
             history:          Vec::new(),
+            columns:          core::cell::Cell::new(80),
             input:            String::new(),
             cursor_pos:       0,
             command_history:  Vec::new(),
@@ -455,67 +461,20 @@ impl TerminalApp {
         let Some(window) = wm.get_window(self.window_id) else { return; };
 
         let is_focused = wm.get_focused() == Some(self.window_id);
+        let (cx, cw) = (window.x, window.width);
 
-        // ── Geometry ──────────────────────────────────────────────────────
-        let cx = window.x + 1;
-        let cy = window.y + 31;
-        let cw = window.width.saturating_sub(2);
+        const BG:        u32 = 0xFF14151A;
+        const C_USER:    u32 = 0xFF6FD08C; // user@host
+        const C_CWD_COL: u32 = 0xFF6FB6E8; // path
+        const C_DIM:     u32 = theme::FAINT;
+        const C_INPUT:   u32 = theme::TEXT; // typed text
+        let c_cursor = theme::accent_light();
 
-        // ── Colour palette (Ubuntu Terminal inspired) ─────────────────────
-        const BG:         u32 = 0xFF0D0D0D; // near-black
-        const STATUS_BG:  u32 = 0xFF2C001E; // Ubuntu aubergine strip
-        const STATUS_SEP: u32 = 0xFF4A0030;
-        const C_BRAND:    u32 = 0xFFE95420; // Ubuntu orange
-        const C_UPTIME:   u32 = 0xFF7A4050;
-        const C_USER:     u32 = 0xFF4CE046; // bright green (user@host)
-        const C_CWD_COL:  u32 = 0xFF5FC5E0; // cyan path
-        const C_DIM:      u32 = 0xFF555555;
-        const C_SCROLL:   u32 = 0xFF4A4A4A; // scrollbar thumb
-        const C_SCROLL_T: u32 = 0xFF1A1A1A; // scrollbar track
-        const C_INPUT:    u32 = 0xFFEEEEEE; // typed text
-        const C_CURSOR:   u32 = 0xFFFFFFFF;
-        const C_PASS:     u32 = 0xFF3A3A3A; // passthrough label
-
-        // ── Status bar ────────────────────────────────────────────────────
-        graphics.fill_rect(cx, cy, cw, SBAR_H, STATUS_BG);
-        graphics.fill_rect(cx, cy + SBAR_H, cw, 1, STATUS_SEP);
-
-        fonts::draw_string(graphics, cx + 8, cy + 3, "oxide-terminal", C_BRAND);
-
-        // Uptime HH:MM:SS on the right
-        let ticks = unsafe { timer::get_ticks() };
-        let secs  = ticks / 100;
-        let mut tbuf = [0u8; 8];
-        tbuf[0] = b'0' + ((secs / 3600 / 10) % 10) as u8;
-        tbuf[1] = b'0' + ((secs / 3600)      % 10) as u8;
-        tbuf[2] = b':';
-        tbuf[3] = b'0' + ((secs / 60 / 10)   % 6)  as u8;
-        tbuf[4] = b'0' + ((secs / 60)         % 10) as u8;
-        tbuf[5] = b':';
-        tbuf[6] = b'0' + ((secs / 10)         % 6)  as u8;
-        tbuf[7] = b'0' + (secs                % 10) as u8;
-        if let Ok(ts) = core::str::from_utf8(&tbuf) {
-            let rx = cx + cw.saturating_sub(ts.len() as u64 * CHAR_WIDTH + 8);
-            fonts::draw_string(graphics, rx, cy + 3, ts, C_UPTIME);
-        }
-
-        // ── Text area ─────────────────────────────────────────────────────
         let lay      = self.layout(window.x, window.y, window.width, window.height);
+        self.columns.set(lay.max_cols);
         let text_top = lay.text_top;
         let text_h   = lay.text_h;
-
-        // Background with rounded bottom (matching window)
-        graphics.fill_rounded_rect(cx, text_top, cw, text_h, 8, BG);
-        // Cover top part of rounding
-        graphics.fill_rect(cx, text_top, cw, 10, BG);
-
-        // Focus accent (left edge)
-        let accent_col = if is_focused { C_USER } else { 0xFF1E1E1E };
-        graphics.fill_rect(cx, text_top, ACC_W, text_h - 8, accent_col);
-
-        // Scrollbar track
-        graphics.fill_rect(cx + cw - SB_W, text_top, SB_W, text_h - 8, C_SCROLL_T);
-
+        graphics.fill_rect(cx, window.y + TITLE_H, cw, window.height.saturating_sub(TITLE_H), BG);
 
         // Usable text column metrics
         let text_x   = lay.text_x;
@@ -531,9 +490,9 @@ impl TerminalApp {
                 .saturating_sub(history_rows + self.scroll_offset);
             let msg = format!(" \u{2191} {} lines above  (PgDn to scroll down) ",
                               above + self.scroll_offset);
-            graphics.fill_rect(cx + ACC_W, text_top, cw.saturating_sub(ACC_W + SB_W), LINE_HEIGHT, 0xFF181828);
-            let d = if msg.len() > max_cols { &msg[..max_cols] } else { msg.as_str() };
-            fonts::draw_string(graphics, text_x, text_top + 2, d, 0xFF555580);
+            graphics.fill_rect(cx, text_top, cw.saturating_sub(SB_W), LINE_HEIGHT, theme::PANEL);
+            let d = if msg.len() > max_cols { cut(&msg, max_cols) } else { msg.as_str() };
+            fonts::draw_string(graphics, text_x, text_top + 2, d, theme::DIM);
         }
 
         // ── History ───────────────────────────────────────────────────────
@@ -556,12 +515,12 @@ impl TerminalApp {
                     if to > from {
                         graphics.fill_rect(text_x + from as u64 * CHAR_WIDTH, y - 1,
                                            (to - from) as u64 * CHAR_WIDTH, LINE_HEIGHT,
-                                           C_SELECTION);
+                                           theme::selected());
                     }
                 }
             }
             let col = line_color(line);
-            let d   = if line.len() > max_cols { &line[..max_cols] } else { line.as_str() };
+            let d   = if line.len() > max_cols { cut(line, max_cols) } else { line.as_str() };
             fonts::draw_string(graphics, text_x, y, d, col);
         }
 
@@ -577,11 +536,12 @@ impl TerminalApp {
             } else {
                 text_top + text_h - thumb_h
             };
-            graphics.fill_rect(cx + cw - SB_W + 1, thumb_top, SB_W - 2, thumb_h, C_SCROLL);
+            graphics.fill_rect(cx + cw - SB_W - 2, thumb_top, SB_W - 2, thumb_h, theme::BUTTON_ON);
         }
 
-        // ── Prompt / input (always last row) ──────────────────────────────
-        let prompt_row_y = text_top + history_rows as u64 * LINE_HEIGHT + 2;
+        // ── Prompt / input: right after the output ────────────────────────
+        let shown = (self.history.len() - start_idx).min(avail_rows);
+        let prompt_row_y = text_top + (banner_row + shown) as u64 * LINE_HEIGHT + 2;
 
         if self.passthrough_mode {
             // A program owns stdin — show dim PID label + typed echo
@@ -590,7 +550,7 @@ impl TerminalApp {
                 None    => String::new(),
             };
             let label_len = label.len();
-            fonts::draw_string(graphics, text_x, prompt_row_y, &label, C_PASS);
+            fonts::draw_string(graphics, text_x, prompt_row_y, &label, C_DIM);
 
             let echo_x    = text_x + label_len as u64 * CHAR_WIDTH;
             let avail     = max_cols.saturating_sub(label_len);
@@ -657,7 +617,7 @@ impl TerminalApp {
             if is_focused {
                 let chars_before = self.cursor_pos.saturating_sub(win_start);
                 let cur_x        = px + chars_before as u64 * CHAR_WIDTH;
-                graphics.fill_rect(cur_x, prompt_row_y - 1, CHAR_WIDTH, LINE_HEIGHT, C_CURSOR);
+                graphics.fill_rect(cur_x, prompt_row_y - 1, CHAR_WIDTH, LINE_HEIGHT, c_cursor);
                 // Char under cursor in BG so it stays readable
                 if let Some(ch) = self.input[self.cursor_pos..].chars().next() {
                     let mut buf = [0u8; 4];
@@ -1459,17 +1419,14 @@ impl TerminalApp {
     }
 
     fn push_char(&mut self, c: char) {
-        if !self.line_open || self.history.last().is_none_or(|l| l.len() >= Self::MAX_CHARS) {
+        if !self.line_open || self.history.last().is_none_or(|l| l.len() >= self.columns.get()) {
             self.history.push(String::new());
             self.line_open = true;
         }
         if let Some(line) = self.history.last_mut() { line.push(c); }
     }
 
-    const MAX_CHARS: usize = 72;
-
     fn push_line(&mut self, raw: &str) {
-        const MAX_CHARS: usize = TerminalApp::MAX_CHARS;
         self.line_open = false;
 
         // 1. Strip ANSI escape codes
@@ -1492,11 +1449,10 @@ impl TerminalApp {
             return;
         }
 
-        // 4. Word-wrap at MAX_CHARS
-        let bytes = text.as_bytes();
+        // 4. Wrap at the window's width
         let mut start = 0;
-        while start < bytes.len() {
-            let end = (start + MAX_CHARS).min(bytes.len());
+        while start < text.len() {
+            let end = start + cut(&text[start..], self.columns.get()).len();
             self.history.push(String::from(&text[start..end]));
             start = end;
         }
@@ -1518,14 +1474,11 @@ impl TerminalApp {
     // ── Geometry ─────────────────────────────────────────────────────────────
 
     fn layout(&self, wx: u64, wy: u64, ww: u64, wh: u64) -> TextLayout {
-        let cx = wx + 1;
-        let cy = wy + 31;
-        let cw = ww.saturating_sub(2);
-        let ch = wh.saturating_sub(32);
-        let text_top = cy + SBAR_H + 1;
-        let text_h   = ch.saturating_sub(SBAR_H + 1);
-        let text_x   = cx + ACC_W + MARGIN;
-        let usable_w = cw.saturating_sub(ACC_W + MARGIN + SB_W + 2);
+        let (cx, cw) = (wx, ww);
+        let text_top = wy + TITLE_H + TOP;
+        let text_h   = wh.saturating_sub(TITLE_H + 2 * TOP);
+        let text_x   = cx + MARGIN;
+        let usable_w = cw.saturating_sub(MARGIN + SB_W + 2);
         let max_cols = (usable_w / CHAR_WIDTH).max(4) as usize;
         let total_rows   = (text_h / LINE_HEIGHT).max(2) as usize;
         let history_rows = total_rows.saturating_sub(1); // last row = prompt
@@ -1550,7 +1503,7 @@ impl TerminalApp {
         if lay.avail_rows == 0 || self.history.is_empty() { return None; }
         let rows_top = lay.text_top + lay.banner_row as u64 * LINE_HEIGHT;
         let rows_bot = rows_top + lay.avail_rows as u64 * LINE_HEIGHT;
-        if !clamp && (mx < lay.text_x.saturating_sub(ACC_W + MARGIN) || mx >= lay.text_right
+        if !clamp && (mx < lay.text_x.saturating_sub(MARGIN) || mx >= lay.text_right
                       || my < rows_top || my >= rows_bot) {
             return None;
         }

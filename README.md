@@ -12,13 +12,13 @@ x86-64 **and ARM64** · Limine bootloader · BIOS + UEFI · Ring 3 userspace · 
 [![Platform](https://img.shields.io/badge/platform-x86--64%20%7C%20aarch64-lightgrey)](#dual-architecture-x86-64--arm64)
 [![Latest Release](https://img.shields.io/github/v/release/shukla-surendra/OxideOS?label=latest%20ISO)](https://github.com/shukla-surendra/OxideOS/releases/latest)
 
-![OxideOS desktop at 1920x1080: the NetSurf browser showing a Wikipedia article with pictures over HTTPS, next to the terminal and System Info](./docs/screenshots/desktop-browser.png)
+![OxideOS desktop at 1920x1080: the NetSurf browser showing a Wikipedia article with a picture over HTTPS](./docs/screenshots/desktop-browser.png)
 
 </div>
 
 ---
 
-OxideOS is a fully preemptive, multi-process operating system written from scratch in Rust (`no_std`). It boots on real hardware and in QEMU, runs a composited desktop GUI (window manager, taskbar, start menu, Activities overview, Notepad, Terminal, Calendar, notifications and quick settings), has a TCP/IP network stack, and can execute programs compiled with **musl libc** — including a full **Bash** shell, the **Lua 5.4 interpreter**, **BusyBox 1.36**, and (loaded from the FAT disk at runtime) the **CPython 3** interpreter.
+OxideOS is a fully preemptive, multi-process operating system written from scratch in Rust (`no_std`). It boots on real hardware and in QEMU, runs a composited desktop GUI (window manager, dock, program launcher, window overview, Settings, Files, Notepad, Terminal, calendar, notifications and quick settings), has a TCP/IP network stack, and can execute programs compiled with **musl libc** — including a full **Bash** shell, the **Lua 5.4 interpreter**, **BusyBox 1.36**, and (loaded from the FAT disk at runtime) the **CPython 3** interpreter.
 
 ## Highlights
 
@@ -27,8 +27,8 @@ OxideOS is a fully preemptive, multi-process operating system written from scrat
 | **Boots on real hardware** | BIOS and UEFI via Limine v9 |
 | **Preemptive multitasking** | Round-robin scheduler, Ring 3, fork/exec/waitpid |
 | **Copy-on-write fork** | Parent/child share refcounted physical frames; private copy made lazily on first write |
-| **GUI desktop** | Compositor, window manager, taskbar, start menu/launcher, Activities overview, PS/2 mouse |
-| **Desktop apps** | Notepad (text editor), Terminal, File Manager, System Monitor, Browser, Calendar, notifications, quick settings |
+| **GUI desktop** | Compositor, window manager, dock, launcher with search, window overview, wallpapers and accent colours, PS/2 mouse |
+| **Desktop apps** | Settings, Files (file manager), Notepad, Terminal, System Monitor, Calculator, Browser, calendar, notifications, quick settings |
 | **Web browser** | A port of [NetSurf](https://www.netsurf-browser.org/): HTML, CSS, pictures and simple JavaScript over HTTPS ([build it](#web-browser-netsurf)) |
 | **Full TCP/IP stack** | RTL8139 / Intel e1000 / AMD PCnet NIC (auto-detected) + smoltcp — TCP, UDP, ICMP, DHCP (auto), ARP, DNS |
 | **Linux syscall ABI** | 80+ syscalls at Linux x86-64 numbers — musl programs just work |
@@ -69,10 +69,14 @@ All captured in QEMU at 1920×1080.
 
 | | |
 |:---:|:---:|
-| ![Start menu over the terminal and System Info windows](./docs/screenshots/start-menu.png) | ![Terminal running primes, with the System Monitor app](./docs/screenshots/terminal-sysmon.png) |
-| **Start menu** — system apps, utilities and tools | **Terminal** and the **System Monitor** app |
-| ![Browser refusing a site whose certificate expired](./docs/screenshots/certificate-error.png) | ![The original 1280x800 desktop](./oxideos.png) |
-| **Text browser** refusing an expired certificate | The earlier 1280×800 desktop, for comparison |
+| ![Settings, showing the System page over the file manager](./docs/screenshots/settings.png) | ![The wallpaper page of Settings with eleven small pictures](./docs/screenshots/settings-wallpaper.png) |
+| **Settings** — eight sections with deeper pages | **Settings → Appearance → Wallpaper** |
+| ![All programs, with a search field above them](./docs/screenshots/launcher.png) | ![Small live pictures of four open windows](./docs/screenshots/overview.png) |
+| **All programs** — the Windows key, then type to search | **Overview** — every open window |
+| ![The file manager with a text file selected and previewed](./docs/screenshots/files.png) | ![Terminal after running primes, with the System Monitor app](./docs/screenshots/terminal-sysmon.png) |
+| **Files** — the file manager, with a preview | **Terminal** and the **System Monitor** app |
+| ![Settings, showing the network card and its addresses](./docs/screenshots/settings-network.png) | ![Browser refusing a site whose certificate expired](./docs/screenshots/certificate-error.png) |
+| **Settings → Network → Network card** | **Text browser** refusing an expired certificate |
 
 ---
 
@@ -117,7 +121,7 @@ userspace shell runs on the serial port instead. It works with any target (e.g.
 and a nightly Rust toolchain yourself (for example `brew install qemu xorriso e2fsprogs ca-certificates`
 and [rustup](https://rustup.rs)), then `make all && make run`. Click inside the
 window to give the OS the mouse; Ctrl+Option+G releases it. In the desktop, open
-**Activities → browser** (or type `run browser` in the terminal) to browse the web.
+**Browser** from the dock (or type `run browser` in the terminal) to browse the web.
 Run `make netsurf` once before `make` to get the [graphical browser](#web-browser-netsurf)
 instead of the text one.
 
@@ -170,17 +174,18 @@ Interpreters: lua busybox (embedded), python3 (loaded from /disk at runtime)
 
 ### Desktop GUI
 
-A composited desktop environment built on the `oxide-gui-core` widget framework:
+A composited desktop environment:
 
-- **Window manager** — draggable/resizable windows, taskbar, PS/2 mouse cursor
-- **Start menu / launcher** and **Activities overview** — app launching and window switching
+- **Window manager** — windows that move, resize, maximise (double-click the title) and snap to half the screen at its edges
+- **Dock**, **launcher** (Windows key, type to search) and **overview** — starting programs and switching windows (also Alt+Tab)
+- **Settings** — system, memory, running programs, power, accent colour, wallpaper, dock, brightness, network with a connection test, date and time zone, apps, storage, mouse and shortcuts; kept in `/etc/desktop.conf`
 - **Notepad** — text editor with a menu bar (open/save, find, word wrap, etc.)
 - **Terminal** — runs `sh`, `bash`, coreutils, BusyBox, Lua, and Python 3 (from disk)
 - **File Manager** — browse `/` and `/disk` (FAT16)
 - **System Monitor** (`sysmon`) — live memory, uptime and process stats
 - **Browser** (`browser`) — [NetSurf](#web-browser-netsurf) when it has been built: CSS, pictures (PNG, JPEG, GIF, SVG), forms, cookies and simple JavaScript
 - **Text browser** (`textbrowser`, and `browser` in a build without NetSurf) — text-mode web browser: HTTP/1.1 and HTTPS (TLS 1.3) with certificate verification against the current list of trusted authorities, redirects, links and DuckDuckGo search
-- **Calendar, notifications and quick settings** — taskbar clock/calendar panel, toast notifications, settings panel
+- **Calendar, notifications and quick settings** — behind the clock and the icons at the right of the top bar
 
 ### Linux-Compatible Syscalls (80+)
 
@@ -213,8 +218,8 @@ memfd_create fallocate ppoll close_range … (+OxideOS's own: 400 and up through
 | **Browser** — Wikipedia, with its pictures | **Browser** — Hacker News |
 | ![Firefox showing a Wikipedia article](./docs/screenshots/firefox.png) | |
 | **Firefox** — Alpine Linux's package, unchanged | |
-| ![The file manager showing folders and files in the home folder](./docs/screenshots/files.png) | ![Terminal running primes, with the System Monitor app](./docs/screenshots/terminal-sysmon.png) |
-| **Files** — the file manager, over a terminal | **Terminal** and the **System Monitor** app |
+
+More pictures are under [Screenshots](#screenshots).
 
 ### Lua 5.4 REPL
 
@@ -292,7 +297,7 @@ OxideOS/
 │       ├── main.rs              # entry point, subsystem init
 │       ├── gui_loop.rs          # desktop GUI main loop
 │       ├── gui/                 # desktop environment
-│       │   ├── window_manager.rs, compositor, taskbar
+│       │   ├── window_manager.rs, dock, launcher, settings, themes
 │       │   ├── notepad.rs, terminal.rs, text_editor.rs
 │       │   ├── start_menu.rs, launcher.rs, overview.rs
 │       │   ├── calendar.rs, notifications.rs, quick_settings.rs
@@ -536,7 +541,7 @@ This is the traditional "boot from CD, install to disk" workflow.
 
    Installation complete!
    ```
-4. **Shut down** the VM (start menu → Shutdown, or `kill 1` in shell)
+4. **Shut down** the VM (power icon at the top right → Shut down, or `kill 1` in shell)
 
 **Step 5 — Remove the ISO and boot from disk**
 

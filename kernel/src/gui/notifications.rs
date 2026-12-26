@@ -1,161 +1,66 @@
-//! Toast notification manager for OxideOS.
-//! Displays up to 5 stacked cards in the top-right corner, auto-dismissing after a few seconds.
+//! Short messages at the top right that go away by themselves.
 
-use crate::gui::graphics::Graphics;
-use crate::gui::fonts;
+extern crate alloc;
+use alloc::{string::String, vec::Vec};
 
-const MAX_NOTIFS:      usize = 5;
-const NOTIF_W:         u64   = 300;
-const NOTIF_H:         u64   = 72;
-const NOTIF_GAP:       u64   = 8;
-const NOTIF_MARGIN:    u64   = 16;
-const NOTIF_TOP:       u64   = 56; // just below the 48px taskbar
-const NOTIF_DURATION:  u32   = 800; // ~8 s at 100 Hz
+use super::file_view::{self as fv, Rect};
+use super::fonts;
+use super::graphics::Graphics;
+use super::icons::{self, Sign};
+use super::theme::{self, BAR_H, TITLE_H};
+use crate::kernel::timer;
 
-#[derive(Copy, Clone)]
-struct Notification {
-    title:       [u8; 48],
-    title_len:   usize,
-    body:        [u8; 80],
-    body_len:    usize,
-    ticks:       u32,
-    icon_color:  u32,
-}
+const W: u64 = 348;
+const H: u64 = 70;
+const MOST: usize = 4;
+/// How long one stays, in hundredths of a second.
+const STAY: u64 = 500;
 
-impl Notification {
-    const fn empty() -> Self {
-        Self {
-            title:      [0; 48],
-            title_len:  0,
-            body:       [0; 80],
-            body_len:   0,
-            ticks:      0,
-            icon_color: 0xFF5294E2,
-        }
-    }
-}
+struct Toast { title: String, body: String, bad: bool, until: u64 }
 
-pub struct NotificationManager {
-    slots: [Option<Notification>; MAX_NOTIFS],
-}
+pub struct Notifications { screen_w: u64, toasts: Vec<Toast> }
 
-impl NotificationManager {
-    pub const fn new() -> Self {
-        Self { slots: [None; MAX_NOTIFS] }
+impl Notifications {
+    pub fn new(screen_w: u64) -> Self { Self { screen_w, toasts: Vec::new() } }
+
+    pub fn push(&mut self, title: &str, body: &str, bad: bool) {
+        // The same again (copying twice, say) takes the older one's place.
+        self.toasts.retain(|t| t.title != title);
+        if self.toasts.len() == MOST { self.toasts.remove(0); }
+        let until = unsafe { timer::get_ticks() } + STAY;
+        self.toasts.push(Toast { title: String::from(title), body: String::from(body), bad, until });
     }
 
-    /// Push a new notification. Oldest is evicted if all slots are full.
-    pub fn push(&mut self, title: &str, body: &str, icon_color: u32) {
-        let mut n = Notification::empty();
-        n.icon_color = icon_color;
-        n.ticks = NOTIF_DURATION;
+    pub fn clear(&mut self) { self.toasts.clear(); }
 
-        let tb = title.as_bytes();
-        let tl = tb.len().min(47);
-        n.title[..tl].copy_from_slice(&tb[..tl]);
-        n.title_len = tl;
-
-        let bb = body.as_bytes();
-        let bl = bb.len().min(79);
-        n.body[..bl].copy_from_slice(&bb[..bl]);
-        n.body_len = bl;
-
-        // Find a free slot
-        for slot in self.slots.iter_mut() {
-            if slot.is_none() {
-                *slot = Some(n);
-                return;
-            }
-        }
-        // All full — shift out oldest, append new at end
-        for i in 0..MAX_NOTIFS - 1 {
-            self.slots[i] = self.slots[i + 1];
-        }
-        self.slots[MAX_NOTIFS - 1] = Some(n);
-    }
-
-    /// Countdown all active timers. Returns `true` if anything expired (needs redraw).
+    /// Whether one just went away.
     pub fn tick(&mut self) -> bool {
-        let mut changed = false;
-        for slot in self.slots.iter_mut() {
-            if let Some(n) = slot {
-                if n.ticks > 0 {
-                    n.ticks -= 1;
-                    if n.ticks == 0 {
-                        *slot = None;
-                        changed = true;
-                    }
-                }
-            }
+        if self.toasts.is_empty() { return false; }
+        let (now, before) = (unsafe { timer::get_ticks() }, self.toasts.len());
+        self.toasts.retain(|t| now < t.until);
+        self.toasts.len() != before
+    }
+
+    /// Below the title bar of a window that fills the screen, whose buttons
+    /// are in that corner.
+    fn place(&self, i: usize) -> Rect { Rect::new(self.screen_w - W - 12, BAR_H + TITLE_H + 10 + i as u64 * (H + 10), W, H) }
+
+    fn at(&self, mx: u64, my: u64) -> Option<usize> { (0..self.toasts.len()).find(|&i| self.place(i).has(mx, my)) }
+
+    pub fn has(&self, mx: u64, my: u64) -> bool { self.at(mx, my).is_some() }
+
+    /// A click sends it away.
+    pub fn click(&mut self, mx: u64, my: u64) -> bool { self.at(mx, my).map(|i| self.toasts.remove(i)).is_some() }
+
+    pub fn draw(&self, g: &Graphics) {
+        for (i, t) in self.toasts.iter().enumerate() {
+            let r = self.place(i);
+            fv::panel(g, r, 12);
+            g.fill_smooth_rect(r.x + 14, r.y + 17, 36, 36, 18, if t.bad { theme::DANGER } else { theme::accent() });
+            icons::sign(g, r.x + 23, r.y + 26, 18, if t.bad { Sign::Close } else { Sign::Logo }, 0xFFFFFFFF);
+            let w = r.w - 80;
+            fonts::draw_string_bold(g, r.x + 64, r.y + 16, &fv::fit(&t.title, w), theme::TEXT);
+            fonts::draw_string(g, r.x + 64, r.y + 37, &fv::fit(&t.body, w), theme::DIM);
         }
-        changed
-    }
-
-    pub fn any_active(&self) -> bool {
-        self.slots.iter().any(|s| s.is_some())
-    }
-
-    /// Dismiss a notification if `(mx, my)` falls on its card. Returns `true` if one was dismissed.
-    pub fn handle_click(&mut self, mx: u64, my: u64, screen_w: u64) -> bool {
-        let x = screen_w.saturating_sub(NOTIF_W + NOTIF_MARGIN);
-        let mut y = NOTIF_TOP;
-        for slot in self.slots.iter_mut() {
-            if slot.is_some() {
-                if mx >= x && mx < x + NOTIF_W && my >= y && my < y + NOTIF_H {
-                    *slot = None;
-                    return true;
-                }
-                y += NOTIF_H + NOTIF_GAP;
-            }
-        }
-        false
-    }
-
-    pub fn draw(&self, graphics: &Graphics, screen_w: u64) {
-        let x = screen_w.saturating_sub(NOTIF_W + NOTIF_MARGIN);
-        let mut y = NOTIF_TOP;
-        for slot in &self.slots {
-            if let Some(n) = slot {
-                draw_toast(graphics, x, y, n);
-                y += NOTIF_H + NOTIF_GAP;
-            }
-        }
-    }
-}
-
-fn draw_toast(graphics: &Graphics, x: u64, y: u64, n: &Notification) {
-    // Shadow
-    graphics.draw_soft_shadow(x, y, NOTIF_W, NOTIF_H, 8, 0x50);
-
-    // Card background
-    graphics.fill_rounded_rect(x, y, NOTIF_W, NOTIF_H, 10, 0xFF383838);
-    graphics.draw_rounded_rect(x, y, NOTIF_W, NOTIF_H, 10, 0xFF505050, 1);
-
-    // Left color accent strip
-    graphics.fill_rounded_rect(x + 1, y + 2, 4, NOTIF_H - 4, 2, n.icon_color);
-
-    // Icon circle
-    let icon_y = y + (NOTIF_H - 20) / 2;
-    graphics.fill_rounded_rect(x + 14, icon_y, 20, 20, 10, n.icon_color);
-
-    // Title
-    if n.title_len > 0 {
-        if let Ok(s) = core::str::from_utf8(&n.title[..n.title_len]) {
-            fonts::draw_string(graphics, x + 42, y + 14, s, 0xFFEEEEEE);
-        }
-    }
-
-    // Body
-    if n.body_len > 0 {
-        if let Ok(s) = core::str::from_utf8(&n.body[..n.body_len]) {
-            fonts::draw_string(graphics, x + 42, y + 30, s, 0xFF999999);
-        }
-    }
-
-    // Progress bar (time remaining)
-    let bar_fill = n.ticks as u64 * (NOTIF_W - 20) / NOTIF_DURATION as u64;
-    graphics.fill_rect(x + 10, y + NOTIF_H - 6, NOTIF_W - 20, 3, 0xFF444444);
-    if bar_fill > 0 {
-        graphics.fill_rounded_rect(x + 10, y + NOTIF_H - 6, bar_fill, 3, 1, n.icon_color);
     }
 }

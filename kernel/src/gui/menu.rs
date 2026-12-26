@@ -18,33 +18,21 @@ use crate::gui::graphics::Graphics;
 
 // ── Constants ──────────────────────────────────────────────────────────────────
 
-pub const MENUBAR_H: u64 = 22;
+pub const MENUBAR_H: u64 = 28;
 
 const MAX_MENUS: usize = 8;
 const MAX_ITEMS: usize = 12;
 
-const ITEM_H:        u64 = 20;
+const ITEM_H:        u64 = 28;
 const SEP_H:         u64 = 9;
-const DROPDOWN_W:    u64 = 195;
-const CHAR_W:        u64 = 9;
+const DROPDOWN_W:    u64 = 230;
+const CHAR_W:        u64 = fonts::CHAR_W;
 const TAB_PAD_X:     u64 = 12;
-const DROPDOWN_PAD_Y: u64 = 4;
-const ITEM_PAD_X:    u64 = 20;
+const DROPDOWN_PAD_Y: u64 = 6;
+const ITEM_PAD_X:    u64 = 32;
 
 // Color palette
-const BAR_BG:      u32 = 0xFF2D2D30;
-const BAR_BORDER:  u32 = 0xFF3F3F46;
-const TAB_HOT_BG:  u32 = 0xFF3E3E42;
-const TAB_OPEN_BG: u32 = 0xFF1C1C1E;
-const TAB_TEXT:    u32 = 0xFFCCCCCC;
-const DROP_BG:     u32 = 0xFF1E1E1E;
-const DROP_BORDER: u32 = 0xFF555555;
-const DROP_SHADOW: u32 = 0x88000000;
-const ITEM_HOT_BG: u32 = 0xFF0E639C;
-const ITEM_TEXT:   u32 = 0xFFD4D4D4;
-const ITEM_DIM:    u32 = 0xFF777777;
-const SEP_COL:     u32 = 0xFF3F3F46;
-const CHECK_COL:   u32 = 0xFF89D185;
+use super::theme::{BAR as BAR_BG, BUTTON as TAB_HOT_BG, DIM as ITEM_DIM, LINE as BAR_BORDER, LINE as SEP_COL, TEXT as ITEM_TEXT};
 
 // ── MenuAction ─────────────────────────────────────────────────────────────────
 
@@ -228,14 +216,8 @@ impl MenuBar {
             let is_open = self.open_menu == Some(i);
             let is_hot  = self.hov_menu  == Some(i);
 
-            let bg = if is_open { TAB_OPEN_BG } else if is_hot { TAB_HOT_BG } else { BAR_BG };
-            if bg != BAR_BG {
-                graphics.fill_rect(menu.tab_x, bar_y, menu.tab_w, MENUBAR_H - 1, bg);
-            }
-
-            let text_x = menu.tab_x + TAB_PAD_X;
-            let text_y = bar_y + (MENUBAR_H - 8) / 2;
-            fonts::draw_string(graphics, text_x, text_y, menu.label, TAB_TEXT);
+            if is_open || is_hot { graphics.fill_smooth_rect(menu.tab_x, bar_y + 3, menu.tab_w, MENUBAR_H - 7, 5, TAB_HOT_BG); }
+            fonts::draw_string(graphics, menu.tab_x + TAB_PAD_X, bar_y + (MENUBAR_H - 16) / 2, menu.label, ITEM_TEXT);
         }
     }
 
@@ -252,12 +234,7 @@ impl MenuBar {
         let h = menu.dropdown_height();
         let w = DROPDOWN_W;
 
-        // Shadow
-        graphics.fill_rect(drop_x + 3, drop_y + 3, w, h, DROP_SHADOW);
-
-        // Panel
-        graphics.fill_rect(drop_x, drop_y, w, h, DROP_BG);
-        graphics.draw_rect(drop_x, drop_y, w, h, DROP_BORDER, 1);
+        super::file_view::panel(graphics, super::file_view::Rect::new(drop_x, drop_y, w, h), 8);
 
         let mut cur_y = drop_y + DROPDOWN_PAD_Y;
         for i in 0..menu.item_count {
@@ -272,23 +249,22 @@ impl MenuBar {
 
             // Hover highlight
             if self.hov_item == Some(i) {
-                graphics.fill_rect(drop_x + 1, cur_y, w - 2, ITEM_H, ITEM_HOT_BG);
+                graphics.fill_smooth_rect(drop_x + 5, cur_y, w - 10, ITEM_H, 6, super::theme::accent());
             }
 
             // Checkmark column
             if item.checked {
-                // Draw a simple check mark: "v" styled
-                fonts::draw_string(graphics, drop_x + 4, cur_y + (ITEM_H - 8) / 2, "*", CHECK_COL);
+                super::icons::sign(graphics, drop_x + 12, cur_y + 7, 14, super::icons::Sign::Check, ITEM_TEXT);
             }
 
             let text_col = if item.enabled { ITEM_TEXT } else { ITEM_DIM };
-            fonts::draw_string(graphics, drop_x + ITEM_PAD_X, cur_y + (ITEM_H - 8) / 2, item.label, text_col);
+            fonts::draw_string(graphics, drop_x + ITEM_PAD_X, cur_y + (ITEM_H - 16) / 2, item.label, text_col);
 
             // Shortcut hint (right-aligned)
             if !item.shortcut.is_empty() {
                 let sc_w   = item.shortcut.len() as u64 * CHAR_W;
-                let sc_x   = drop_x + w.saturating_sub(sc_w + 10);
-                fonts::draw_string(graphics, sc_x, cur_y + (ITEM_H - 8) / 2, item.shortcut, ITEM_DIM);
+                let sc_x   = drop_x + w.saturating_sub(sc_w + 14);
+                fonts::draw_string(graphics, sc_x, cur_y + (ITEM_H - 16) / 2, item.shortcut, if self.hov_item == Some(i) { ITEM_TEXT } else { ITEM_DIM });
             }
 
             cur_y += ITEM_H;

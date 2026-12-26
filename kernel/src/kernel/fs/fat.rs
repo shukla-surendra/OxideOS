@@ -421,6 +421,31 @@ pub unsafe fn init() {
     }
 }
 
+/// Used and total bytes. Reads the whole allocation table.
+#[allow(dead_code)] // the headless build has no settings
+pub unsafe fn usage() -> Option<(u64, u64)> {
+    let fs = &raw const FAT_FS;
+    if !(*fs).ready { return None; }
+    let bpb = &(*fs).bpb;
+    let first = bpb.fat_start_lba.checked_sub(bpb.reserved_sectors as u32)?;
+    let mut buf = [0u8; 512];
+    if !unsafe { read_sector_buf(first, &mut buf) } { return None; }
+    let small = u16::from_le_bytes([buf[0x13], buf[0x14]]) as u32;
+    let sectors = if small != 0 { small } else { u32::from_le_bytes([buf[0x20], buf[0x21], buf[0x22], buf[0x23]]) };
+    let cluster = bpb.sectors_per_cluster.max(1) as u32;
+    let clusters = sectors.checked_sub(bpb.data_start_lba - first)? / cluster;
+    let mut used = 0u64;
+    for s in 0..bpb.fat_size_16 as u32 {
+        if !unsafe { read_sector_buf(bpb.fat_start_lba + s, &mut buf) } { return None; }
+        for i in 0..256 {
+            // The first two entries aren't clusters.
+            let n = s * 256 + i;
+            if n >= 2 && n < clusters + 2 && buf[i as usize * 2..][..2] != [0, 0] { used += 1; }
+        }
+    }
+    Some((used * cluster as u64 * 512, clusters as u64 * cluster as u64 * 512))
+}
+
 /// Returns `true` if `fd` is in the FAT FD range.
 pub fn is_fat_fd(fd: i32) -> bool {
     fd >= FAT_FD_BASE && fd < FAT_FD_BASE + FAT_FD_COUNT as i32

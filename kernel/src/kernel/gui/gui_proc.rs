@@ -379,14 +379,17 @@ pub unsafe fn create_window(pid: u32, title_bytes: &[u8], width: u32, height: u3
         (1280, 800)
     };
 
-    let off     = (slot as u64).min(6) * 24;
-    let win_x   = (60 + off).min(screen_w.saturating_sub(width as u64 + 10));
-    let win_y   = (70 + off).min(screen_h.saturating_sub(height as u64 + 80)).max(52); // below the top bar
+    // In the middle, unless it is too large to miss the dock and the bar.
+    let (win_x, win_y) = crate::gui::window_manager::place(screen_w, screen_h, width as u64, height as u64, slot as u64);
     let win_w   = (width  as u64).min(screen_w.saturating_sub(win_x + 4));
     let win_h   = (height as u64).min(screen_h.saturating_sub(win_y + 4));
 
     let title_str: &'static str = unsafe { static_title(slot) };
-    let new_win = Window::new(win_x, win_y, win_w, win_h, title_str);
+    // The program's name says which of the desktop's programs it is.
+    let app = crate::kernel::scheduler::task_infos().iter().find(|t| t.pid as u32 == pid)
+        .and_then(|t| crate::gui::apps::APPS.iter().find(|a| a.id.as_bytes() == &t.name[..t.name_len]))
+        .map_or("", |a| a.id);
+    let new_win = Window::new(win_x, win_y, win_w, win_h, title_str, app);
 
     let wm_id = unsafe {
         match (*WM_PTR).add_window(new_win) {

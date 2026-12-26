@@ -10,22 +10,7 @@ use super::graphics::Graphics;
 use super::terminal::{EVENT_ARROW_DOWN, EVENT_ARROW_LEFT, EVENT_ARROW_RIGHT, EVENT_ARROW_UP,
                       EVENT_DELETE, EVENT_PAGE_DOWN, EVENT_PAGE_UP};
 
-// ── Palette ──────────────────────────────────────────────────────────────────
-
-pub const BG:        u32 = 0xFF1E1E22;
-pub const PANEL:     u32 = 0xFF26262B;
-pub const BAR:       u32 = 0xFF2D2D33;
-pub const FIELD:     u32 = 0xFF1A1A1E;
-pub const LINE:      u32 = 0xFF3A3A42;
-pub const HOVER:     u32 = 0xFF35353D;
-pub const ACCENT:    u32 = 0xFF3584E4;
-pub const SELECTED:  u32 = 0xFF24507F;
-pub const SEL_BLUR:  u32 = 0xFF3B4250;
-pub const TEXT:      u32 = 0xFFECECF0;
-pub const DIM:       u32 = 0xFF9A9AA6;
-pub const FAINT:     u32 = 0xFF6C6C78;
-pub const DANGER:    u32 = 0xFFC8303A;
-pub const WARN_TEXT: u32 = 0xFFFF8A80;
+pub use super::theme::*;
 
 const CH: u64 = fonts::CHAR_W;
 
@@ -58,6 +43,33 @@ pub fn boxed(g: &Graphics, r: Rect, radius: u64, border: u32, color: u32) {
     smooth(g, Rect::new(r.x + 1, r.y + 1, r.w.saturating_sub(2), r.h.saturating_sub(2)), radius.saturating_sub(1), color);
 }
 
+/// Something floating over the desktop: a menu, a panel, a message.
+pub fn panel(g: &Graphics, r: Rect, radius: u64) {
+    g.draw_soft_shadow(r.x, r.y, r.w, r.h, 18, 0x60);
+    smooth(g, r, radius, PANEL);
+    g.stroke_smooth_rect(r.x, r.y, r.w, r.h, radius, 0xFFFFFFFF, 26);
+}
+
+/// A switch, 40 by 22.
+pub fn switch(g: &Graphics, x: u64, y: u64, on: bool) {
+    g.fill_smooth_rect(x, y, 40, 22, 11, if on { accent() } else { BUTTON_ON });
+    g.fill_smooth_rect(if on { x + 21 } else { x + 3 }, y + 3, 16, 16, 8, 0xFFFFFFFF);
+}
+
+/// A slider filling `r`, `at` of 1000 along.
+pub fn slider(g: &Graphics, r: Rect, at: u64) {
+    let y = r.y + r.h / 2;
+    let knob = r.x + 8 + r.w.saturating_sub(16) * at.min(1000) / 1000;
+    g.fill_smooth_rect(r.x, y - 3, r.w, 6, 3, BUTTON_ON);
+    g.fill_smooth_rect(r.x, y - 3, knob - r.x, 6, 3, accent());
+    g.fill_smooth_rect(knob - 8, y - 8, 16, 16, 8, 0xFFFFFFFF);
+}
+
+/// Where in a slider the pointer is, in thousandths.
+pub fn slider_at(r: Rect, mx: u64) -> u64 {
+    (mx.max(r.x + 8) - r.x - 8).min(r.w.saturating_sub(16)) * 1000 / r.w.saturating_sub(16).max(1)
+}
+
 /// `text` cut to fit `width` pixels, ending in ".." if it was cut.
 pub fn fit(text: &str, width: u64) -> String {
     let max = (width / CH) as usize;
@@ -83,13 +95,13 @@ pub enum Look { Plain, Primary, Danger, Off }
 
 pub fn button(g: &Graphics, r: Rect, label: &str, look: Look, hover: bool) {
     let (bg, fg) = match (look, hover) {
-        (Look::Plain,   false) => (0xFF3A3A42, TEXT),
-        (Look::Plain,   true)  => (0xFF4A4A55, TEXT),
-        (Look::Primary, false) => (ACCENT, 0xFFFFFFFF),
-        (Look::Primary, true)  => (0xFF4A95F0, 0xFFFFFFFF),
+        (Look::Plain,   false) => (BUTTON, TEXT),
+        (Look::Plain,   true)  => (BUTTON_ON, TEXT),
+        (Look::Primary, false) => (accent(), 0xFFFFFFFF),
+        (Look::Primary, true)  => (mix(accent(), 0xFFFFFFFF, 35), 0xFFFFFFFF),
         (Look::Danger,  false) => (DANGER, 0xFFFFFFFF),
         (Look::Danger,  true)  => (0xFFDE4450, 0xFFFFFFFF),
-        (Look::Off,     _)     => (0xFF2E2E34, FAINT),
+        (Look::Off,     _)     => (RAISED, FAINT),
     };
     smooth(g, r, 6, bg);
     text_centered(g, r, label, fg);
@@ -107,22 +119,27 @@ pub fn size_text(n: u64) -> String {
     else { format!("{}.{} {}", tenths / 10, tenths % 10, UNITS[unit]) }
 }
 
-/// "26 Dec 2026 16:32", or "-" for an unknown time.
-pub fn time_text(t: u32) -> String {
-    if t == 0 { return String::from("-"); }
-    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
-                                "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+pub const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June",
+                                "July", "August", "September", "October", "November", "December"];
+
+/// The year, month (1 to 12) and day that many days after 1 January 1970.
+pub fn civil(days: u64) -> (u64, u64, u64) {
     // Howard Hinnant's civil_from_days.
-    let z   = (t / 86_400) as u64 + 719_468;
+    let z   = days + 719_468;
     let era = z / 146_097;
     let doe = z % 146_097;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp  = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 2 } else { mp - 10 }; // 0-based
-    let year  = yoe + era * 400 + (month < 2) as u64;
-    format!("{} {} {} {:02}:{:02}", day, MONTHS[month as usize], year, t / 3600 % 24, t / 60 % 60)
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + (month < 3) as u64, month, doy - (153 * mp + 2) / 5 + 1)
+}
+
+/// "26 Dec 2026 16:32", or "-" for an unknown time.
+pub fn time_text(t: u32) -> String {
+    if t == 0 { return String::from("-"); }
+    let (year, month, day) = civil((t / 86_400) as u64);
+    format!("{} {} {} {:02}:{:02}", day, &MONTHS[month as usize - 1][..3], year, t / 3600 % 24, t / 60 % 60)
 }
 
 /// What kind of file a name suggests: `(description, icon colour)`.
@@ -198,7 +215,7 @@ pub fn draw_folder(g: &Graphics, x: u64, y: u64, s: u64) {
         // A soft gradient and a lit top edge on the front panel.
         let (gy, gh) = (fy + r, top + h - fy - 2 * r);
         for i in 0..gh {
-            let c = Graphics::lerp_color(0xFF57A4F5, 0xFF3A86DE, (i * 255 / gh) as u8);
+            let c = mix(0xFF57A4F5, 0xFF3A86DE, (i * 255 / gh) as u32);
             g.fill_rect(x, gy + i, s, 1, c);
         }
         g.fill_smooth_rect(x, top + h - 2 * r, s, 2 * r, r, 0xFF3A86DE);
@@ -282,8 +299,8 @@ pub fn draw_places(g: &Graphics, area: Rect, current: &str, hover: Option<usize>
         if y + 30 > area.y + area.h { break; }
         let r = Rect::new(area.x + 6, y, area.w.saturating_sub(12), 28);
         let here = current == path;
-        if here { smooth(g, r, 6, SELECTED); } else if hover == Some(i) { smooth(g, r, 6, HOVER); }
-        glyph(g, r.x + 8, r.y + 6, icon, if here { TEXT } else { 0xFF7FB4F0 });
+        if here { smooth(g, r, 6, selected()); } else if hover == Some(i) { smooth(g, r, 6, HOVER); }
+        glyph(g, r.x + 8, r.y + 6, icon, if here { TEXT } else { accent_light() });
         text(g, Rect::new(r.x + 34, r.y, r.w.saturating_sub(36), r.h), label, TEXT);
         zones.push((r, i));
         y += 32;
@@ -376,7 +393,7 @@ impl TextField {
     }
 
     pub fn draw(&self, g: &Graphics, r: Rect, hint: &str, focused: bool) {
-        boxed(g, r, 6, if focused { ACCENT } else { LINE }, FIELD);
+        boxed(g, r, 6, if focused { accent() } else { LINE }, FIELD);
         let inner = Rect::new(r.x + 8, r.y, r.w.saturating_sub(16), r.h);
         if self.text.is_empty() { text(g, inner, hint, FAINT); }
         let cols = (inner.w / CH) as usize;
@@ -384,11 +401,11 @@ impl TextField {
         let shown: String = self.text.chars().skip(skip).take(cols).collect();
         let ty = r.y + (r.h - 16) / 2;
         if self.all && focused {
-            g.fill_rect(inner.x, ty, fonts::get_text_width(&shown), 16, 0xFF2F6FC0);
+            g.fill_rect(inner.x, ty, fonts::get_text_width(&shown), 16, selected());
         }
         fonts::draw_string(g, inner.x, ty, &shown, TEXT);
         if focused && !self.all {
-            g.fill_rect(inner.x + (self.cursor - skip) as u64 * CH, ty, 2, 16, ACCENT);
+            g.fill_rect(inner.x + (self.cursor - skip) as u64 * CH, ty, 2, 16, accent());
         }
     }
 }
@@ -754,7 +771,7 @@ impl DirView {
                     let (tx, ty) = (x + fonts::get_text_width(label) + 6, area.y + 11);
                     for i in 0..4 {
                         let row = if self.descending { i } else { 3 - i };
-                        g.fill_rect(tx + i, ty + row, 7 - 2 * i.min(3), 1, ACCENT);
+                        g.fill_rect(tx + i, ty + row, 7 - 2 * i.min(3), 1, accent());
                     }
                 }
             }
@@ -770,7 +787,7 @@ impl DirView {
         for i in first..self.shown.len() {
             let Some(r) = self.item_rect(i) else { break };
             let e = &self.entries[self.shown[i]];
-            if self.selected == Some(i) { smooth(g, r, 6, if focused { SELECTED } else { SEL_BLUR }); }
+            if self.selected == Some(i) { smooth(g, r, 6, if focused { selected() } else { SEL_BLUR }); }
             else if self.hover == Some(i) { smooth(g, r, 6, HOVER); }
             if self.grid {
                 draw_icon(g, r.x + (r.w - 56) / 2, r.y + 8, 56, &self.path, e);
@@ -795,7 +812,7 @@ impl DirView {
             }
         }
         if let Some((_, thumb)) = self.scrollbar() {
-            smooth(g, thumb, 3, if self.drag.is_some() { ACCENT } else { 0xFF5A5A66 });
+            smooth(g, thumb, 3, if self.drag.is_some() { accent() } else { BUTTON_ON });
         }
     }
 }

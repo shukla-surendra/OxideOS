@@ -9,7 +9,7 @@ import argparse, os, re, socket, subprocess, sys, tempfile, time
 
 BLUE, GREEN, RED = (0x20, 0x60, 0xA0), (0x20, 0xC0, 0x40), (0xC0, 0x30, 0x20)
 # waylandtest's window opens here: the top left of its content.
-LEFT, TOP = 60, 104
+DESKTOP, TERMINAL = (200, 600), (560, 700)  # clear of the test's window
 
 a = argparse.ArgumentParser()
 a.add_argument("iso")
@@ -97,7 +97,8 @@ def screen(name):
     head = re.match(rb"P6\s(\d+)\s(\d+)\s255\s", data)
     w = int(head[1])
     if not args.shots: os.unlink(path)
-    return lambda x, y: tuple(data[head.end() + 3 * (y * w + x):][:3])
+    start = head.end()
+    return lambda x, y: tuple(data[start + 3 * (y * w + x):start + 3 * (y * w + x) + 3])
 
 
 def pixels(name, shot, wanted):
@@ -108,20 +109,22 @@ def pixels(name, shot, wanted):
 
 try:
     end = time.time() + 60
-    while "Starting GUI" not in new_output() and time.time() < end: time.sleep(.2)
+    while "Desktop ready" not in new_output() and time.time() < end: time.sleep(.2)
     time.sleep(2)
-    check("the desktop starts", "Starting GUI" in new_output())
+    check("the desktop starts", "Desktop ready" in new_output())
     link = socket.socket(socket.AF_UNIX); link.connect(monitor); link.settimeout(10)
     command("")
 
-    click(450, 500)
+    click(*TERMINAL)
     words("run waylandtest")
     expect("keymap", "waylandtest: keymap ok")
     expect("window opens with the size it wants", r"configure 400x300 states 4\r?\n")
     expect("gets the keyboard", "keyboard enters window")
     expect("frame callbacks", "30 frames")
     shot = screen("window")
-    pixels("picture", shot, {(LEFT, TOP): BLUE, (LEFT + 399, TOP + 299): BLUE, (LEFT + 19, TOP + 19): BLUE,
+    # Where the desktop put it: the first blue pixel is its contents' corner
+    LEFT, TOP = next(((x, y) for y in range(40, 1000) for x in range(300, 1600) if shot(x, y) == BLUE), (760, 380))
+    pixels("picture", shot, {(LEFT, TOP): BLUE, (LEFT + 399, TOP + 280): BLUE, (LEFT + 380, TOP + 299): BLUE, (LEFT + 19, TOP + 19): BLUE,
                              (LEFT + 20, TOP + 20): GREEN, (LEFT + 69, TOP + 69): GREEN, (LEFT + 70, TOP + 70): BLUE})
     check("nothing outside the window", shot(LEFT + 401, TOP + 100) != BLUE and shot(LEFT + 100, TOP + 301) != BLUE)
 
@@ -144,7 +147,7 @@ try:
     shot = screen("menu")
     x = 180 if "menu at 180" in new_output() else 280
     pixels("menu is drawn", shot, {(LEFT + x, TOP + 101): RED, (LEFT + x + 119, TOP + 260): RED, (LEFT + x - 1, TOP + 101): BLUE})
-    mark(); click(1700, 390)  # the System Info window
+    mark(); click(*DESKTOP)
     expect("menu closes when the user clicks elsewhere", "menu dismissed")
     expect("loses the keyboard", "keyboard leaves")
     mark(); key("a", "b")
@@ -164,7 +167,9 @@ try:
     expect("Ctrl+C is for the program, not the terminal behind it", "key 30 down")
     expect("a new copy ends the old one", "copy replaced")
     shot = screen("terminal")
-    check("nothing typed reaches the terminal", all(shot(x, y) == shot(300, 698) for x in range(60, 200) for y in range(692, 706)))
+    empty = shot(600, 820)
+    line = max((y for y in range(240, 820) if any(shot(x, y) != empty for x in range(526, 700))), default=0)
+    check("nothing typed reaches the terminal", line and all(shot(x, y) == empty for x in range(568, 700) for y in range(line - 12, line + 1)), str(line))
 
     mark(); key("m")
     size = expect("maximize", r"configure (\d+)x(\d+) states 1 4")
@@ -173,8 +178,8 @@ try:
         w, h = int(size[1]), int(size[2])
         shot = screen("maximized")
         check("fills the screen", shot(5, 200) == BLUE == shot(w - 5, 200) and shot(w // 2, 1000) == BLUE, str((shot(5, 200), shot(w // 2, 1000))))
-    # The green button of the title bar: 53 to the right of the window's edge
-    mark(); click(53, 65)
+    # The middle button of the title bar, under the desktop's own bar
+    mark(); click(1920 - 50, 32 + 17)
     expect("back to its size", r"configure 400x300 states 4")
     time.sleep(.5)
     mark(); point(LEFT + 398, TOP + 298); button(1); move(100, 60); time.sleep(.3)
@@ -185,12 +190,12 @@ try:
         w, h = int(size[1]), int(size[2])
         pixels("resized picture", screen("resized"), {(LEFT + w - 14, TOP + h - 14): BLUE})
 
-    mark(); click(LEFT + 17, TOP - 17)
+    mark(); click(LEFT + w - 20, TOP - 17)
     expect("close button asks the program", "asked to close")
     time.sleep(.7)
     check("window is gone", screen("closed")(LEFT + 200, TOP + 150) != BLUE)
 
-    click(450, 500); mark()
+    click(*TERMINAL); mark()
     words("sh"); time.sleep(1)  # the terminal's own `run` takes no arguments
     words("waylandtest bad")
     expect("bad requests", "bad requests done", 25)

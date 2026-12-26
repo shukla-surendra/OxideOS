@@ -85,6 +85,12 @@ pub fn get_ip() -> [u8; 4] {
     stack::get_ip()
 }
 
+/// The addresses in use, if there is a card.
+#[allow(dead_code)] // the headless build has no settings
+pub fn config() -> Option<stack::NetConfig> {
+    is_present().then(|| unsafe { *core::ptr::addr_of!(stack::NET_CONFIG) })
+}
+
 /// Returns the NIC MAC address.
 pub fn get_mac() -> Option<[u8; 6]> {
     use core::sync::atomic::Ordering;

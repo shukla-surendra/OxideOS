@@ -24,6 +24,7 @@ use super::pcnet;
 
 // ── Resolved network configuration ────────────────────────────────────────
 
+#[derive(Clone, Copy)]
 pub struct NetConfig {
     pub ip:         [u8; 4],
     pub prefix_len: u8,

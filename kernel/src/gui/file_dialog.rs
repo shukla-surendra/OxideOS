@@ -182,7 +182,7 @@ impl FileDialog {
         let title = if self.mode == Mode::Save { "Save As" } else { "Open" };
         super::fonts::draw_string_bold(g, r.x + 14, row + 7, title, fv::TEXT);
         let up = Rect::new(r.x + 82, row, 30, 30);
-        if self.hover == Some(Cmd::Up) { fv::smooth(g, up, 6, 0xFF45454F); }
+        if self.hover == Some(Cmd::Up) { fv::smooth(g, up, 6, fv::BUTTON_ON); }
         fv::glyph(g, up.x + 7, up.y + 7, Glyph::Up, if self.view.path == "/" { fv::FAINT } else { fv::TEXT });
         self.zones.push((up, Cmd::Up));
         let new = Rect::new(r.x + r.w - 116, row, 104, 30);

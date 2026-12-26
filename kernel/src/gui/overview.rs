@@ -1,249 +1,141 @@
-//! GNOME-style Activities overview for OxideOS.
-//!
-//! Triggered by the Activities button.  Shows miniature window thumbnails in a
-//! grid.  Clicking a thumbnail brings it to front; clicking its × closes it.
+//! Every open window at once, small, to switch between them.
 
 extern crate alloc;
 use alloc::vec::Vec;
 
-use crate::gui::graphics::Graphics;
-use crate::gui::fonts;
-use crate::gui::window_manager::WindowManager;
+use super::file_view::{self as fv, Rect};
+use super::graphics::Graphics;
+use super::icons::{self, Sign};
+use super::theme::{self, BAR_H};
+use super::window_manager::WindowManager;
+use super::{apps, fonts};
 
-// ── Thumbnail geometry ────────────────────────────────────────────────────────
-const THUMB_W:       u64 = 220;
-const THUMB_H:       u64 = 150;
-const THUMB_GAP:     u64 = 24;
-const THUMB_TOP:     u64 = 120; // vertical start (below search bar)
-const THUMB_TITLE_H: u64 = 30;  // title-bar height inside thumbnail
+/// A window's picture. A minimized one has none.
+pub struct Picture { pub window: usize, pub size: (u64, u64), pub pixels: Vec<u32> }
 
-// ── Layout constants ──────────────────────────────────────────────────────────
-const TOPBAR_H:  u64 = 50;
-const SEARCH_Y:  u64 = 60;
-const SEARCH_H:  u64 = 32;
-
-// ── Colours ───────────────────────────────────────────────────────────────────
-const OVERLAY_BG: u32 = 0xD4000000;
+pub enum Outcome { Close, Show(usize), CloseWindow(usize) }
 
 pub struct Overview {
-    pub visible:    bool,
-    last_closed:    Option<usize>,
+    pub open: bool,
+    pictures: Vec<Picture>,
+    hover:    Option<usize>,
+    screen:   (u64, u64),
 }
+
+const GAP: u64 = 28;
+const LABEL: u64 = 34;
 
 impl Overview {
-    pub const fn new() -> Self {
-        Self { visible: false, last_closed: None }
+    pub fn new(screen: (u64, u64)) -> Self { Self { open: false, pictures: Vec::new(), hover: None, screen } }
+
+    /// How large the pictures of `count` windows may be.
+    fn cell(&self, count: usize) -> (u64, u64, u64) {
+        let n = count.max(1) as u64;
+        let columns = (1..=n).find(|c| c * c >= n).unwrap_or(1);
+        let rows = n.div_ceil(columns);
+        let (w, h) = (self.screen.0 - 120, self.screen.1 - BAR_H - 80);
+        (columns, (w / columns - GAP).min(self.screen.0 / 2), (h / rows).saturating_sub(GAP + LABEL).min(self.screen.1 / 2))
     }
 
-    pub fn toggle(&mut self) { self.visible = !self.visible; }
-    pub fn close(&mut self)  { self.visible = false; }
-    pub fn is_visible(&self) -> bool { self.visible }
-
-    /// Returns the window_id of any window the user closed from within the
-    /// overview this frame (so the caller can clean up terminals / notepads).
-    pub fn take_last_closed(&mut self) -> Option<usize> {
-        self.last_closed.take()
+    /// The size of a window's picture.
+    pub fn picture_size(&self, count: usize, w: u64, h: u64) -> (u64, u64) {
+        let (_, cw, ch) = self.cell(count);
+        let (w, h) = (w.max(1), h.max(1));
+        if w <= cw && h <= ch { (w, h) } else if w * ch > h * cw { (cw, (h * cw / w).max(1)) } else { ((w * ch / h).max(1), ch) }
     }
 
-    // ── Input ─────────────────────────────────────────────────────────────────
+    pub fn show(&mut self, pictures: Vec<Picture>) {
+        self.pictures = pictures;
+        self.hover = None;
+        self.open = true;
+    }
 
-    /// Handle a click while the overview is open.
-    /// Returns `(consumed, focused_wid)`:
-    /// - `consumed` is always true when the overview is visible.
-    /// - `focused_wid` is `Some(id)` when a thumbnail was activated.
-    pub fn handle_click(
-        &mut self,
-        mx: u64, my: u64,
-        wm: &mut WindowManager,
-        screen_w: u64,
-        screen_h: u64,
-    ) -> (bool, Option<usize>) {
-        if !self.visible { return (false, None); }
+    pub fn close(&mut self) {
+        self.open = false;
+        self.pictures = Vec::new();
+    }
 
-        let ids = visible_windows(wm);
-        let n   = ids.len();
+    /// The window is gone.
+    pub fn forget(&mut self, window: usize) { self.pictures.retain(|p| p.window != window); self.hover = None; }
 
-        if n > 0 {
-            let cols = thumb_columns(n);
-            for (i, &wid) in ids.iter().enumerate() {
-                let (tx, ty) = thumb_pos(i, cols, n, screen_w);
+    fn places(&self) -> Vec<Rect> {
+        let count = self.pictures.len();
+        let (columns, cw, ch) = self.cell(count);
+        let rows = (count as u64).div_ceil(columns);
+        let top = BAR_H + (self.screen.1 - BAR_H).saturating_sub(rows * (ch + GAP + LABEL)) / 2;
+        self.pictures.iter().enumerate().map(|(i, p)| {
+            let (row, col) = (i as u64 / columns, i as u64 % columns);
+            let in_row = columns.min(count as u64 - row * columns);
+            let left = (self.screen.0 - (in_row * (cw + GAP) - GAP)) / 2;
+            Rect::new(left + col * (cw + GAP), top + row * (ch + GAP + LABEL), cw, ch).centered(p.size.0, p.size.1)
+        }).collect()
+    }
 
-                // Close button: top-right corner of thumbnail
-                let cbx = tx + THUMB_W.saturating_sub(16);
-                let cby = ty + 8;
-                if mx >= cbx && mx < cbx + 16 && my >= cby && my < cby + 16 {
-                    if !wm.close_window(wid) {
-                        // It has a question to ask, so get out of the way.
-                        self.visible = false;
-                        return (true, Some(wid));
-                    }
-                    self.last_closed = Some(wid);
-                    // Close overview if no windows remain
-                    if visible_windows(wm).is_empty() { self.visible = false; }
-                    return (true, None);
-                }
+    fn cross(r: Rect) -> Rect { Rect::new(r.x + r.w - 14, r.y - 12, 26, 26) }
 
-                // Thumbnail body click → focus & exit overview
-                if mx >= tx && mx < tx + THUMB_W && my >= ty && my < ty + THUMB_H {
-                    wm.restore_window(wid);
-                    wm.bring_to_front(wid);
-                    self.visible = false;
-                    return (true, Some(wid));
-                }
+    pub fn mouse_move(&mut self, mx: u64, my: u64) -> bool {
+        let hover = self.places().iter().position(|r| r.has(mx, my) || Self::cross(*r).has(mx, my));
+        core::mem::replace(&mut self.hover, hover) != hover
+    }
+
+    pub fn click(&self, mx: u64, my: u64) -> Outcome {
+        for (r, p) in self.places().iter().zip(&self.pictures) {
+            if Self::cross(*r).has(mx, my) { return Outcome::CloseWindow(p.window); }
+            if r.has(mx, my) { return Outcome::Show(p.window); }
+        }
+        Outcome::Close
+    }
+
+    pub fn draw(&self, g: &Graphics, wm: &WindowManager) {
+        if self.pictures.is_empty() {
+            fv::text_centered(g, Rect::new(0, self.screen.1 / 2 - 10, self.screen.0, 20), "No window is open", theme::DIM);
+        }
+        for (i, (r, p)) in self.places().iter().zip(&self.pictures).enumerate() {
+            let Some(w) = wm.get_window(p.window) else { continue };
+            let hot = self.hover == Some(i);
+            g.draw_soft_shadow(r.x, r.y, r.w, r.h, 18, 0x60);
+            if hot { g.fill_smooth_rect(r.x - 4, r.y - 4, r.w + 8, r.h + 8, 8, theme::accent()); }
+            let icon = |x, y, size| match apps::index(w.app) {
+                Some(a) => icons::draw(g, x, y, size, apps::APPS[a].icon),
+                None    => icons::letter(g, x, y, size, w.title),
+            };
+            if p.pixels.is_empty() {
+                g.fill_rect(r.x, r.y, r.w, r.h, theme::PANEL);
+                let size = 64.min(r.h / 2);
+                icon(r.x + (r.w - size) / 2, r.y + (r.h - size) / 2, size);
+            } else {
+                g.blit(r.x, r.y, r.w, r.h, r.w, &p.pixels);
+            }
+            let title = fv::fit(w.title, self.cell(self.pictures.len()).1.saturating_sub(40));
+            let x = r.x + r.w / 2 - (fonts::get_text_width(&title) + 28).min(r.x * 2 + r.w) / 2;
+            icon(x, r.y + r.h + 12, 20);
+            fonts::draw_string_bold(g, x + 28, r.y + r.h + 14, &title, theme::TEXT);
+            if hot {
+                let c = Self::cross(*r);
+                g.fill_smooth_rect(c.x, c.y, c.w, c.h, 13, theme::DANGER);
+                icons::sign(g, c.x + 6, c.y + 6, 14, Sign::Close, 0xFFFFFFFF);
             }
         }
-
-        // Click outside top-bar or thumbnails → close overview
-        if my > TOPBAR_H {
-            self.visible = false;
-        }
-        (true, None)
     }
+}
 
-    // ── Drawing ───────────────────────────────────────────────────────────────
-
-    pub fn draw(&self, graphics: &Graphics, wm: &WindowManager, screen_w: u64, screen_h: u64) {
-        if !self.visible { return; }
-
-        // Full-screen dark overlay
-        graphics.fill_rect(0, 0, screen_w, screen_h, OVERLAY_BG);
-
-        // ── Top bar ───────────────────────────────────────────────────────────
-        graphics.fill_rect(0, 0, screen_w, TOPBAR_H, 0xFF222222);
-        graphics.fill_rect(0, TOPBAR_H, screen_w, 1, 0xFF3A3A3A);
-
-        // "Activities" label centred
-        let label = "Activities";
-        let lx = (screen_w.saturating_sub(label.len() as u64 * 9)) / 2;
-        fonts::draw_string(graphics, lx, 17, label, 0xFFEEEEEE);
-
-        // Close / ESC button (top-right)
-        let cx = screen_w.saturating_sub(44);
-        graphics.fill_rounded_rect(cx, 13, 24, 24, 12, 0xFF484848);
-        graphics.draw_rounded_rect(cx, 13, 24, 24, 12, 0xFF606060, 1);
-        let ccx = cx as i64 + 12; let ccy = 25i64;
-        for d in [-3i64, -2, -1, 1, 2, 3] {
-            graphics.put_pixel_safe(ccx + d, ccy + d, 0xFFCCCCCC);
-            graphics.put_pixel_safe(ccx + d, ccy - d, 0xFFCCCCCC);
-        }
-        fonts::draw_string(graphics, cx.saturating_sub(54), 17, "Esc to close", 0xFF666666);
-
-        // ── Search bar ────────────────────────────────────────────────────────
-        let sb_w = (screen_w / 3).max(200).min(480);
-        let sb_x = (screen_w.saturating_sub(sb_w)) / 2;
-        graphics.fill_rounded_rect(sb_x, SEARCH_Y, sb_w, SEARCH_H, 8, 0xFF303030);
-        graphics.draw_rounded_rect(sb_x, SEARCH_Y, sb_w, SEARCH_H, 8, 0xFF5294E2, 1);
-        // Search icon (simple magnifier)
-        graphics.fill_rounded_rect(sb_x + 10, SEARCH_Y + 9, 12, 12, 6, 0xFF505050);
-        graphics.draw_rounded_rect(sb_x + 10, SEARCH_Y + 9, 12, 12, 6, 0xFF888888, 1);
-        graphics.fill_rect(sb_x + 20, SEARCH_Y + 19, 2, 6, 0xFF888888);
-        fonts::draw_string(graphics, sb_x + 30, SEARCH_Y + 12, "Type to search", 0xFF555555);
-
-        // ── Window thumbnails ─────────────────────────────────────────────────
-        let ids = visible_windows(wm);
-        let n   = ids.len();
-
-        if n == 0 {
-            let msg = "No open windows";
-            let mx2  = (screen_w.saturating_sub(msg.len() as u64 * 9)) / 2;
-            fonts::draw_string(graphics, mx2, screen_h / 2, msg, 0xFF555555);
-        } else {
-            let cols = thumb_columns(n);
-            for (i, &wid) in ids.iter().enumerate() {
-                let (tx, ty) = thumb_pos(i, cols, n, screen_w);
-                draw_thumbnail(graphics, tx, ty, wm, wid);
+/// Make a picture smaller: each new pixel is the mean of those it stands for.
+pub fn shrink(from: &[u32], stride: u64, at: (u64, u64), size: (u64, u64), to: (u64, u64)) -> Vec<u32> {
+    let mut out = Vec::with_capacity((to.0 * to.1) as usize);
+    for y in 0..to.1 {
+        let (y0, y1) = (y * size.1 / to.1, ((y + 1) * size.1 / to.1).max(y * size.1 / to.1 + 1));
+        for x in 0..to.0 {
+            let (x0, x1) = (x * size.0 / to.0, ((x + 1) * size.0 / to.0).max(x * size.0 / to.0 + 1));
+            let mut sum = [0u64; 3];
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let p = from.get(((at.1 + sy) * stride + at.0 + sx) as usize).copied().unwrap_or(0);
+                    sum[0] += (p >> 16 & 0xFF) as u64; sum[1] += (p >> 8 & 0xFF) as u64; sum[2] += (p & 0xFF) as u64;
+                }
             }
+            let n = (x1 - x0) * (y1 - y0);
+            out.push(0xFF00_0000 | ((sum[0] / n) << 16 | (sum[1] / n) << 8 | sum[2] / n) as u32);
         }
-
-        // ── Workspace indicator dots (bottom) ─────────────────────────────────
-        let dot_y  = screen_h.saturating_sub(28);
-        let dot_x0 = screen_w / 2 - 24;
-        // Active workspace (blue, larger)
-        graphics.fill_rounded_rect(dot_x0, dot_y, 14, 14, 7, 0xFF5294E2);
-        // Inactive workspaces (dim)
-        graphics.fill_rounded_rect(dot_x0 + 22, dot_y + 2, 10, 10, 5, 0xFF404040);
-        graphics.fill_rounded_rect(dot_x0 + 40, dot_y + 2, 10, 10, 5, 0xFF404040);
     }
-}
-
-// ── Thumbnail drawing ─────────────────────────────────────────────────────────
-
-fn draw_thumbnail(graphics: &Graphics, tx: u64, ty: u64, wm: &WindowManager, wid: usize) {
-    let Some(win)  = wm.get_window(wid) else { return; };
-    let is_focused = wm.get_focused() == Some(wid);
-
-    // Shadow
-    graphics.draw_soft_shadow(tx, ty, THUMB_W, THUMB_H, 10, 0x60);
-
-    // Window body
-    graphics.fill_rounded_rect(tx, ty, THUMB_W, THUMB_H, 8, 0xFF2D2D2D);
-
-    // Title bar
-    let tb_col = if is_focused { 0xFF3A3A3A } else { 0xFF282828 };
-    graphics.fill_rounded_rect(tx, ty, THUMB_W, THUMB_TITLE_H, 8, tb_col);
-    graphics.fill_rect(tx, ty + THUMB_TITLE_H / 2, THUMB_W, THUMB_TITLE_H / 2, tb_col);
-    let accent = if is_focused { 0xFF5294E2 } else { 0xFF3A3A3A };
-    graphics.fill_rect(tx, ty + THUMB_TITLE_H - 1, THUMB_W, 1, accent);
-
-    // Mini GNOME control buttons (left, matching real window decorations)
-    let bby = ty + (THUMB_TITLE_H - 8) / 2;
-    graphics.fill_rounded_rect(tx + 6,  bby, 8, 8, 4, 0xFFED333B);
-    graphics.fill_rounded_rect(tx + 18, bby, 8, 8, 4, 0xFFE5A50A);
-    graphics.fill_rounded_rect(tx + 30, bby, 8, 8, 4, 0xFF26A269);
-
-    // Title text centered
-    let tpx = win.title.len() as u64 * 9;
-    let title_x = tx + (THUMB_W.saturating_sub(tpx)) / 2;
-    fonts::draw_string(graphics, title_x, ty + THUMB_TITLE_H / 2 - 4, win.title, 0xFFDDDDDD);
-
-    // Content preview — stylised lines representing text
-    let content_top = ty + THUMB_TITLE_H;
-    graphics.fill_rect(tx, content_top, THUMB_W, THUMB_H - THUMB_TITLE_H, 0xFF1A1A1A);
-    // Vary the line color slightly per window for visual distinction
-    let line_col = 0xFF222222u32.wrapping_add((wid as u32).wrapping_mul(0x0A0507));
-    for row in 0..4u64 {
-        let lw = THUMB_W - 16 - row * 20;
-        graphics.fill_rounded_rect(tx + 8, content_top + 12 + row * 22, lw.min(THUMB_W - 16), 6, 3, line_col);
-    }
-
-    // Outer border
-    let border_col = if is_focused { 0xFF5294E2 } else { 0xFF454545 };
-    graphics.draw_rounded_rect(tx, ty, THUMB_W, THUMB_H, 8, border_col, 1);
-
-    // Close overlay button (top-right corner of thumbnail)
-    let cbx = tx + THUMB_W.saturating_sub(16);
-    let cby = ty + 8;
-    graphics.fill_rounded_rect(cbx, cby, 16, 16, 8, 0x80000000);
-    graphics.draw_rounded_rect(cbx, cby, 16, 16, 8, 0xFF555555, 1);
-    let ocx = cbx as i64 + 8; let ocy = cby as i64 + 8;
-    for d in [-2i64, -1, 1, 2] {
-        graphics.put_pixel_safe(ocx + d, ocy + d, 0xFFAAAAAA);
-        graphics.put_pixel_safe(ocx + d, ocy - d, 0xFFAAAAAA);
-    }
-    graphics.put_pixel_safe(ocx, ocy, 0xFFAAAAAA);
-}
-
-// ── Layout helpers ────────────────────────────────────────────────────────────
-
-fn visible_windows(wm: &WindowManager) -> Vec<usize> {
-    wm.z_order_slice()
-        .iter()
-        .copied()
-        .filter(|&id| wm.is_window_visible(id))
-        .collect()
-}
-
-fn thumb_columns(n: usize) -> usize {
-    if n <= 2 { 2 } else if n <= 6 { 3 } else { 4 }
-}
-
-fn thumb_pos(i: usize, cols: usize, total: usize, screen_w: u64) -> (u64, u64) {
-    let _ = total;
-    let col = (i % cols) as u64;
-    let row = (i / cols) as u64;
-    let total_w = cols as u64 * THUMB_W + cols.saturating_sub(1) as u64 * THUMB_GAP;
-    let start_x = screen_w.saturating_sub(total_w) / 2;
-    let x = start_x + col * (THUMB_W + THUMB_GAP);
-    let y = THUMB_TOP + row * (THUMB_H + THUMB_GAP);
-    (x, y)
+    out
 }
