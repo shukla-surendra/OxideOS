@@ -173,6 +173,10 @@ pub enum Syscall {
     /// Read the system clipboard: arg1=buf_ptr, arg2=cap → full clipboard
     /// length (may exceed cap; only `cap` bytes are written).
     GuiClipboardGet = 437,
+    /// OxideOS path-based readdir(path, path_len, buf, buf_len): fills
+    /// `buf` with `name\n` lines (`name/\n` for directories).
+    ReadDirPath   = 438,
+    Getdents64    = 217, // getdents64(fd, buf, count) — what musl uses
     Invalid       = u64::MAX,
 }
 
@@ -274,6 +278,8 @@ impl Syscall {
             Self::DnsResolve    => "dns_resolve",
             Self::GuiClipboardSet => "gui_clipboard_set",
             Self::GuiClipboardGet => "gui_clipboard_get",
+            Self::ReadDirPath   => "readdir_path",
+            Self::Getdents64    => "getdents64",
             Self::Pread64       => "pread64",
             Self::Pwrite64      => "pwrite64",
             Self::Writev        => "writev",
@@ -475,6 +481,8 @@ impl From<u64> for Syscall {
             435 => Self::DnsResolve,
             436 => Self::GuiClipboardSet,
             437 => Self::GuiClipboardGet,
+            438 => Self::ReadDirPath,
+            217 => Self::Getdents64,
             _   => Self::Invalid,
         }
     }
@@ -992,22 +1000,18 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
         Syscall::Sleep         => sys_sleep(runtime, request.arg1),
         Syscall::GetSystemInfo => unsafe { sys_get_system_info(runtime, request.arg1) },
         Syscall::Pipe          => unsafe { sys_pipe(runtime, request.arg1, request.arg2) },
-        Syscall::ReadDir       => unsafe {
-            // Linux getdents64(fd, buf, count) — arg1 is fd (small), OR
-            // OxideOS readdir(path_ptr, path_len, buf_ptr, buf_len) — arg1 is a pointer.
-            if request.arg1 < 4096 {
-                // Linux ABI: fd-based getdents64
-                let fd = request.arg1 as i32;
-                let buf_ptr = request.arg2;
-                let count   = request.arg3 as usize;
-                if let Err(e) = validate_user_range(buf_ptr, count as u64) { return SyscallResult::err(e); }
-                let buf = slice::from_raw_parts_mut(buf_ptr as *mut u8, count);
-                let r = runtime.getdents64_impl(fd, buf);
-                if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
-            } else {
-                // OxideOS legacy path-based readdir
-                sys_readdir(runtime, request.arg1, request.arg2, request.arg3, request.arg4)
-            }
+        // getdents(fd, buf, count) / getdents64(fd, buf, count). Both return
+        // linux_dirent64 records (nothing here uses the old getdents layout).
+        Syscall::ReadDir | Syscall::Getdents64 => unsafe {
+            let fd = request.arg1 as i32;
+            let buf_ptr = request.arg2;
+            let count   = request.arg3 as usize;
+            if let Err(e) = validate_user_range(buf_ptr, count as u64) { return SyscallResult::err(e); }
+            let buf = slice::from_raw_parts_mut(buf_ptr as *mut u8, count);
+            result(runtime.getdents64_impl(fd, buf))
+        },
+        Syscall::ReadDirPath   => unsafe {
+            sys_readdir(runtime, request.arg1, request.arg2, request.arg3, request.arg4)
         },
         Syscall::Mkdir         => unsafe { sys_mkdir(runtime, request.arg1, request.arg2) },
         Syscall::Chdir         => unsafe { sys_chdir(runtime, request.arg1, request.arg2) },
@@ -1023,25 +1027,24 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
             if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
         }
         Syscall::Unlink => unsafe {
-            if let Err(e) = validate_user_range(request.arg1, request.arg2) {
-                return SyscallResult::err(e);
-            }
-            let path = slice::from_raw_parts(request.arg1 as *const u8, request.arg2 as usize);
-            let r = runtime.unlink_impl(path);
-            if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
+            // unlink(const char *path)
+            let path = match user_path(request.arg1) { Ok(p) => p, Err(e) => return SyscallResult::err(e) };
+            result(runtime.unlink_impl(path))
         }
         Syscall::Rename => unsafe {
-            // arg1=old_ptr, arg2=old_len, arg3=new_ptr, arg4=new_len
-            if let Err(e) = validate_user_range(request.arg1, request.arg2) { return SyscallResult::err(e); }
-            if let Err(e) = validate_user_range(request.arg3, request.arg4) { return SyscallResult::err(e); }
-            let old_path = slice::from_raw_parts(request.arg1 as *const u8, request.arg2 as usize);
-            let new_path = slice::from_raw_parts(request.arg3 as *const u8, request.arg4 as usize);
-            let r = runtime.rename_impl(old_path, new_path);
-            if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
+            // rename(const char *old, const char *new)
+            let old_path = match user_path(request.arg1) { Ok(p) => p, Err(e) => return SyscallResult::err(e) };
+            let new_path = match user_path(request.arg2) { Ok(p) => p, Err(e) => return SyscallResult::err(e) };
+            result(runtime.rename_impl(old_path, new_path))
         }
-        Syscall::Truncate => {
-            let r = runtime.truncate_impl(request.arg1 as i32, request.arg2);
-            if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
+        Syscall::Truncate => unsafe {
+            // truncate(const char *path, off_t length): open, ftruncate, close.
+            let path = match user_path(request.arg1) { Ok(p) => p, Err(e) => return SyscallResult::err(e) };
+            let fd = runtime.fs_open(path, 1 /* O_WRONLY */);
+            if fd < 0 { return SyscallResult::err(fd); }
+            let r = runtime.truncate_impl(fd as i32, request.arg2);
+            runtime.fs_close(fd as i32);
+            result(r)
         }
         Syscall::Getenv => unsafe { sys_getenv(runtime, request.arg1, request.arg2, request.arg3, request.arg4) },
         Syscall::Setenv => unsafe { sys_setenv(runtime, request.arg1, request.arg2, request.arg3, request.arg4) },
@@ -1060,20 +1063,14 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
             if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
         }
         Syscall::Chmod => unsafe {
-            if let Err(e) = validate_user_range(request.arg1, request.arg2) {
-                return SyscallResult::err(e);
-            }
-            let path = slice::from_raw_parts(request.arg1 as *const u8, request.arg2 as usize);
-            let r = runtime.chmod_impl(path, request.arg3 as u16);
-            if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
+            // chmod(const char *path, mode_t mode)
+            let path = match user_path(request.arg1) { Ok(p) => p, Err(e) => return SyscallResult::err(e) };
+            result(runtime.chmod_impl(path, request.arg2 as u16))
         }
         Syscall::Chown => unsafe {
-            if let Err(e) = validate_user_range(request.arg1, request.arg2) {
-                return SyscallResult::err(e);
-            }
-            let path = slice::from_raw_parts(request.arg1 as *const u8, request.arg2 as usize);
-            let r = runtime.chown_impl(path, request.arg3 as u32, request.arg4 as u32);
-            if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
+            // chown(const char *path, uid_t uid, gid_t gid)
+            let path = match user_path(request.arg1) { Ok(p) => p, Err(e) => return SyscallResult::err(e) };
+            result(runtime.chown_impl(path, request.arg2 as u32, request.arg3 as u32))
         }
         // ── Socket syscalls ──────────────────────────────────────────────
         Syscall::Socket => {
@@ -1225,17 +1222,10 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
             if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
         }
         Syscall::Lstat => unsafe {
-            let (path_len, stat_buf) = if request.arg2 >= 4096 {
-                (strnlen_user(request.arg1, 4096), request.arg2)
-            } else {
-                (request.arg2, request.arg3)
-            };
-            if path_len == 0 { return SyscallResult::err(EINVAL); }
-            if let Err(e) = validate_user_range(request.arg1, path_len) { return SyscallResult::err(e); }
-            if let Err(e) = validate_user_range(stat_buf, 144) { return SyscallResult::err(e); }
-            let path = slice::from_raw_parts(request.arg1 as *const u8, path_len as usize);
-            let r = runtime.lstat_impl(path, stat_buf);
-            if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
+            // lstat(const char *path, struct stat *buf)
+            let path = match user_path(request.arg1) { Ok(p) => p, Err(e) => return SyscallResult::err(e) };
+            if let Err(e) = validate_user_range(request.arg2, STAT_SIZE) { return SyscallResult::err(e); }
+            result(runtime.lstat_impl(path, request.arg2))
         }
         Syscall::Readv => {
             let r = runtime.readv_impl(request.arg1 as i32, request.arg2, request.arg3 as u32);
@@ -1295,19 +1285,17 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
         Syscall::Fsync       => SyscallResult::ok(runtime.fsync_impl(request.arg1 as i32)),
         Syscall::Fdatasync   => SyscallResult::ok(runtime.fdatasync_impl(request.arg1 as i32)),
         Syscall::Sync        => SyscallResult::ok(runtime.sync_impl()),
-        Syscall::Ftruncate   => { let r = runtime.ftruncate_impl(request.arg1 as i32, request.arg2); if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) } }
+        Syscall::Ftruncate   => result(runtime.ftruncate_impl(request.arg1 as i32, request.arg2)),
         Syscall::Fchdir      => { let r = runtime.fchdir_impl(request.arg1 as i32); if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) } }
         Syscall::Rmdir       => unsafe {
-            if let Err(e) = validate_user_range(request.arg1, request.arg2) { return SyscallResult::err(e); }
-            let path = slice::from_raw_parts(request.arg1 as *const u8, request.arg2 as usize);
-            let r = runtime.rmdir_impl(path);
-            if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
+            // rmdir(const char *path)
+            let path = match user_path(request.arg1) { Ok(p) => p, Err(e) => return SyscallResult::err(e) };
+            result(runtime.rmdir_impl(path))
         }
         Syscall::Creat => unsafe {
-            if let Err(e) = validate_user_range(request.arg1, request.arg2) { return SyscallResult::err(e); }
-            let path = slice::from_raw_parts(request.arg1 as *const u8, request.arg2 as usize);
-            let r = runtime.creat_impl(path, request.arg3 as u32);
-            if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
+            // creat(const char *path, mode_t mode)
+            let path = match user_path(request.arg1) { Ok(p) => p, Err(e) => return SyscallResult::err(e) };
+            result(runtime.creat_impl(path, request.arg2 as u32))
         }
         Syscall::Readlink => unsafe {
             // Linux ABI: readlink(path_ptr, buf_ptr, bufsiz)
@@ -1321,10 +1309,9 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
         Syscall::Fchmod  => SyscallResult::ok(runtime.fchmod_impl(request.arg1 as i32, request.arg2 as u16)),
         Syscall::Fchown  => SyscallResult::ok(runtime.fchown_impl(request.arg1 as i32, request.arg2 as u32, request.arg3 as u32)),
         Syscall::Lchown  => unsafe {
-            if let Err(e) = validate_user_range(request.arg1, request.arg2) { return SyscallResult::err(e); }
-            let path = slice::from_raw_parts(request.arg1 as *const u8, request.arg2 as usize);
-            let r = runtime.lchown_impl(path, request.arg3 as u32, request.arg4 as u32);
-            if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
+            // lchown(const char *path, uid_t uid, gid_t gid)
+            let path = match user_path(request.arg1) { Ok(p) => p, Err(e) => return SyscallResult::err(e) };
+            result(runtime.lchown_impl(path, request.arg2 as u32, request.arg3 as u32))
         }
         Syscall::Umask       => SyscallResult::ok(runtime.umask_impl(request.arg1 as u32)),
         Syscall::Getrlimit   => { let r = runtime.getrlimit_impl(request.arg1 as u32, request.arg2); if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) } }
@@ -1500,16 +1487,10 @@ unsafe fn sys_get_system_info<R: SyscallRuntime>(
 unsafe fn sys_exec<R: SyscallRuntime>(
     runtime: &mut R, path_ptr: u64, arg2: u64,
 ) -> SyscallResult {
-    // Linux execve ABI: execve(path_ptr, argv_ptr, envp_ptr) — path is NUL-terminated.
-    // Our custom exec ABI: exec(path_ptr, path_len) — arg2 is path_len.
-    // Use NUL-scan when arg2 looks like a pointer (>= 4096), or always for safety.
-    let path_len = if arg2 >= 4096 {
-        unsafe { strnlen_user(path_ptr, 4096) }
-    } else if arg2 == 0 {
-        unsafe { strnlen_user(path_ptr, 4096) }
-    } else {
-        arg2
-    };
+    // Linux execve ABI: execve(const char *path, argv, envp). argv/envp are
+    // not used here; programs that pass arguments use ExecArgs (405).
+    let _ = arg2;
+    let path_len = unsafe { strnlen_user(path_ptr, 4096) };
     if path_len == 0 { return SyscallResult::err(EINVAL); }
     if let Err(code) = validate_user_range(path_ptr, path_len) {
         return SyscallResult::err(code);
@@ -1588,12 +1569,11 @@ unsafe fn sys_readdir<R: SyscallRuntime>(
 }
 
 unsafe fn sys_mkdir<R: SyscallRuntime>(
-    runtime: &mut R, path_ptr: u64, path_len: u64,
+    runtime: &mut R, path_ptr: u64, _mode: u64,
 ) -> SyscallResult {
-    if let Err(e) = validate_user_range(path_ptr, path_len) { return SyscallResult::err(e); }
-    let path = unsafe { slice::from_raw_parts(path_ptr as *const u8, path_len as usize) };
-    let r = runtime.mkdir_impl(path);
-    if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
+    // mkdir(const char *path, mode_t mode)
+    let path = match unsafe { user_path(path_ptr) } { Ok(p) => p, Err(e) => return SyscallResult::err(e) };
+    result(runtime.mkdir_impl(path))
 }
 
 unsafe fn sys_chdir<R: SyscallRuntime>(
@@ -1617,29 +1597,34 @@ unsafe fn sys_getcwd<R: SyscallRuntime>(
     if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
 }
 
-/// stat(path_ptr, path_len, stat_buf_ptr)
+/// stat(const char *path, struct stat *buf) — fills a 144-byte Linux `struct stat`.
 unsafe fn sys_stat<R: SyscallRuntime>(
-    runtime: &mut R, path_ptr: u64, arg2: u64, arg3: u64,
+    runtime: &mut R, path_ptr: u64, stat_buf: u64, _arg3: u64,
 ) -> SyscallResult {
-    // Detect ABI: Linux stat(path, statbuf) vs. OxideOS stat(path, path_len, statbuf).
-    // If arg2 >= 4096, it looks like a pointer → Linux ABI (arg2=statbuf).
-    // If arg2 < 4096, it looks like a length → custom ABI (arg2=path_len, arg3=statbuf).
-    let (path_len, stat_buf) = if arg2 >= 4096 {
-        // Linux ABI: NUL-terminated path, arg2 = statbuf pointer
-        let len = unsafe { strnlen_user(path_ptr, 4096) };
-        (len, arg2)
-    } else {
-        (arg2, arg3)
-    };
-    if path_len == 0 { return SyscallResult::err(EINVAL); }
-    if let Err(e) = validate_user_range(path_ptr, path_len) { return SyscallResult::err(e); }
-    if let Err(e) = validate_user_range(stat_buf, 144) { return SyscallResult::err(e); }
-    let path = unsafe { slice::from_raw_parts(path_ptr as *const u8, path_len as usize) };
-    let r = runtime.stat_impl(path, stat_buf);
+    let path = match unsafe { user_path(path_ptr) } { Ok(p) => p, Err(e) => return SyscallResult::err(e) };
+    if let Err(e) = validate_user_range(stat_buf, STAT_SIZE) { return SyscallResult::err(e); }
+    result(runtime.stat_impl(path, stat_buf))
+}
+
+/// Size of the Linux x86-64 `struct stat` that stat/lstat/fstat fill in.
+const STAT_SIZE: u64 = 144;
+
+/// Turn a runtime return value (negative = errno) into a SyscallResult.
+fn result(r: i64) -> SyscallResult {
     if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
 }
 
-/// Measure length of a NUL-terminated user string (including NUL), up to `max` bytes.
+/// Read a NUL-terminated path argument from user memory. Every
+/// Linux-numbered syscall takes paths this way (OxideOS-only syscalls >= 400
+/// may pass explicit lengths). Returns the bytes without the NUL.
+unsafe fn user_path<'a>(ptr: u64) -> Result<&'a [u8], i64> {
+    let len = unsafe { strnlen_user(ptr, 4096) };
+    if len == 0 { return Err(EINVAL); }
+    validate_user_range(ptr, len)?;
+    Ok(unsafe { slice::from_raw_parts(ptr as *const u8, len as usize) })
+}
+
+/// Measure length of a NUL-terminated user string (excluding the NUL), up to `max` bytes.
 /// Returns 0 if an unmapped page is encountered before the NUL terminator.
 unsafe fn strnlen_user(ptr: u64, max: usize) -> u64 {
     use crate::kernel::paging_allocator::is_page_mapped_current;
@@ -1655,8 +1640,8 @@ unsafe fn strnlen_user(ptr: u64, max: usize) -> u64 {
             checked_page = page;
         }
         let b = unsafe { core::ptr::read_unaligned(addr as *const u8) };
-        i += 1;
         if b == 0 { break; }
+        i += 1;
     }
     i as u64
 }

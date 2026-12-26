@@ -474,8 +474,16 @@ impl SyscallRuntime for KernelRuntime {
             2 => { // F_GETFD: return close-on-exec flag (always 0)
                 0
             }
-            3 => 2, // F_GETFL: O_RDWR
-            4 => 0, // F_SETFL: ignore
+            3 => { // F_GETFL: O_RDWR, plus O_NONBLOCK on a non-blocking pipe
+                let nonblock = pipe_raw_fd(fd).is_some_and(|p| unsafe { crate::kernel::pipe::is_nonblock(p) });
+                if nonblock { 2 | O_NONBLOCK } else { 2 }
+            }
+            4 => { // F_SETFL: only O_NONBLOCK on pipes has an effect
+                if let Some(p) = pipe_raw_fd(fd) {
+                    unsafe { crate::kernel::pipe::set_nonblock(p, arg as i64 & O_NONBLOCK != 0); }
+                }
+                0
+            }
             _ => 0,
         }
     }
@@ -648,9 +656,12 @@ impl SyscallRuntime for KernelRuntime {
             let sched = &raw const crate::kernel::scheduler::SCHED;
             let idx   = crate::kernel::scheduler::CURRENT_TASK_IDX;
             let task  = &(*sched).tasks[idx];
-            let len   = task.cwd_len.min(buf.len());
+            // As on Linux: NUL-terminated, and the length counts the NUL.
+            let len   = task.cwd_len;
+            if len + 1 > buf.len() { return -34; } // ERANGE
             buf[..len].copy_from_slice(&task.cwd[..len]);
-            len as i64
+            buf[len] = 0;
+            (len + 1) as i64
         }
     }
 
@@ -717,7 +728,8 @@ impl SyscallRuntime for KernelRuntime {
             let len  = unsafe { core::ptr::read_unaligned((iov_entry + 8) as *const u64) };
             if len == 0 { continue; }
             let buf = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, len as usize) };
-            let r = self.fs_read(fd, buf);
+            // Wait only before the first byte: a wait restarts the whole call.
+            let r = if total == 0 { self.fs_read(fd, buf) } else { self.read_now(fd, buf) };
             if r < 0 { return if total > 0 { total } else { r }; }
             total += r;
             if r < len as i64 { break; }
@@ -734,13 +746,15 @@ impl SyscallRuntime for KernelRuntime {
             if len == 0 { continue; }
             let buf = unsafe { core::slice::from_raw_parts(base as *const u8, len as usize) };
             // Like write(2): stdout/stderr go to the console unless redirected.
-            let mut r = self.fs_write_file(fd, buf);
+            // Wait only before the first byte: a wait restarts the whole call.
+            let mut r = if total == 0 { self.fs_write_file(fd, buf) } else { self.write_now(fd, buf) };
             if (fd == 1 || fd == 2) && r == crate::kernel::fs::EBADF {
                 self.write_console(buf);
                 r = len as i64;
             }
             if r < 0 { return if total > 0 { total } else { r }; }
             total += r;
+            if r < len as i64 { break; }
         }
         total
     }
@@ -780,23 +794,8 @@ impl SyscallRuntime for KernelRuntime {
     }
 
     fn ftruncate_impl(&mut self, fd: i32, length: u64) -> i64 {
-        // Alias to truncate_impl using fd — only FAT16 supported for now
-        unsafe {
-            use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX};
-            use crate::kernel::fs::ramfs::FdBackend;
-            if fd < 0 || fd as usize >= crate::kernel::fs::ramfs::MAX_FD { return -9; }
-            let sched = &raw const SCHED;
-            let idx = CURRENT_TASK_IDX;
-            let entry = match (*sched).tasks[idx].fd_table.entries[fd as usize] {
-                None => return -9,
-                Some(e) => e,
-            };
-            match entry.backend {
-                FdBackend::Fat16 => 0, // FAT16 truncate not yet implemented
-                FdBackend::Ext2  => crate::kernel::ext2::truncate(entry.raw_fd, length),
-                _ => 0,
-            }
-        }
+        // Same operation as the fd-based truncate (RamFS and ext2).
+        self.truncate_impl(fd, length)
     }
 
     fn rmdir_impl(&mut self, path: &[u8]) -> i64 {
@@ -1472,30 +1471,21 @@ impl SyscallRuntime for KernelRuntime {
     }
 
     fn fs_read(&mut self, fd: i32, buf: &mut [u8]) -> i64 {
-        // FdTable::read_fd handles all backends including pipes and FAT16.
-        unsafe {
-            let sched = &raw mut crate::kernel::scheduler::SCHED;
-            let idx   = crate::kernel::scheduler::CURRENT_TASK_IDX;
-            let fdt   = &raw mut (*sched).tasks[idx].fd_table;
-            match crate::kernel::fs::ramfs::RAMFS.get() {
-                Some(fs) => (*fdt).read_fd(fs, fd, buf),
-                None     => -2,
+        if let Some(p) = pipe_raw_fd(fd) {
+            if !buf.is_empty() && unsafe { crate::kernel::pipe::read_would_block(p) } {
+                unsafe { wait_and_restart_syscall(); }
             }
         }
+        self.read_now(fd, buf)
     }
 
     fn fs_write_file(&mut self, fd: i32, buf: &[u8]) -> i64 {
-        // FdTable::write_fd handles all backends.
-        // For fd=1/2 with no FdTable entry, returns EBADF; caller falls back to console.
-        unsafe {
-            let sched = &raw mut crate::kernel::scheduler::SCHED;
-            let idx   = crate::kernel::scheduler::CURRENT_TASK_IDX;
-            let fdt   = &raw mut (*sched).tasks[idx].fd_table;
-            match crate::kernel::fs::ramfs::RAMFS.get() {
-                Some(fs) => (*fdt).write_fd(fs, fd, buf),
-                None     => -2,
+        if let Some(p) = pipe_raw_fd(fd) {
+            if unsafe { crate::kernel::pipe::write_would_block(p, buf.len()) } {
+                unsafe { wait_and_restart_syscall(); }
             }
         }
+        self.write_now(fd, buf)
     }
 
     fn pipe_alloc(&mut self, read_fd_ptr: u64, write_fd_ptr: u64) -> i64 {
@@ -1706,9 +1696,63 @@ fn fd_read_ready(fd: usize) -> bool {
     }
 }
 
+// ── Blocking pipe I/O ────────────────────────────────────────────────────────
+
+const O_NONBLOCK: i64 = 0x800;
+
+/// The kernel pipe end behind the calling task's `fd`, if it is one.
+fn pipe_raw_fd(fd: i32) -> Option<i32> {
+    use crate::kernel::fs::ramfs::FdBackend;
+    use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX};
+    let task  = unsafe { &(*(&raw const SCHED)).tasks[CURRENT_TASK_IDX] };
+    let entry = (*task.fd_table.entries.get(usize::try_from(fd).ok()?)?)?;
+    (entry.backend == FdBackend::Pipe).then_some(entry.raw_fd)
+}
+
+/// Put the calling task to sleep for one tick, then run its current syscall
+/// again. Only returns if the task can't be parked (it entered through the
+/// `syscall` instruction, which doesn't save a full context); the caller then
+/// carries on without waiting and reports EAGAIN.
+unsafe fn wait_and_restart_syscall() {
+    use crate::kernel::user_mode::CURRENT_SYSCALL_CTX;
+    if let Some(ctx) = unsafe { core::ptr::replace(&raw mut CURRENT_SYSCALL_CTX, None) } {
+        let wake = unsafe { crate::kernel::timer::get_ticks() } + 1;
+        unsafe { crate::kernel::scheduler::sleep_and_restart_syscall(wake, ctx) };
+    }
+}
+
 // ── exec helpers (not part of the trait; called via exec_program) ─────────
 
 impl KernelRuntime {
+    /// Read without waiting for a pipe to fill.
+    fn read_now(&mut self, fd: i32, buf: &mut [u8]) -> i64 {
+        // FdTable::read_fd handles all backends including pipes and FAT16.
+        unsafe {
+            let sched = &raw mut crate::kernel::scheduler::SCHED;
+            let idx   = crate::kernel::scheduler::CURRENT_TASK_IDX;
+            let fdt   = &raw mut (*sched).tasks[idx].fd_table;
+            match crate::kernel::fs::ramfs::RAMFS.get() {
+                Some(fs) => (*fdt).read_fd(fs, fd, buf),
+                None     => -2,
+            }
+        }
+    }
+
+    /// Write without waiting for room in a pipe.
+    fn write_now(&mut self, fd: i32, buf: &[u8]) -> i64 {
+        // FdTable::write_fd handles all backends.
+        // For fd=1/2 with no FdTable entry, returns EBADF; caller falls back to console.
+        unsafe {
+            let sched = &raw mut crate::kernel::scheduler::SCHED;
+            let idx   = crate::kernel::scheduler::CURRENT_TASK_IDX;
+            let fdt   = &raw mut (*sched).tasks[idx].fd_table;
+            match crate::kernel::fs::ramfs::RAMFS.get() {
+                Some(fs) => (*fdt).write_fd(fs, fd, buf),
+                None     => -2,
+            }
+        }
+    }
+
     /// Resolve path → binary bytes, then hand off to `exec_binary`.
     /// `extra_args` is the space-separated argument string (argv[1..]).
     fn exec_resolve(&mut self, path: &[u8], extra_args: &str) -> i64 {

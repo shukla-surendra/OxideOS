@@ -9,7 +9,7 @@ use oxide_rt::{exit, read, write, open, close, arg, argc};
 const STDIN:  i32 = 0;
 const STDOUT: i32 = 1;
 
-const BUF_SIZE: usize = 32768; // 32 KB input buffer
+const BUF_SIZE: usize = 32768; // keeps the last 32 KB of input
 static mut BUF: [u8; BUF_SIZE] = [0u8; BUF_SIZE];
 
 fn parse_n(s: &str) -> usize {
@@ -21,17 +21,21 @@ fn parse_n(s: &str) -> usize {
 }
 
 fn tail_fd(fd: i32, n_lines: usize) {
-    // Read all input into BUF.
-    let total = unsafe {
-        let mut pos = 0usize;
+    // Stream the whole input through BUF as a ring, so the last BUF_SIZE
+    // bytes are kept however long the input is.
+    let mut seen = 0usize; // total bytes read
+    unsafe {
+        let buf = &mut *core::ptr::addr_of_mut!(BUF);
         loop {
-            if pos >= BUF_SIZE { break; }
-            let chunk = read(fd, &mut BUF[pos..]);
+            let w = seen % BUF_SIZE;
+            let chunk = read(fd, &mut buf[w..]);
             if chunk <= 0 { break; }
-            pos += chunk as usize;
+            seen += chunk as usize;
         }
-        pos
-    };
+        // Unroll the ring so the oldest kept byte is at BUF[0].
+        if seen > BUF_SIZE { buf.rotate_left(seen % BUF_SIZE); }
+    }
+    let total = seen.min(BUF_SIZE);
 
     let data = unsafe { &BUF[..total] };
     if total == 0 { return; }

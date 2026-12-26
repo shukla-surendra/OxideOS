@@ -657,6 +657,20 @@ pub unsafe fn sleep_task(wake_tick: u64, mut ctx: TaskContext) -> ! {
     crate::kernel::user_mode::exit_to_kernel(EXIT_SLEEPING)
 }
 
+/// Park the current task until `wake_tick`, then run the system call it is in
+/// the middle of again. `ctx` is the state at syscall entry: `rip` is just past
+/// the 2-byte `int 0x80` and `rax` still holds the syscall number, so winding
+/// `rip` back makes the task issue the same call. A signal wakes the task
+/// early; its handler runs and the call then restarts, as with SA_RESTART.
+pub unsafe fn sleep_and_restart_syscall(wake_tick: u64, mut ctx: TaskContext) -> ! {
+    ctx.rip -= 2;
+    let sched = &raw mut SCHED;
+    let cur   = (*sched).current;
+    (*sched).tasks[cur].ctx   = ctx;
+    (*sched).tasks[cur].state = TaskState::Sleeping(wake_tick);
+    crate::kernel::user_mode::exit_to_kernel(EXIT_SLEEPING)
+}
+
 /// Send `signum` to the task with the given pid.
 ///
 /// SIGKILL kills immediately; all other signals set a pending bit for delivery
