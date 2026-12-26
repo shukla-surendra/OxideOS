@@ -12,8 +12,7 @@
 
 extern crate alloc;
 
-mod certs;
-mod net;
+use oxide_net as net;
 
 use alloc::borrow::ToOwned;
 use alloc::vec::Vec;

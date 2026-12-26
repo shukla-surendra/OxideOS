@@ -81,6 +81,9 @@ pub unsafe fn read_sectors(idx: usize, lba: u32, count: u32, buf: &mut [u8]) -> 
     }
 }
 
+/// The drivers wait for the disk to store every write.
+pub unsafe fn flush(_idx: usize) -> bool { true }
+
 /// Write `count` consecutive sectors from `buf` (at least count * 512 bytes).
 pub unsafe fn write_sectors(idx: usize, lba: u32, count: u32, buf: &[u8]) -> bool {
     let Some(disk) = disk_for(idx, lba, count) else { return false };

@@ -118,6 +118,10 @@ pub mod pipe {
     pub unsafe fn close(_fd: i32) -> i64 { 0 }
 }
 
+pub mod random {
+    pub fn fill(_buf: &mut [u8]) -> bool { false }
+}
+
 pub mod kobj {
     pub fn addref(_id: i32) {}
     pub fn release(_id: i32) {}

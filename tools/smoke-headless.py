@@ -135,6 +135,9 @@ def run_persistence(args):
         # A child process writing through an inherited descriptor.
         command(s, b"cat /home/a.txt > /home/b.txt")
         command(s, b"echo volatile-$W > /tmp/c.txt")
+        s.send(b"disktest\r")
+        s.expect(b"disktest: ALL OK", 60, "disktest to pass")
+        s.expect(PROMPT, 10, "prompt after disktest")
     finally:
         s.close()  # kills QEMU: no clean shutdown
 
@@ -145,6 +148,7 @@ def run_persistence(args):
             command(s, b"cat " + path, b"builtin-survived\nappended-survived"
                     if b"\r\n" not in s.buf else b"builtin-survived\r\nappended-survived")
         command(s, b"cat /tmp/c.txt", b"not found")
+        command(s, b"disktest check", b"disktest: ALL OK")
     finally:
         s.close()
 

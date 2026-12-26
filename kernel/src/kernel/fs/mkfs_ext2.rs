@@ -32,7 +32,7 @@ struct Layout {
 
 impl Layout {
     fn new(sectors: u32) -> Option<Self> {
-        let max = super::ext2::MAX_GROUPS as u32 * BLOCKS_PER_GROUP;
+        let max = (BLOCK / 32) as u32 * BLOCKS_PER_GROUP; // one block of group descriptors
         let mut blocks = (sectors / SECTORS_PER_BLOCK).min(max);
 
         // Every group has the same number of inodes, so size them for the
@@ -211,5 +211,5 @@ pub unsafe fn format(disk: usize, lba: u32, sectors: u32, now: u32) -> bool {
 
     let mut first = vec![0u8; BLOCK];
     first[1024..2048].copy_from_slice(&superblock(&l, 0, now, &uuid));
-    write(0, &first)
+    write(0, &first) && unsafe { ata::flush(disk) }
 }

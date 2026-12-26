@@ -1,10 +1,14 @@
-//! ATA PIO driver — primary and secondary buses, master and slave drives.
+//! ATA driver — primary and secondary buses, master and slave drives.
 //!
 //! Probes all four positions:
 //!   DISKS[0] = Primary   Master  (0x1F0 / 0x3F6)
 //!   DISKS[1] = Primary   Slave   (0x1F0 / 0x3F6, device-select bit 4)
 //!   DISKS[2] = Secondary Master  (0x170 / 0x376)
 //!   DISKS[3] = Secondary Slave   (0x170 / 0x376, device-select bit 4)
+//!
+//! Transfers use the controller's bus-master DMA when it has it, and programmed
+//! I/O (PIO) otherwise, many sectors per command either way. Written data may
+//! stay in the drive's own cache until `flush`.
 //!
 //! Each position is probed independently. Backward-compatible wrapper
 //! functions keep the old callers (installer, terminal, main) unchanged.
@@ -30,6 +34,13 @@ const CMD_FLUSH:    u8 = 0xE7;
 const CMD_READ48:   u8 = 0x24; // READ SECTORS EXT (LBA48)
 const CMD_WRITE48:  u8 = 0x34; // WRITE SECTORS EXT (LBA48)
 const CMD_FLUSH48:  u8 = 0xEA;
+const CMD_READ_DMA:    u8 = 0xC8;
+const CMD_WRITE_DMA:   u8 = 0xCA;
+const CMD_READ_DMA48:  u8 = 0x25;
+const CMD_WRITE_DMA48: u8 = 0x35;
+
+/// Sectors per command: 128 KB, the size of the DMA buffer.
+const MAX_SECTORS: usize = 256;
 
 // ── Bus configurations ────────────────────────────────────────────────────
 
@@ -58,6 +69,10 @@ pub struct AtaDisk {
     pub sectors:  u64,        // total LBA sector count (LBA48 allows >2G)
     pub lba48:    bool,
     pub model:    [u8; 40],
+    /// I/O base of this disk's bus-master registers, while DMA works.
+    dma:          Option<u16>,
+    /// Something was written since the last flush.
+    unflushed:    bool,
 }
 
 // ── Global disk table ─────────────────────────────────────────────────────
@@ -79,16 +94,12 @@ pub static mut DISKS: [Option<AtaDisk>; 4] = [None, None, None, None];
 #[inline] unsafe fn outb(port: u16, val: u8) {
     unsafe { asm!("out dx, al", in("dx") port, in("al") val, options(nomem, nostack)); }
 }
-#[inline] unsafe fn outw(port: u16, val: u16) {
-    unsafe { asm!("out dx, ax", in("dx") port, in("ax") val, options(nomem, nostack)); }
-}
 
 // ── Per-disk helpers (use io_base + offset) ───────────────────────────────
 
 unsafe fn disk_inb(io: u16, off: u16) -> u8    { unsafe { inb(io + off) } }
 unsafe fn disk_inw(io: u16, off: u16) -> u16   { unsafe { inw(io + off) } }
 unsafe fn disk_outb(io: u16, off: u16, v: u8)  { unsafe { outb(io + off, v) } }
-unsafe fn disk_outw(io: u16, off: u16, v: u16) { unsafe { outw(io + off, v) } }
 
 /// 400 ns delay — 4 reads of the alt-status register.
 unsafe fn delay400ns(ctrl: u16) {
@@ -230,7 +241,10 @@ unsafe fn probe_disk(slot: usize, io: u16, ctrl: u16, slave: bool) {
         }
         SERIAL_PORT.write_str("\n");
 
-        DISKS[slot] = Some(AtaDisk { io_base: io, ctrl, slave, sectors, lba48, model });
+        // Word 49 bit 8: DMA supported. Words 63 and 88: a mode is selected.
+        let dma_ready = id[49] & (1 << 8) != 0 && (id[63] | id[88]) & 0x7F00 != 0;
+        let dma = if dma_ready { dma_registers(io) } else { None };
+        DISKS[slot] = Some(AtaDisk { io_base: io, ctrl, slave, sectors, lba48, model, dma, unflushed: false });
     }
 }
 
@@ -271,24 +285,61 @@ pub fn sector_count_sec() -> u32 { unsafe { DISKS[3].as_ref().map(|d| d.sectors 
 
 /// Read one 512-byte sector from disk `idx` (0-3) at the given LBA.
 pub unsafe fn read_sector(idx: usize, lba: u32, buf: &mut [u8; 512]) -> bool {
-    let (io, ctrl, slave, lba48) = unsafe {
-        match DISKS[idx].as_ref() {
-            Some(d) => (d.io_base, d.ctrl, d.slave, d.lba48),
-            None    => return false,
-        }
-    };
-    unsafe { do_read(io, ctrl, slave, lba as u64, buf, lba48) }
+    unsafe { read_sectors(idx, lba, 1, buf) }
 }
 
-/// Write one 512-byte sector to disk `idx` (0-3) at the given LBA.
+/// Write one 512-byte sector to disk `idx` (0-3) at the given LBA, and wait
+/// until it is really stored.
 pub unsafe fn write_sector(idx: usize, lba: u32, buf: &[u8; 512]) -> bool {
-    let (io, ctrl, slave, lba48) = unsafe {
-        match DISKS[idx].as_ref() {
-            Some(d) => (d.io_base, d.ctrl, d.slave, d.lba48),
-            None    => return false,
-        }
+    unsafe { write_sectors(idx, lba, 1, buf) && flush(idx) }
+}
+
+/// Read `count` consecutive sectors from disk `idx` into `buf`.
+/// `buf` must be at least `count * 512` bytes.
+pub unsafe fn read_sectors(idx: usize, lba: u32, count: u32, buf: &mut [u8]) -> bool {
+    let Some(disk) = (unsafe { disk_for(idx, lba, count) }) else { return false };
+    let buf = &mut buf[..count as usize * 512];
+    buf.chunks_mut(MAX_SECTORS * 512).zip((lba as u64..).step_by(MAX_SECTORS))
+        .all(|(part, lba)| unsafe { disk.transfer(lba, Transfer::Read(part)) })
+}
+
+/// Write `count` consecutive sectors to disk `idx` from `buf`. They are safe
+/// from a power cut only after a `flush`.
+pub unsafe fn write_sectors(idx: usize, lba: u32, count: u32, buf: &[u8]) -> bool {
+    let Some(disk) = (unsafe { disk_for(idx, lba, count) }) else { return false };
+    disk.unflushed = true;
+    let buf = &buf[..count as usize * 512];
+    buf.chunks(MAX_SECTORS * 512).zip((lba as u64..).step_by(MAX_SECTORS))
+        .all(|(part, lba)| unsafe { disk.transfer(lba, Transfer::Write(part)) })
+}
+
+/// Make the drive store what it has only in its cache so far.
+pub unsafe fn flush(idx: usize) -> bool {
+    let Some(disk) = (unsafe { (*(&raw mut DISKS)).get_mut(idx).and_then(|d| d.as_mut()) }) else { return false };
+    if !disk.unflushed { return true; }
+    let ok = unsafe {
+        disk_outb(disk.io_base, OFF_DRVHD, if disk.slave { 0xF0 } else { 0xE0 });
+        delay400ns(disk.ctrl);
+        wait_busy(disk.io_base, 1_000_000) && {
+            disk_outb(disk.io_base, OFF_CMD, if disk.lba48 { CMD_FLUSH48 } else { CMD_FLUSH });
+            delay400ns(disk.ctrl);
+            // Emptying a real drive's cache can take seconds.
+            wait_busy(disk.io_base, 30_000_000)
+        } && disk_inb(disk.io_base, OFF_CMD) & SR_ERR == 0
     };
-    unsafe { do_write(io, ctrl, slave, lba as u64, buf, lba48) }
+    disk.unflushed = !ok;
+    ok
+}
+
+/// Flush every disk, before the power goes.
+pub unsafe fn flush_all() {
+    for idx in 0..4 { unsafe { flush(idx); } }
+}
+
+/// The disk at `idx`, if `count` sectors from `lba` are within it.
+unsafe fn disk_for(idx: usize, lba: u32, count: u32) -> Option<&'static mut AtaDisk> {
+    let disk = unsafe { (*(&raw mut DISKS)).get_mut(idx)?.as_mut()? };
+    (lba as u64 + count as u64 <= disk.sectors).then_some(disk)
 }
 
 // ── Legacy per-bus wrappers (installer.rs uses these) ─────────────────────
@@ -300,123 +351,167 @@ pub unsafe fn write_sector_sec(lba: u32, buf: &[u8; 512]) -> bool {
     unsafe { write_sector(3, lba, buf) }
 }
 
-// ── Low-level PIO read/write ──────────────────────────────────────────────
+// ── One command ───────────────────────────────────────────────────────────
 
-unsafe fn select_drive(io: u16, ctrl: u16, slave: bool, lba28_bits: u8) {
-    let base: u8 = if slave { 0xF0 } else { 0xE0 };
-    unsafe { disk_outb(io, OFF_DRVHD, base | (lba28_bits & 0x0F)); }
-    unsafe { delay400ns(ctrl); }
-}
+/// At most `MAX_SECTORS` whole sectors.
+enum Transfer<'a> { Read(&'a mut [u8]), Write(&'a [u8]) }
 
-unsafe fn do_read(io: u16, ctrl: u16, slave: bool, lba: u64, buf: &mut [u8; 512], lba48: bool) -> bool {
-    if !unsafe { wait_busy(io, 1_000_000) } { return false; }
-
-    if lba48 {
-        unsafe { disk_outb(io, OFF_DRVHD, if slave { 0x50 } else { 0x40 }); }
-        unsafe { delay400ns(ctrl); }
-        // HOB (high bytes first)
-        unsafe {
-            disk_outb(io, OFF_FEAT,  0);
-            disk_outb(io, OFF_SECNT0, 0);            // sector count high byte
-            disk_outb(io, OFF_LBA0,  ((lba >> 24) & 0xFF) as u8);
-            disk_outb(io, OFF_LBA1,  ((lba >> 32) & 0xFF) as u8);
-            disk_outb(io, OFF_LBA2,  ((lba >> 40) & 0xFF) as u8);
-            // Low bytes
-            disk_outb(io, OFF_SECNT0, 1);
-            disk_outb(io, OFF_LBA0,  ( lba        & 0xFF) as u8);
-            disk_outb(io, OFF_LBA1,  ((lba >>  8) & 0xFF) as u8);
-            disk_outb(io, OFF_LBA2,  ((lba >> 16) & 0xFF) as u8);
-            disk_outb(io, OFF_CMD, CMD_READ48);
+impl AtaDisk {
+    unsafe fn transfer(&mut self, lba: u64, data: Transfer) -> bool {
+        let mut data = data;
+        if let Some(regs) = self.dma {
+            if unsafe { self.dma_transfer(regs, lba, &mut data) } { return true; }
+            // Without it things are slower, but they work.
+            unsafe { SERIAL_PORT.write_str("[ata] DMA failed, using PIO from now on\n"); }
+            self.dma = None;
         }
-    } else {
-        unsafe { select_drive(io, ctrl, slave, ((lba >> 24) & 0xF) as u8); }
-        unsafe {
-            disk_outb(io, OFF_FEAT,  0);
-            disk_outb(io, OFF_SECNT0, 1);
-            disk_outb(io, OFF_LBA0,  ( lba        & 0xFF) as u8);
-            disk_outb(io, OFF_LBA1,  ((lba >>  8) & 0xFF) as u8);
-            disk_outb(io, OFF_LBA2,  ((lba >> 16) & 0xFF) as u8);
-            disk_outb(io, OFF_CMD, CMD_READ);
-        }
+        unsafe { self.pio_transfer(lba, data) }
     }
 
-    unsafe { delay400ns(ctrl); }
-    if !unsafe { wait_busy(io, 1_000_000) } { return false; }
-    if !unsafe { wait_drq(io,  1_000_000) } { return false; }
-
-    for i in 0..256usize {
-        let w = unsafe { disk_inw(io, OFF_DATA) };
-        buf[i * 2]     = (w & 0xFF) as u8;
-        buf[i * 2 + 1] = (w >> 8)   as u8;
-    }
-    true
-}
-
-unsafe fn do_write(io: u16, ctrl: u16, slave: bool, lba: u64, buf: &[u8; 512], lba48: bool) -> bool {
-    if !unsafe { wait_busy(io, 1_000_000) } { return false; }
-
-    if lba48 {
-        unsafe { disk_outb(io, OFF_DRVHD, if slave { 0x50 } else { 0x40 }); }
-        unsafe { delay400ns(ctrl); }
+    /// Select the drive and give it a command for `count` sectors at `lba`.
+    unsafe fn command(&self, lba: u64, count: usize, cmd28: u8, cmd48: u8) -> bool {
+        let io = self.io_base;
+        let slave = (self.slave as u8) << 4;
+        let byte = |shift: u32| (lba >> shift) as u8;
         unsafe {
-            disk_outb(io, OFF_FEAT,  0);
-            disk_outb(io, OFF_SECNT0, 0);
-            disk_outb(io, OFF_LBA0,  ((lba >> 24) & 0xFF) as u8);
-            disk_outb(io, OFF_LBA1,  ((lba >> 32) & 0xFF) as u8);
-            disk_outb(io, OFF_LBA2,  ((lba >> 40) & 0xFF) as u8);
-            disk_outb(io, OFF_SECNT0, 1);
-            disk_outb(io, OFF_LBA0,  ( lba        & 0xFF) as u8);
-            disk_outb(io, OFF_LBA1,  ((lba >>  8) & 0xFF) as u8);
-            disk_outb(io, OFF_LBA2,  ((lba >> 16) & 0xFF) as u8);
-            disk_outb(io, OFF_CMD, CMD_WRITE48);
+            if !wait_busy(io, 1_000_000) { return false; }
+            if self.lba48 {
+                disk_outb(io, OFF_DRVHD, 0x40 | slave);
+                delay400ns(self.ctrl);
+                // High bytes first
+                disk_outb(io, OFF_FEAT, 0);
+                disk_outb(io, OFF_SECNT0, (count >> 8) as u8);
+                disk_outb(io, OFF_LBA0, byte(24));
+                disk_outb(io, OFF_LBA1, byte(32));
+                disk_outb(io, OFF_LBA2, byte(40));
+            } else {
+                disk_outb(io, OFF_DRVHD, 0xE0 | slave | (byte(24) & 0x0F));
+                delay400ns(self.ctrl);
+                disk_outb(io, OFF_FEAT, 0);
+            }
+            disk_outb(io, OFF_SECNT0, count as u8); // 256 is 0 for LBA28
+            disk_outb(io, OFF_LBA0, byte(0));
+            disk_outb(io, OFF_LBA1, byte(8));
+            disk_outb(io, OFF_LBA2, byte(16));
+            disk_outb(io, OFF_CMD, if self.lba48 { cmd48 } else { cmd28 });
+            delay400ns(self.ctrl);
         }
-    } else {
-        unsafe { select_drive(io, ctrl, slave, ((lba >> 24) & 0xF) as u8); }
+        true
+    }
+
+    unsafe fn pio_transfer(&self, lba: u64, data: Transfer) -> bool {
+        let io = self.io_base;
+        let ready = || unsafe { wait_busy(io, 10_000_000) && wait_drq(io, 1_000_000) };
         unsafe {
-            disk_outb(io, OFF_FEAT,  0);
-            disk_outb(io, OFF_SECNT0, 1);
-            disk_outb(io, OFF_LBA0,  ( lba        & 0xFF) as u8);
-            disk_outb(io, OFF_LBA1,  ((lba >>  8) & 0xFF) as u8);
-            disk_outb(io, OFF_LBA2,  ((lba >> 16) & 0xFF) as u8);
-            disk_outb(io, OFF_CMD, CMD_WRITE);
+            match data {
+                Transfer::Read(buf) => {
+                    if !self.command(lba, buf.len() / 512, CMD_READ, CMD_READ48) { return false; }
+                    buf.chunks_exact_mut(512).all(|sector| {
+                        let ok = ready();
+                        if ok {
+                            asm!("rep insw", in("dx") io + OFF_DATA, inout("rdi") sector.as_mut_ptr() => _,
+                                 inout("rcx") 256usize => _, options(nostack, preserves_flags));
+                        }
+                        ok
+                    })
+                }
+                Transfer::Write(buf) => {
+                    if !self.command(lba, buf.len() / 512, CMD_WRITE, CMD_WRITE48) { return false; }
+                    buf.chunks_exact(512).all(|sector| {
+                        let ok = ready();
+                        if ok {
+                            asm!("rep outsw", in("dx") io + OFF_DATA, inout("rsi") sector.as_ptr() => _,
+                                 inout("rcx") 256usize => _, options(nostack, preserves_flags, readonly));
+                            delay400ns(self.ctrl);
+                        }
+                        ok
+                    }) && wait_busy(io, 10_000_000) && disk_inb(io, OFF_CMD) & SR_ERR == 0
+                }
+            }
         }
     }
-
-    unsafe { delay400ns(ctrl); }
-    if !unsafe { wait_drq(io, 1_000_000) } { return false; }
-
-    for i in 0..256usize {
-        let lo = buf[i * 2]     as u16;
-        let hi = buf[i * 2 + 1] as u16;
-        unsafe { disk_outw(io, OFF_DATA, lo | (hi << 8)); }
-    }
-
-    let flush = if lba48 { CMD_FLUSH48 } else { CMD_FLUSH };
-    unsafe { disk_outb(io, OFF_CMD, flush); }
-    unsafe { wait_busy(io, 1_000_000) }
 }
 
-// ── Convenience: multi-sector read/write ─────────────────────────────────
+// ── Bus-master DMA ────────────────────────────────────────────────────────
 
-/// Read `count` consecutive sectors from disk `idx` into `buf`.
-/// `buf` must be at least `count * 512` bytes.
-pub unsafe fn read_sectors(idx: usize, lba: u32, count: u32, buf: &mut [u8]) -> bool {
-    for i in 0..count {
-        let offset = (i as usize) * 512;
-        let chunk = unsafe { &mut *(buf[offset..offset + 512].as_mut_ptr() as *mut [u8; 512]) };
-        if !unsafe { read_sector(idx, lba + i, chunk) } { return false; }
+// Registers, from the disk's bus-master base.
+const BM_COMMAND: u16 = 0;
+const BM_STATUS:  u16 = 2;
+const BM_TABLE:   u16 = 4;
+const BM_START:   u8  = 1 << 0;
+const BM_TO_MEMORY: u8 = 1 << 3;
+const BM_ERROR:   u8  = 1 << 1;
+
+/// Memory both the drives and we can reach: the data first, then the table
+/// that tells the controller where it is. 0 = none yet.
+static mut DMA_BUFFER: usize = 0;
+const DMA_BYTES: usize = MAX_SECTORS * 512;
+
+/// The bus-master registers for the channel at `io`, if the machine has an IDE
+/// controller with them at the legacy addresses.
+unsafe fn dma_registers(io: u16) -> Option<u16> {
+    use crate::kernel::net::pci;
+    use crate::kernel::paging_allocator as pa;
+    let (dev, prog_if) = pci::find_class(0x01, 0x01)?;
+    // Bit 7: bus master. Bits 0 and 2: the channel is not at its legacy address.
+    let native = if io == PRIMARY_IO { 1 << 0 } else { 1 << 2 };
+    if prog_if & 0x80 == 0 || prog_if & native != 0 { return None; }
+    let base = dev.io_bar(4).filter(|&b| b != 0)?;
+    unsafe {
+        if DMA_BUFFER == 0 { DMA_BUFFER = pa::alloc_dma(DMA_BYTES + 4096)?; }
+        // The table holds 32-bit addresses.
+        if DMA_BUFFER as u64 - pa::get_hhdm_offset() + DMA_BYTES as u64 + 4096 > 1 << 32 { return None; }
     }
-    true
+    dev.enable_bus_mastering();
+    Some(if io == PRIMARY_IO { base } else { base + 8 })
 }
 
-/// Write `count` consecutive sectors to disk `idx` from `buf`.
-pub unsafe fn write_sectors(idx: usize, lba: u32, count: u32, buf: &[u8]) -> bool {
-    for i in 0..count {
-        let offset = (i as usize) * 512;
-        let chunk = unsafe { &*(buf[offset..offset + 512].as_ptr() as *const [u8; 512]) };
-        if !unsafe { write_sector(idx, lba + i, chunk) } { return false; }
+impl AtaDisk {
+    unsafe fn dma_transfer(&self, regs: u16, lba: u64, data: &mut Transfer) -> bool {
+        let (len, reading) = match data {
+            Transfer::Read(b)  => (b.len(), true),
+            Transfer::Write(b) => (b.len(), false),
+        };
+        unsafe {
+            let buffer = DMA_BUFFER as *mut u8;
+            let phys = DMA_BUFFER as u64 - crate::kernel::paging_allocator::get_hhdm_offset();
+            // One entry per page, so none crosses a 64 KB boundary.
+            let table = buffer.add(DMA_BYTES) as *mut u32;
+            for (i, at) in (0..len).step_by(4096).enumerate() {
+                let n = (len - at).min(4096);
+                let last = if at + n == len { 1 << 31 } else { 0 };
+                table.add(i * 2).write_volatile(phys as u32 + at as u32);
+                table.add(i * 2 + 1).write_volatile(n as u32 | last);
+            }
+            if let Transfer::Write(b) = data { core::ptr::copy_nonoverlapping(b.as_ptr(), buffer, len); }
+
+            let direction = if reading { BM_TO_MEMORY } else { 0 };
+            outb(regs + BM_COMMAND, 0);
+            outb(regs + BM_STATUS, inb(regs + BM_STATUS) | 0x06); // clear old results
+            asm!("out dx, eax", in("dx") regs + BM_TABLE, in("eax") phys as u32 + DMA_BYTES as u32,
+                 options(nostack, preserves_flags));
+            outb(regs + BM_COMMAND, direction);
+            let (cmd28, cmd48) = if reading { (CMD_READ_DMA, CMD_READ_DMA48) } else { (CMD_WRITE_DMA, CMD_WRITE_DMA48) };
+            if !self.command(lba, len / 512, cmd28, cmd48) { return false; }
+            outb(regs + BM_COMMAND, direction | BM_START);
+
+            // Done when the drive neither works nor wants to move data. Some
+            // drives take seconds to wake up.
+            let mut ok = false;
+            for _ in 0..30_000_000u32 {
+                let status = disk_inb(self.io_base, OFF_CMD);
+                if status & SR_BSY == 0 && status & (SR_DRQ | SR_ERR) != SR_DRQ {
+                    ok = status & SR_ERR == 0;
+                    break;
+                }
+                if inb(regs + BM_STATUS) & BM_ERROR != 0 { break; }
+            }
+            outb(regs + BM_COMMAND, direction);
+            ok &= inb(regs + BM_STATUS) & BM_ERROR == 0;
+            if ok { if let Transfer::Read(b) = data { core::ptr::copy_nonoverlapping(buffer, b.as_mut_ptr(), len); } }
+            ok
+        }
     }
-    true
 }
 
 /// Returns `true` if disk `idx` (0-3) was detected.

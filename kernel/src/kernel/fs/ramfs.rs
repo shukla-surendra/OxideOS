@@ -68,6 +68,10 @@ pub enum FdBackend {
     Pipe,
     /// /dev/null — writes discard, reads return EOF.
     DevNull,
+    /// /dev/zero — reads give zeros; writes discard.
+    DevZero,
+    /// /dev/random and /dev/urandom — reads give random bytes; writes discard.
+    DevRandom,
     /// /dev/tty  — reads come from stdin ring; writes go to console.
     DevTty,
     /// Open directory; its position is how much of the listing was returned.
@@ -83,8 +87,9 @@ pub enum FdBackend {
 struct OpenFile {
     refs:   u32,
     offset: usize,
-    /// For a directory, its path.
+    /// For a directory, its path, and what was in it when reading it began.
     path:   String,
+    list:   Vec<u8>,
 }
 
 static mut OPEN_FILES: Vec<OpenFile> = Vec::new();
@@ -92,7 +97,7 @@ static mut OPEN_FILES: Vec<OpenFile> = Vec::new();
 /// Record a new open file, held once. Returns the `raw_fd` that stands for it.
 fn new_open_file(offset: usize, path: String) -> i32 {
     let files = unsafe { &mut *(&raw mut OPEN_FILES) };
-    let file = OpenFile { refs: 1, offset, path };
+    let file = OpenFile { refs: 1, offset, path, list: Vec::new() };
     match files.iter().position(|f| f.refs == 0) {
         Some(i) => { files[i] = file; i as i32 }
         None    => { files.push(file); files.len() as i32 - 1 }
@@ -133,6 +138,9 @@ impl FdEntry {
         if let Some(f) = self.open_file() { f.offset = offset; }
     }
 
+    /// The listing of an open directory; `sys/files.rs` fills it.
+    pub fn listing(&self) -> Option<&'static mut Vec<u8>> { self.open_file().map(|f| &mut f.list) }
+
     /// Path of an open directory.
     pub fn dir_path(&self) -> &'static str { self.open_file().map_or("", |f| &f.path) }
 
@@ -147,7 +155,7 @@ impl FdEntry {
                 FdBackend::RamFS | FdBackend::Dir => {
                     if let Some(f) = self.open_file() { f.refs += 1; }
                 }
-                FdBackend::DevNull | FdBackend::DevTty => {}
+                FdBackend::DevNull | FdBackend::DevZero | FdBackend::DevRandom | FdBackend::DevTty => {}
             }
         }
     }
@@ -163,10 +171,10 @@ impl FdEntry {
                 FdBackend::RamFS | FdBackend::Dir => {
                     if let Some(f) = self.open_file() {
                         f.refs = f.refs.saturating_sub(1);
-                        if f.refs == 0 { f.path = String::new(); }
+                        if f.refs == 0 { f.path = String::new(); f.list = Vec::new(); }
                     }
                 }
-                FdBackend::DevNull | FdBackend::DevTty => {}
+                FdBackend::DevNull | FdBackend::DevZero | FdBackend::DevRandom | FdBackend::DevTty => {}
             }
         }
     }
@@ -316,6 +324,8 @@ impl FdTable {
                 return unsafe { crate::kernel::ext2::read_fd(entry.raw_fd, buf) };
             }
             FdBackend::DevNull => return 0,
+            FdBackend::DevZero => { buf.fill(0); return buf.len() as i64; }
+            FdBackend::DevRandom => return if crate::kernel::random::fill(buf) { buf.len() as i64 } else { super::EIO },
             FdBackend::DevTty  => {
                 if buf.is_empty() { return 0; }
                 return match crate::kernel::stdin::pop() {
@@ -358,7 +368,7 @@ impl FdTable {
                 if !entry.writable { return EACCES; }
                 return unsafe { crate::kernel::ext2::write_fd(entry.raw_fd, buf) };
             }
-            FdBackend::DevNull | FdBackend::DevTty => {
+            FdBackend::DevNull | FdBackend::DevZero | FdBackend::DevRandom | FdBackend::DevTty => {
                 // DevNull discards; DevTty mirrors to the output capture path
                 if entry.backend == FdBackend::DevTty {
                     crate::kernel::user_mode::output_write(buf);

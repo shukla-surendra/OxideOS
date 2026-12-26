@@ -151,6 +151,26 @@ pub fn find_device(vendor_id: u16, device_id: u16) -> Option<PciDevice> {
     None
 }
 
+/// The first device of this class and subclass, and its programming interface.
+pub fn find_class(class: u8, subclass: u8) -> Option<(PciDevice, u8)> {
+    for bus in 0..=255u8 {
+        for dev in 0..32u8 {
+            if read32(bus, dev, 0, 0) as u16 == 0xFFFF { continue; }
+            let several = read32(bus, dev, 0, 0x0C) >> 23 & 1 != 0;
+            for func in 0..if several { 8 } else { 1 } {
+                let id = read32(bus, dev, func, 0);
+                if id as u16 == 0xFFFF { continue; }
+                let kind = read32(bus, dev, func, 0x08);
+                if (kind >> 24) as u8 == class && (kind >> 16) as u8 == subclass {
+                    let found = PciDevice { bus, dev, func, vendor: id as u16, device: (id >> 16) as u16 };
+                    return Some((found, (kind >> 8) as u8));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Print every detected PCI device (vendor:device, bus/dev/func) to serial.
 /// Call this once at boot to help diagnose missing hardware.
 pub fn enumerate_to_serial() {

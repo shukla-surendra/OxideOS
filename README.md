@@ -399,7 +399,7 @@ Hello from CPython on OxideOS!
 
 ### Root Disk (where your files live)
 
-The `make run*` targets create `oxide_ext2.img`, a 32 MB ext2 disk, the first
+The `make run*` targets create `oxide_ext2.img`, a 2 GB ext2 disk (it takes only the space in use), the first
 time you use them, and attach it as `/`. Files you save anywhere except `/tmp`
 are still there after a reboot, and rebuilding the OS doesn't touch them.
 Creating it needs `mke2fs` (e2fsprogs); without the disk, OxideOS still boots
@@ -425,7 +425,7 @@ debugfs -w -R "write myfile.txt home/myfile.txt" oxide_ext2.img
 | `make run-x86_64` | QEMU UEFI boot, serial only |
 | `make run-kvm-x86_64` | QEMU with KVM acceleration |
 | `make disk` | Create 4 MB FAT16 data disk (once) |
-| `make ext2-disk` | Create the 32 MB ext2 root disk (the run targets do this for you) |
+| `make ext2-disk` | Create the 2 GB ext2 root disk (the run targets do this for you) |
 | `make smoke-persist` | Test that files survive a reboot |
 | `make clean-ext2` | Delete the root disk **and the files on it** |
 | `make install-image` | Build 192 MB bootable install image |

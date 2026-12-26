@@ -1,0 +1,18 @@
+[package]
+name = "pkg"
+version = "0.1.0"
+edition = "2024"
+description = "Installs ready-made Linux programs from Alpine package repositories"
+
+[[bin]]
+name = "pkg"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+oxide-rt    = { path = "../oxide-rt" }
+oxide-net   = { path = "../oxide-net" }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+sha1        = { version = "0.10", default-features = false, features = ["oid"] }
+sha2        = { version = "0.10", default-features = false, features = ["oid"] }
+rsa         = { version = "0.9", default-features = false }

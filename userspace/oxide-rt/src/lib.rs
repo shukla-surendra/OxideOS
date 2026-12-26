@@ -25,14 +25,15 @@ extern crate alloc;
 
 use core::fmt::{self, Write};
 
-// ── Global bump allocator ─────────────────────────────────────────────────────
+// ── Global allocator ─────────────────────────────────────────────────────
 //
 // Provides a `#[global_allocator]` for all OxideOS user-space programs so they
 // can freely use `alloc::vec::Vec`, `alloc::string::String`, `Box`, etc.
 //
-// Strategy: simple bump allocator backed by the `brk` syscall.
-// Memory is never individually freed; the kernel reclaims everything on exit.
-// Alignment is always satisfied by rounding the bump pointer up.
+// Strategy: sizes are rounded up to a power of two. Freed memory goes on a list
+// for its size and is used again for the same size; new memory is taken from
+// the end of the heap, which grows with the `brk` syscall. Programs have one
+// thread, so there are no locks.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -43,11 +44,27 @@ struct BumpAlloc;
 /// Value 0 means "not yet initialised — call brk(0) on first use".
 static HEAP_PTR: AtomicUsize = AtomicUsize::new(0);
 
+/// For each power of two, the first free block; each starts with the address of
+/// the next one.
+static FREE: [AtomicUsize; 48] = [const { AtomicUsize::new(0) }; 48];
+
+/// Which list a block belongs to; it holds `1 << class` bytes.
+fn class_of(layout: Layout) -> usize {
+    layout.size().max(layout.align()).max(16).next_power_of_two().trailing_zeros() as usize
+}
+
 unsafe impl GlobalAlloc for BumpAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let align = layout.align();
-        let size  = layout.size();
-        if size == 0 { return align as *mut u8; }   // ZST: return non-null
+        let class = class_of(layout);
+        if class >= FREE.len() { return core::ptr::null_mut(); }
+        let free = FREE[class].load(Ordering::Relaxed);
+        if free != 0 {
+            FREE[class].store(unsafe { *(free as *const usize) }, Ordering::Relaxed);
+            return free as *mut u8;
+        }
+        let size  = 1usize << class;
+        // Large blocks need no more than whole pages.
+        let align = size.min(4096).max(layout.align());
 
         // Lazy-initialise: ask the kernel for the current break.
         let current = {
@@ -76,9 +93,24 @@ unsafe impl GlobalAlloc for BumpAlloc {
         aligned as *mut u8
     }
 
-    unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {
-        // Bump allocator — individual frees are no-ops.
-        // All memory is reclaimed when the process exits.
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        let class = class_of(layout);
+        unsafe { *(ptr as *mut usize) = FREE[class].load(Ordering::Relaxed); }
+        FREE[class].store(ptr as usize, Ordering::Relaxed);
+    }
+
+    /// Growing within the block needs no copy.
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let new = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
+        if class_of(new) == class_of(layout) { return ptr; }
+        let to = unsafe { self.alloc(new) };
+        if !to.is_null() {
+            unsafe {
+                core::ptr::copy_nonoverlapping(ptr, to, layout.size().min(new_size));
+                self.dealloc(ptr, layout);
+            }
+        }
+        to
     }
 }
 
@@ -684,6 +716,62 @@ pub fn write(fd: i32, buf: &[u8]) -> i64 {
 #[inline]
 pub fn read(fd: i32, buf: &mut [u8]) -> i64 {
     unsafe { raw::syscall3(sys::READ, fd as u64, buf.as_ptr() as u64, buf.len() as u64) }
+}
+
+/// The Linux system calls, for what the `int 0x80` table does not have.
+/// Results below 0 are Linux error numbers.
+unsafe fn linux(nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        core::arch::asm!("syscall", inlateout("rax") nr => ret,
+            in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d, in("r8") 0, in("r9") 0,
+            lateout("rcx") _, lateout("r11") _, options(nostack));
+    }
+    ret
+}
+
+/// Move to `offset` from the start of an open file.
+pub fn seek(fd: i32, offset: u64) -> i64 {
+    unsafe { linux(8, fd as u64, offset, 0, 0) }
+}
+
+/// Make `path` a symbolic link to `target`.
+pub fn symlink(target: &str, path: &str) -> i64 {
+    with_c_path(target, |t| with_c_path(path, |p| unsafe { linux(88, t, p, 0, 0) }))
+}
+
+/// Give the file at `old` a second name.
+pub fn link(old: &str, new: &str) -> i64 {
+    with_c_path(old, |o| with_c_path(new, |n| unsafe { linux(86, o, n, 0, 0) }))
+}
+
+/// Remove an empty directory.
+pub fn rmdir(path: &str) -> i64 {
+    with_c_path(path, |p| unsafe { linux(84, p, 0, 0, 0) })
+}
+
+/// The kind and permission bits of `path` as in Linux's `st_mode`, without
+/// following a link at its end. `None` if there is nothing.
+pub fn lstat_mode(path: &str) -> Option<u32> {
+    let mut st = [0u32; 36]; // struct stat: 144 bytes, st_mode at 24
+    let r = with_c_path(path, |p| unsafe { linux(6, p, st.as_mut_ptr() as u64, 0, 0) });
+    (r >= 0).then_some(st[6])
+}
+
+/// Set the permission bits of an open file.
+pub fn fchmod(fd: i32, mode: u32) -> i64 {
+    unsafe { linux(91, fd as u64, mode as u64, 0, 0) }
+}
+
+/// Set when an open file was last changed, in seconds since 1970.
+pub fn set_file_time(fd: i32, seconds: u64) -> i64 {
+    let times = [seconds, 0, seconds, 0];
+    unsafe { linux(280, fd as u64, 0, times.as_ptr() as u64, 0) }
+}
+
+/// Write everything that is still in memory to the disk.
+pub fn sync() {
+    unsafe { linux(162, 0, 0, 0, 0) };
 }
 
 /// Create a directory at `path`. Returns 0 on success.

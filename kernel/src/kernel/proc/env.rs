@@ -162,7 +162,7 @@ pub fn write_env_strings(out_buf: &mut [u8]) -> (usize, usize) {
 
 /// Populate the environment with sensible defaults at kernel boot.
 pub fn init_defaults() {
-    setenv(b"PATH",     b"/bin");
+    setenv(b"PATH",     b"/bin:/usr/bin:/sbin:/usr/sbin:/usr/local/bin");
     setenv(b"HOME",     b"/");
     setenv(b"TERM",     b"vt100");
     setenv(b"USER",     b"oxide");

@@ -77,7 +77,7 @@ pub use arch::aarch64::psci as shutdown;
 #[cfg(target_arch = "aarch64")]
 pub use stubs::{
     ata, disk_store, diskfs, ext2, fat, fs, interrupts,
-    kobj, mbr, net, pipe, programs, scheduler, stdin, syscall, user_mode,
+    kobj, mbr, net, pipe, programs, random, scheduler, stdin, syscall, user_mode,
 };
 #[cfg(all(target_arch = "aarch64", feature = "gui"))]
 pub use stubs::{compositor, gui_proc};

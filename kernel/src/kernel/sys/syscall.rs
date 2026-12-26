@@ -669,9 +669,6 @@ impl SyscallRuntime for KernelRuntime {
     fn getdents64_impl(&mut self, fd: i32, buf: &mut [u8]) -> i64 {
         // struct linux_dirent64: d_ino(8) d_off(8) d_reclen(2) d_type(1) d_name(n+1)
         // d_type: 4=DT_DIR, 8=DT_REG, 0=DT_UNKNOWN
-        const DT_UNKNOWN: u8 = 0;
-        const DT_DIR: u8 = 4;
-        const DT_REG: u8 = 8;
 
         unsafe {
             use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
@@ -687,60 +684,25 @@ impl SyscallRuntime for KernelRuntime {
 
             if !matches!(entry.backend, FdBackend::Dir) { return -20; } // ENOTDIR
 
-            // Get the directory path from the entry
-            let path_str = entry.dir_path();
-
-            // Get directory entries as newline-separated names
-            let mut name_buf = [0u8; 2048];
-            let n = crate::kernel::vfs::vfs_readdir(path_str, &mut name_buf);
-            if n < 0 { return n; }
-
-            // `offset` tracks how many bytes of name_buf we've consumed
-            let start_off = entry.offset();
-            let names_slice = &name_buf[..n as usize];
-            let remaining = if start_off < n as usize { &names_slice[start_off..] } else { return 0; };
-
             let mut buf_pos = 0usize;
-            let mut consumed = 0usize;
-            let mut ino: u64 = 1000 + start_off as u64;
-
-            for line in remaining.split(|&b| b == b'\n') {
-                if line.is_empty() { consumed += 1; continue; }
-                let is_dir = line.last() == Some(&b'/');
-                let name = if is_dir { &line[..line.len()-1] } else { line };
-                let name_len = name.len();
-
-                // dirent64 size: 8+8+2+1 = 19 + name_len + 1, rounded up to 8
-                let base = 19 + name_len + 1;
-                let reclen = (base + 7) & !7;
-
-                if buf_pos + reclen > buf.len() { break; }
-
-                // d_ino
-                core::ptr::write_unaligned(buf.as_mut_ptr().add(buf_pos) as *mut u64, ino);
-                // d_off (next entry offset, use consumed+name_len+1)
-                core::ptr::write_unaligned(buf.as_mut_ptr().add(buf_pos + 8) as *mut i64,
-                    (start_off + consumed + line.len() + 1) as i64);
-                // d_reclen
-                core::ptr::write_unaligned(buf.as_mut_ptr().add(buf_pos + 16) as *mut u16,
-                    reclen as u16);
-                // d_type
-                buf[buf_pos + 18] = if is_dir { DT_DIR } else { DT_REG };
-                // d_name (null-terminated)
-                buf[buf_pos + 19..buf_pos + 19 + name_len].copy_from_slice(name);
-                buf[buf_pos + 19 + name_len] = 0;
-                // zero padding
-                for i in (19 + name_len + 1)..reclen {
-                    if buf_pos + i < buf.len() { buf[buf_pos + i] = 0; }
+            loop {
+                let Some((next, name, ino, kind)) = super::files::next_entry(&entry) else { break };
+                // dirent64 size: 8+8+2+1 = 19 + name + NUL, rounded up to 8
+                let reclen = (19 + name.len() + 1).next_multiple_of(8);
+                if buf_pos + reclen > buf.len() {
+                    if buf_pos == 0 { return -22; } // EINVAL: no room for even one
+                    break;
                 }
-
+                let record = &mut buf[buf_pos..buf_pos + reclen];
+                record.fill(0);
+                record[..8].copy_from_slice(&(ino as u64).to_le_bytes());
+                record[8..16].copy_from_slice(&(next as u64).to_le_bytes());
+                record[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
+                record[18] = kind;
+                record[19..19 + name.len()].copy_from_slice(name);
                 buf_pos += reclen;
-                consumed += line.len() + 1; // +1 for the '\n'
-                ino += 1;
+                entry.set_offset(next);
             }
-
-            // Update offset so next call continues where we left off
-            entry.set_offset(start_off + consumed);
 
             buf_pos as i64
         }
@@ -751,7 +713,7 @@ impl SyscallRuntime for KernelRuntime {
             Ok(s)  => s,
             Err(_) => return -22, // EINVAL
         };
-        let path_str = &crate::kernel::vfs::absolute(path_str);
+        let path_str = &match crate::kernel::vfs::locate(path_str, true) { Ok(p) => p, Err(e) => return e };
         crate::kernel::vfs::vfs_readdir(path_str, buf)
     }
 
@@ -760,7 +722,7 @@ impl SyscallRuntime for KernelRuntime {
             Ok(s)  => s,
             Err(_) => return -22,
         };
-        let path_str = &crate::kernel::vfs::absolute(path_str);
+        let path_str = &match crate::kernel::vfs::locate(path_str, false) { Ok(p) => p, Err(e) => return e };
         unsafe { crate::kernel::vfs::vfs_mkdir(path_str) }
     }
 
@@ -769,7 +731,7 @@ impl SyscallRuntime for KernelRuntime {
             Ok(s)  => s,
             Err(_) => return -22,
         };
-        let path_str = &crate::kernel::vfs::absolute(path_str);
+        let path_str = &match crate::kernel::vfs::locate(path_str, true) { Ok(p) => p, Err(e) => return e };
         unsafe { crate::kernel::vfs::vfs_chdir(path_str) }
     }
 
@@ -792,7 +754,7 @@ impl SyscallRuntime for KernelRuntime {
             Ok(s)  => s,
             Err(_) => return -22,
         };
-        let path_str = &crate::kernel::vfs::absolute(path_str);
+        let path_str = &match crate::kernel::vfs::locate(path_str, true) { Ok(p) => p, Err(e) => return e };
         unsafe {
             let out = buf_ptr as *mut crate::kernel::vfs::LinuxStat;
             let r = crate::kernel::vfs::vfs_stat_linux(path_str, out);
@@ -823,6 +785,7 @@ impl SyscallRuntime for KernelRuntime {
                 }
                 FdBackend::Ext2 => crate::kernel::ext2::seek(entry.raw_fd, offset, whence),
                 FdBackend::Object => crate::kernel::kobj::seek(entry.raw_fd, offset, whence),
+                FdBackend::Dir => super::files::seek_dir(&entry, offset, whence),
                 FdBackend::RamFS => {
                     if let Some(fs) = crate::kernel::fs::ramfs::RAMFS.get() {
                         let inode = &fs.inodes[entry.inode_idx];
@@ -889,7 +852,7 @@ impl SyscallRuntime for KernelRuntime {
             Ok(s) => s,
             Err(_) => return -22,
         };
-        let path_str = &crate::kernel::vfs::absolute(path_str);
+        let path_str = &match crate::kernel::vfs::locate(path_str, true) { Ok(p) => p, Err(e) => return e };
         let mut dummy = crate::kernel::vfs::LinuxStat::zeroed();
         unsafe { crate::kernel::vfs::vfs_stat_linux(path_str, &mut dummy) }
     }
@@ -923,20 +886,23 @@ impl SyscallRuntime for KernelRuntime {
         self.truncate_impl(fd, length)
     }
 
-    /// There are no symbolic links but this one, which tells a program where it
-    /// is. The dynamic linker needs that for libraries in the same directory.
     fn readlink_impl(&mut self, path: &[u8], buf_ptr: u64, size: u64) -> i64 {
-        if path != b"/proc/self/exe" { return -22; } // EINVAL: not a link
-        let exe = unsafe { (*(&raw const crate::kernel::scheduler::SCHED)).tasks[crate::kernel::scheduler::CURRENT_PROC_IDX].exe() };
-        let n = exe.len().min(size as usize);
-        if super::syscall_core::validate_user_range(buf_ptr, n as u64).is_err() { return -14; } // EFAULT
-        unsafe { core::ptr::copy_nonoverlapping(exe.as_ptr(), buf_ptr as *mut u8, n); }
-        n as i64
+        super::files::read_link(None, path, buf_ptr, size)
+    }
+
+    fn lstat_impl(&mut self, path: &[u8], buf_ptr: u64) -> i64 {
+        super::files::stat_at(None, path, buf_ptr, false)
+    }
+
+    fn fsync_impl(&mut self, _fd: i32) -> i64 { self.sync_impl() }
+    fn fdatasync_impl(&mut self, _fd: i32) -> i64 { self.sync_impl() }
+    fn sync_impl(&mut self) -> i64 {
+        if unsafe { crate::kernel::ext2::sync() } { 0 } else { crate::kernel::fs::EIO }
     }
 
     fn rmdir_impl(&mut self, path: &[u8]) -> i64 {
         let Ok(name) = core::str::from_utf8(path) else { return -22 };
-        let name = &crate::kernel::vfs::absolute(name);
+        let name = &match crate::kernel::vfs::locate(name, false) { Ok(p) => p, Err(e) => return e };
         if matches!(crate::kernel::vfs::resolve(name), crate::kernel::vfs::Resolved::Fat16 { .. }) {
             // The FAT driver removes empty directories like files.
             return self.unlink_impl(path);
@@ -945,9 +911,10 @@ impl SyscallRuntime for KernelRuntime {
     }
 
     fn fchdir_impl(&mut self, fd: i32) -> i64 {
-        // Stub: we don't track per-fd path info; return success
-        let _ = fd;
-        0
+        match super::files::directory(fd) {
+            Ok(path) => unsafe { crate::kernel::vfs::vfs_chdir(&path) },
+            Err(e)   => e,
+        }
     }
 
     fn getrlimit_impl(&mut self, resource: u32, rlim_ptr: u64) -> i64 {
@@ -1027,7 +994,7 @@ impl SyscallRuntime for KernelRuntime {
             *out = LinuxStat::zeroed();
 
             match entry.backend {
-                FdBackend::DevNull | FdBackend::DevTty => {
+                FdBackend::DevNull | FdBackend::DevZero | FdBackend::DevRandom | FdBackend::DevTty => {
                     *out = LinuxStat::fill_chardev(fd as u64 + 1);
                     0
                 }
@@ -1125,7 +1092,7 @@ impl SyscallRuntime for KernelRuntime {
                         }
                         if (pfd.events & POLLOUT) != 0 { pfd.revents |= POLLOUT; }
                     }
-                    FdBackend::DevNull => {
+                    FdBackend::DevNull | FdBackend::DevZero | FdBackend::DevRandom => {
                         if (pfd.events & POLLIN)  != 0 { pfd.revents |= POLLIN; }
                         if (pfd.events & POLLOUT) != 0 { pfd.revents |= POLLOUT; }
                     }
@@ -1255,7 +1222,7 @@ impl SyscallRuntime for KernelRuntime {
             Ok(s)  => s,
             Err(_) => return -22,
         };
-        let path_str = &crate::kernel::vfs::absolute(path_str);
+        let path_str = &match crate::kernel::vfs::locate(path_str, true) { Ok(p) => p, Err(e) => return e };
         if let crate::kernel::vfs::Resolved::Ext2 { .. } = crate::kernel::vfs::resolve(path_str) {
             return unsafe { crate::kernel::ext2::chmod(path_str.as_bytes(), mode) };
         }
@@ -1281,7 +1248,7 @@ impl SyscallRuntime for KernelRuntime {
             Ok(s)  => s,
             Err(_) => return -22,
         };
-        let path_str = &crate::kernel::vfs::absolute(path_str);
+        let path_str = &match crate::kernel::vfs::locate(path_str, true) { Ok(p) => p, Err(e) => return e };
         if let crate::kernel::vfs::Resolved::Ext2 { .. } = crate::kernel::vfs::resolve(path_str) {
             return unsafe { crate::kernel::ext2::chown(path_str.as_bytes(), uid, gid) };
         }
@@ -1305,7 +1272,7 @@ impl SyscallRuntime for KernelRuntime {
 
     fn unlink_impl(&mut self, path: &[u8]) -> i64 {
         let path_str = match core::str::from_utf8(path) { Ok(s) => s, Err(_) => return -22 };
-        let path_str = &crate::kernel::vfs::absolute(path_str);
+        let path_str = &match crate::kernel::vfs::locate(path_str, false) { Ok(p) => p, Err(e) => return e };
         let r = Self::unlink_file(path_str);
         if r == 0 { crate::kernel::kobj::on_unlink(path_str); }
         r
@@ -1314,8 +1281,8 @@ impl SyscallRuntime for KernelRuntime {
     fn rename_impl(&mut self, old_path: &[u8], new_path: &[u8]) -> i64 {
         let old = match core::str::from_utf8(old_path) { Ok(s) => s, Err(_) => return -22 };
         let new = match core::str::from_utf8(new_path) { Ok(s) => s, Err(_) => return -22 };
-        let old = &crate::kernel::vfs::absolute(old);
-        let new = &crate::kernel::vfs::absolute(new);
+        let old = &match crate::kernel::vfs::locate(old, false) { Ok(p) => p, Err(e) => return e };
+        let new = &match crate::kernel::vfs::locate(new, false) { Ok(p) => p, Err(e) => return e };
 
         let old_fat = matches!(crate::kernel::vfs::resolve(old), crate::kernel::vfs::Resolved::Fat16 { .. });
         let new_fat = matches!(crate::kernel::vfs::resolve(new), crate::kernel::vfs::Resolved::Fat16 { .. });
@@ -1588,7 +1555,7 @@ impl SyscallRuntime for KernelRuntime {
             Ok(s)  => s,
             Err(_) => return -22, // EINVAL
         };
-        let path_str = &crate::kernel::vfs::absolute(path_str);
+        let path_str = &match crate::kernel::vfs::locate(path_str, true) { Ok(p) => p, Err(e) => return e };
         unsafe { crate::kernel::vfs::vfs_open(path_str, flags) }
     }
 
@@ -1903,7 +1870,7 @@ unsafe fn wait_for_change_and_restart_syscall() {
 
 impl KernelRuntime {
     /// Remove the file at an absolute path.
-    fn unlink_file(path_str: &str) -> i64 {
+    pub(super) fn unlink_file(path_str: &str) -> i64 {
         if matches!(crate::kernel::vfs::resolve(path_str), crate::kernel::vfs::Resolved::Fat16 { .. }) {
             if !crate::kernel::ata::is_present() { return -19; } // ENODEV
             return unsafe { crate::kernel::fat::unlink(path_str.as_bytes()) };
@@ -1961,37 +1928,80 @@ impl KernelRuntime {
     /// exec for native programs: `args` is separated by blanks, argv[0] is the
     /// program's name, and the environment is the system's.
     fn exec_native(&mut self, path: &[u8], args: &[u8]) -> i64 {
-        let Some(binary) = Self::find_program(path) else { return -2 }; // ENOENT
         let path = path.trim_ascii_end();
         let name = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
         let mut argv = alloc::vec![name];
         argv.extend(args.split(u8::is_ascii_whitespace).filter(|a| !a.is_empty()));
-        let image = unsafe { crate::kernel::proc::image::build_native(&binary, &argv) };
-        // `exec_image` does not return on success: nothing would free these later.
-        drop(binary);
+        let mut exe = ProgramName::new();
+        let image = match Self::load_program(path, &argv, &mut exe) {
+            Ok((binary, argv)) => {
+                let argv: alloc::vec::Vec<&[u8]> = argv.iter().map(|a| &a[..]).collect();
+                unsafe { crate::kernel::proc::image::build_native(&binary, &argv) }
+            }
+            Err(e) => return e,
+        };
+        // `exec_image` does not return on success: nothing would free this later.
         drop(argv);
-        self.exec_image(path, image, false)
+        self.exec_image(exe.get(), image, false)
     }
 
-    /// The bytes of the program that `path` names.
+    /// Find the program to run for `path`. A script (`#!interpreter argument`)
+    /// is run by its interpreter, which gets the script's path as an argument.
+    /// Notes in `exe` which program it is in the end.
+    fn load_program(
+        path: &[u8], argv: &[&[u8]], exe: &mut ProgramName,
+    ) -> Result<(alloc::borrow::Cow<'static, [u8]>, alloc::vec::Vec<alloc::vec::Vec<u8>>), i64> {
+        use alloc::vec::Vec;
+        const ELOOP: i64 = -40;
+        let mut path: Vec<u8> = path.into();
+        let mut argv: Vec<Vec<u8>> = argv.iter().map(|a| a.to_vec()).collect();
+        for _ in 0..5 {
+            let binary = Self::find_program(&path).ok_or(crate::kernel::fs::ENOENT)?;
+            let Some(line) = binary.strip_prefix(b"#!") else {
+                exe.set(&path);
+                return Ok((binary, argv));
+            };
+            let line = &line[..line.len().min(255)];
+            let line = line.split(|&b| b == b'\n').next().unwrap().trim_ascii();
+            // What follows the interpreter is one argument, blanks and all.
+            let mut parts = line.splitn(2, u8::is_ascii_whitespace);
+            let interpreter = parts.next().filter(|i| !i.is_empty()).ok_or(-8i64)?; // ENOEXEC
+            let mut new: Vec<Vec<u8>> = alloc::vec![interpreter.into()];
+            new.extend(parts.next().map(|a| a.trim_ascii().into()));
+            new.push(path);
+            new.extend(argv.into_iter().skip(1));
+            argv = new;
+            path = interpreter.into();
+        }
+        Err(ELOOP)
+    }
+
+    /// The bytes of the program that `path` names. A bare name means a built-in
+    /// program first, then what is installed; a path means the file there, and
+    /// only if there is none the built-in program that `/bin/<name>` stands for.
     fn find_program(path: &[u8]) -> Option<alloc::borrow::Cow<'static, [u8]>> {
         use alloc::format;
         use crate::kernel::fs::rootfs;
+        use crate::kernel::programs::find as built_in;
+        const DIRS: [&str; 5] = ["/bin", "/usr/bin", "/sbin", "/usr/sbin", "/usr/local/bin"];
         let path = core::str::from_utf8(path).ok()?.trim_end_matches('\0');
+        let installed = |path: &str| rootfs::read(path).filter(|d| !d.is_empty()).map(Into::into);
 
-        // 1. Built-in registry (embedded binaries — no disk needed).
-        let short = path.trim_start_matches('/').trim_start_matches("bin/");
-        if let Some(b) = crate::kernel::programs::find(short) { return Some(b.into()); }
+        // 1. The built-in programs and the root filesystem.
+        let abs = if path.contains('/') { crate::kernel::vfs::locate(path, true).ok()? } else { format!("/bin/{path}") };
+        let found = if path.contains('/') {
+            let name = path.trim_start_matches('/');
+            let name = name.strip_prefix("usr/").unwrap_or(name);
+            installed(&abs).or_else(|| built_in(name.strip_prefix("bin/").unwrap_or(name)).map(Into::into))
+        } else {
+            built_in(path).map(Into::into).or_else(|| DIRS.iter().find_map(|d| installed(&format!("{d}/{path}"))))
+        };
+        if found.is_some() { return found; }
 
-        // 2. A file on the root filesystem: the path as given, or for a bare
-        // name, a program installed in /bin.
-        let abs = if path.contains('/') { crate::kernel::vfs::absolute(path) } else { format!("/bin/{path}") };
-        if let Some(data) = rootfs::read(&abs).filter(|d| !d.is_empty()) { return Some(data.into()); }
-
-        // 3. FAT16
+        // 2. FAT16
         if abs.starts_with("/disk/") { return Self::read_fat(&abs).map(Into::into); }
 
-        // 4. PATH fallback: bare names (e.g. "python3") are looked up on the
+        // 3. PATH fallback: bare names (e.g. "python3") are looked up on the
         // FAT disk as `/disk/<name>` and `/disk/<name>.elf`. This lets large
         // optional interpreters (CPython, etc.) ship as plain files on the
         // disk image instead of being baked into the kernel binary.
@@ -2047,7 +2057,7 @@ impl KernelRuntime {
         let mut exe = [0u8; crate::kernel::scheduler::CWD_MAX];
         let exe = {
             let path = core::str::from_utf8(path).unwrap_or("").trim_end_matches('\0');
-            let abs = if path.contains('/') { crate::kernel::vfs::absolute(path) } else { path.into() };
+            let abs = if path.contains('/') { crate::kernel::vfs::locate(path, true).unwrap_or_default() } else { path.into() };
             let len = abs.len().min(exe.len());
             exe[..len].copy_from_slice(&abs.as_bytes()[..len]);
             &exe[..len]
@@ -2096,6 +2106,18 @@ impl KernelRuntime {
     }
 }
 
+/// A program's path, kept off the heap because a successful exec never frees.
+struct ProgramName { bytes: [u8; 256], len: usize }
+
+impl ProgramName {
+    fn new() -> Self { Self { bytes: [0; 256], len: 0 } }
+    fn set(&mut self, path: &[u8]) {
+        self.len = path.len().min(self.bytes.len());
+        self.bytes[..self.len].copy_from_slice(&path[..self.len]);
+    }
+    fn get(&self) -> &[u8] { &self.bytes[..self.len] }
+}
+
 /// `execve` as Linux programs call it: `argv` and `envp` are arrays of string
 /// pointers, ended by a null one. Returns only if it fails.
 pub unsafe fn linux_execve(path: u64, argv: u64, envp: u64) -> i64 {
@@ -2111,13 +2133,18 @@ pub unsafe fn linux_execve(path: u64, argv: u64, envp: u64) -> i64 {
         unsafe { (*(&raw const SCHED)).tasks[CURRENT_PROC_IDX].exe() }
     } else { path };
 
-    let Some(binary) = KernelRuntime::find_program(path) else { return crate::kernel::fs::ENOENT };
-    let image = unsafe { crate::kernel::proc::image::build(&binary, &args, &env) };
+    let mut exe = ProgramName::new();
+    let image = match KernelRuntime::load_program(path, &args, &mut exe) {
+        Ok((binary, argv)) => {
+            let argv: alloc::vec::Vec<&[u8]> = argv.iter().map(|a| &a[..]).collect();
+            unsafe { crate::kernel::proc::image::build(&binary, &argv, &env) }
+        }
+        Err(e) => return e,
+    };
     // As in `exec_native`: what follows does not return.
-    drop(binary);
     drop(args);
     drop(env);
-    match runtime.exec_image(path, image, true) {
+    match runtime.exec_image(exe.get(), image, true) {
         -1 => -8,  // ENOEXEC
         -4 => -12, // ENOMEM
         e  => e,

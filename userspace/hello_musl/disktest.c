@@ -1,0 +1,295 @@
+/* Tests of the disk's file system: links, directories, times, big files and
+ * the calls that start from an open directory. Needs an ext2 root.
+ *
+ *   disktest          run everything, and leave some files behind
+ *   disktest check    after a restart: are they still as they were? */
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static int failures;
+#define CHECK(x) do { if (!(x)) { failures++; \
+    printf("  line %d: %s (errno %d)\n", __LINE__, #x, errno); } } while (0)
+#define FAILS(x, e) do { errno = 0; CHECK((x) == -1 && errno == (e)); } while (0)
+#define RUN(x) do { printf("disktest: %s\n", #x); x; } while (0)
+
+static char block[65536];
+
+static int put(const char *path, const char *text)
+{
+    int f = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    ssize_t n = write(f, text, strlen(text));
+    close(f);
+    return n == (ssize_t)strlen(text);
+}
+
+static int holds(const char *path, const char *text)
+{
+    char got[256];
+    int f = open(path, O_RDONLY);
+    ssize_t n = read(f, got, sizeof got);
+    close(f);
+    return n == (ssize_t)strlen(text) && memcmp(got, text, n) == 0;
+}
+
+static void links(void)
+{
+    char buf[256], longer[200];
+    struct stat a, b;
+    CHECK(put("real", "hello"));
+    CHECK(symlink("real", "soft") == 0 && holds("soft", "hello"));
+    CHECK(readlink("soft", buf, sizeof buf) == 4 && memcmp(buf, "real", 4) == 0);
+    CHECK(readlink("soft", buf, 2) == 2);
+    FAILS(readlink("real", buf, sizeof buf), EINVAL);
+    FAILS(readlink("none", buf, sizeof buf), ENOENT);
+    CHECK(lstat("soft", &a) == 0 && S_ISLNK(a.st_mode) && a.st_size == 4);
+    CHECK(stat("soft", &a) == 0 && S_ISREG(a.st_mode) && stat("real", &b) == 0 && a.st_ino == b.st_ino);
+    FAILS(symlink("x", "soft"), EEXIST);
+    FAILS(open("soft", O_RDONLY | O_NOFOLLOW), ELOOP);
+    /* writing goes through the link, also to a file that isn't there yet */
+    CHECK(put("soft", "changed") && holds("real", "changed"));
+    CHECK(symlink("later", "dangling") == 0);
+    FAILS(open("dangling", O_RDONLY), ENOENT);
+    FAILS(open("dangling", O_WRONLY | O_CREAT | O_EXCL, 0644), EEXIST);
+    CHECK(put("dangling", "new") && holds("later", "new"));
+
+    /* directories, and `..` behind a link */
+    CHECK(mkdir("d", 0755) == 0 && mkdir("d/sub", 0755) == 0 && put("d/sub/f", "deep") && put("d/up", "up"));
+    CHECK(symlink("d/sub", "dir") == 0 && holds("dir/f", "deep") && holds("dir/../up", "up"));
+    CHECK(symlink("/d2/sub", "abs") == 0);
+    FAILS(rmdir("dir"), ENOTDIR);
+    CHECK(lstat("dir", &a) == 0 && S_ISLNK(a.st_mode) && lstat("dir/", &a) == 0 && S_ISDIR(a.st_mode));
+    CHECK(chdir("dir") == 0 && getcwd(buf, sizeof buf) && strstr(buf, "/d/sub") && chdir("../..") == 0);
+    CHECK(symlink("/tmp", "tmp") == 0 && put("tmp/disktest.x", "ram") && holds("/tmp/disktest.x", "ram"));
+    unlink("/tmp/disktest.x");
+
+    /* loops, chains and long targets */
+    CHECK(symlink("two", "one") == 0 && symlink("one", "two") == 0);
+    FAILS(open("one", O_RDONLY), ELOOP);
+    CHECK(symlink("soft", "chain") == 0 && holds("chain", "changed"));
+    memset(longer, 'n', sizeof longer);
+    longer[150] = 0;
+    CHECK(put(longer, "long") && symlink(longer, "longlink") == 0 && holds("longlink", "long"));
+    CHECK(readlink("longlink", buf, sizeof buf) == 150 && memcmp(buf, longer, 150) == 0);
+
+    /* removing and renaming mean the link, not what it leads to */
+    CHECK(unlink("soft") == 0 && holds("real", "changed"));
+    CHECK(rename("longlink", "moved") == 0 && lstat("moved", &a) == 0 && S_ISLNK(a.st_mode));
+
+    /* several names for one file */
+    CHECK(link("real", "hard") == 0 && stat("hard", &a) == 0 && a.st_nlink == 2);
+    CHECK(put("hard", "both") && holds("real", "both") && unlink("real") == 0 && holds("hard", "both"));
+    CHECK(stat("hard", &a) == 0 && a.st_nlink == 1);
+    FAILS(link("d", "d3"), EPERM);
+    FAILS(link("hard", "/tmp/hard"), EXDEV);
+}
+
+static int by_name(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+
+static void directories(void)
+{
+    enum { N = 700 };
+    char name[64], *seen[N + 10];
+    int n = 0, types = 1;
+    CHECK(mkdir("many", 0755) == 0);
+    FAILS(mkdir("many", 0755), EEXIST);
+    for (int i = 0; i < N; i++) {
+        sprintf(name, "many/library-number-%04d.so", i);
+        CHECK(i % 7 ? put(name, "x") : symlink("elsewhere", name) == 0);
+    }
+    DIR *d = opendir("many");
+    CHECK(d != NULL);
+    for (struct dirent *e; d && (e = readdir(d));) {
+        if (e->d_name[0] == '.' || n >= N + 10) continue;
+        types &= e->d_type == (atoi(e->d_name + 15) % 7 ? DT_REG : DT_LNK);
+        seen[n++] = strdup(e->d_name);
+    }
+    CHECK(n == N && types);
+    qsort(seen, n, sizeof *seen, by_name);
+    for (int i = 0; i < n; i++) {
+        sprintf(name, "library-number-%04d.so", i);
+        CHECK(strcmp(seen[i], name) == 0);
+        free(seen[i]);
+    }
+    /* Going through a list while deleting what is in it. */
+    rewinddir(d);
+    n = 0;
+    for (struct dirent *e; d && (e = readdir(d));)
+        if (e->d_name[0] != '.') n += unlinkat(dirfd(d), e->d_name, 0) == 0;
+    closedir(d);
+    CHECK(n == N && rmdir("many") == 0);
+
+    CHECK(mkdir("full", 0755) == 0 && put("full/x", "x") && mkdir("empty", 0755) == 0);
+    FAILS(rmdir("full"), ENOTEMPTY);
+    FAILS(unlink("empty"), EISDIR);
+    FAILS(rename("empty", "full"), ENOTEMPTY);
+    CHECK(rename("full", "empty") == 0 && holds("empty/x", "x"));
+    FAILS(rename("empty", "empty/inside"), EINVAL);
+    FAILS(open("empty/x/y", O_RDONLY), ENOENT); /* ENOTDIR on Linux */
+}
+
+static void relative(void)
+{
+    struct stat a;
+    char buf[64];
+    int d = open("d", O_RDONLY | O_DIRECTORY);
+    CHECK(d >= 0);
+    FAILS(open("hard", O_RDONLY | O_DIRECTORY), ENOTDIR);
+    FAILS(open("d", O_WRONLY), EISDIR);
+    CHECK(mkdirat(d, "at", 0700) == 0 && fstatat(d, "at", &a, 0) == 0 && (a.st_mode & 0777) == 0700);
+    int f = openat(d, "at/file", O_WRONLY | O_CREAT | O_EXCL, 0755);
+    CHECK(f >= 0 && write(f, "at", 2) == 2);
+    CHECK(fchmod(f, 0640) == 0 && fstat(f, &a) == 0 && (a.st_mode & 0777) == 0640);
+    CHECK(fstatat(f, "", &a, AT_EMPTY_PATH) == 0 && a.st_size == 2);
+    struct timespec t[2] = { { 1000000000, 0 }, { 1234567890, 0 } };
+    CHECK(futimens(f, t) == 0);
+    close(f);
+    CHECK(holds("d/at/file", "at") && stat("d/at/file", &a) == 0 && a.st_mtime == 1234567890 && a.st_atime == 1000000000);
+    CHECK(symlinkat("file", d, "at/link") == 0 && readlinkat(d, "at/link", buf, sizeof buf) == 4);
+    CHECK(linkat(d, "at/file", AT_FDCWD, "linked", 0) == 0 && holds("linked", "at"));
+    CHECK(renameat(d, "at/file", AT_FDCWD, "from-at") == 0 && holds("from-at", "at"));
+    CHECK(faccessat(d, "sub/f", R_OK, 0) == 0);
+    FAILS(faccessat(d, "sub/f", X_OK, 0), EACCES);
+    CHECK(unlinkat(d, "at/link", 0) == 0 && unlinkat(d, "at", AT_REMOVEDIR) == 0);
+    CHECK(fchdir(d) == 0 && holds("up", "up") && chdir("..") == 0);
+    close(d);
+    FAILS(openat(d, "up", O_RDONLY), EBADF);
+}
+
+/* Past the blocks that the inode knows itself, with a hole. */
+static void big_files(void)
+{
+    enum { MB = 24 };
+    struct stat a;
+    struct timespec from, to;
+    clock_gettime(CLOCK_MONOTONIC, &from);
+    int f = open("big", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    for (int i = 0; i < MB * 16; i++) {
+        memset(block, i * 31 + 1, sizeof block);
+        CHECK(write(f, block, sizeof block) == sizeof block);
+    }
+    CHECK(fsync(f) == 0);
+    int good = lseek(f, 0, SEEK_SET) == 0;
+    for (int i = 0; i < MB * 16; i++) {
+        /* in odd pieces */
+        good &= read(f, block, 5000) == 5000 && read(f, block + 5000, sizeof block - 5000) == sizeof block - 5000;
+        good &= block[0] == (char)(i * 31 + 1) && !memcmp(block, block + 1, sizeof block - 1);
+    }
+    CHECK(good && read(f, block, 1) == 0);
+    clock_gettime(CLOCK_MONOTONIC, &to);
+    printf("  %d MB written and read in %ld ms\n", MB, (to.tv_sec - from.tv_sec) * 1000 + (to.tv_nsec - from.tv_nsec) / 1000000);
+    CHECK(pwrite(f, "end", 3, 100L << 20) == 3 && fstat(f, &a) == 0 && a.st_size == (100L << 20) + 3);
+    CHECK(a.st_blocks * 512 < 30L << 20);
+    CHECK(pread(f, block, 8, 50L << 20) == 8 && !block[0] && !block[7]);
+    CHECK(ftruncate(f, 5L << 20) == 0 && pread(f, block, 1, 5L << 20) == 0);
+    CHECK(pread(f, block, 1, (5L << 20) - 1) == 1 && block[0] == (char)(79 * 31 + 1));
+    close(f);
+}
+
+static void space(void)
+{
+    struct statvfs before, during, after;
+    CHECK(statvfs(".", &before) == 0 && before.f_blocks > 0 && before.f_bfree > 0);
+    int f = open("room", O_WRONLY | O_CREAT, 0644);
+    for (int i = 0; i < 16; i++) CHECK(write(f, block, sizeof block) == sizeof block);
+    CHECK(statvfs(".", &during) == 0 && before.f_bfree - during.f_bfree >= (1 << 20) / before.f_bsize);
+    unlink("room"); /* its space is free only when it is closed */
+    CHECK(statvfs(".", &after) == 0 && after.f_bfree == during.f_bfree);
+    close(f);
+    CHECK(statvfs(".", &after) == 0 && after.f_bfree == before.f_bfree);
+}
+
+static int run(const char *path, char *const argv[], char *out, size_t size)
+{
+    int p[2], status = -1;
+    pipe(p);
+    if (fork() == 0) {
+        dup2(p[1], 1);
+        close(p[0]);
+        close(p[1]);
+        execv(path, argv);
+        _exit(127);
+    }
+    close(p[1]);
+    size_t n = 0;
+    for (ssize_t r; n < size - 1 && (r = read(p[0], out + n, size - 1 - n)) > 0;) n += r;
+    out[n] = 0;
+    close(p[0]);
+    wait(&status);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static void scripts(const char *self)
+{
+    char text[128], out[256];
+    char *argv[] = { "script", "last", NULL };
+    snprintf(text, sizeof text, "#! %s show me\nnothing\n", self);
+    CHECK(put("script", text) && chmod("script", 0755) == 0);
+    CHECK(run("./script", argv, out, sizeof out) == 0 && strcmp(out, "[show me][./script][last]") == 0);
+    CHECK(put("again", "#!./script\n") && run("./again", argv, out, sizeof out) == 0);
+    CHECK(strcmp(out, "[show me][./script][./again][last]") == 0);
+    CHECK(put("bad", "#!/no/such\n") && run("./bad", argv, out, sizeof out) == 127);
+}
+
+static void devices(void)
+{
+    unsigned char a[32] = { 1 }, b[32] = { 1 };
+    struct stat st;
+    int f = open("/dev/zero", O_RDONLY);
+    CHECK(read(f, a, sizeof a) == sizeof a && !a[0] && !a[31]);
+    close(f);
+    f = open("/dev/urandom", O_RDONLY);
+    CHECK(read(f, a, sizeof a) == sizeof a && read(f, b, sizeof b) == sizeof b && memcmp(a, b, sizeof a));
+    close(f);
+    CHECK(stat("/dev/null", &st) == 0 && S_ISCHR(st.st_mode) && stat("/dev", &st) == 0 && S_ISDIR(st.st_mode));
+    FAILS(open("/dev/nothing", O_RDWR), ENOENT);
+}
+
+static void check(void)
+{
+    struct stat a;
+    char buf[256];
+    CHECK(holds("hard", "both") && holds("chain2", "both") && holds("dir/f", "deep") && holds("moved", "long"));
+    CHECK(readlink("moved", buf, sizeof buf) == 150);
+    CHECK(stat("from-at", &a) == 0 && a.st_mtime == 1234567890 && (a.st_mode & 0777) == 0640 && a.st_nlink == 2);
+    int f = open("big", O_RDONLY), good = 1;
+    for (int i = 0; i < 80; i++)
+        good &= read(f, block, sizeof block) == sizeof block && block[9] == (char)(i * 31 + 1) && !memcmp(block, block + 1, sizeof block - 1);
+    CHECK(good && read(f, block, 1) == 0);
+    close(f);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && strncmp(argv[1], "show", 4) == 0) {
+        for (int i = 1; i < argc; i++) printf("[%s]", argv[i]);
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "check") == 0) {
+        CHECK(chdir("/disktest") == 0);
+        check();
+    } else {
+        CHECK(mkdir("/disktest", 0755) == 0 && chdir("/disktest") == 0);
+        RUN(links());
+        RUN(directories());
+        RUN(relative());
+        RUN(big_files());
+        RUN(space());
+        RUN(scripts("/bin/disktest"));
+        RUN(devices());
+        CHECK(symlink("hard", "chain2") == 0);
+        check();
+    }
+    puts(failures ? "disktest: FAILED" : "disktest: ALL OK");
+    return failures != 0;
+}

@@ -140,6 +140,7 @@ unsafe fn outb(port: u16, val: u8) {
 pub fn poweroff() -> ! {
     unsafe {
         SERIAL_PORT.write_str("OxideOS: shutting down...\n");
+        crate::kernel::ata::flush_all();
 
         // Try hypervisor-specific ports first — these are safe I/O writes and
         // don't touch ACPI tables in physical memory that may not be HHDM-mapped.
@@ -165,6 +166,7 @@ pub fn poweroff() -> ! {
 pub fn reboot() -> ! {
     unsafe {
         SERIAL_PORT.write_str("OxideOS: rebooting...\n");
+        crate::kernel::ata::flush_all();
         for _ in 0..0xFF_FFFFu32 {
             let status: u8;
             asm!("in al, 0x64", out("al") status, options(nostack, nomem));

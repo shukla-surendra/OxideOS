@@ -74,9 +74,9 @@ override IMAGE_NAME  := oxide_os-$(KARCH)
 override DISK_IMAGE  := oxide_disk.img
 # Size of the FAT16 disk image in 512-byte sectors (4 MB = 8192 sectors).
 override DISK_SECTORS := 8192
-# ext2 root disk image (32 MB). OxideOS mounts it at / so files persist.
+# ext2 root disk image (2 GB; the file only takes what is in use). OxideOS mounts it at / so files persist.
 override EXT2_IMAGE  := oxide_ext2.img
-override EXT2_SIZE_MB := 32
+override EXT2_SIZE_MB := 2048
 # Installable single-disk image (MBR, BIOS+UEFI bootable).
 # Partition 1 (type EF, 64 MB): EFI System — Limine + kernel.
 # Partition 2 (type 06, 64 MB): FAT16 data — mounted at /disk.
@@ -134,7 +134,7 @@ ext2-disk: $(EXT2_IMAGE)
 
 $(EXT2_IMAGE) smoke-root.img:
 	@test -n "$(MKE2FS)" || { echo "mke2fs not found: install e2fsprogs (apt/brew install e2fsprogs)"; exit 1; }
-	dd if=/dev/zero bs=1048576 count=$(EXT2_SIZE_MB) of=$@.tmp
+	dd if=/dev/zero bs=1048576 count=0 seek=$(EXT2_SIZE_MB) of=$@.tmp
 	$(MKE2FS) -q -t ext2 -b 4096 -L OXIDEEXT2 $@.tmp
 	mv $@.tmp $@
 
