@@ -99,6 +99,8 @@ impl PageTable {
 
 /// Physical frames below this index are never handed out (first 32 MB).
 const LOW_GUARD_FRAMES: usize = 8192; // 8192 * 4096 = 32 MB
+/// Devices with 32-bit DMA addresses can only reach frames below this (4 GB).
+const DMA_FRAMES: usize = 1 << 20;
 const HHDM_BASE: u64 = 0xFFFF_8000_0000_0000;
 
 /// Bitmap + per-frame refcount covering physical frames `0..max_frames`,
@@ -318,7 +320,7 @@ impl PhysicalFrameAllocator {
         if count == 0 { return None; }
         let mut run_start = 0usize;
         let mut run_len   = 0usize;
-        for frame in 0..self.max_frames {
+        for frame in 0..self.max_frames.min(DMA_FRAMES) {
             if self.is_free(frame) {
                 if run_len == 0 { run_start = frame; }
                 run_len += 1;
