@@ -54,7 +54,7 @@ pub unsafe fn run() -> ! {
         }
 
         unsafe { net::poll(); }
-        cpu::wait_for_interrupt();
+        if !scheduler::has_more_to_run() { cpu::wait_for_interrupt(); }
     }
 }
 

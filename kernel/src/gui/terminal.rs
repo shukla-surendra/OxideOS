@@ -1515,6 +1515,16 @@ impl TerminalApp {
 
     /// Left button released: a non-empty selection is copied to the clipboard
     /// (select-to-copy); a plain click clears it. Returns true to redraw.
+    /// Scroll the history; positive `lines` go towards the newest output.
+    pub fn scroll_lines(&mut self, lines: i32) {
+        let max = self.history.len().saturating_sub(1);
+        self.scroll_offset = if lines < 0 {
+            (self.scroll_offset + lines.unsigned_abs() as usize).min(max)
+        } else {
+            self.scroll_offset.saturating_sub(lines as usize)
+        };
+    }
+
     pub fn mouse_up(&mut self) -> bool {
         if !self.selecting { return false; }
         self.selecting = false;

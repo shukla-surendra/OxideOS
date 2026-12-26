@@ -10,10 +10,9 @@ use core::arch::asm;
 pub use super::syscall_core::{Syscall, SyscallRequest, SyscallResult, SystemInfo};
 use super::syscall_core::{dispatch, SyscallRuntime};
 
-/// Log every syscall by name to serial.  Off in headless builds, where the
-/// serial port is the user's terminal and polling syscalls (getchar/sleep
-/// every 10 ms) would bury the shell's output.
-const SYSCALL_TRACE_LOGGING: bool = cfg!(feature = "gui");
+/// Log every syscall by name to serial. For debugging only: the serial port is
+/// slow, and a program like the browser makes thousands of calls a second.
+const SYSCALL_TRACE_LOGGING: bool = false;
 
 struct KernelRuntime;
 
@@ -225,66 +224,36 @@ impl SyscallRuntime for KernelRuntime {
     fn mmap_anon(&mut self, _hint: u64, len: u64) -> i64 {
         if len == 0 { return -22; } // EINVAL
         unsafe {
-            use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX, MmapRegion, MAX_MMAP_REGIONS};
+            use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX};
             use crate::kernel::paging_allocator as pa;
 
-            const USER_MMAP_BASE: u64 = 0x0800_0000;
-            const PAGE_SIZE: u64 = 4096;
-
-            let sched = &raw mut SCHED;
-            let idx   = CURRENT_TASK_IDX;
-            let cr3   = (*sched).tasks[idx].cr3;
-
-            let base = {
-                let end = (*sched).tasks[idx].mmap_end;
-                if end == 0 { USER_MMAP_BASE } else { end }
-            };
-
-            let pages = ((len + PAGE_SIZE - 1) / PAGE_SIZE) as usize;
-
-            if pa::map_user_region_in(cr3, base, pages, true, false).is_err() {
-                return -12; // ENOMEM
+            let task  = &raw mut (*(&raw mut SCHED)).tasks[CURRENT_TASK_IDX];
+            let pages = len.div_ceil(4096);
+            let Some(base) = (*task).mmap.reserve(pages) else { return -12 }; // ENOMEM
+            if pa::map_user_region_in((*task).cr3, base, pages as usize, true, false).is_err() {
+                pa::unmap_user_region_in((*task).cr3, base, pages as usize);
+                (*task).mmap.release(base, pages);
+                return -12;
             }
-
-            let new_end = base + pages as u64 * PAGE_SIZE;
-            (*sched).tasks[idx].mmap_end = new_end;
-
-            // Record this region for munmap.
-            let nr = (*sched).tasks[idx].mmap_nregions;
-            if nr < MAX_MMAP_REGIONS {
-                (*sched).tasks[idx].mmap_regions[nr] = MmapRegion { virt: base, pages: pages as u32, _pad: 0 };
-                (*sched).tasks[idx].mmap_nregions = nr + 1;
-            }
-
             base as i64
         }
     }
 
     fn munmap_impl(&mut self, addr: u64, len: u64) -> i64 {
-        if len == 0 { return -22; } // EINVAL
+        if len == 0 || addr % 4096 != 0 { return -22; } // EINVAL
+        // Only mmap memory can be unmapped here; this also bounds the walk.
+        use crate::kernel::proc::mmap::{BASE, LIMIT};
+        let end = addr.saturating_add(len).min(LIMIT);
+        let addr = addr.max(BASE);
+        if addr >= end { return 0; }
         unsafe {
-            use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX, MmapRegion, MAX_MMAP_REGIONS};
+            use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX};
             use crate::kernel::paging_allocator as pa;
 
-            const PAGE_SIZE: u64 = 4096;
-
-            let sched = &raw mut SCHED;
-            let idx   = CURRENT_TASK_IDX;
-            let cr3   = (*sched).tasks[idx].cr3;
-            let pages = ((len + PAGE_SIZE - 1) / PAGE_SIZE) as usize;
-
-            pa::unmap_user_region_in(cr3, addr, pages);
-
-            // Remove from the tracked region list (swap-remove).
-            let nr = (*sched).tasks[idx].mmap_nregions;
-            for i in 0..nr {
-                if (*sched).tasks[idx].mmap_regions[i].virt == addr {
-                    (*sched).tasks[idx].mmap_regions[i] = (*sched).tasks[idx].mmap_regions[nr - 1];
-                    (*sched).tasks[idx].mmap_regions[nr - 1] = MmapRegion::empty();
-                    (*sched).tasks[idx].mmap_nregions = nr - 1;
-                    break;
-                }
-            }
+            let task  = &raw mut (*(&raw mut SCHED)).tasks[CURRENT_TASK_IDX];
+            let pages = (end - addr).div_ceil(4096);
+            pa::unmap_user_region_in((*task).cr3, addr, pages as usize);
+            (*task).mmap.release(addr, pages);
             0
         }
     }
@@ -1615,6 +1584,12 @@ impl SyscallRuntime for KernelRuntime {
     }
 
     #[cfg(feature = "gui")]
+    fn gui_blit_impl(&mut self, pid: u64, win_id: u32, pixels: &[u32], stride: u32,
+                     x: u32, y: u32, w: u32, h: u32) -> i64 {
+        unsafe { crate::kernel::gui_proc::blit(pid as u32, win_id, pixels, stride, x, y, w, h) }
+    }
+
+    #[cfg(feature = "gui")]
     fn clipboard_set_impl(&mut self, data: &[u8]) -> i64 {
         crate::gui::clipboard::set(data);
         0
@@ -1636,6 +1611,10 @@ impl SyscallRuntime for KernelRuntime {
 
     fn install_begin_impl(&mut self, keep_files: bool) -> i64 {
         unsafe { crate::kernel::installer::do_install(keep_files) }
+    }
+
+    fn random_impl(&mut self, buf: &mut [u8]) -> bool {
+        crate::kernel::random::fill(buf)
     }
 
     fn dns_resolve_impl(&mut self, hostname: &[u8]) -> i64 {
@@ -1919,6 +1898,11 @@ impl KernelRuntime {
             (*task).fd_table.entries[1] = saved_std[1];
             (*task).fd_table.entries[2] = saved_std[2];
             (*task).output_len  = 0;
+            // The new image has none of the old one's memory or registers.
+            (*task).heap_end    = 0;
+            (*task).fs_base     = 0;
+            (*task).mmap        = crate::kernel::proc::mmap::MmapTable::new();
+            (*task).fpu         = crate::kernel::proc::fpu::FpuState::new();
         }
 
         // Free old page table (user half only; kernel half is shared).

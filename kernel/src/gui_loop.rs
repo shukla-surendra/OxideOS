@@ -269,16 +269,20 @@ pub unsafe fn run_gui_with_mouse(
                         quick_settings.close(); start_menu.close();
                         needs_redraw = true;
                     } else if let Some(name) = prog_name {
-                        spawn_program(name, &mut terminals, &mut notepads, &mut file_managers, graphics, unsafe { &mut *wm });
-                        notifications.push(name, "Application started", 0xFF26A269);
+                        match spawn_program(name, &mut terminals, &mut notepads, &mut file_managers, graphics, unsafe { &mut *wm }) {
+                            Ok(()) => notifications.push(name, "Application started", 0xFF26A269),
+                            Err(e) => notifications.push(name, &alloc::format!("Could not start: {e}"), 0xFFE01B24),
+                        }
                         needs_redraw = true;
                     } else if sm_action == 1 { shutdown::poweroff();
                     } else if sm_action == 2 { shutdown::reboot();
                     } else if sm_consumed { needs_redraw = true;
                     } else if launcher_app.visible {
                         if let Some(prog) = launcher_app.handle_click(mx64, my64, screen_h) {
-                            spawn_program(prog, &mut terminals, &mut notepads, &mut file_managers, graphics, unsafe { &mut *wm });
-                            notifications.push(prog, "Application started", 0xFF26A269);
+                            match spawn_program(prog, &mut terminals, &mut notepads, &mut file_managers, graphics, unsafe { &mut *wm }) {
+                                Ok(()) => notifications.push(prog, "Application started", 0xFF26A269),
+                                Err(e) => notifications.push(prog, &alloc::format!("Could not start: {e}"), 0xFFE01B24),
+                            }
                         }
                         needs_redraw = true;
                     } else if net_probe.is_button_hit(unsafe { &*wm }, sysinfo_window_id, mx64, my64) {
@@ -327,6 +331,24 @@ pub unsafe fn run_gui_with_mouse(
                 }
             }
 
+            // The wheel scrolls the window under the pointer.
+            let wheel = mouse::take_wheel();
+            if wheel != 0 {
+                if let Some(wid) = content_window_at(unsafe { &*wm }, mx as u64, my as u64) {
+                    if gui_proc::is_proc_window(wid as u32) {
+                        for _ in 0..wheel.unsigned_abs().min(8) {
+                            unsafe { gui_proc::push_wheel(wid as u32, wheel.signum() as i8); }
+                        }
+                    } else if let Some(term) = terminals.iter_mut().find(|t| t.window_id() == wid) {
+                        term.scroll_lines(wheel * 3);
+                        terminal_dirty = true;
+                    } else if let Some(fm) = file_managers.iter_mut().find(|f| f.window_id() == wid) {
+                        fm.scroll_rows(wheel);
+                        needs_redraw = true;
+                    }
+                }
+            }
+
             // Forward mouse-button events to focused GUI-proc window.
             if left_button != last_left_button {
                 unsafe {
@@ -336,10 +358,12 @@ pub unsafe fn run_gui_with_mouse(
                             if let Some(win) = (*wm).get_window(wid) {
                                 let mx64 = mx as u64; let my64 = my as u64;
                                 let cy = win.y + TB;
-                                if mx64 >= win.x && mx64 < win.x + win.width && my64 >= cy && my64 < win.y + win.height {
+                                let inside = mx64 >= win.x && mx64 < win.x + win.width && my64 >= cy && my64 < win.y + win.height;
+                                // A release outside still ends a drag begun inside.
+                                if inside || !left_button {
                                     gui_proc::push_mouse_btn(wid as u32,
-                                        (mx64 - win.x).min(0xFFFF) as u16,
-                                        (my64 - cy).min(0xFFFF) as u16, 0, left_button);
+                                        mx64.saturating_sub(win.x).min(win.width.saturating_sub(1)) as u16,
+                                        my64.saturating_sub(cy).min(win.height.saturating_sub(TB + 1)) as u16, 0, left_button);
                                 }
                             }
                         }
@@ -387,7 +411,7 @@ pub unsafe fn run_gui_with_mouse(
                 .and_then(|data| notepad::NotepadApp::check(&data))
                 .and_then(|()| {
                     let before = notepads.len();
-                    spawn_program("notepad", &mut terminals, &mut notepads, &mut file_managers, graphics, unsafe { &mut *wm });
+                    let _ = spawn_program("notepad", &mut terminals, &mut notepads, &mut file_managers, graphics, unsafe { &mut *wm });
                     if notepads.len() == before { return Err("Too many windows are open"); }
                     notepads.last_mut().map_or(Ok(()), |np| np.open_path(&path))
                 });
@@ -420,16 +444,16 @@ pub unsafe fn run_gui_with_mouse(
         // A userspace window presented a frame. Copy it straight to the
         // screen when nothing covers it; otherwise (another window or an
         // overlay is on top) fall back to a full z-ordered redraw.
-        let mut proc_fast_drawn = false;
+        let mut proc_drawn: Vec<(u64, u64, u64, u64)> = Vec::new();
         if unsafe { gui_proc::take_layout_changed() } { needs_redraw = true; }
         if unsafe { gui_proc::take_present_flag() } && !needs_redraw {
             let overlay = start_menu.open || launcher_app.visible || overview.is_visible()
                 || quick_settings.visible || calendar.visible
                 || unsafe { (*wm).is_context_menu_visible() };
-            if overlay || !unsafe { gui_proc::composite_dirty(graphics) } {
-                needs_redraw = true;
-            } else {
-                proc_fast_drawn = true;
+            let places = if overlay { None } else { unsafe { gui_proc::composite_dirty(graphics) } };
+            match places {
+                Some(p) => proc_drawn = p,
+                None => needs_redraw = true,
             }
         }
 
@@ -500,6 +524,9 @@ pub unsafe fn run_gui_with_mouse(
 
         if unsafe { compositor::process_messages() } { did_draw = true; }
 
+        if let Some(pid) = unsafe { gui_proc::overdue_close() } {
+            unsafe { scheduler::kill(pid as u8); }
+        }
         if let Some((pid, exit_code)) = unsafe { scheduler::tick() } {
             for term in terminals.iter_mut() { term.on_task_exit(pid, exit_code); }
             unsafe { gui_proc::on_process_exit(pid as u32); }
@@ -508,9 +535,8 @@ pub unsafe fn run_gui_with_mouse(
         for term in terminals.iter_mut() {
             if term.poll_task_outputs() { terminal_dirty = true; }
         }
-        if proc_fast_drawn {
+        if !proc_drawn.is_empty() {
             notifications.draw(graphics, screen_w); // toasts stay on top
-            did_draw = true;
         }
 
         // Present — full blit if drew, or cursor-only blit if only cursor moved.
@@ -521,7 +547,12 @@ pub unsafe fn run_gui_with_mouse(
         }
         if did_draw {
             graphics.present();
-        } else if cursor_moved {
+        } else {
+            for &(x, y, w, h) in &proc_drawn {
+                graphics.present_region(x as i64, y as i64, w as usize, h as usize);
+            }
+        }
+        if !did_draw && cursor_moved {
             const CW: usize = 11; const CH: usize = 19;
             if prev_cursor_pos.0 >= 0 {
                 graphics.present_region(prev_cursor_pos.0, prev_cursor_pos.1, CW, CH);
@@ -532,7 +563,7 @@ pub unsafe fn run_gui_with_mouse(
         }
 
         unsafe { crate::kernel::net::poll(); }
-        crate::kernel::cpu::wait_for_interrupt();
+        if !scheduler::has_more_to_run() { crate::kernel::cpu::wait_for_interrupt(); }
     }
 }
 
@@ -547,9 +578,6 @@ fn handle_window_close(
 ) {
     if unsafe { gui_proc::is_proc_window(closed_id as u32) } {
         unsafe { gui_proc::on_window_closed(closed_id as u32); }
-        if let Some(pid) = gui_proc::pid_by_window(closed_id as u32) {
-            unsafe { scheduler::kill(pid as u8); }
-        }
     }
     terminals.retain(|t| t.window_id() != closed_id);
     notepads.retain(|n| n.window_id() != closed_id);
@@ -564,7 +592,7 @@ fn spawn_program(
     file_managers: &mut Vec<FileManager>,
     graphics: &Graphics,
     wm: &mut WindowManager,
-) {
+) -> Result<(), &'static str> {
     if name == "notepad" {
         let (w, h) = graphics.get_dimensions();
         let offset  = (notepads.len() as u64).min(4) * 24;
@@ -574,7 +602,7 @@ fn spawn_program(
             wm.set_focused(Some(wid));
             notepads.push(notepad::NotepadApp::new(wid));
         }
-        return;
+        return Ok(());
     }
 
     if name == "filemanager" {
@@ -587,10 +615,10 @@ fn spawn_program(
             wm.set_focused(Some(wid));
             file_managers.push(FileManager::new(wid));
         }
-        return;
+        return Ok(());
     }
 
-    let code = match programs::find(name) { Some(c) => c, None => return };
+    let code = match programs::find(name) { Some(c) => c, None => return Err("not in this build") };
 
     if TERMINAL_PROGRAMS.contains(&name) {
         let (w, h) = graphics.get_dimensions();
@@ -601,12 +629,15 @@ fn spawn_program(
         if let Some(wid) = wm.add_window(widgets::Window::new(30 + offset, 60 + offset, win_w, win_h, title)) {
             wm.set_focused(Some(wid));
             let mut term = terminal::TerminalApp::new(wid);
-            if let Ok(pid) = unsafe { scheduler::spawn(code, name) } { term.attach_foreground(pid); }
+            let started = unsafe { scheduler::spawn(code, name) };
+            if let Ok(pid) = started { term.attach_foreground(pid); }
             terminals.push(term);
+            started?;
         }
     } else {
-        let _ = unsafe { scheduler::spawn(code, name) };
+        unsafe { scheduler::spawn(code, name) }?;
     }
+    Ok(())
 }
 
 /// The topmost window at a point, if the point is in its content rather than

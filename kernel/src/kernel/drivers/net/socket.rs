@@ -40,6 +40,31 @@ pub struct SocketEntry {
     pub listen_port: u16,
     /// True if this is a passive (listening) socket.
     pub listening: bool,
+    /// The process that made it. 0: the kernel.
+    owner: u8,
+}
+
+fn current_pid() -> u8 {
+    unsafe {
+        let in_syscall = (*(&raw const crate::kernel::user_mode::CURRENT_SYSCALL_CTX)).is_some();
+        if !in_syscall { return 0; }
+        let sched = &raw const crate::kernel::scheduler::SCHED;
+        (*sched).tasks[crate::kernel::scheduler::CURRENT_TASK_IDX].pid
+    }
+}
+
+/// `pid` is gone: close its sockets, or leave them to `heir`, a child of it
+/// that is still running and may be using them.
+pub unsafe fn on_process_exit(pid: u8, heir: Option<u8>) {
+    for i in 0..MAX_SOCKETS {
+        let entry = unsafe { &mut (*core::ptr::addr_of_mut!(SOCK_TABLE))[i] };
+        let Some(e) = entry else { continue };
+        if pid == 0 || e.owner != pid { continue; }
+        match heir {
+            Some(h) => e.owner = h,
+            None => { unsafe { sys_close_socket(i as i64 + 200); } }
+        }
+    }
 }
 
 static mut SOCK_TABLE: [Option<SocketEntry>; MAX_SOCKETS] = [
@@ -97,7 +122,7 @@ pub unsafe fn sys_socket(domain: u32, sock_type: u32, _proto: u32) -> i64 {
 
     unsafe {
         let table = &mut *core::ptr::addr_of_mut!(SOCK_TABLE);
-        table[slot] = Some(SocketEntry { handle, sock_type, listen_port: 0, listening: false });
+        table[slot] = Some(SocketEntry { handle, sock_type, listen_port: 0, listening: false, owner: current_pid() });
     }
     (slot as i64) + 200
 }
@@ -238,6 +263,7 @@ pub unsafe fn sys_accept(sfd: i64) -> i64 {
             sock_type:   SOCK_STREAM,
             listen_port: 0,
             listening:   false, // accepted socket is not a listener
+            owner:       current_pid(),
         });
     }
     (new_slot as i64) + 200
@@ -381,7 +407,12 @@ pub unsafe fn sys_send(sfd: i64, buf_ptr: *const u8, len: usize, _flags: u32) ->
         let net_ptr = core::ptr::addr_of_mut!(stack::NET);
         let state   = match &mut *net_ptr { Some(s) => s, None => return -100 };
         let sock    = state.sockets.get_mut::<TcpSocket>(handle);
-        if !sock.can_send() { return -11; }
+        if !sock.can_send() {
+            use smoltcp::socket::tcp::State;
+            let connecting = matches!(sock.state(), State::SynSent | State::SynReceived);
+            // Refused, reset or closed: it will never take data again.
+            return if connecting || sock.may_send() { -11 } else { -32 };
+        }
         match sock.send_slice(buf) {
             Ok(n)  => n as i64,
             Err(_) => -32,
@@ -407,8 +438,12 @@ pub unsafe fn sys_recv(sfd: i64, buf_ptr: *mut u8, len: usize, _flags: u32) -> i
         let state   = match &mut *net_ptr { Some(s) => s, None => return -100 };
         let sock    = state.sockets.get_mut::<TcpSocket>(handle);
         if !sock.can_recv() {
-            if !sock.is_open() { return 0; } // EOF
-            return -11; // EAGAIN
+            use smoltcp::socket::tcp::State;
+            // The peer closed its side (or the connection is gone) and all it
+            // sent has been read: end of file. Before the handshake is done
+            // there is simply nothing yet.
+            let connecting = matches!(sock.state(), State::SynSent | State::SynReceived | State::Listen);
+            return if connecting || sock.may_recv() { -11 } else { 0 };
         }
         match sock.recv_slice(buf) {
             Ok(n)  => n as i64,

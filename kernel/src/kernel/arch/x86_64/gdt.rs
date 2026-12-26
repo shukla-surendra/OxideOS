@@ -15,7 +15,8 @@ pub const USER_CODE_SELECTOR: u16 = 0x20;
 pub const TSS_SELECTOR: u16 = 0x28;
 
 const GDT_ENTRY_COUNT: usize = 7;
-const TSS_STACK_SIZE: usize = 16 * 1024;
+// `int 0x80` system calls run on this stack, network code included.
+const TSS_STACK_SIZE: usize = 128 * 1024;
 
 #[repr(C, packed)]
 struct DescriptorTablePointer {

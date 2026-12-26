@@ -176,6 +176,13 @@ pub enum Syscall {
     /// OxideOS path-based readdir(path, path_len, buf, buf_len): fills
     /// `buf` with `name\n` lines (`name/\n` for directories).
     ReadDirPath   = 438,
+    GuiBlit       = 439,
+    /// Linux nanosleep(const struct timespec *). The `syscall` entry maps
+    /// Linux's own numbers to this one; number 35 through `int 0x80` is
+    /// OxideOS's sleep in milliseconds.
+    Nanosleep     = 440,
+    /// getrandom(buf, len, flags)
+    GetRandom     = 318,
     Getdents64    = 217, // getdents64(fd, buf, count) — what musl uses
     Invalid       = u64::MAX,
 }
@@ -273,6 +280,9 @@ impl Syscall {
             Self::GuiPollEvent  => "gui_poll_event",
             Self::GuiGetSize    => "gui_get_size",
             Self::GuiBlitShm    => "gui_blit_shm",
+            Self::GuiBlit       => "gui_blit",
+            Self::GetRandom     => "getrandom",
+            Self::Nanosleep     => "nanosleep",
             Self::InstallQuery  => "install_query",
             Self::InstallBegin  => "install_begin",
             Self::DnsResolve    => "dns_resolve",
@@ -482,6 +492,9 @@ impl From<u64> for Syscall {
             436 => Self::GuiClipboardSet,
             437 => Self::GuiClipboardGet,
             438 => Self::ReadDirPath,
+            439 => Self::GuiBlit,
+            318 => Self::GetRandom,
+            440 => Self::Nanosleep,
             217 => Self::Getdents64,
             _   => Self::Invalid,
         }
@@ -925,6 +938,9 @@ pub trait SyscallRuntime {
     /// Write the content-area width and height to `w_ptr` / `h_ptr`.
     fn gui_get_size_impl(&mut self, _pid: u64, _win_id: u32, _w_ptr: u64, _h_ptr: u64) -> i64 { ENOSYS }
     /// Blit a shared-memory framebuffer into the window.
+    /// Copy a rectangle of the program's own ARGB pixels into its window.
+    fn gui_blit_impl(&mut self, _pid: u64, _win_id: u32, _pixels: &[u32], _stride: u32,
+                     _x: u32, _y: u32, _w: u32, _h: u32) -> i64 { ENOSYS }
     fn gui_blit_shm_impl(&mut self, _pid: u64, _win_id: u32, _shm_id: u32,
                          _sx: u32, _sy: u32, _sw: u32, _sh: u32,
                          _dx: u32, _dy: u32) -> i64 { ENOSYS }
@@ -934,6 +950,8 @@ pub trait SyscallRuntime {
     fn install_begin_impl(&mut self, _keep_files: bool) -> i64 { ENOSYS }
     /// DNS A-record lookup. Returns packed IPv4 (ip[0] | ip[1]<<8 | ...) or negative.
     fn dns_resolve_impl(&mut self, _hostname: &[u8]) -> i64 { ENOSYS }
+    /// Fill `buf` with random bytes; false if there is no good source.
+    fn random_impl(&mut self, _buf: &mut [u8]) -> bool { false }
     /// Replace the system clipboard with `data`.
     fn clipboard_set_impl(&mut self, _data: &[u8]) -> i64 { ENOSYS }
     /// Copy the clipboard into `out`; returns the clipboard's full length.
@@ -998,6 +1016,19 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
         }
         Syscall::GetTime       => SyscallResult::ok(runtime.current_ticks() as i64),
         Syscall::Sleep         => sys_sleep(runtime, request.arg1),
+        Syscall::Nanosleep     => {
+            if let Err(e) = validate_user_range(request.arg1, 16) { return SyscallResult::err(e); }
+            let [secs, nanos] = unsafe { ptr::read_unaligned(request.arg1 as *const [u64; 2]) };
+            if secs > i64::MAX as u64 || nanos >= 1_000_000_000 { return SyscallResult::err(EINVAL); }
+            // Never wake early: round up, plus the tick already under way.
+            let ticks = secs.saturating_mul(TIMER_HZ)
+                .saturating_add((nanos * TIMER_HZ).div_ceil(1_000_000_000));
+            if ticks != 0 {
+                let target = runtime.current_ticks().saturating_add(ticks).saturating_add(1);
+                runtime.sleep_until_tick(target);
+            }
+            SyscallResult::ok(0)
+        }
         Syscall::GetSystemInfo => unsafe { sys_get_system_info(runtime, request.arg1) },
         Syscall::Pipe          => unsafe { sys_pipe(runtime, request.arg1, request.arg2) },
         // getdents(fd, buf, count) / getdents64(fd, buf, count). Both return
@@ -1166,6 +1197,23 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
         Syscall::GuiGetSize => {
             let pid = runtime.current_pid();
             let r = runtime.gui_get_size_impl(pid, request.arg1 as u32, request.arg2, request.arg3);
+            if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
+        }
+        Syscall::GuiBlit => {
+            // arg1=win_id, arg2=pixel at the rectangle's top left, arg3=stride
+            // in pixels, arg4=packed(x,y) in the window, arg5=packed(w,h)
+            let (x, y) = (request.arg4 as u32, (request.arg4 >> 32) as u32);
+            let (w, h) = (request.arg5 as u32, (request.arg5 >> 32) as u32);
+            let stride = request.arg3 as u32;
+            if w == 0 || h == 0 { return SyscallResult::ok(0); }
+            if w > stride || request.arg2 % 4 != 0 { return SyscallResult::err(EINVAL); }
+            let count = (h as u64 - 1) * stride as u64 + w as u64;
+            // Both factors are below 2^32, so only the size in bytes can wrap.
+            let Some(bytes) = count.checked_mul(4) else { return SyscallResult::err(EINVAL) };
+            if let Err(e) = validate_user_range(request.arg2, bytes) { return SyscallResult::err(e); }
+            let pixels = unsafe { core::slice::from_raw_parts(request.arg2 as *const u32, count as usize) };
+            let pid = runtime.current_pid();
+            let r = runtime.gui_blit_impl(pid, request.arg1 as u32, pixels, stride, x, y, w, h);
             if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
         }
         Syscall::GuiBlitShm => {
@@ -1349,6 +1397,13 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
         Syscall::Getitimer   => SyscallResult::ok(0),
         Syscall::Setitimer   => SyscallResult::ok(0),
         Syscall::Prlimit64   => SyscallResult::ok(runtime.prlimit64_impl(request.arg1 as u32, request.arg2 as u32, request.arg3, request.arg4)),
+        Syscall::GetRandom => unsafe {
+            let len = request.arg2.min(256);
+            if len == 0 { return SyscallResult::ok(0); }
+            if let Err(e) = validate_user_range(request.arg1, len) { return SyscallResult::err(e); }
+            let buf = slice::from_raw_parts_mut(request.arg1 as *mut u8, len as usize);
+            if runtime.random_impl(buf) { SyscallResult::ok(len as i64) } else { SyscallResult::err(ENOSYS) }
+        }
         Syscall::DnsResolve => unsafe {
             let host_ptr = request.arg1;
             let host_len = request.arg2 as usize;

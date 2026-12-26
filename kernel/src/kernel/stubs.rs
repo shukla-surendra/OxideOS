@@ -16,6 +16,8 @@
 pub mod scheduler {
     pub const MAX_TASKS: usize = 8;
 
+    pub fn has_more_to_run() -> bool { false }
+
     #[derive(Clone, Copy, PartialEq)]
     pub enum TaskState {
         Empty,
@@ -254,17 +256,18 @@ pub mod gui_proc {
     pub unsafe fn init(_wm: *mut WindowManager, _gfx: *const Graphics) {}
     pub unsafe fn pop_pending_key() -> Option<u8> { None }
     pub fn is_proc_window(_window_id: u32) -> bool { false }
-    pub fn pid_by_window(_window_id: u32) -> Option<u32> { None }
     pub unsafe fn push_key_event(_window_id: u32, _ch: u8) {}
     pub unsafe fn push_mouse_move(_window_id: u32, _rel_x: u16, _rel_y: u16) {}
     pub unsafe fn push_mouse_btn(_window_id: u32, _rel_x: u16, _rel_y: u16, _button: u8, _pressed: bool) {}
+    pub unsafe fn push_wheel(_window_id: u32, _notches: i8) {}
     pub unsafe fn push_focus_event(_window_id: u32, _gained: bool) {}
     pub unsafe fn on_window_closed(_window_id: u32) {}
     pub unsafe fn on_process_exit(_pid: u32) {}
+    pub unsafe fn overdue_close() -> Option<u32> { None }
     pub unsafe fn has_active_windows() -> bool { false }
     pub unsafe fn take_present_flag() -> bool { false }
     pub unsafe fn take_layout_changed() -> bool { false }
-    pub unsafe fn composite_dirty(_graphics: &Graphics) -> bool { true }
+    pub unsafe fn composite_dirty(_graphics: &Graphics) -> Option<alloc::vec::Vec<(u64, u64, u64, u64)>> { None }
     pub unsafe fn composite_window(_graphics: &Graphics, _window_id: u32) -> bool { false }
     pub unsafe fn composite_all(_graphics: &Graphics) {}
 }

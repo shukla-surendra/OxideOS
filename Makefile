@@ -594,6 +594,12 @@ limine/limine:
 userspace:
 	$(MAKE) -C userspace
 
+# The NetSurf web browser: fetched, built and then embedded by the next kernel
+# build. Optional, because it downloads sources and needs a musl cross compiler.
+.PHONY: netsurf
+netsurf:
+	userspace/netsurf/build.sh
+
 .PHONY: kernel
 kernel: userspace
 	$(MAKE) -C kernel

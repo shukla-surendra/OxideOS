@@ -10,6 +10,8 @@
 .vscode/settings.json
 userspace/bin/
 userspace/target/
+userspace/netsurf/build/
+__pycache__/
 kernel/target/
 iso_root/
 docs_html/

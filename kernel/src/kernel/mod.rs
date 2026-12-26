@@ -12,6 +12,8 @@ pub mod proc;     // scheduler, elf_loader, user_mode, programs, env, tty
 #[cfg(target_arch = "x86_64")]
 pub mod ipc;      // ipc, pipe, shm, stdin
 #[cfg(target_arch = "x86_64")]
+pub mod random;   // getrandom
+#[cfg(target_arch = "x86_64")]
 pub mod sys;      // syscall_core, syscall, syscall_handler
 #[cfg(all(target_arch = "x86_64", feature = "gui"))]
 pub mod gui;      // compositor, gui_proc

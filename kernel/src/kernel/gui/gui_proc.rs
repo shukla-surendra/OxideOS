@@ -40,6 +40,8 @@ pub const GUI_EVENT_MOUSE_MOVE: u32 = 1;
 pub const GUI_EVENT_MOUSE_BTN:  u32 = 2;
 pub const GUI_EVENT_FOCUS:      u32 = 3;
 pub const GUI_EVENT_CLOSE:      u32 = 4;
+/// data[0]: signed notches, positive = towards the user (scroll down)
+pub const GUI_EVENT_WHEEL:      u32 = 5;
 
 // ── Raw event struct (matches oxide-rt's GuiEvent for zero-copy) ──────────────
 
@@ -101,7 +103,18 @@ struct GprocEntry {
     back_h:    u32,
     /// Presented since the compositor last copied `backing` to the screen.
     dirty:     bool,
+    /// What was drawn since then: left, top, right, bottom in the content area.
+    damage:    [u64; 4],
+    /// The user closed the window: it is gone from the screen, and its id may
+    /// already name another one. The process has until this tick to end.
+    /// 0: open.
+    close_by:  u64,
 }
+
+/// Ticks a process has to end after its window was closed.
+const CLOSE_TICKS: u64 = 300;
+
+const NO_DAMAGE: [u64; 4] = [u64::MAX, u64::MAX, 0, 0];
 
 impl GprocEntry {
     fn empty() -> Self {
@@ -117,7 +130,14 @@ impl GprocEntry {
             back_w:    0,
             back_h:    0,
             dirty:     false,
+            damage:    NO_DAMAGE,
+            close_by:  0,
         }
+    }
+
+    fn add_damage(&mut self, x: u64, y: u64, w: u64, h: u64) {
+        let d = &mut self.damage;
+        *d = [d[0].min(x), d[1].min(y), d[2].max(x.saturating_add(w)), d[3].max(y.saturating_add(h))];
     }
 
     fn push(&mut self, ev: GuiEventRaw) {
@@ -217,7 +237,7 @@ pub unsafe fn pop_pending_key() -> Option<u8> {
 fn slot_by_win(window_id: u32) -> Option<usize> {
     unsafe {
         for i in 0..MAX_ENTRIES {
-            if entries()[i].active && entries()[i].window_id == window_id {
+            if entries()[i].active && entries()[i].window_id == window_id && entries()[i].close_by == 0 {
                 return Some(i);
             }
         }
@@ -226,14 +246,16 @@ fn slot_by_win(window_id: u32) -> Option<usize> {
 }
 
 fn slot_by_pid_and_win(pid: u32, window_id: u32) -> Option<usize> {
-    unsafe {
-        for i in 0..MAX_ENTRIES {
-            if entries()[i].active && entries()[i].pid == pid && entries()[i].window_id == window_id {
-                return Some(i);
-            }
-        }
-    }
-    None
+    slot_by_win(window_id).filter(|&i| unsafe { entries()[i].pid } == pid)
+}
+
+/// As `slot_by_pid_and_win`, or else the process's window of that id which the
+/// user closed: there are still events to read, but nothing to draw on.
+fn slot_even_closed(pid: u32, window_id: u32) -> Option<usize> {
+    slot_by_pid_and_win(pid, window_id).or_else(|| (0..MAX_ENTRIES).find(|&i| {
+        let e = unsafe { &entries()[i] };
+        e.active && e.pid == pid && e.window_id == window_id
+    }))
 }
 
 // ── Public query ──────────────────────────────────────────────────────────────
@@ -241,12 +263,6 @@ fn slot_by_pid_and_win(pid: u32, window_id: u32) -> Option<usize> {
 /// True if `window_id` is owned by a GUI-proc (not a kernel terminal window).
 pub fn is_proc_window(window_id: u32) -> bool {
     slot_by_win(window_id).is_some()
-}
-
-/// Return the PID that owns `window_id`, or `None` if not a GUI-proc window.
-pub fn pid_by_window(window_id: u32) -> Option<u32> {
-    let slot = slot_by_win(window_id)?;
-    unsafe { Some(entries()[slot].pid) }
 }
 
 // ── Static title helper ───────────────────────────────────────────────────────
@@ -325,6 +341,8 @@ pub unsafe fn create_window(pid: u32, title_bytes: &[u8], width: u32, height: u3
         entries()[slot].back_w    = back_cw as u32;
         entries()[slot].back_h    = back_ch as u32;
         entries()[slot].dirty     = false;
+        entries()[slot].damage    = NO_DAMAGE;
+        entries()[slot].close_by  = 0;
         entries()[slot].backing   = Vec::with_capacity(cap);
         entries()[slot].backing.resize(cap, 0u32);
         LAYOUT_CHANGED = true;
@@ -335,12 +353,12 @@ pub unsafe fn create_window(pid: u32, title_bytes: &[u8], width: u32, height: u3
 
 /// Destroy the window owned by `pid` with `window_id`.
 pub unsafe fn destroy_window(pid: u32, window_id: u32) -> i64 {
-    let slot = match slot_by_pid_and_win(pid, window_id) {
+    let slot = match slot_even_closed(pid, window_id) {
         Some(s) => s,
         None    => return -9, // EBADF
     };
     unsafe {
-        if !WM_PTR.is_null() {
+        if !WM_PTR.is_null() && entries()[slot].close_by == 0 {
             (*WM_PTR).remove_window(window_id as usize);
         }
         entries()[slot].active  = false;
@@ -362,8 +380,15 @@ unsafe fn surface(pid: u32, window_id: u32) -> Option<Graphics> {
         e.back_h = ch as u32;
         e.backing.clear();
         e.backing.resize((cw * ch) as usize, 0u32);
+        e.add_damage(0, 0, cw, ch);
     }
     Some(Graphics::offscreen(&mut e.backing, cw, ch))
+}
+
+unsafe fn damage(pid: u32, window_id: u32, x: u32, y: u32, w: u32, h: u32) {
+    if let Some(slot) = slot_by_pid_and_win(pid, window_id) {
+        unsafe { entries()[slot].add_damage(x as u64, y as u64, w as u64, h as u64); }
+    }
 }
 
 /// Fill a rectangle in `window_id`'s content area (window-relative coords).
@@ -373,6 +398,7 @@ pub unsafe fn fill_rect(
 ) -> i64 {
     let Some(surf) = (unsafe { surface(pid, window_id) }) else { return -9 };
     surf.fill_rect(x as u64, y as u64, w as u64, h as u64, color);
+    unsafe { damage(pid, window_id, x, y, w, h); }
     0
 }
 
@@ -385,6 +411,7 @@ pub unsafe fn draw_text(
     let Some(surf) = (unsafe { surface(pid, window_id) }) else { return -9 };
     if let Ok(s) = core::str::from_utf8(text_bytes) {
         fonts::draw_string(&surf, x as u64, y as u64, s, color);
+        unsafe { damage(pid, window_id, 0, 0, u32::MAX, u32::MAX); }
     }
     0
 }
@@ -438,6 +465,7 @@ pub unsafe fn blit_shm(
     let blit_h = (src_h as u64).min(ch.saturating_sub(dst_y as u64));
     if blit_w == 0 || blit_h == 0 { return 0; }
 
+    unsafe { damage(pid, window_id, dst_x, dst_y, src_w, src_h); }
     let stride_px = src_w as u64; // stride = source image width in pixels
     for row in 0..blit_h {
         let sy = src_y as u64 + row;
@@ -451,10 +479,22 @@ pub unsafe fn blit_shm(
     0
 }
 
+/// Copy `pixels` (first one at the rectangle's top left, rows `stride` apart)
+/// into `window_id`'s content area, clipped to it.
+pub unsafe fn blit(
+    pid: u32, window_id: u32, pixels: &[u32], stride: u32,
+    x: u32, y: u32, w: u32, h: u32,
+) -> i64 {
+    let Some(surf) = (unsafe { surface(pid, window_id) }) else { return -9 };
+    surf.blit(x as u64, y as u64, w as u64, h as u64, stride as u64, pixels);
+    unsafe { damage(pid, window_id, x, y, w, h); }
+    0
+}
+
 /// Poll for the next event for `window_id`.  Writes to `event_ptr` and returns 0,
 /// or returns -6 (EAGAIN) if the queue is empty.
 pub unsafe fn poll_event(pid: u32, window_id: u32, event_ptr: u64) -> i64 {
-    let slot = match slot_by_pid_and_win(pid, window_id) {
+    let slot = match slot_even_closed(pid, window_id) {
         Some(s) => s,
         None    => return -9,
     };
@@ -511,6 +551,15 @@ pub unsafe fn push_mouse_btn(window_id: u32, rel_x: u16, rel_y: u16, button: u8,
     }
 }
 
+/// Push a mouse-wheel event to `window_id`.
+pub unsafe fn push_wheel(window_id: u32, notches: i8) {
+    if let Some(slot) = slot_by_win(window_id) {
+        let mut data = [0u8; 12];
+        data[0] = notches as u8;
+        unsafe { entries()[slot].push(GuiEventRaw { kind: GUI_EVENT_WHEEL, data }); }
+    }
+}
+
 /// Push a focus-change event to `window_id`.
 pub unsafe fn push_focus_event(window_id: u32, gained: bool) {
     if let Some(slot) = slot_by_win(window_id) {
@@ -522,13 +571,18 @@ pub unsafe fn push_focus_event(window_id: u32, gained: bool) {
 /// Called when the WM removes a process-owned window (e.g. user clicked ✕).
 pub unsafe fn on_window_closed(window_id: u32) {
     if let Some(slot) = slot_by_win(window_id) {
-        unsafe {
-            // Push a close event so the process can exit cleanly.
-            entries()[slot].push(GuiEventRaw::close());
-            // Mark entry as pending-close (process still alive, window gone).
-            // The process will exit after receiving the close event.
-        }
+        let e = unsafe { &mut entries()[slot] };
+        e.head = e.tail; // nothing else matters now, and there must be room
+        e.push(GuiEventRaw::close());
+        e.close_by = crate::kernel::timer::get_ticks() + CLOSE_TICKS;
+        e.backing = Vec::new();
     }
+}
+
+/// A process that should have ended by now after its window was closed.
+pub unsafe fn overdue_close() -> Option<u32> {
+    let now = unsafe { crate::kernel::timer::get_ticks() };
+    unsafe { entries() }.iter().find(|e| e.active && e.close_by != 0 && now >= e.close_by).map(|e| e.pid)
 }
 
 /// Clean up all entries owned by `pid` (called when a process exits).
@@ -537,7 +591,7 @@ pub unsafe fn on_process_exit(pid: u32) {
         for i in 0..MAX_ENTRIES {
             if entries()[i].active && entries()[i].pid == pid {
                 let wid = entries()[i].window_id;
-                if !WM_PTR.is_null() {
+                if !WM_PTR.is_null() && entries()[i].close_by == 0 {
                     (*WM_PTR).remove_window(wid as usize);
                 }
                 entries()[i].active  = false;
@@ -553,7 +607,7 @@ pub unsafe fn on_process_exit(pid: u32) {
 /// Returns `true` if any GUI-proc window is currently active.
 pub unsafe fn has_active_windows() -> bool {
     for i in 0..MAX_ENTRIES {
-        if unsafe { entries()[i].active } { return true; }
+        if unsafe { entries()[i].active && entries()[i].close_by == 0 } { return true; }
     }
     false
 }
@@ -571,6 +625,7 @@ pub unsafe fn composite_window(graphics: &Graphics, window_id: u32) -> bool {
     let Some(slot) = slot_by_win(window_id) else { return false };
     let e = unsafe { &mut entries()[slot] };
     e.dirty = false;
+    e.damage = NO_DAMAGE;
     // Don't blit if the WM window has been removed (e.g. user clicked ×).
     if !WM_PTR.is_null() && !unsafe { (*WM_PTR).is_window_visible(e.window_id as usize) } {
         return false;
@@ -584,33 +639,42 @@ pub unsafe fn composite_window(graphics: &Graphics, window_id: u32) -> bool {
     true
 }
 
-/// Copy every presented (dirty) window to the screen without a full redraw.
-/// Returns false — and copies nothing — if a dirty window is overlapped by a
-/// window stacked above it; the caller must then do a full z-ordered redraw.
-pub unsafe fn composite_dirty(graphics: &Graphics) -> bool {
-    if !GFX_VALID || WM_PTR.is_null() { return false; }
+/// Copy what changed in every presented (dirty) window to the back-buffer
+/// without a full redraw, and return those places (x, y, width, height).
+/// Returns None — and copies nothing — if one is covered by a window stacked
+/// above it; the caller must then do a full z-ordered redraw.
+pub unsafe fn composite_dirty(graphics: &Graphics) -> Option<Vec<(u64, u64, u64, u64)>> {
+    if !GFX_VALID || WM_PTR.is_null() { return None; }
     let wm = unsafe { &*WM_PTR };
     let z = wm.z_order_slice();
-    let rect = |id: usize| wm.get_window(id).map(|w| (w.x, w.y, w.x + w.width, w.y + w.height));
+    let mut changed = Vec::new();
     for (i, &wid) in z.iter().enumerate() {
         let Some(slot) = slot_by_win(wid as u32) else { continue };
-        if !unsafe { entries()[slot].dirty } || !wm.is_window_visible(wid) { continue; }
-        let Some((x0, y0, x1, y1)) = rect(wid) else { continue };
-        for &above in &z[i + 1..] {
-            if !wm.is_window_visible(above) { continue; }
-            if let Some((ax0, ay0, ax1, ay1)) = rect(above) {
-                if ax0 < x1 && x0 < ax1 && ay0 < y1 && y0 < ay1 { return false; }
-            }
-        }
+        let e = unsafe { &entries()[slot] };
+        if !e.dirty || !wm.is_window_visible(wid) { continue; }
+        let Some((cx, cy, cw, ch)) = content_area(wid) else { continue };
+        // Resized, and not drawn at the new size yet.
+        if e.back_w as u64 != cw || e.back_h as u64 != ch || e.backing.len() != (cw * ch) as usize { return None; }
+        let [x0, y0, x1, y1] = [e.damage[0], e.damage[1], e.damage[2].min(cw), e.damage[3].min(ch)];
+        if x0 >= x1 || y0 >= y1 { continue; }
+        let covered = z[i + 1..].iter().filter(|&&a| wm.is_window_visible(a)).filter_map(|&a| wm.get_window(a))
+            .any(|a| a.x < cx + x1 && cx + x0 < a.x + a.width && a.y < cy + y1 && cy + y0 < a.y + a.height);
+        if covered { return None; }
+        changed.push((slot, cx, cy, [x0, y0, x1, y1]));
     }
-    for &wid in z.iter() {
+    let places = changed.iter().map(|&(slot, cx, cy, [x0, y0, x1, y1])| {
+        let e = unsafe { &entries()[slot] };
+        let stride = e.back_w as u64;
+        graphics.blit(cx + x0, cy + y0, x1 - x0, y1 - y0, stride, &e.backing[(y0 * stride + x0) as usize..]);
+        (cx + x0, cy + y0, x1 - x0, y1 - y0)
+    }).collect();
+    for &wid in z {
         if let Some(slot) = slot_by_win(wid as u32) {
-            if unsafe { entries()[slot].dirty } {
-                unsafe { composite_window(graphics, wid as u32); }
-            }
+            let e = unsafe { &mut entries()[slot] };
+            if e.dirty { e.dirty = false; e.damage = NO_DAMAGE; }
         }
     }
-    true
+    Some(places)
 }
 
 /// Composite every active GUI-proc window's backing buffer into the
