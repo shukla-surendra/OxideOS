@@ -20,11 +20,20 @@ pub fn set_tz_offset(minutes: i32) {
 
 /// Seconds since the Unix epoch, straight from the PL031 data register.
 fn epoch_seconds() -> u64 {
+    if !super::platform::is_qemu_virt() {
+        // No PL031: the bootloader's timestamp plus the time since.
+        let boot = crate::DATE_REQUEST.get_response().map_or(0, |r| r.timestamp().as_secs());
+        return boot + unsafe { super::timer::get_ticks() } / super::timer::TIMER_HZ;
+    }
     let hhdm = crate::HHDM_REQUEST
         .get_response()
         .map(|r| r.offset())
         .unwrap_or(0);
     unsafe { ((hhdm + PL031_PHYS) as *const u32).read_volatile() as u64 }
+}
+
+pub fn unix_time() -> u64 {
+    epoch_seconds()
 }
 
 /// Days since epoch → (year, month 1-12, day 1-31).  Howard Hinnant's

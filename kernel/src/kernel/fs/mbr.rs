@@ -1,7 +1,7 @@
 //! MBR (Master Boot Record) partition table parser for OxideOS.
 //!
 //! Reads LBA 0 of the primary ATA disk to detect whether it is:
-//!   (a) Whole-disk formatted (FAT16 BPB at LBA 0, byte 0 = 0xEB/0xE9), or
+//!   (a) Whole-disk formatted (FAT BPB at LBA 0, recognised by its type string), or
 //!   (b) MBR-partitioned (partition table at bytes 446–509, 0x55AA at 510–511).
 //!
 //! The parsed state is stored as a static and is queried by filesystem drivers
@@ -83,9 +83,9 @@ pub unsafe fn init() {
     let mbr = &raw mut MBR;
     (*mbr).valid = true;
 
-    // A FAT16 BPB starts with a JMP SHORT (0xEB) or JMP NEAR (0xE9) instruction.
-    // Real MBR bootstrap code does not.
-    if buf[0] == 0xEB || buf[0] == 0xE9 {
+    // Go by the FAT type string (FAT12/16, then FAT32). The initial jump
+    // instruction doesn't tell the two apart: Limine's MBR starts with one too.
+    if buf[0x36..].starts_with(b"FAT") || buf[0x52..].starts_with(b"FAT") {
         (*mbr).whole_disk = true;
         unsafe { SERIAL_PORT.write_str("MBR: whole-disk format (FAT BPB at LBA 0)\n"); }
         return;

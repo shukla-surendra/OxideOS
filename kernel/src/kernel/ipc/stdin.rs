@@ -31,6 +31,11 @@ pub fn pop() -> Option<u8> {
     }
 }
 
+/// Discard everything typed so far.
+pub fn clear() {
+    unsafe { HEAD = TAIL; }
+}
+
 /// Number of bytes currently available.
 pub fn available() -> usize {
     unsafe { (TAIL + BUF_SIZE - HEAD) % BUF_SIZE }

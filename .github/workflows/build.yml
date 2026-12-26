@@ -93,12 +93,16 @@ jobs:
           sudo apt-get install -y qemu-system-x86
           make smoke-headless
 
+      # Files on the ext2 root must survive a power cut and a reboot.
+      - name: Persistence smoke test
+        run: make smoke-persist
+
       - name: Upload smoke test transcript
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: smoke-headless.log
-          path: smoke-headless.log
+          name: smoke-logs
+          path: smoke-*.log
           retention-days: 7
 
   # Mirror of the port's own rule "x86-64 must stay green": nothing kept the

@@ -404,6 +404,35 @@ impl Graphics {
         self.fill_circle_corner(x + w - r - 1, y + h - r - 1, r, 3, color); // Bottom-right
     }
 
+    /// Like `fill_rounded_rect`, with anti-aliased corners.
+    pub fn fill_smooth_rect(&self, x: u64, y: u64, w: u64, h: u64, r: u64, color: u32) {
+        if w == 0 || h == 0 { return; }
+        let r = r.min(w / 2).min(h / 2);
+        self.fill_rect(x + r, y, w - 2 * r, h, color);
+        self.fill_rect(x, y + r, r, h - 2 * r, color);
+        self.fill_rect(x + w - r, y + r, r, h - 2 * r, color);
+        for j in 0..r {
+            for i in 0..r {
+                // Distance of the pixel's centre from the arc's, in 1/16 px.
+                let (dx, dy) = (16 * (r - i) - 8, 16 * (r - j) - 8);
+                let cover = (16 * r + 8).saturating_sub(isqrt(dx * dx + dy * dy)).min(16);
+                if cover == 0 { continue; }
+                let a = (cover * 255 / 16) as u8;
+                for (px, py) in [(x + i, y + j), (x + w - 1 - i, y + j),
+                                 (x + i, y + h - 1 - j), (x + w - 1 - i, y + h - 1 - j)] {
+                    if px < self.width && py < self.height { self.blend_pixel(px, py, color, a); }
+                }
+            }
+        }
+    }
+
+    /// Blend `color` over a rectangle at the given opacity.
+    pub fn shade_rect(&self, x: u64, y: u64, w: u64, h: u64, color: u32, alpha: u8) {
+        for py in y..(y + h).min(self.height) {
+            for px in x..(x + w).min(self.width) { self.blend_pixel(px, py, color, alpha); }
+        }
+    }
+
     fn fill_circle_corner(&self, cx: u64, cy: u64, r: u64, corner: u8, color: u32) {
         let r_i = r as i64;
         let cx_i = cx as i64;

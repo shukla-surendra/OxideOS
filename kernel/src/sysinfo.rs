@@ -5,7 +5,7 @@
 //! It is drawn from the main GUI loop every time `needs_redraw` is true.
 
 use crate::gui::{fonts, graphics::Graphics, window_manager::WindowManager};
-use crate::kernel::{ata, net, scheduler, timer, rtc};
+use crate::kernel::{ata, ext2, net, scheduler, timer, rtc};
 use crate::net_probe::{NetProbe, NetProbePhase, ProbeFailReason};
 
 /// Draw all content inside the System Info window.
@@ -60,14 +60,17 @@ pub unsafe fn draw_sysinfo_panel(
     fonts::draw_string(graphics, cx, cy, "MEMORY", 0xFF007ACC);
     fonts::draw_string(graphics, cx + 72, cy, "128 MB total", 0xFF4A6080);
     cy += row - 4;
-    graphics.draw_progress_bar(cx, cy, bar_w, 12, 30, 0xFF0D1B2A, 0xFF007ACC, 0xFF1A4060);
-    fonts::draw_string(graphics, cx + bar_w + 2, cy - 1, "30%", 0xFF4A6080);
+    let mem_w = bar_w.saturating_sub(fonts::get_text_width("30%") + 6);
+    graphics.draw_progress_bar(cx, cy, mem_w, 12, 30, 0xFF0D1B2A, 0xFF007ACC, 0xFF1A4060);
+    fonts::draw_string(graphics, cx + mem_w + 6, cy - 1, "30%", 0xFF4A6080);
     cy += 18;
     graphics.fill_rect(cx, cy, bar_w, 1, 0xFF1E2840); cy += 8;
 
     // ── Disk ──────────────────────────────────────────────────────────────────
     fonts::draw_string(graphics, cx, cy, "DISK", 0xFF007ACC);
-    let (disk_str, disk_col) = if ata::is_present() {
+    let (disk_str, disk_col) = if ext2::is_ready() {
+        ("ext2 root", 0xFF40C040u32)
+    } else if ata::is_present() {
         ("ATA detected", 0xFF40C040u32)
     } else {
         ("No disk", 0xFF806040u32)

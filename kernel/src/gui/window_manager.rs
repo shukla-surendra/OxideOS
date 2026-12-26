@@ -753,7 +753,7 @@ impl WindowManager {
         // ── Network status dot — right of tray ────────────────────────────────
         let net_present = crate::kernel::net::is_present();
         let dot_col = if net_present { 0xFF26A269u32 } else { 0xFFED333Bu32 };
-        let dot_x = tray_x + 70;
+        let dot_x = tray_x + 60; // leaves room for the label below
         let dot_y = icon_cy - 4;
         graphics.fill_rounded_rect(dot_x, dot_y, 10, 10, 5, dot_col);
         // Subtle tooltip-style label below dot

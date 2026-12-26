@@ -8,9 +8,9 @@
 //!   Help   — About
 //!
 //! Keyboard shortcuts:
-//!   Ctrl+O      — open file (inline path bar)
+//!   Ctrl+O      — open file (browse dialog)
 //!   Ctrl+N      — new file
-//!   Ctrl+S      — save
+//!   Ctrl+S      — save (browse dialog the first time)
 //!   Ctrl+Z      — undo
 //!   Ctrl+Y      — redo
 //!   Ctrl+A      — select all
@@ -34,49 +34,9 @@ use crate::gui::menu::{MenuBar, MenuAction, Menu, MenuItem, MENUBAR_H};
 use crate::gui::window_manager::WindowManager;
 use crate::gui::terminal::{EVENT_SHIFT_UP, EVENT_SHIFT_DOWN, EVENT_SHIFT_LEFT, EVENT_SHIFT_RIGHT,
                            EVENT_COPY, EVENT_PASTE};
-use crate::kernel::fs::ramfs::RAMFS;
-
-// ── Persistent disk helpers ──────────────────────────────────────────────────
-
-/// True for paths under the persistent FAT16 mount (`/disk` or `/disk/...`).
-fn is_disk_path(path: &str) -> bool {
-    path == "/disk" || path.starts_with("/disk/")
-}
-
-/// Write `data` to `path` on the FAT16 disk, creating/truncating as needed.
-/// Returns `true` on success.
-unsafe fn save_to_disk(path: &[u8], data: &[u8]) -> bool {
-    if !crate::kernel::ata::is_present() { return false; }
-    use crate::kernel::fs::{O_WRONLY, O_CREAT, O_TRUNC};
-    let fd = unsafe { crate::kernel::fat::open(path, O_WRONLY | O_CREAT | O_TRUNC) };
-    if fd < 0 { return false; }
-    let mut off = 0usize;
-    while off < data.len() {
-        let n = unsafe { crate::kernel::fat::write_fd(fd as i32, &data[off..]) };
-        if n <= 0 { break; }
-        off += n as usize;
-    }
-    unsafe { crate::kernel::fat::close(fd as i32); }
-    off == data.len()
-}
-
-/// Read the full contents of `path` from the FAT16 disk.
-/// Returns `None` if the disk is absent or the file cannot be opened.
-unsafe fn load_from_disk(path: &[u8]) -> Option<Vec<u8>> {
-    if !crate::kernel::ata::is_present() { return None; }
-    use crate::kernel::fs::O_RDONLY;
-    let fd = unsafe { crate::kernel::fat::open(path, O_RDONLY) };
-    if fd < 0 { return None; }
-    let mut data = Vec::new();
-    let mut chunk = [0u8; 512];
-    loop {
-        let n = unsafe { crate::kernel::fat::read_fd(fd as i32, &mut chunk) };
-        if n <= 0 { break; }
-        data.extend_from_slice(&chunk[..n as usize]);
-    }
-    unsafe { crate::kernel::fat::close(fd as i32); }
-    Some(data)
-}
+use crate::gui::file_dialog::{FileDialog, Mode, Outcome};
+use crate::gui::file_view::Rect;
+use crate::gui::fileops;
 
 // ── Layout ─────────────────────────────────────────────────────────────────────
 const CHAR_W:      u64 = 9;
@@ -111,9 +71,9 @@ enum UndoOp {
 
 const UNDO_ZERO: UndoOp = UndoOp::Char { row: 0, col: 0, ch: 0, insert: false };
 
-// ── Input bar mode ─────────────────────────────────────────────────────────────
+// ── Find bar mode ─────────────────────────────────────────────────────────────
 #[derive(Copy, Clone, PartialEq)]
-enum BarMode { None, Find, Open }
+enum BarMode { None, Find }
 
 // Copy/paste goes through the system-wide clipboard (super::clipboard), so
 // text moves freely between Notepad, the Terminal and userspace apps.
@@ -158,8 +118,8 @@ pub struct NotepadApp {
     cursor_row:      usize,
     cursor_col:      usize,
     scroll_top:      usize,
-    filename:        [u8; 64],
-    filename_len:    usize,
+    /// Full path of the open file; empty until the text is first saved.
+    path:            String,
     dirty:           bool,
     // Undo/Redo ring buffers
     undo_buf:        [UndoOp; UNDO_CAP],
@@ -171,7 +131,11 @@ pub struct NotepadApp {
     sel_active:      bool,
     sel_anchor_row:  usize,
     sel_anchor_col:  usize,
-    // Inline input bar (find / open)
+    // Browsing for a file to open or save
+    dialog:          Option<FileDialog>,
+    /// Why the last open or save failed.
+    error:           Option<&'static str>,
+    // Inline find bar
     bar_mode:        BarMode,
     bar_text:        [u8; 64],
     bar_len:         usize,
@@ -201,8 +165,7 @@ impl NotepadApp {
             cursor_row:      0,
             cursor_col:      0,
             scroll_top:      0,
-            filename:        [0u8; 64],
-            filename_len:    0,
+            path:            String::new(),
             dirty:           false,
             undo_buf:        [UNDO_ZERO; UNDO_CAP],
             undo_head:       0,
@@ -212,6 +175,8 @@ impl NotepadApp {
             sel_active:      false,
             sel_anchor_row:  0,
             sel_anchor_col:  0,
+            dialog:          None,
+            error:           None,
             bar_mode:        BarMode::None,
             bar_text:        [0u8; 64],
             bar_len:         0,
@@ -240,7 +205,7 @@ impl NotepadApp {
         file.add(MenuItem::item("New",      "^N", MenuAction::FileNew));
         file.add(MenuItem::sep());
         file.add(MenuItem::item("Save",     "^S", MenuAction::FileSave));
-        file.add(MenuItem::item("Save As",  "",   MenuAction::FileSaveAs));
+        file.add(MenuItem::item("Save As...",  "",   MenuAction::FileSaveAs));
         file.add(MenuItem::sep());
         file.add(MenuItem::item("Exit",     "",   MenuAction::FileExit));
         self.menu.add_menu(file);
@@ -279,7 +244,13 @@ impl NotepadApp {
         while let Some(ev) = crate::gui::terminal::pop_key_event() {
             changed = true;
 
-            // ── Input bar (find / open) captures all input ─────────────────────
+            if let Some(d) = &mut self.dialog {
+                let outcome = d.key(ev);
+                self.dialog_done(outcome);
+                continue;
+            }
+
+            // ── Find bar captures all input ────────────────────────────────────
             if self.bar_mode != BarMode::None {
                 match ev {
                     ev if ev == 0x1B => {              // Escape
@@ -290,7 +261,6 @@ impl NotepadApp {
                     ev if ev == b'\n' as u16 || ev == b'\r' as u16 => {
                         match self.bar_mode {
                             BarMode::Find => self.find_next(),
-                            BarMode::Open => self.open_file(),
                             BarMode::None => {}
                         }
                     }
@@ -320,6 +290,7 @@ impl NotepadApp {
             }
 
             // ── Normal editor input ────────────────────────────────────────────
+            self.error = None;
             match ev {
                 // Arrow keys — clear selection, move cursor
                 EV_UP    => { self.sel_active = false; self.move_up(); }
@@ -331,8 +302,17 @@ impl NotepadApp {
                 EVENT_SHIFT_DOWN  => { self.start_sel(); self.move_down(); }
                 EVENT_SHIFT_LEFT  => { self.start_sel(); self.move_left(); }
                 EVENT_SHIFT_RIGHT => { self.start_sel(); self.move_right(); }
+                crate::gui::terminal::EVENT_DELETE => {
+                    if self.sel_active { self.delete_selection(); }
+                    else {
+                        // The same as stepping over the character and erasing it.
+                        let at = (self.cursor_row, self.cursor_col);
+                        self.move_right();
+                        if (self.cursor_row, self.cursor_col) != at { self.backspace(); }
+                    }
+                }
                 // Ctrl shortcuts
-                0x0F => self.open_bar(),       // Ctrl+O
+                0x0F => self.browse(Mode::Open), // Ctrl+O
                 0x0E => self.new_file(),       // Ctrl+N
                 0x13 => self.save(),           // Ctrl+S
                 0x1A => self.undo(),           // Ctrl+Z
@@ -375,13 +355,28 @@ impl NotepadApp {
 
     // ── Menu mouse handling ────────────────────────────────────────────────────
 
-    pub fn handle_mouse_move(&mut self, mx: u64, my: u64, wm: &WindowManager) -> bool {
+    pub fn handle_mouse_move(&mut self, mx: u64, my: u64, held: bool, wm: &WindowManager) -> bool {
+        if let Some(d) = &mut self.dialog { return d.mouse_move(mx, my, held); }
         let Some((bx, by, bw)) = self.menu_bar_coords(wm) else { return false; };
         self.menu.handle_mouse_move(mx, my, bx, by, bw)
     }
 
     pub fn handle_click(&mut self, mx: u64, my: u64, wm: &WindowManager) -> MenuAction {
         let Some((bx, by, bw)) = self.menu_bar_coords(wm) else { return MenuAction::None; };
+
+        if self.dialog.is_some() {
+            // The first click on a window behind others only brings it forward,
+            // and the window manager keeps the title bar and resize edges.
+            let inside = self.dialog_area(wm).is_some_and(|r| r.has(mx, my));
+            if !inside || wm.get_focused() != Some(self.window_id) || wm.window_at(mx, my) != Some(self.window_id) {
+                return MenuAction::None;
+            }
+            if let Some(d) = &mut self.dialog {
+                let outcome = d.click(mx, my);
+                self.dialog_done(outcome);
+            }
+            return MenuAction::Consumed;
+        }
 
         let was_open = self.menu.is_open();
         // A closed menu bar only takes clicks when no other window covers it.
@@ -413,10 +408,10 @@ impl NotepadApp {
     fn apply_action(&mut self, action: MenuAction) {
         match action {
             MenuAction::None | MenuAction::Consumed => {}
-            MenuAction::FileOpen      => self.open_bar(),
+            MenuAction::FileOpen      => self.browse(Mode::Open),
             MenuAction::FileNew       => self.new_file(),
             MenuAction::FileSave      => self.save(),
-            MenuAction::FileSaveAs    => self.save(),
+            MenuAction::FileSaveAs    => self.browse(Mode::Save),
             MenuAction::FileExit      => {}
             MenuAction::EditUndo      => self.undo(),
             MenuAction::EditRedo      => self.redo(),
@@ -452,13 +447,18 @@ impl NotepadApp {
     // ── File operations ────────────────────────────────────────────────────────
 
     fn new_file(&mut self) {
-        for i in 0..self.num_lines { self.line_lens[i] = 0; }
+        self.clear();
+        self.path.clear();
+    }
+
+    fn clear(&mut self) {
+        self.line_lens    = [0; MAX_LINES];
         self.num_lines    = 1;
         self.cursor_row   = 0;
         self.cursor_col   = 0;
         self.scroll_top   = 0;
-        self.filename_len = 0;
         self.dirty        = false;
+        self.error        = None;
         self.sel_active   = false;
         self.undo_len     = 0;
         self.undo_head    = 0;
@@ -466,105 +466,82 @@ impl NotepadApp {
         self.bar_mode     = BarMode::None;
     }
 
+    /// Save to the open file, or ask where the first time.
     fn save(&mut self) {
-        if self.filename_len == 0 {
-            let default = b"/note.txt";
-            self.filename[..default.len()].copy_from_slice(default);
-            self.filename_len = default.len();
-        }
-        let path_bytes = &self.filename[..self.filename_len];
-        let path_str = match core::str::from_utf8(path_bytes) { Ok(s) => s, Err(_) => return };
-
-        let mut buf = [0u8; MAX_LINES * (MAX_LINE_LEN + 1)];
-        let mut pos = 0usize;
-        for i in 0..self.num_lines {
-            let len = self.line_lens[i];
-            for j in 0..len {
-                if pos < buf.len() { buf[pos] = self.lines[i][j]; pos += 1; }
-            }
-            if i + 1 < self.num_lines && pos < buf.len() {
-                buf[pos] = b'\n'; pos += 1;
-            }
-        }
-
-        if is_disk_path(path_str) {
-            if unsafe { save_to_disk(path_bytes, &buf[..pos]) } {
-                self.dirty = false;
-            }
-            return;
-        }
-
-        unsafe {
-            if let Some(fs) = RAMFS.get() {
-                let _ = fs.create_file(path_str);
-                if let Some(idx) = fs.resolve(path_str) {
-                    fs.inodes[idx].data.clear();
-                    fs.inodes[idx].data.extend_from_slice(&buf[..pos]);
-                }
-            }
-        }
-        self.dirty = false;
+        if self.path.is_empty() { self.browse(Mode::Save); } else { self.write(); }
     }
 
-    fn open_bar(&mut self) {
-        self.bar_mode = BarMode::Open;
-        self.bar_len  = 0;
-        for b in &mut self.bar_text { *b = 0; }
-    }
-
-    fn open_file(&mut self) {
-        if self.bar_len == 0 { self.bar_mode = BarMode::None; return; }
-        let path_str = match core::str::from_utf8(&self.bar_text[..self.bar_len]) {
-            Ok(s) => s,
-            Err(_) => { self.bar_mode = BarMode::None; return; }
-        };
-
-        let data: Option<Vec<u8>> = if is_disk_path(path_str) {
-            unsafe { load_from_disk(path_str.as_bytes()) }
-        } else {
-            unsafe { RAMFS.get() }
-                .and_then(|fs| fs.resolve(path_str))
-                .map(|idx| unsafe { RAMFS.get().unwrap().inodes[idx].data.clone() })
-        };
-
-        if let Some(data) = data {
-            // Clear current buffer
-            for i in 0..MAX_LINES { self.line_lens[i] = 0; }
-            self.num_lines  = 1;
-            self.cursor_row = 0;
-            self.cursor_col = 0;
-            self.scroll_top = 0;
-            self.sel_active = false;
-            self.undo_len   = 0;
-            self.undo_head  = 0;
-            self.redo_len   = 0;
-
-            // Parse file data into lines
-            let mut row = 0usize;
-            let mut col = 0usize;
-            for &byte in data.iter() {
-                if row >= MAX_LINES { break; }
-                if byte == b'\n' {
-                    row += 1;
-                    col  = 0;
-                    if row < MAX_LINES { self.line_lens[row] = 0; }
-                } else if col < MAX_LINE_LEN {
-                    self.lines[row][col] = byte;
-                    col += 1;
-                    self.line_lens[row] = col;
-                }
-            }
-            self.num_lines = (row + 1).max(1);
-
-            // Store filename
-            let flen = self.bar_len.min(63);
-            self.filename[..flen].copy_from_slice(&self.bar_text[..flen]);
-            self.filename_len = flen;
-            self.dirty = false;
-        }
-
+    /// Show the Open or Save As dialog, starting in the open file's folder.
+    fn browse(&mut self, mode: Mode) {
         self.bar_mode = BarMode::None;
-        self.bar_len  = 0;
+        let (dir, name) = if self.path.is_empty() {
+            ("/home", "untitled.txt")
+        } else {
+            (fileops::parent(&self.path), fileops::file_name(&self.path))
+        };
+        self.dialog = Some(FileDialog::new(mode, dir, if mode == Mode::Save { name } else { "" }));
+    }
+
+    fn dialog_done(&mut self, outcome: Outcome) {
+        match outcome {
+            Outcome::Pending   => {}
+            Outcome::Cancelled => self.dialog = None,
+            Outcome::Chosen(path) => {
+                let Some(d) = self.dialog.take() else { return };
+                if d.mode == Mode::Open {
+                    self.error = self.open_path(&path).err();
+                } else {
+                    // Keep the old path if the new one can't be written.
+                    let old = core::mem::replace(&mut self.path, path);
+                    if !self.write() { self.path = old; }
+                }
+            }
+        }
+    }
+
+    fn write(&mut self) -> bool {
+        let mut data = Vec::new();
+        for i in 0..self.num_lines {
+            if i > 0 { data.push(b'\n'); }
+            data.extend_from_slice(&self.lines[i][..self.line_lens[i]]);
+        }
+        // Stay marked as modified if the save failed, e.g. on a full disk.
+        let r = fileops::write(&self.path, &data);
+        self.error = r.err().map(fileops::describe);
+        if r.is_ok() { self.dirty = false; }
+        r.is_ok()
+    }
+
+    /// Load `path` into the editor. Files that don't fit are refused: showing
+    /// part of one would lose the rest when it is saved.
+    pub fn open_path(&mut self, path: &str) -> Result<(), &'static str> {
+        let data = fileops::read(path).ok_or("The file can't be read")?;
+        Self::check(&data)?;
+        self.clear();
+        self.num_lines = 0;
+        for line in data.split(|&b| b == b'\n') {
+            self.lines[self.num_lines][..line.len()].copy_from_slice(line);
+            self.line_lens[self.num_lines] = line.len();
+            self.num_lines += 1;
+        }
+        self.path = String::from(path);
+        Ok(())
+    }
+
+    /// Whether Notepad can edit a file with these contents.
+    pub fn check(data: &[u8]) -> Result<(), &'static str> {
+        if data.contains(&0) { return Err("Notepad can't open this: it isn't a text file"); }
+        if data.split(|&b| b == b'\n').count() > MAX_LINES { return Err("Notepad can't open files over 1024 lines"); }
+        if data.split(|&b| b == b'\n').any(|l| l.len() > MAX_LINE_LEN) {
+            return Err("Notepad can't open lines over 256 characters");
+        }
+        Ok(())
+    }
+
+    /// The window's content, which the dialog covers.
+    fn dialog_area(&self, wm: &WindowManager) -> Option<Rect> {
+        let w = wm.get_window(self.window_id)?;
+        Some(Rect::new(w.x + 1, w.y + 34, w.width.saturating_sub(2), w.height.saturating_sub(35)))
     }
 
     // ── Find bar ───────────────────────────────────────────────────────────────
@@ -1050,13 +1027,13 @@ impl NotepadApp {
                              is_focused, sel_range);
         }
 
-        // ── Find / Open bar ────────────────────────────────────────────────────
+        // ── Find bar ────────────────────────────────────────────────────
         if self.bar_mode != BarMode::None {
             let bar_y = cy + ch.saturating_sub(bottom_chrome);
             graphics.fill_rect(cx, bar_y, cw, FIND_BAR_H, FIND_BAR_BG);
             graphics.fill_rect(cx, bar_y, cw, 1, FIND_BAR_BORDER);
 
-            let label = match self.bar_mode { BarMode::Find => "Find: ", BarMode::Open => "Open: ", _ => "" };
+            let label = "Find: ";
             let label_w = label.len() as u64 * CHAR_W;
             fonts::draw_string(graphics, cx + 6, bar_y + 9, label, 0xFFAAAAAA);
 
@@ -1096,16 +1073,22 @@ impl NotepadApp {
                 } else { String::new() }
             } else { String::new() };
 
+            let name = if self.path.is_empty() { "Untitled" } else { self.path.as_str() };
             let status = format!(
-                "  Ln {}, Col {}{}  {} lines  |  {}  ",
+                "  Ln {}, Col {}{}  {} lines  |  {}  |  {}",
                 self.cursor_row + 1,
                 self.cursor_col + 1,
                 sel_info,
                 self.num_lines,
-                if self.dirty { "Modified" } else { "Saved" },
+                if self.dirty { "Modified" } else if self.path.is_empty() { "New" } else { "Saved" },
+                name,
             );
-            let s = if status.len() > 80 { &status[..80] } else { status.as_str() };
-            fonts::draw_string(graphics, cx + 4, sy + 3, s, STATUS_FG);
+            let (status, color) = match self.error {
+                Some(e) => (format!("  {}", e), 0xFFFFE08A),
+                None    => (status, STATUS_FG),
+            };
+            let s = crate::gui::file_view::fit(&status, cw.saturating_sub(50));
+            fonts::draw_string(graphics, cx + 4, sy + 3, &s, color);
 
             let wrap_hint = if self.word_wrap { "Wrap" } else { "" };
             if !wrap_hint.is_empty() {
@@ -1117,6 +1100,10 @@ impl NotepadApp {
         // ── About dialog ───────────────────────────────────────────────────────
         if self.show_about {
             self.draw_about(graphics, cx, cy, cw, ch);
+        }
+
+        if let Some(area) = self.dialog_area(wm) {
+            if let Some(d) = &mut self.dialog { d.draw(graphics, area, is_focused); }
         }
     }
 

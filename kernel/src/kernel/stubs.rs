@@ -35,6 +35,7 @@ pub mod scheduler {
         pub state: TaskState,
     }
 
+    pub fn on_ramfs_inode_removed(_idx: usize) {}
     pub fn task_infos() -> [TaskInfo; MAX_TASKS] {
         [TaskInfo { pid: 0, name: [0u8; 16], name_len: 0, state: TaskState::Empty }; MAX_TASKS]
     }
@@ -89,13 +90,14 @@ pub mod stdin {
     /// No producer/consumer yet — user processes arrive with the EL0 port step.
     pub fn push(_ch: u8) {}
     pub fn pop() -> Option<u8> { None }
+    pub fn clear() {}
 }
 
-// ── ata + disk_store + diskfs: REAL storage stack over virtio-blk ────────────
-// The virtio-blk driver exposes the exact drivers/ata.rs API, so the portable
+// ── ata + disk_store + diskfs: REAL storage stack over disks.rs ──────────────
+// disks.rs exposes the drivers/ata.rs API, so the portable
 // x86 storage modules compile here unchanged (`super::ata` / flat-path uses
 // resolve to the re-exports below, same #[path] trick as ramfs).
-pub use crate::kernel::arch::aarch64::virtio_blk as ata;
+pub use crate::kernel::arch::aarch64::disks as ata;
 
 #[path = "drivers/disk_store.rs"]
 pub mod disk_store;
@@ -114,11 +116,8 @@ pub mod pipe {
     pub unsafe fn close(_fd: i32) -> i64 { 0 }
 }
 
-pub mod ext2 {
-    pub unsafe fn read_fd(_fd: i32, _buf: &mut [u8]) -> i64 { -1 }
-    pub unsafe fn write_fd(_fd: i32, _buf: &[u8]) -> i64 { -1 }
-    pub unsafe fn close(_fd: i32) -> i64 { 0 }
-}
+#[path = "fs/ext2.rs"]
+pub mod ext2;
 
 pub mod user_mode {
     /// Console bytes from (future) user processes — nowhere to go yet.
@@ -135,6 +134,9 @@ pub mod fat;
 #[path = "fs/ramfs.rs"]
 pub mod ramfs_impl;
 
+#[path = "fs/rootfs.rs"]
+pub mod rootfs;
+
 // Open-flag + errno constants (mirror fs/mod.rs — ramfs imports them via super).
 pub const O_RDONLY: u32 = 0;
 pub const O_WRONLY: u32 = 1;
@@ -144,6 +146,7 @@ pub const O_TRUNC:  u32 = 0x200;
 pub const O_APPEND: u32 = 0x400;
 
 pub const ENOENT:  i64 = -2;
+pub const EIO:     i64 = -5;
 pub const EEXIST:  i64 = -17;
 pub const EISDIR:  i64 = -21;
 pub const ENOTDIR: i64 = -20;
@@ -157,10 +160,11 @@ pub const EFBIG:    i64 = -27;
 
 pub mod fs {
     pub use super::{
-        EACCES, EBADF, EEXIST, EFBIG, EINVAL, EISDIR, EMFILE, ENOENT, ENOSPC,
+        EACCES, EBADF, EEXIST, EFBIG, EINVAL, EIO, EISDIR, EMFILE, ENOENT, ENOSPC,
         ENOTDIR, ENOTEMPTY, O_APPEND, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
     };
 
+    pub use super::rootfs;
     pub use super::ramfs_impl as ramfs;
     pub use ramfs::RAMFS;
 }
@@ -221,7 +225,8 @@ pub mod interrupts {
     /// Drain pending virtio-input events (mouse *and* keyboard — one queue
     /// drain services every device).  Returns true if anything arrived.
     pub unsafe fn poll_mouse_data() -> bool {
-        unsafe { crate::kernel::arch::aarch64::virtio_input::poll() }
+        use crate::kernel::arch::aarch64::{virtio_input, xhci};
+        unsafe { virtio_input::poll() | xhci::poll() }
     }
 }
 

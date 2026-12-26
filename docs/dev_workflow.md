@@ -104,10 +104,10 @@ For userspace, `println!()` from `oxide-rt` writes to the terminal compositor an
 | Path | Filesystem | Notes |
 |------|-----------|-------|
 | `/disk/` | FAT16 (primary ATA) | Persistent, writable. Maps to `oxide_disk.img` in QEMU |
-| `/ext2/` | ext2 (secondary ATA) | Read-only. Maps to `oxide_ext2.img` if attached |
+| `/` | ext2 (secondary ATA slave) | Persistent, writable. Maps to `oxide_ext2.img`; RamFS if not attached. Also at `/ext2/` |
 | `/dev/null` | VFS | Discard writes, EOF on reads |
 | `/dev/tty` | VFS | Terminal I/O |
-| `/ram/` | RamFS | In-memory, lost on reboot |
+| `/tmp/` | RamFS | In-memory, lost on reboot |
 
 Built-in programs are embedded in the kernel binary and are found by name via `programs::find()`. They do not appear on any filesystem path but are accessible to the shell and start menu by name.
 
@@ -130,13 +130,13 @@ qemu-system-x86_64 \
     -m 2G -cpu max \
     -netdev user,id=net0 -device rtl8139,netdev=net0
 
-# 3. In OxideOS shell: type  install  and then  YES
+# 3. In the desktop terminal: type  run install  and then  YES
 
 # 4. Ctrl+C to quit QEMU after install completes
 
 # 5. Boot from the installed disk (UEFI)
 qemu-system-x86_64 \
-    -M q35 -serial stdio \
+    -M pc -serial stdio \
     -drive if=pflash,unit=0,format=raw,file=ovmf/ovmf-code-x86_64.fd,readonly=on \
     -drive if=pflash,unit=1,format=raw,file=ovmf/ovmf-vars-x86_64.fd \
     -drive file=test_target.img,format=raw,if=ide,index=0 \
@@ -163,12 +163,13 @@ minfo -i test_target.img@@65M ::
 ### What to verify after install
 
 ```
-✓ sfdisk shows two partitions: type EF (64 MB) and type 06 (64 MB)
+✓ sfdisk shows three partitions: type EF (64 MB), type 06 (64 MB), type 83 (the rest)
 ✓ mdir shows: EFI/BOOT/BOOTX64.EFI, boot/limine/limine.conf,
               boot/limine/limine-bios.sys, boot/kernel
 ✓ minfo shows FAT16 on data partition
 ✓ QEMU boots from installed disk without ISO
 ✓ OxideOS GUI appears and shell works
+✓ Serial log says "Root filesystem: ext2 (persistent)"
 ```
 
 ---
@@ -195,7 +196,7 @@ The pre-built image is functionally equivalent to a freshly-installed disk. It i
 The ATA disk requires legacy IDE mode (`-M pc`). On q35 + UEFI, the IDE controller is in native PCI mode and `0x1F0` returns `0xFF`.
 
 - Use `make run-bios` for development (uses `-M pc`)
-- The installed disk works on q35 because it's attached as an IDE HDD device, which q35 exposes in legacy-compatible mode
+- On q35, `if=ide` means AHCI, which the driver doesn't support. The `make` targets add a `piix3-ide` controller and put the disks on that instead
 
 ### Kernel panic / BSOD
 
@@ -228,7 +229,8 @@ OxideOS/
 │   │   ├── installer.rs         ← disk installer (FAT32 writer, MBR writer)
 │   │   ├── drivers/ata.rs       ← ATA PIO driver (primary + secondary bus)
 │   │   ├── fs/fat.rs            ← FAT16 r/w filesystem
-│   │   ├── fs/ext2.rs           ← ext2 read-only filesystem
+│   │   ├── fs/ext2.rs           ← ext2 filesystem, mounted at /
+│   │   ├── fs/rootfs.rs         ← picks ext2 or RamFS for /
 │   │   ├── fs/mbr.rs            ← MBR partition table parser
 │   │   ├── proc/scheduler.rs    ← preemptive round-robin scheduler
 │   │   ├── sys/syscall_core.rs  ← syscall numbers, dispatch, trait

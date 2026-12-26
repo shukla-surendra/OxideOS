@@ -20,3 +20,7 @@ pub mod notifications;
 pub mod quick_settings;
 pub mod calendar;
 pub mod clipboard;
+pub mod fileops;
+pub mod file_view;
+pub mod file_dialog;
+pub mod file_manager;

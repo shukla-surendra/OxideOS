@@ -1,36 +1,22 @@
-//! mkdir — create a directory
+//! mkdir — create directories
+//! Usage: mkdir <path> [path ...]
 #![no_std]
 #![no_main]
 
-use oxide_rt::{exit, mkdir, write, getchar, sleep_ms};
-
-fn getchar_block() -> u8 {
-    loop { if let Some(c) = getchar() { return c; } sleep_ms(5); }
-}
-
-fn readline(buf: &mut [u8]) -> usize {
-    let mut len = 0;
-    loop {
-        let c = getchar_block();
-        if len < buf.len() { buf[len] = c; len += 1; }
-        if c == b'\n' { break; }
-    }
-    if len > 0 && buf[len - 1] == b'\n' { len - 1 } else { len }
-}
+use oxide_rt::{arg, argc, exit, mkdir, write};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn oxide_main() {
-    write(1, b"mkdir: path: ");
-    let mut buf = [0u8; 128];
-    let len = readline(&mut buf);
-    if len == 0 { write(1, b"usage: mkdir <path>\n"); exit(1); }
-    let path = unsafe { core::str::from_utf8_unchecked(&buf[..len]) };
-    let r = mkdir(path);
-    if r == 0 {
-        write(1, b"directory created\n");
-        exit(0);
-    } else {
-        write(1, b"mkdir: failed\n");
+    if argc() < 2 {
+        write(2, b"Usage: mkdir <path> [path ...]\n");
         exit(1);
     }
+    let mut any_error = false;
+    for path in (1..argc()).filter_map(arg) {
+        if mkdir(path) < 0 {
+            for s in ["mkdir: cannot create directory '", path, "'\n"] { write(2, s.as_bytes()); }
+            any_error = true;
+        }
+    }
+    exit(any_error as i32);
 }

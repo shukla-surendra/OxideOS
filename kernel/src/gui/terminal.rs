@@ -10,7 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::kernel::{keyboard, syscall, timer};
-use crate::kernel::fs::ramfs::{RAMFS, NodeKind};
+use crate::kernel::fs::rootfs;
 
 use super::colors;
 use super::fonts;
@@ -28,12 +28,13 @@ const CONTENT_PADDING_Y: u64 = 8;
 const INPUT_HEIGHT: u64 = 24;
 
 // ── Special key events ─────────────────────────────────────────────────────
-const EVENT_ARROW_UP:    u16 = 0x100;
-const EVENT_ARROW_DOWN:  u16 = 0x101;
-const EVENT_ARROW_LEFT:  u16 = 0x102;
-const EVENT_ARROW_RIGHT: u16 = 0x103;
-const EVENT_PAGE_UP:     u16 = 0x104;
-const EVENT_PAGE_DOWN:   u16 = 0x105;
+pub const EVENT_ARROW_UP:    u16 = 0x100;
+pub const EVENT_ARROW_DOWN:  u16 = 0x101;
+pub const EVENT_ARROW_LEFT:  u16 = 0x102;
+pub const EVENT_ARROW_RIGHT: u16 = 0x103;
+pub const EVENT_PAGE_UP:     u16 = 0x104;
+pub const EVENT_PAGE_DOWN:   u16 = 0x105;
+pub const EVENT_DELETE:      u16 = 0x106;
 // Shift+arrow variants (used by notepad for selection)
 pub const EVENT_SHIFT_UP:    u16 = 0x108;
 pub const EVENT_SHIFT_DOWN:  u16 = 0x109;
@@ -159,6 +160,7 @@ unsafe fn terminal_arrow_callback(key: keyboard::ArrowKey) {
         keyboard::ArrowKey::Right => if shift { EVENT_SHIFT_RIGHT } else { EVENT_ARROW_RIGHT },
         keyboard::ArrowKey::PageUp   => EVENT_PAGE_UP,
         keyboard::ArrowKey::PageDown => EVENT_PAGE_DOWN,
+        keyboard::ArrowKey::Delete   => EVENT_DELETE,
     };
     unsafe { queue_event(event); }
 }
@@ -362,6 +364,9 @@ impl TerminalApp {
     pub fn attach_foreground(&mut self, pid: u8) { self.enter_passthrough(pid); }
 
     fn enter_passthrough(&mut self, pid: u8) {
+        // Every key typed at our own prompt also went to stdin. Without this the
+        // program would read the command that started it as its first input.
+        crate::kernel::stdin::clear();
         self.passthrough_mode  = true;
         self.fg_pid            = Some(pid);
         self.passthrough_input.clear();
@@ -708,6 +713,7 @@ impl TerminalApp {
             // Plain Ctrl+V also pastes in the built-in shell (there is no
             // program here that would want a literal ^V).
             0x16              => self.paste_to_input(),
+            EVENT_DELETE      => false,
             _                 => self.handle_key(event as u8),
         }
     }
@@ -793,10 +799,7 @@ impl TerminalApp {
                         }
                     }
                 } else {
-                    // RamFS directory check
-                    let found = unsafe {
-                        RAMFS.get().and_then(|fs| fs.list_dir(&resolved)).is_some()
-                    };
+                    let found = rootfs::is_dir(&resolved);
                     if found {
                         self.cwd = resolved;
                     } else {
@@ -837,25 +840,16 @@ impl TerminalApp {
                         }
                     }
                 } else {
-                    // RamFS directory listing
-                    unsafe {
-                        match RAMFS.get() {
-                            Some(fs) => match fs.list_dir(&path) {
-                                Some(entries) => {
-                                    if entries.is_empty() {
-                                        self.push_line("(empty directory)");
-                                    } else {
-                                        for (name, kind) in &entries {
-                                            let suffix = if *kind == NodeKind::Directory { "/" } else { "" };
-                                            self.push_line(&format!("  {}{}", name, suffix));
-                                        }
-                                        self.push_line(&format!("  ({} entries)", entries.len()));
-                                    }
-                                }
-                                None => self.push_line("ls: no such directory"),
-                            },
-                            None => self.push_line("ls: filesystem not ready"),
+                    match rootfs::list(&path) {
+                        Some(entries) if entries.is_empty() => self.push_line("(empty directory)"),
+                        Some(entries) => {
+                            for (name, is_dir) in &entries {
+                                let suffix = if *is_dir { "/" } else { "" };
+                                self.push_line(&format!("  {}{}", name, suffix));
+                            }
+                            self.push_line(&format!("  ({} entries)", entries.len()));
                         }
+                        None => self.push_line("ls: no such directory"),
                     }
                 }
             }
@@ -869,12 +863,7 @@ impl TerminalApp {
                         if Self::is_disk_path(&path) {
                             self.cat_fat(&path);
                         } else {
-                            // RamFS read
-                            let result = unsafe {
-                                RAMFS.get().and_then(|fs| {
-                                    fs.read_file(&path).map(|d| d.to_vec())
-                                })
-                            };
+                            let result = rootfs::read(&path);
                             match result {
                                 None => self.push_line("cat: no such file"),
                                 Some(data) => {
@@ -910,15 +899,11 @@ impl TerminalApp {
                                 }
                             }
                         } else {
-                            unsafe {
-                                match RAMFS.get() {
-                                    Some(fs) => match fs.create_dir(&path) {
-                                        Ok(_)    => self.push_line("directory created"),
-                                        Err(-17) => self.push_line("mkdir: already exists"),
-                                        Err(_)   => self.push_line("mkdir: failed (bad path?)"),
-                                    },
-                                    None => self.push_line("mkdir: filesystem not ready"),
-                                }
+                            match rootfs::mkdir(&path) {
+                                Ok(())   => self.push_line("directory created"),
+                                Err(-17) => self.push_line("mkdir: already exists"),
+                                Err(-28) => self.push_line("mkdir: disk full"),
+                                Err(_)   => self.push_line("mkdir: failed (bad path?)"),
                             }
                         }
                     }
@@ -930,14 +915,10 @@ impl TerminalApp {
                     None      => self.push_line("usage: touch <path>"),
                     Some(arg) => {
                         let path = self.resolve_path(arg);
-                        unsafe {
-                            match RAMFS.get() {
-                                Some(fs) => match fs.create_file(&path) {
-                                    Ok(_)  => self.push_line("file created"),
-                                    Err(_) => self.push_line("touch: failed (bad path?)"),
-                                },
-                                None => self.push_line("touch: filesystem not ready"),
-                            }
+                        match rootfs::touch(&path) {
+                            Ok(())   => self.push_line("file created"),
+                            Err(-28) => self.push_line("touch: disk full"),
+                            Err(_)   => self.push_line("touch: failed (bad path?)"),
                         }
                     }
                 }
@@ -955,19 +936,12 @@ impl TerminalApp {
                     self.push_line("usage: write <path> <content>");
                 } else {
                     let path = self.resolve_path(raw_path);
-                    unsafe {
-                        match RAMFS.get() {
-                            Some(fs) => {
-                                let mut data: Vec<u8> = Vec::from(content.as_bytes());
-                                data.push(b'\n');
-                                match fs.write_file(&path, &data) {
-                                    Ok(_)  => self.push_line(&format!(
-                                        "wrote {} bytes to {}", data.len(), path)),
-                                    Err(_) => self.push_line("write: failed"),
-                                }
-                            }
-                            None => self.push_line("write: filesystem not ready"),
-                        }
+                    let mut data: Vec<u8> = Vec::from(content.as_bytes());
+                    data.push(b'\n');
+                    match rootfs::write(&path, &data) {
+                        Ok(())   => self.push_line(&format!("wrote {} bytes to {}", data.len(), path)),
+                        Err(-28) => self.push_line("write: disk full"),
+                        Err(_)   => self.push_line("write: failed"),
                     }
                 }
             }
@@ -977,16 +951,11 @@ impl TerminalApp {
                     None      => self.push_line("usage: rm <path>"),
                     Some(arg) => {
                         let path = self.resolve_path(arg);
-                        unsafe {
-                            match RAMFS.get() {
-                                Some(fs) => match fs.remove_file(&path) {
-                                    Ok(_)    => self.push_line("removed"),
-                                    Err(-21) => self.push_line("rm: is a directory"),
-                                    Err(-2)  => self.push_line("rm: no such file"),
-                                    Err(_)   => self.push_line("rm: failed"),
-                                },
-                                None => self.push_line("rm: filesystem not ready"),
-                            }
+                        match rootfs::remove(&path) {
+                            Ok(())   => self.push_line("removed"),
+                            Err(-21) => self.push_line("rm: is a directory"),
+                            Err(-2)  => self.push_line("rm: no such file"),
+                            Err(_)   => self.push_line("rm: failed"),
                         }
                     }
                 }
@@ -1197,7 +1166,13 @@ impl TerminalApp {
                 use crate::kernel::disk_store;
                 let labels = ["disk0 (primary master)",  "disk1 (primary slave)",
                               "disk2 (secondary master)","disk3 (secondary slave)"];
-                let mounts = ["/disk (FAT16)", "(unmounted)", "/ext2 (ext2)", "(unmounted)"];
+                let ext2 = crate::kernel::ext2::is_ready();
+                let root = crate::kernel::ext2::mounted_disk();
+                let mount = |i| match i {
+                    _ if root == Some(i) => "/ (ext2)",
+                    0 => "/disk (FAT16)",
+                    _ => "(unmounted)",
+                };
                 self.push_line("ATA Disks:");
                 for i in 0..4usize {
                     if ata::is_present_at(i) {
@@ -1205,7 +1180,7 @@ impl TerminalApp {
                             let mb = secs / 2048;
                             let mode = if lba48 { "LBA48" } else { "LBA28" };
                             self.push_line(&format!("  {} : {} MB  {}  mount={}",
-                                labels[i], mb, mode, mounts[i]));
+                                labels[i], mb, mode, mount(i)));
                         }
                     } else {
                         self.push_line(&format!("  {} : not present", labels[i]));
@@ -1222,10 +1197,18 @@ impl TerminalApp {
                     }
                 }
                 self.push_line("Mount Points:");
-                self.push_line("  /       ramfs   (volatile)");
-                self.push_line("  /disk   fat16   (persistent, disk0)");
-                self.push_line("  /ext2   ext2    (read-only, disk2)");
-                self.push_line("  /store  oxds    (record store, disk0)");
+                if ext2 {
+                    self.push_line("  /       ext2    (persistent)");
+                    self.push_line("  /tmp    ramfs   (volatile)");
+                } else {
+                    self.push_line("  /       ramfs   (volatile, no ext2 disk)");
+                }
+                if unsafe { crate::kernel::fat::is_directory(b"/disk") } {
+                    self.push_line("  /disk   fat16   (persistent, disk0)");
+                }
+                if disk_store::is_mounted(0) {
+                    self.push_line("  /store  oxds    (record store, disk0)");
+                }
                 self.push_line("  /proc   procfs  (runtime info)");
                 self.push_line("  /dev    devfs   (devices)");
             }

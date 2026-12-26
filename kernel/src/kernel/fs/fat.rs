@@ -40,6 +40,7 @@ struct Bpb {
 
 struct FatFd {
     active:        bool,
+    refs:          u32,  // fd-table entries sharing this file
     writable:      bool,
     file_size:     u32,
     first_cluster: u16,
@@ -55,6 +56,7 @@ impl FatFd {
     const fn empty() -> Self {
         Self {
             active:            false,
+            refs:              0,
             writable:          false,
             file_size:         0,
             first_cluster:     0,
@@ -536,6 +538,7 @@ pub unsafe fn open(raw_path: &[u8], flags: u32) -> i64 {
         let fd_slot = &raw mut (*fds)[i];
         if !(*fd_slot).active {
             (*fd_slot).active           = true;
+            (*fd_slot).refs             = 1;
             (*fd_slot).writable         = writable;
             (*fd_slot).file_size        = found_size;
             (*fd_slot).first_cluster    = found_fc;
@@ -1024,6 +1027,13 @@ pub unsafe fn write_fd(fd: i32, buf: &[u8]) -> i64 {
     done as i64
 }
 
+/// Count another fd-table entry sharing an open file (dup, fork).
+pub unsafe fn addref(fd: i32) {
+    if !is_fat_fd(fd) { return; }
+    let fs = &raw mut FAT_FS;
+    (*fs).fds[(fd - FAT_FD_BASE) as usize].refs += 1;
+}
+
 /// Close an open FAT FD (flush size to directory if writable).
 pub unsafe fn close(fd: i32) -> i64 {
     let fs = &raw mut FAT_FS;
@@ -1031,10 +1041,12 @@ pub unsafe fn close(fd: i32) -> i64 {
     let idx = (fd - FAT_FD_BASE) as usize;
     let fds = &raw mut (*fs).fds;
     let slot = &raw mut (*fds)[idx];
-    if (*slot).active && (*slot).writable {
+    if !(*slot).active { return -5; }
+    if (*slot).writable {
         let _ = unsafe { flush_dir_size(fs, slot) };
     }
-    (*slot).active = false;
+    (*slot).refs -= 1;
+    if (*slot).refs == 0 { (*slot).active = false; }
     0
 }
 

@@ -271,7 +271,7 @@ impl Doc {
 
     fn load_file(&mut self) -> bool {
         if self.fname_len == 0 { return false; }
-        let fd = open(self.fname_str(), 1);
+        let fd = open(self.fname_str(), 0);
         if fd < 0 { return false; }
         self.count = 1; self.lines[0] = Line::new();
         self.cur_row = 0; self.cur_col = 0; self.scroll = 0;
@@ -292,12 +292,15 @@ impl Doc {
     fn save_to(&mut self, path: &str) -> bool {
         let fd = open(path, 0x241);
         if fd < 0 { self.set_msg("Save failed: cannot create file", false); return false; }
+        let mut ok = true;
         for r in 0..self.count {
             let l = &self.lines[r];
-            if l.len > 0 { write(fd, &l.buf[..l.len]); }
-            write(fd, b"\n");
+            if l.len > 0 { ok &= write(fd, &l.buf[..l.len]) == l.len as i64; }
+            ok &= write(fd, b"\n") == 1;
         }
-        close(fd); self.modified = false; true
+        close(fd);
+        if !ok { self.set_msg("Save failed: write error (disk full?)", false); return false; }
+        self.modified = false; true
     }
 
     fn save_file(&mut self) {
@@ -642,7 +645,7 @@ pub extern "C" fn oxide_main() {
 
     // Load filename from /tmp/edit_arg if available
     {
-        let fd = open("/tmp/edit_arg", 1);
+        let fd = open("/tmp/edit_arg", 0);
         if fd >= 0 {
             let mut ab = [0u8; 128];
             let n = read(fd, &mut ab);

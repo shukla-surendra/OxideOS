@@ -1,5 +1,6 @@
-//! GICv2 interrupt controller — QEMU `virt` board (aarch64 counterpart of the
-//! x86 8259 PIC in `drivers/pic.rs`).
+//! Interrupt controller (aarch64 counterpart of the x86 8259 PIC in
+//! `drivers/pic.rs`). This file drives the GICv2 on QEMU's `virt` board and
+//! hands over to `gicv3.rs` on machines that have the newer kind.
 //!
 //! The GIC has two register blocks with different jobs:
 //!
@@ -21,6 +22,8 @@
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+use super::{gicv3, platform};
 
 /// GIC distributor on the QEMU `virt` machine.
 pub const GICD_PHYS: u64 = 0x0800_0000;
@@ -73,12 +76,30 @@ fn gicc(offset: u64) -> *mut u32 {
     (GICC_BASE.load(Ordering::Relaxed) + offset) as *mut u32
 }
 
+/// Bring up whichever controller this machine has. Returns its name, or None
+/// if it isn't one we can drive.
+///
+/// Interrupts must still be masked at the CPU (`DAIF.I`) when this runs.
+pub unsafe fn init() -> Option<&'static str> {
+    unsafe {
+        if let Some(n) = gicv3::init() {
+            NUM_INTIDS.store(n, Ordering::Relaxed);
+            return Some("GICv3");
+        }
+        if platform::is_qemu_virt() {
+            init_v2();
+            return Some("GICv2");
+        }
+    }
+    None
+}
+
 /// Bring the distributor and this CPU's interface up, with every INTID
 /// disabled.  Callers enable the ones they want via [`enable`].
 ///
 /// Interrupts must still be masked at the CPU (`DAIF.I`) when this runs —
 /// `cpu::irq_enable()` is the caller's job, once handlers are installed.
-pub unsafe fn init() {
+unsafe fn init_v2() {
     if let Some(resp) = crate::HHDM_REQUEST.get_response() {
         GICD_BASE.store(resp.offset() + GICD_PHYS, Ordering::Relaxed);
         GICC_BASE.store(resp.offset() + GICC_PHYS, Ordering::Relaxed);
@@ -138,18 +159,10 @@ pub unsafe fn init() {
 
 /// Let `intid` reach this CPU.
 pub unsafe fn enable(intid: u32) {
+    if gicv3::is_active() { return unsafe { gicv3::enable(intid) }; }
     unsafe {
         let off = ((intid / 32) * 4) as u64;
         gicd(GICD_ISENABLER + off).write_volatile(1 << (intid % 32));
-        asm!("dsb sy", options(nostack, preserves_flags));
-    }
-}
-
-/// Stop `intid` reaching this CPU.
-pub unsafe fn disable(intid: u32) {
-    unsafe {
-        let off = ((intid / 32) * 4) as u64;
-        gicd(GICD_ICENABLER + off).write_volatile(1 << (intid % 32));
         asm!("dsb sy", options(nostack, preserves_flags));
     }
 }
@@ -161,6 +174,7 @@ pub unsafe fn disable(intid: u32) {
 /// For SGIs the upper bits carry the sending CPU, which the GIC needs back on
 /// EOI, so the raw value (not just the INTID) is what must be returned.
 pub unsafe fn acknowledge() -> u32 {
+    if gicv3::is_active() { return unsafe { gicv3::acknowledge() }; }
     unsafe { gicc(GICC_IAR).read_volatile() }
 }
 
@@ -171,6 +185,7 @@ pub fn intid_of(iar: u32) -> u32 {
 
 /// Report the interrupt claimed by [`acknowledge`] as handled.
 pub unsafe fn end_of_interrupt(iar: u32) {
+    if gicv3::is_active() { return unsafe { gicv3::end_of_interrupt(iar) }; }
     unsafe {
         asm!("dsb sy", options(nostack, preserves_flags));
         gicc(GICC_EOIR).write_volatile(iar);

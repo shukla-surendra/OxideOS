@@ -36,7 +36,7 @@ OxideOS is a fully preemptive, multi-process operating system written from scrat
 | **Python 3** | CPython 3 interpreter, loaded from the FAT disk at runtime via PATH fallback (not embedded) |
 | **Lua 5.4.7** | Full REPL and script execution, embedded in the kernel |
 | **BusyBox 1.36.1** | 300+ Unix applets — ash, awk, sed, find, gzip, tar, … |
-| **Installable** | `/bin/install` writes OxideOS to a blank disk from inside the OS |
+| **Installable** | `/bin/install` writes OxideOS to a second disk from inside the OS, or updates it and keeps your files |
 | **Two architectures** | One tree builds for x86-64 and ARM64 — see below |
 
 ---
@@ -113,7 +113,7 @@ userspace shell runs on the serial port instead. It works with any target (e.g.
 `make run-bios GUI=0`), and `export GUI=0` makes it the default for your shell.
 
 **On macOS** `make setup` does not apply (it uses apt). Install QEMU, xorriso
-and a nightly Rust toolchain yourself (for example `brew install qemu xorriso`
+and a nightly Rust toolchain yourself (for example `brew install qemu xorriso e2fsprogs`
 and [rustup](https://rustup.rs)), then `make all && make run`. Click inside the
 window to give the OS the mouse; Ctrl+Option+G releases it. In the desktop, open
 **Activities → browser** (or type `run browser` in the terminal) to browse the web.
@@ -137,9 +137,9 @@ Prefer to install manually? See `install_dep.sh` or the [dependency table](#depe
 
 | Filesystem | Access | Mounted at |
 |-----------|--------|-----------|
-| RamFS | Read/write | `/bin`, `/tmp`, `/` |
+| ext2 | Read/write, persistent | `/` (and `/ext2`) |
+| RamFS | Read/write, volatile | `/tmp`, and `/` when no ext2 disk is attached |
 | FAT16 | Read/write | `/disk` |
-| ext2 | Read-only | `/ext2` |
 | procfs | Read-only | `/proc` (`version`, `cpuinfo`, `meminfo`, `uptime`, `mounts`) |
 | diskfs | Read-only | `/store` (live view of on-disk records), `/diskinfo` |
 | VFS devices | — | `/dev/null`, `/dev/tty` |
@@ -166,7 +166,7 @@ A composited desktop environment built on the `oxide-gui-core` widget framework:
 - **Start menu / launcher** and **Activities overview** — app launching and window switching
 - **Notepad** — text editor with a menu bar (open/save, find, word wrap, etc.)
 - **Terminal** — runs `sh`, `bash`, coreutils, BusyBox, Lua, and Python 3 (from disk)
-- **File Manager** — browse RamFS, `/disk` (FAT16) and `/ext2`
+- **File Manager** — browse `/` and `/disk` (FAT16)
 - **System Monitor** (`sysmon`) — live memory, uptime and process stats
 - **Browser** (`browser`) — text-mode web browser: HTTP/1.1 and HTTPS (TLS 1.3) with certificate verification against Mozilla's trusted roots, redirects, links and DuckDuckGo search
 - **Calendar, notifications and quick settings** — taskbar clock/calendar panel, toast notifications, settings panel
@@ -272,8 +272,7 @@ OxideOS/
 | `xorriso` | Build the boot ISO | `apt install xorriso` |
 | `mtools` (`mformat`, `mcopy`) | Create FAT disk images | `apt install mtools` |
 | `dosfstools` (`mkfs.fat`) | FAT formatter | `apt install dosfstools` |
-| `e2fsprogs` (`mke2fs`) | Create ext2 disk | `apt install e2fsprogs` |
-| `sfdisk` | Partition the install image | `apt install util-linux` |
+| `e2fsprogs` (`mke2fs`) | Create the ext2 root disk | `apt install e2fsprogs` |
 | Rust nightly | Compile kernel + userspace | `rustup override set nightly` |
 | `nasm` | Assemble `.asm` programs | `apt install nasm` |
 | `gcc` cross | Compile C userspace programs | `apt install gcc-x86-64-linux-gnu` |
@@ -344,12 +343,19 @@ Python 3.12.9 (main, ...) on oxide
 Hello from CPython on OxideOS!
 ```
 
-### Secondary ext2 Disk (optional)
+### Root Disk (where your files live)
+
+The `make run*` targets create `oxide_ext2.img`, a 32 MB ext2 disk, the first
+time you use them, and attach it as `/`. Files you save anywhere except `/tmp`
+are still there after a reboot, and rebuilding the OS doesn't touch them.
+Creating it needs `mke2fs` (e2fsprogs); without the disk, OxideOS still boots
+but `/` is in RAM. If you start QEMU yourself with `-M pc`, attach it with
+`-drive file=oxide_ext2.img,format=raw,if=ide,index=3`.
+
+To copy files in from the host while OxideOS is not running:
 
 ```bash
-make ext2-disk         # creates oxide_ext2.img (32 MB ext2)
-sudo mount -o loop oxide_ext2.img /mnt && sudo cp files /mnt/ && sudo umount /mnt
-make run-bios          # both disks attached automatically if the images exist
+debugfs -w -R "write myfile.txt home/myfile.txt" oxide_ext2.img
 ```
 
 ### Full Makefile Reference
@@ -364,7 +370,9 @@ make run-bios          # both disks attached automatically if the images exist
 | `make run-x86_64` | QEMU UEFI boot, serial only |
 | `make run-kvm-x86_64` | QEMU with KVM acceleration |
 | `make disk` | Create 4 MB FAT16 data disk (once) |
-| `make ext2-disk` | Create 32 MB ext2 secondary disk (once) |
+| `make ext2-disk` | Create the 32 MB ext2 root disk (the run targets do this for you) |
+| `make smoke-persist` | Test that files survive a reboot |
+| `make clean-ext2` | Delete the root disk **and the files on it** |
 | `make install-image` | Build 192 MB bootable install image |
 | `make install-vdi` | Convert install image to VirtualBox VDI |
 | `make run-install-x86_64` | Boot install image in QEMU (UEFI, SDL) |

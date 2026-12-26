@@ -1,14 +1,14 @@
 ; filetest.asm — Create a file, write to it, read it back, then print contents
 ;
 ; Syscalls used:
-;    2 (Open):  rdi = path ptr, rsi = path len, rdx = flags  → fd in rax
+;    2 (Open):  rdi = NUL-terminated path, rsi = flags, rdx = mode  → fd in rax
 ;    1 (Write): rdi = fd, rsi = buf ptr, rdx = count
 ;    0 (Read):  rdi = fd, rsi = buf ptr, rdx = count
 ;    3 (Close): rdi = fd
 ;  400 (Print): rdi = buf ptr, rsi = len
 ;   60 (Exit):  rdi = exit code
 ;
-; Open flags (matching RamFs): 0x1 = read, 0x2 = write/create
+; Open flags are the Linux ones: 0 = read, 1 = write, 0x40 = create, 0x200 = truncate
 
 bits 64
 org 0x400000
@@ -19,10 +19,10 @@ org 0x400000
     mov  rsi, msg_banner.end - msg_banner
     int  0x80
 
-    ; ── Open file for writing (O_WRONLY | O_CREAT = 0x02) ────────────────────
+    ; ── Open file for writing (O_WRONLY | O_CREAT | O_TRUNC) ────────────────────
     mov  rax, 2
     lea  rdi, [rel filename]
-    mov  rsi, 2            ; flags = O_WRONLY|O_CREAT (Linux ABI: rsi=flags)
+    mov  rsi, 0x241        ; flags (Linux ABI: rsi=flags)
     xor  rdx, rdx          ; mode = 0
     int  0x80
 
@@ -43,7 +43,7 @@ org 0x400000
     mov  rdi, r15
     int  0x80
 
-    ; ── Open file for reading (O_RDONLY = 0x01) ──────────────────────────────
+    ; ── Open file for reading (O_RDONLY = 0) ──────────────────────────────
     mov  rax, 2
     lea  rdi, [rel filename]
     mov  rsi, 0            ; flags = O_RDONLY (Linux ABI: rsi=flags)

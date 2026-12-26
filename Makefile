@@ -74,13 +74,14 @@ override IMAGE_NAME  := oxide_os-$(KARCH)
 override DISK_IMAGE  := oxide_disk.img
 # Size of the FAT16 disk image in 512-byte sectors (4 MB = 8192 sectors).
 override DISK_SECTORS := 8192
-# ext2 secondary disk image (32 MB).
+# ext2 root disk image (32 MB). OxideOS mounts it at / so files persist.
 override EXT2_IMAGE  := oxide_ext2.img
 override EXT2_SIZE_MB := 32
 # Installable single-disk image (MBR, BIOS+UEFI bootable).
 # Partition 1 (type EF, 64 MB): EFI System — Limine + kernel.
-# Partition 2 (type 06, 64 MB): FAT16 data — OxideOS filesystem.
-# Total: ~192 MB.  Guaranteed FAT16 (not FAT32) at the data partition size.
+# Partition 2 (type 06, 64 MB): FAT16 data — mounted at /disk.
+# Partition 3 (type 83, 63 MB): ext2 — mounted at /.
+# Same layout as /bin/install (kernel/src/kernel/installer.rs). Total: 192 MB.  Guaranteed FAT16 (not FAT32) at the data partition size.
 override INSTALL_IMAGE      := oxide_install.img
 override INSTALL_SIZE_MB    := 192
 # EFI partition: starts at LBA 2048 (1 MB), 131072 sectors = 64 MB.
@@ -89,6 +90,9 @@ override INSTALL_EFI_SECTORS := 131072
 # Data partition: starts immediately after, 131072 sectors = 64 MB.
 override INSTALL_DATA_START := 133120
 override INSTALL_DATA_SECTORS := 131072
+# Root partition: the rest of the disk, 129024 sectors = 63 MB.
+override INSTALL_ROOT_START := 264192
+override INSTALL_ROOT_SECTORS := 129024
 # Byte offsets for mtools (sectors * 512).
 # EFI  : 2048   * 512 = 1 048 576  = 1 MB
 # Data : 133120 * 512 = 68 157 440 = 65 MB
@@ -119,33 +123,49 @@ $(DISK_IMAGE):
 	dd if=/dev/zero bs=512 count=$(DISK_SECTORS) of=$(DISK_IMAGE)
 	mkfs.fat -F 16 -s 1 -n OXIDEDISK $(DISK_IMAGE)
 
-# Create a blank ext2 disk image for the secondary IDE drive.
-# Requires e2fsprogs (mke2fs).  Run once; not rebuilt automatically.
-# Usage: make ext2-disk
-# Then populate with: sudo mount -o loop oxide_ext2.img /mnt && sudo cp files /mnt/ && sudo umount /mnt
+# mke2fs: Homebrew's e2fsprogs is keg-only, so also look outside PATH.
+MKE2FS = $(shell PATH="$$PATH:/usr/sbin:/sbin:/opt/homebrew/opt/e2fsprogs/sbin:/usr/local/opt/e2fsprogs/sbin" command -v mke2fs)
+
+# Create the ext2 root disk: the filesystem OxideOS mounts at /, where files
+# survive a reboot. The run targets create it on first use and never overwrite
+# it; `make clean-ext2` deletes it, and your files with it.
 .PHONY: ext2-disk
 ext2-disk: $(EXT2_IMAGE)
 
-$(EXT2_IMAGE):
-	dd if=/dev/zero bs=1M count=$(EXT2_SIZE_MB) of=$(EXT2_IMAGE)
-	mke2fs -t ext2 -L OXIDEEXT2 $(EXT2_IMAGE)
+$(EXT2_IMAGE) smoke-root.img:
+	@test -n "$(MKE2FS)" || { echo "mke2fs not found: install e2fsprogs (apt/brew install e2fsprogs)"; exit 1; }
+	dd if=/dev/zero bs=1048576 count=$(EXT2_SIZE_MB) of=$@.tmp
+	$(MKE2FS) -q -t ext2 -b 4096 -L OXIDEEXT2 $@.tmp
+	mv $@.tmp $@
+
+# What the run targets depend on: the root disk if it can be made, otherwise a
+# warning. Without it OxideOS still boots, with / in RAM.
+.PHONY: root-disk
+root-disk:
+	@test -f $(EXT2_IMAGE) || $(MAKE) ext2-disk || \
+		echo "WARNING: no root disk; files will be lost when OxideOS shuts down."
 
 # ── Installable disk image ─────────────────────────────────────────────────
-# Creates a single 192 MB bootable disk image with two MBR partitions:
+# Creates a single 192 MB bootable disk image with three MBR partitions:
 #   Partition 1 (EF): EFI System — Limine bootloader + kernel (64 MB)
-#   Partition 2 (06): FAT16 data — OxideOS filesystem           (64 MB)
+#   Partition 2 (06): FAT16 data — /disk                        (64 MB)
+#   Partition 3 (83): ext2 root — /                             (63 MB)
 # The image can be written to a USB drive or hard disk with install.sh.
-# Requires: sfdisk, mtools (mformat/mmd/mcopy), xorriso.
+# Requires: python3, mtools (mformat/mmd/mcopy), mke2fs.
 .PHONY: install-image
 install-image: limine/limine kernel
+	@test -n "$(MKE2FS)" || { echo "mke2fs not found: install e2fsprogs (apt/brew install e2fsprogs)"; exit 1; }
 	# Blank image
-	dd if=/dev/zero bs=1M count=$(INSTALL_SIZE_MB) of=$(INSTALL_IMAGE)
-	# MBR partition table: EFI (EF) + FAT16 data (06)
-	printf 'label: dos\nunit: sectors\n\n1 : start=$(INSTALL_EFI_START), size=$(INSTALL_EFI_SECTORS), type=ef\n2 : start=$(INSTALL_DATA_START), size=$(INSTALL_DATA_SECTORS), type=06\n' | sfdisk $(INSTALL_IMAGE)
+	dd if=/dev/zero bs=1048576 count=$(INSTALL_SIZE_MB) of=$(INSTALL_IMAGE)
+	# MBR partition table
+	python3 tools/write-mbr.py $(INSTALL_IMAGE) \
+		ef:$(INSTALL_EFI_START):$(INSTALL_EFI_SECTORS) \
+		06:$(INSTALL_DATA_START):$(INSTALL_DATA_SECTORS) \
+		83:$(INSTALL_ROOT_START):$(INSTALL_ROOT_SECTORS)
 	# Install Limine BIOS boot code into the MBR
 	./limine/limine bios-install $(INSTALL_IMAGE)
 	# Format EFI partition (FAT for UEFI)
-	mformat -i $(INSTALL_IMAGE)@@$(INSTALL_EFI_OFFSET) -F -v OXIDEEFI ::
+	mformat -i $(INSTALL_IMAGE)@@$(INSTALL_EFI_OFFSET) -T $(INSTALL_EFI_SECTORS) -h 255 -s 63 -c 1 -F -v OXIDEEFI ::
 	# Copy boot files into EFI partition
 	mmd -i $(INSTALL_IMAGE)@@$(INSTALL_EFI_OFFSET) ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine
 	mcopy -i $(INSTALL_IMAGE)@@$(INSTALL_EFI_OFFSET) limine/BOOTX64.EFI  ::/EFI/BOOT/
@@ -156,7 +176,10 @@ install-image: limine/limine kernel
 	mcopy -i $(INSTALL_IMAGE)@@$(INSTALL_EFI_OFFSET) limine.conf          ::/boot/limine/
 	mcopy -i $(INSTALL_IMAGE)@@$(INSTALL_EFI_OFFSET) kernel/kernel        ::/boot/
 	# Format FAT16 data partition (no -F flag so mformat picks FAT16 for 64 MB)
-	mformat -i $(INSTALL_IMAGE)@@$(INSTALL_DATA_OFFSET) -v OXIDEDATA ::
+	mformat -i $(INSTALL_IMAGE)@@$(INSTALL_DATA_OFFSET) -T $(INSTALL_DATA_SECTORS) -h 255 -s 63 -c 4 -v OXIDEDATA ::
+	# Format the ext2 root partition (size in KB)
+	$(MKE2FS) -q -F -t ext2 -b 4096 -L OXIDEROOT \
+		-E offset=$$(($(INSTALL_ROOT_START) * 512)) $(INSTALL_IMAGE) $$(($(INSTALL_ROOT_SECTORS) / 2))k
 	@echo ""
 	@echo "✓  $(INSTALL_IMAGE) ready ($(INSTALL_SIZE_MB) MB)"
 	@echo "   Boot from USB:  sudo ./install.sh /dev/sdX"
@@ -171,7 +194,7 @@ run-install-x86_64: ovmf/ovmf-code-$(KARCH).fd ovmf/ovmf-vars-$(KARCH).fd
 		-serial stdio \
 		-drive if=pflash,unit=0,format=raw,file=ovmf/ovmf-code-$(KARCH).fd,readonly=on \
 		-drive if=pflash,unit=1,format=raw,file=ovmf/ovmf-vars-$(KARCH).fd \
-		-drive file=$(INSTALL_IMAGE),format=raw,if=ide,index=0 \
+		-device piix3-ide,id=ata $(call q35_disk,$(INSTALL_IMAGE),installdisk,ata.0,0) \
 		-display $(DISPLAY_BACKEND) \
 		$(NETFLAGS) \
 		$(QEMUFLAGS)
@@ -200,6 +223,37 @@ install-vdi: install-image
 .PHONY: clean-install
 clean-install:
 	rm -f $(INSTALL_IMAGE) oxide_install.vdi
+
+# A VM for VMware Fusion on an Apple Silicon Mac, which only runs ARM guests.
+# Running it again puts the new build in the VM and keeps the VM's files, which
+# are on a 1 GB ext2 disk (files-flat.vmdk is a plain disk image).
+# Usage: make vmware && open oxide_os.vmwarevm
+VMWARE_VM := oxide_os.vmwarevm
+# Fusion makes the VM window as wide as the guest's screen, so 1920 runs off a
+# MacBook display; under 760 high cuts off the Activities menu. Bigger monitor: make vmware VMWARE_RESOLUTION=1920x1080
+VMWARE_RESOLUTION ?= 1280x800
+.PHONY: vmware
+vmware:
+	@if ls $(VMWARE_VM)/*.vmss >/dev/null 2>&1; then \
+		echo "The VM is suspended (closing its window does that) and would resume the old build."; \
+		echo "Open it, choose Activities > Shut Down, then run this again."; \
+		exit 1; \
+	fi
+	@test -n "$(MKE2FS)" || { echo "mke2fs not found: install e2fsprogs (brew install e2fsprogs)"; exit 1; }
+	$(MAKE) KARCH=aarch64 oxide_os-aarch64.iso RESOLUTION=$(VMWARE_RESOLUTION)
+	mkdir -p $(VMWARE_VM)
+	cp oxide_os-aarch64.iso $(VMWARE_VM)/oxide_os.iso
+	test -f $(VMWARE_VM)/oxide_os.vmx || cp tools/vmware-arm.vmx $(VMWARE_VM)/oxide_os.vmx
+	@# VMs made before there was a disk
+	grep -q '^sata0:0\.' $(VMWARE_VM)/oxide_os.vmx || grep '^sata0:0\.' tools/vmware-arm.vmx >> $(VMWARE_VM)/oxide_os.vmx
+	@if [ ! -f $(VMWARE_VM)/files-flat.vmdk ]; then \
+		set -e; echo "Creating the VM's disk"; \
+		dd if=/dev/zero of=$(VMWARE_VM)/files.tmp bs=1048576 count=0 seek=1024 2>/dev/null; \
+		$(MKE2FS) -q -F -t ext2 -b 4096 -L OXIDEROOT $(VMWARE_VM)/files.tmp; \
+		cp tools/vmware-files.vmdk $(VMWARE_VM)/files.vmdk; \
+		mv $(VMWARE_VM)/files.tmp $(VMWARE_VM)/files-flat.vmdk; \
+	fi
+	@echo "✓  Open it with:  open $(VMWARE_VM)"
 
 # MODE selects the QEMU launch style for `make run`.
 # Options: gui (default), headless, bios, uefi, kvm, hdd, hdd-bios
@@ -243,28 +297,45 @@ smoke-headless:
 	$(MAKE) $(IMAGE_NAME).iso GUI=0
 	python3 tools/smoke-headless.py $(IMAGE_NAME).iso --log smoke-headless.log
 
+# smoke-persist: write files to an ext2 root, kill QEMU, boot the same disk
+# again and read them back, then have e2fsck check what the kernel wrote.
+# Uses a scratch image, never your oxide_ext2.img.
+.PHONY: smoke-persist
+smoke-persist:
+	$(MAKE) $(IMAGE_NAME).iso GUI=0
+	rm -f smoke-root.img
+	$(MAKE) smoke-root.img
+	python3 tools/smoke-headless.py $(IMAGE_NAME).iso --log smoke-persist.log --root-disk smoke-root.img
+	$(dir $(MKE2FS))e2fsck -fn smoke-root.img
+	rm -f smoke-root.img
+
 .PHONY: run-hdd
 run-hdd: run-hdd-$(KARCH)
 
-# Optional ATA disk flags — only passed when the images exist.
+# ATA disk flags. Each disk is attached only if its image exists; the check
+# runs when the recipe does, because root-disk may just have created it.
 comma      := ,
-DISK_FLAG  := $(if $(wildcard $(DISK_IMAGE)),-drive file=$(DISK_IMAGE)$(comma)format=raw$(comma)if=ide$(comma)index=0)
-EXT2_FLAG  := $(if $(wildcard $(EXT2_IMAGE)),-drive file=$(EXT2_IMAGE)$(comma)format=raw$(comma)if=ide$(comma)index=3)
+image_exists = $(shell test -f $(1) && echo y)
+# -M pc has the legacy IDE ports the kernel's ATA driver uses. q35 doesn't
+# (if=ide there means AHCI), so its disks go on an added PIIX3 controller.
+DISK_FLAG  = $(if $(call image_exists,$(DISK_IMAGE)),-drive file=$(DISK_IMAGE)$(comma)format=raw$(comma)if=ide$(comma)index=0)
+EXT2_FLAG  = $(if $(call image_exists,$(EXT2_IMAGE)),-drive file=$(EXT2_IMAGE)$(comma)format=raw$(comma)if=ide$(comma)index=3)
+q35_disk   = $(if $(call image_exists,$(1)),-drive file=$(1)$(comma)format=raw$(comma)if=none$(comma)id=$(2) -device ide-hd$(comma)drive=$(2)$(comma)bus=$(3)$(comma)unit=$(4))
+Q35_DISKS  = -device piix3-ide$(comma)id=ata $(call q35_disk,$(DISK_IMAGE),fatdisk,ata.0,0) $(call q35_disk,$(EXT2_IMAGE),rootdisk,ata.1,1)
 # Same disk image on the virt machine, as a virtio-mmio block device (the
 # aarch64 kernel's polled virtio-blk driver picks it up; run `make disk` once
 # to create it).
 VBLK_FLAG  := $(if $(wildcard $(DISK_IMAGE)),-drive if=none$(comma)file=$(DISK_IMAGE)$(comma)format=raw$(comma)id=vblk0 -device virtio-blk-device$(comma)drive=vblk0)
 
 .PHONY: run-x86_64
-run-x86_64: ovmf/ovmf-code-$(KARCH).fd ovmf/ovmf-vars-$(KARCH).fd $(IMAGE_NAME).iso
+run-x86_64: root-disk ovmf/ovmf-code-$(KARCH).fd ovmf/ovmf-vars-$(KARCH).fd $(IMAGE_NAME).iso
 	qemu-system-$(KARCH) \
 		-M q35 \
 		-serial stdio \
 		-drive if=pflash,unit=0,format=raw,file=ovmf/ovmf-code-$(KARCH).fd,readonly=on \
 		-drive if=pflash,unit=1,format=raw,file=ovmf/ovmf-vars-$(KARCH).fd \
 		-cdrom $(IMAGE_NAME).iso \
-		$(DISK_FLAG) \
-		$(EXT2_FLAG) \
+		$(Q35_DISKS) \
 		$(NETFLAGS) \
 		$(QEMUFLAGS)
 
@@ -272,15 +343,14 @@ run-x86_64: ovmf/ovmf-code-$(KARCH).fd ovmf/ovmf-vars-$(KARCH).fd $(IMAGE_NAME).
 # Mouse is grabbed on first click inside the window; release with Ctrl+Alt+G.
 # If SDL is unavailable, fall back to: -display gtk,grab-on-hover=on,show-tabs=off
 .PHONY: run-gui-x86_64
-run-gui-x86_64: ovmf/ovmf-code-$(KARCH).fd ovmf/ovmf-vars-$(KARCH).fd $(IMAGE_NAME).iso
+run-gui-x86_64: root-disk ovmf/ovmf-code-$(KARCH).fd ovmf/ovmf-vars-$(KARCH).fd $(IMAGE_NAME).iso
 	qemu-system-$(KARCH) \
 		-M q35 \
 		-serial stdio \
 		-drive if=pflash,unit=0,format=raw,file=ovmf/ovmf-code-$(KARCH).fd,readonly=on \
 		-drive if=pflash,unit=1,format=raw,file=ovmf/ovmf-vars-$(KARCH).fd \
 		-cdrom $(IMAGE_NAME).iso \
-		$(DISK_FLAG) \
-		$(EXT2_FLAG) \
+		$(Q35_DISKS) \
 		-display $(DISPLAY_BACKEND) \
 		$(NETFLAGS) \
 		$(QEMUFLAGS)
@@ -288,14 +358,14 @@ run-gui-x86_64: ovmf/ovmf-code-$(KARCH).fd ovmf/ovmf-vars-$(KARCH).fd $(IMAGE_NA
 # run-gui-disk / run-disk: like run-gui but ensures oxide_disk.img exists first.
 # Use this when the kernel reports "no disk" — the disk image was not present.
 .PHONY: run-gui-disk
-run-gui-disk: disk ovmf/ovmf-code-$(KARCH).fd ovmf/ovmf-vars-$(KARCH).fd $(IMAGE_NAME).iso
+run-gui-disk: root-disk disk ovmf/ovmf-code-$(KARCH).fd ovmf/ovmf-vars-$(KARCH).fd $(IMAGE_NAME).iso
 	qemu-system-$(KARCH) \
 		-M q35 \
 		-serial stdio \
 		-drive if=pflash,unit=0,format=raw,file=ovmf/ovmf-code-$(KARCH).fd,readonly=on \
 		-drive if=pflash,unit=1,format=raw,file=ovmf/ovmf-vars-$(KARCH).fd \
 		-cdrom $(IMAGE_NAME).iso \
-		-drive file=$(DISK_IMAGE),format=raw,if=ide,index=0 \
+		$(Q35_DISKS) \
 		-display $(DISPLAY_BACKEND) \
 		$(NETFLAGS) \
 		$(QEMUFLAGS)
@@ -305,20 +375,21 @@ run-disk: run-gui-disk
 
 # run-bios-disk: BIOS variant with disk image always present.
 .PHONY: run-bios-disk
-run-bios-disk: disk $(IMAGE_NAME).iso
+run-bios-disk: root-disk disk $(IMAGE_NAME).iso
 	qemu-system-$(KARCH) \
 		-M pc \
 		-serial stdio \
 		-cdrom $(IMAGE_NAME).iso \
 		-boot d \
-		-drive file=$(DISK_IMAGE),format=raw,if=ide,index=0 \
+		$(DISK_FLAG) \
+		$(EXT2_FLAG) \
 		$(NETFLAGS) \
 		$(QEMUFLAGS)
 
 # KVM-accelerated run (much faster; requires nested virtualisation enabled in WSL2).
 # Enable with: echo "[wsl2]" >> ~/.wslconfig && echo "nestedVirtualization=true" >> ~/.wslconfig
 .PHONY: run-kvm-x86_64
-run-kvm-x86_64: ovmf/ovmf-code-$(KARCH).fd ovmf/ovmf-vars-$(KARCH).fd $(IMAGE_NAME).iso
+run-kvm-x86_64: root-disk ovmf/ovmf-code-$(KARCH).fd ovmf/ovmf-vars-$(KARCH).fd $(IMAGE_NAME).iso
 	qemu-system-$(KARCH) \
 		-M q35,accel=kvm \
 		-cpu host \
@@ -326,12 +397,13 @@ run-kvm-x86_64: ovmf/ovmf-code-$(KARCH).fd ovmf/ovmf-vars-$(KARCH).fd $(IMAGE_NA
 		-drive if=pflash,unit=0,format=raw,file=ovmf/ovmf-code-$(KARCH).fd,readonly=on \
 		-drive if=pflash,unit=1,format=raw,file=ovmf/ovmf-vars-$(KARCH).fd \
 		-cdrom $(IMAGE_NAME).iso \
+		$(Q35_DISKS) \
 		-display gtk,grab-on-hover=on,show-tabs=off \
 		$(NETFLAGS) \
 		-m 2G
 
 .PHONY: run-headless-x86_64
-run-headless-x86_64: ovmf/ovmf-code-$(KARCH).fd ovmf/ovmf-vars-$(KARCH).fd $(IMAGE_NAME).iso
+run-headless-x86_64: root-disk ovmf/ovmf-code-$(KARCH).fd ovmf/ovmf-vars-$(KARCH).fd $(IMAGE_NAME).iso
 	qemu-system-$(KARCH) \
 		-M q35 \
 		-serial mon:stdio \
@@ -339,8 +411,7 @@ run-headless-x86_64: ovmf/ovmf-code-$(KARCH).fd ovmf/ovmf-vars-$(KARCH).fd $(IMA
 		-drive if=pflash,unit=0,format=raw,file=ovmf/ovmf-code-$(KARCH).fd,readonly=on \
 		-drive if=pflash,unit=1,format=raw,file=ovmf/ovmf-vars-$(KARCH).fd \
 		-cdrom $(IMAGE_NAME).iso \
-		$(DISK_FLAG) \
-		$(EXT2_FLAG) \
+		$(Q35_DISKS) \
 		$(NETFLAGS) \
 		$(QEMUFLAGS)
 
@@ -469,7 +540,7 @@ run-hdd-loongarch64: ovmf/ovmf-code-$(KARCH).fd ovmf/ovmf-vars-$(KARCH).fd $(IMA
 # run-bios: uses -M pc (440FX + PIIX4) which maps legacy IDE to 0x1F0.
 # q35 + OVMF puts the IDE controller in native PCI mode so 0x1F0 floats (0xFF).
 .PHONY: run-bios
-run-bios: $(IMAGE_NAME).iso
+run-bios: root-disk $(IMAGE_NAME).iso
 	qemu-system-$(KARCH) \
 		-M pc \
 		-serial stdio \
@@ -533,6 +604,9 @@ $(IMAGE_NAME).iso: limine/limine kernel
 	cp -v kernel/kernel iso_root/boot/
 	mkdir -p iso_root/boot/limine
 	cp -v limine.conf iso_root/boot/limine/
+ifneq ($(RESOLUTION),)
+	sed 's/^\( *resolution:\).*/\1 $(RESOLUTION)/' limine.conf > iso_root/boot/limine/limine.conf
+endif
 	mkdir -p iso_root/EFI/BOOT
 ifeq ($(KARCH),x86_64)
 	cp -v limine/limine-bios.sys limine/limine-bios-cd.bin limine/limine-uefi-cd.bin iso_root/boot/limine/

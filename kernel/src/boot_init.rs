@@ -67,8 +67,7 @@ pub unsafe fn init_interrupt_system() {
 pub unsafe fn init_memory_and_fs(
     memory_map: &limine::request::MemoryMapRequest,
 ) {
-    use crate::kernel::{fs::ramfs::RAMFS, procfs, env, ata, disk_store, diskfs, mbr, fat, ext2, net};
-    use crate::kernel::mbr::PTYPE_LINUX;
+    use crate::kernel::{fs::{ramfs::RAMFS, rootfs}, procfs, env, ata, disk_store, diskfs, mbr, fat, net};
 
     paging_allocator::init_paging_heap(memory_map);
     SERIAL_PORT.write_str("✓ Paging allocator initialized\n");
@@ -86,28 +85,12 @@ pub unsafe fn init_memory_and_fs(
     if ata::is_present()     { unsafe { disk_store::mount(0); } }
     if ata::is_present_sec() { unsafe { disk_store::mount(3); } }
 
-    diskfs::populate();
-    SERIAL_PORT.write_str("✓ diskfs populated\n");
-
     mbr::init();
     fat::init();
 
-    // ext2 on secondary disk — look for the Linux partition type
-    {
-        let part_lba = unsafe {
-            use crate::kernel::mbr::MBR;
-            if !(*core::ptr::addr_of!(MBR)).whole_disk {
-                let mut lba = 0u32;
-                for entry in &(*core::ptr::addr_of!(MBR)).entries {
-                    if entry.partition_type == PTYPE_LINUX && entry.start_lba > 0 {
-                        lba = entry.start_lba; break;
-                    }
-                }
-                lba
-            } else { 0 }
-        };
-        ext2::init(part_lba);
-    }
+    unsafe { rootfs::mount(); }
+    diskfs::populate();
+    SERIAL_PORT.write_str("✓ diskfs populated\n");
 
     net::init();
 }
