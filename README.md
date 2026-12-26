@@ -12,7 +12,7 @@ x86-64 **and ARM64** · Limine bootloader · BIOS + UEFI · Ring 3 userspace · 
 [![Platform](https://img.shields.io/badge/platform-x86--64%20%7C%20aarch64-lightgrey)](#dual-architecture-x86-64--arm64)
 [![Latest Release](https://img.shields.io/github/v/release/shukla-surendra/OxideOS?label=latest%20ISO)](https://github.com/shukla-surendra/OxideOS/releases/latest)
 
-![OxideOS desktop at 1920x1080: the browser showing Wikipedia over HTTPS with a verified certificate, next to the terminal and System Info](./docs/screenshots/desktop-browser.png)
+![OxideOS desktop at 1920x1080: the NetSurf browser showing a Wikipedia article with pictures over HTTPS, next to the terminal and System Info](./docs/screenshots/desktop-browser.png)
 
 </div>
 
@@ -29,6 +29,7 @@ OxideOS is a fully preemptive, multi-process operating system written from scrat
 | **Copy-on-write fork** | Parent/child share refcounted physical frames; private copy made lazily on first write |
 | **GUI desktop** | Compositor, window manager, taskbar, start menu/launcher, Activities overview, PS/2 mouse |
 | **Desktop apps** | Notepad (text editor), Terminal, File Manager, System Monitor, Browser, Calendar, notifications, quick settings |
+| **Web browser** | A port of [NetSurf](https://www.netsurf-browser.org/): HTML, CSS, pictures and simple JavaScript over HTTPS ([build it](#web-browser-netsurf)) |
 | **Full TCP/IP stack** | RTL8139 / Intel e1000 / AMD PCnet NIC (auto-detected) + smoltcp — TCP, UDP, ICMP, DHCP (auto), ARP, DNS |
 | **Linux syscall ABI** | 80+ syscalls at Linux x86-64 numbers — musl programs just work |
 | **musl libc** | Compile any C program with `musl-gcc -static` and run it |
@@ -71,7 +72,7 @@ All captured in QEMU at 1920×1080.
 | ![Start menu over the terminal and System Info windows](./docs/screenshots/start-menu.png) | ![Terminal running primes, with the System Monitor app](./docs/screenshots/terminal-sysmon.png) |
 | **Start menu** — system apps, utilities and tools | **Terminal** and the **System Monitor** app |
 | ![Browser refusing a site whose certificate expired](./docs/screenshots/certificate-error.png) | ![The original 1280x800 desktop](./oxideos.png) |
-| **Browser** refusing an expired certificate | The earlier 1280×800 desktop, for comparison |
+| **Text browser** refusing an expired certificate | The earlier 1280×800 desktop, for comparison |
 
 ---
 
@@ -117,6 +118,8 @@ and a nightly Rust toolchain yourself (for example `brew install qemu xorriso e2
 and [rustup](https://rustup.rs)), then `make all && make run`. Click inside the
 window to give the OS the mouse; Ctrl+Option+G releases it. In the desktop, open
 **Activities → browser** (or type `run browser` in the terminal) to browse the web.
+Run `make netsurf` once before `make` to get the [graphical browser](#web-browser-netsurf)
+instead of the text one.
 
 Prefer to install manually? See `install_dep.sh` or the [dependency table](#dependencies) below.
 
@@ -152,7 +155,7 @@ Coreutils:    ls cat ps cp mv rm mkdir pwd echo grep wc
               head tail sort sleep kill touch true false
 Network:      wget nc (netcat — TCP/UDP), ping
 Editor:       edit (nano-like)
-GUI apps:     terminal filemanager notepad sysmon browser
+GUI apps:     terminal filemanager notepad sysmon browser textbrowser
 System:       install (live disk installer)
 musl/C:       hello_musl musl_test
 Interpreters: lua busybox (embedded), python3 (loaded from /disk at runtime)
@@ -168,7 +171,8 @@ A composited desktop environment built on the `oxide-gui-core` widget framework:
 - **Terminal** — runs `sh`, `bash`, coreutils, BusyBox, Lua, and Python 3 (from disk)
 - **File Manager** — browse `/` and `/disk` (FAT16)
 - **System Monitor** (`sysmon`) — live memory, uptime and process stats
-- **Browser** (`browser`) — text-mode web browser: HTTP/1.1 and HTTPS (TLS 1.3) with certificate verification against Mozilla's trusted roots, redirects, links and DuckDuckGo search
+- **Browser** (`browser`) — [NetSurf](#web-browser-netsurf) when it has been built: CSS, pictures (PNG, JPEG, GIF, SVG), forms, cookies and simple JavaScript
+- **Text browser** (`textbrowser`, and `browser` in a build without NetSurf) — text-mode web browser: HTTP/1.1 and HTTPS (TLS 1.3) with certificate verification against Mozilla's trusted roots, redirects, links and DuckDuckGo search
 - **Calendar, notifications and quick settings** — taskbar clock/calendar panel, toast notifications, settings panel
 
 ### Linux-Compatible Syscalls (80+)
@@ -190,6 +194,15 @@ socket bind connect listen accept sendto recvfrom … (+OxideOS-specific ≥400)
 
 ## Demo
 
+### The desktop
+
+| | |
+|:---:|:---:|
+| ![A Wikipedia article with pictures in the maximised browser](./docs/screenshots/browser-wikipedia.png) | ![The Hacker News front page in the browser](./docs/screenshots/browser-hackernews.png) |
+| **Browser** — Wikipedia, with its pictures | **Browser** — Hacker News |
+| ![The file manager showing folders and files in the home folder](./docs/screenshots/files.png) | ![Terminal running primes, with the System Monitor app](./docs/screenshots/terminal-sysmon.png) |
+| **Files** — the file manager, over a terminal | **Terminal** and the **System Monitor** app |
+
 ### Lua 5.4 REPL
 
 ```
@@ -210,6 +223,27 @@ $ busybox ash
 ~ $ echo "BusyBox shell on OxideOS"
 BusyBox shell on OxideOS
 ```
+
+### Web browser (NetSurf)
+
+```bash
+make netsurf    # once: downloads NetSurf and its libraries, builds userspace/bin/netsurf.elf
+make run        # the browser is now part of the desktop
+```
+
+This needs `x86_64-linux-musl-gcc`, a host C compiler with libpng and zlib,
+`pkg-config`, `flex`, `bison`, `gperf`, `perl`, `python3`, `curl`, and the DejaVu fonts
+(`apt install fonts-dejavu`, or set `NETSURF_FONTS` to the folder with the `.ttf`
+files). The port itself — window surface, HTTP/HTTPS fetcher, font and SVG
+drawing — is in [`userspace/netsurf/`](userspace/netsurf/).
+
+What it does not do: video, sites that are built entirely in JavaScript, modern
+JavaScript (`let`, `=>`, `Promise`, `fetch`), or redrawing for what a script
+changes after the page has loaded. It is x86-64 only, like all user programs.
+
+NetSurf is licensed under the GPL v2, not under the OxideOS license, so neither
+its source nor its binary is in this repository. If you pass on an image that
+contains it, the GPL's terms apply to it, including offering its source.
 
 ### Run your own C program with musl libc
 
@@ -253,6 +287,7 @@ OxideOS/
 │   ├── coreutils/               # ls cat grep wc head tail sort …
 │   ├── terminal/, filemanager/, sysmon/, browser/  # GUI apps
 │   ├── ping/, wget/, nc/, edit/, install/
+│   ├── netsurf/                 # NetSurf browser port and its build script
 │   └── hello_musl/              # musl libc reference programs
 └── docs/
     ├── plan.md              # full feature roadmap
@@ -365,6 +400,7 @@ debugfs -w -R "write myfile.txt home/myfile.txt" oxide_ext2.img
 | `make` | Build ISO (`oxide_os-x86_64.iso`) |
 | `make kernel` | Rebuild kernel only |
 | `make userspace` | Rebuild userspace only |
+| `make netsurf` | Download and build the NetSurf browser (once) |
 | `make run-bios` | QEMU BIOS boot, ATA disk, serial output |
 | `make run-gui-x86_64` | QEMU UEFI boot, SDL window + mouse |
 | `make run-x86_64` | QEMU UEFI boot, serial only |
