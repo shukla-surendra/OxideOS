@@ -114,7 +114,7 @@ userspace shell runs on the serial port instead. It works with any target (e.g.
 `make run-bios GUI=0`), and `export GUI=0` makes it the default for your shell.
 
 **On macOS** `make setup` does not apply (it uses apt). Install QEMU, xorriso
-and a nightly Rust toolchain yourself (for example `brew install qemu xorriso e2fsprogs`
+and a nightly Rust toolchain yourself (for example `brew install qemu xorriso e2fsprogs ca-certificates`
 and [rustup](https://rustup.rs)), then `make all && make run`. Click inside the
 window to give the OS the mouse; Ctrl+Option+G releases it. In the desktop, open
 **Activities → browser** (or type `run browser` in the terminal) to browse the web.
@@ -172,7 +172,7 @@ A composited desktop environment built on the `oxide-gui-core` widget framework:
 - **File Manager** — browse `/` and `/disk` (FAT16)
 - **System Monitor** (`sysmon`) — live memory, uptime and process stats
 - **Browser** (`browser`) — [NetSurf](#web-browser-netsurf) when it has been built: CSS, pictures (PNG, JPEG, GIF, SVG), forms, cookies and simple JavaScript
-- **Text browser** (`textbrowser`, and `browser` in a build without NetSurf) — text-mode web browser: HTTP/1.1 and HTTPS (TLS 1.3) with certificate verification against Mozilla's trusted roots, redirects, links and DuckDuckGo search
+- **Text browser** (`textbrowser`, and `browser` in a build without NetSurf) — text-mode web browser: HTTP/1.1 and HTTPS (TLS 1.3) with certificate verification against the current list of trusted authorities, redirects, links and DuckDuckGo search
 - **Calendar, notifications and quick settings** — taskbar clock/calendar panel, toast notifications, settings panel
 
 ### Linux-Compatible Syscalls (80+)

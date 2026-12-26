@@ -12,6 +12,9 @@ userspace/bin/
 userspace/target/
 userspace/netsurf/build/
 __pycache__/
+userspace/browser/certs/ca-roots.der
+userspace/hello_c/hello_c.elf
+userspace/hello_musl/hello_musl
 kernel/target/
 iso_root/
 docs_html/

@@ -3,8 +3,8 @@
 //! The checks follow what browsers (via webpki) do, minus revocation and
 //! certificate-policy processing:
 //!
-//! * the chain is built from the server's certificate up to one of Mozilla's
-//!   trusted roots (`certs/mozilla-roots.der`), using the intermediates the
+//! * the chain is built from the server's certificate up to one of the
+//!   trusted roots (`certs/ca-roots.der`), using the intermediates the
 //!   server sent, in any order;
 //! * every signature on the way up is checked (RSA PKCS#1 v1.5, ECDSA P-256
 //!   and P-384, with SHA-256/384/512);
@@ -36,9 +36,9 @@ use x509_cert::ext::pkix::{
     BasicConstraints, ExtendedKeyUsage, KeyUsage, NameConstraints, SubjectAltName,
 };
 
-/// Mozilla's trusted roots for TLS servers, DER certificates back to back.
-/// Regenerate with `certs/update-roots.py`.
-static ROOTS: &[u8] = include_bytes!("../certs/mozilla-roots.der");
+/// The trusted roots for TLS servers, DER certificates back to back. The build
+/// makes the file from the build machine's list with `certs/update-roots.py`.
+static ROOTS: &[u8] = include_bytes!("../certs/ca-roots.der");
 
 /// Most intermediates allowed between the server certificate and the root.
 const MAX_INTERMEDIATES: usize = 6;
