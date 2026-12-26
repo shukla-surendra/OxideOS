@@ -143,16 +143,20 @@ pub unsafe fn poll() {
                 cpu::irq_restore(irq);
                 break;
             }
+            if (status & 0x20) != 0 {
+                // The mouse's byte: dropping it would put its packets out of step.
+                cpu::irq_restore(irq);
+                crate::kernel::interrupts::poll_mouse_data();
+                continue;
+            }
             let scancode: u8;
             asm!("in al, 0x60", out("al") scancode, options(nostack, nomem));
-            if (status & 0x20) == 0 {
-                if KEYBOARD_DEBUG_LOGGING {
-                    SERIAL_PORT.write_str("[KBD-POLL sc=");
-                    SERIAL_PORT.write_hex(scancode as u32);
-                    SERIAL_PORT.write_str("]\n");
-                }
-                process_scancode(scancode);
+            if KEYBOARD_DEBUG_LOGGING {
+                SERIAL_PORT.write_str("[KBD-POLL sc=");
+                SERIAL_PORT.write_hex(scancode as u32);
+                SERIAL_PORT.write_str("]\n");
             }
+            process_scancode(scancode);
             cpu::irq_restore(irq);
         }
     }
