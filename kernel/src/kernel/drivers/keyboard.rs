@@ -12,6 +12,8 @@
 #[cfg(target_arch = "x86_64")]
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+#[cfg(target_arch = "x86_64")]
+use crate::kernel::cpu;
 use crate::kernel::serial::SERIAL_PORT;
 use pc_keyboard::{layouts, DecodedKey, HandleControl, Keyboard, KeyCode, KeyState, ScancodeSet1};
 
@@ -124,13 +126,22 @@ pub unsafe fn handle_keyboard_interrupt() {
 /// Polling fallback: read any pending keyboard byte without waiting for IRQ.
 /// Called from the main GUI loop each frame.
 /// In polling context we honour AUXB (bit 5) so we don't consume mouse data.
+///
+/// Each iteration runs with interrupts masked.  Otherwise IRQ1 can fire
+/// between the status and data reads: the handler consumes the byte, and we
+/// then read the same stale byte again and register the key twice.  Decoding
+/// stays inside the masked section because the handler shares the decoder.
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn poll() {
     unsafe {
         for _ in 0..8u8 {
+            let irq = cpu::irq_save();
             let status: u8;
             asm!("in al, 0x64", out("al") status, options(nostack, nomem));
-            if (status & 0x01) == 0 { break; }
+            if (status & 0x01) == 0 {
+                cpu::irq_restore(irq);
+                break;
+            }
             let scancode: u8;
             asm!("in al, 0x60", out("al") scancode, options(nostack, nomem));
             if (status & 0x20) == 0 {
@@ -141,6 +152,7 @@ pub unsafe fn poll() {
                 }
                 process_scancode(scancode);
             }
+            cpu::irq_restore(irq);
         }
     }
 }
