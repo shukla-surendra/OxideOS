@@ -168,6 +168,10 @@ pub static HELLO_MUSL: &[u8] =
 pub static MUSL_TEST: &[u8] =
     include_bytes!("../../../../userspace/bin/musl_test.elf");
 
+/// threadtest — exercises pthreads: clone, futex, thread exit.
+pub static THREADTEST: &[u8] =
+    include_bytes!("../../../../userspace/bin/threadtest.elf");
+
 /// lua — Lua 5.4.7 interpreter compiled with musl-gcc -static (optional).
 #[cfg(has_lua)]
 pub static LUA: &[u8] =
@@ -244,6 +248,7 @@ pub fn find(name: &str) -> Option<&'static [u8]> {
         "install"    => Some(INSTALL),
         "hello_musl" => Some(HELLO_MUSL),
         "musl_test"  => Some(MUSL_TEST),
+        "threadtest" => Some(THREADTEST),
         #[cfg(has_lua)]
         "lua"        => Some(LUA),
         #[cfg(has_busybox)]
@@ -274,6 +279,7 @@ pub const NAMES: &[&str] = &[
     "install",
     "hello_musl",
     "musl_test",
+    "threadtest",
     "lua",
     "busybox",
     "bash",

@@ -49,7 +49,7 @@ fn current_pid() -> u8 {
         let in_syscall = (*(&raw const crate::kernel::user_mode::CURRENT_SYSCALL_CTX)).is_some();
         if !in_syscall { return 0; }
         let sched = &raw const crate::kernel::scheduler::SCHED;
-        (*sched).tasks[crate::kernel::scheduler::CURRENT_TASK_IDX].pid
+        (*sched).tasks[crate::kernel::scheduler::CURRENT_PROC_IDX].pid
     }
 }
 

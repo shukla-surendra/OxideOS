@@ -47,6 +47,7 @@ c-programs: $(BINDIR)
 musl-programs: $(BINDIR)
 	$(MUSL_GCC) -static -O2 -o $(BINDIR)/hello_musl.elf hello_musl/hello_musl.c
 	$(MUSL_GCC) -static -O2 -o $(BINDIR)/musl_test.elf  hello_musl/musl_test.c
+	$(MUSL_GCC) -static -O2 -o $(BINDIR)/threadtest.elf hello_musl/threadtest.c
 
 # ── Lua 5.4 interpreter (pre-built, copy from source tree) ───────────────────
 lua: $(BINDIR)

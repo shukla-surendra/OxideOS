@@ -131,7 +131,8 @@ Prefer to install manually? See `install_dep.sh` or the [dependency table](#depe
 
 - **Boot**: Limine v9 (BIOS + UEFI), GDT/TSS, IDT, PIC, PIT at 100 Hz
 - **CPU**: `int 0x80` legacy gate + `SYSCALL/SYSRET` fast path, Ring 3
-- **Scheduler**: Preemptive round-robin, up to 8 tasks, per-process CR3
+- **Scheduler**: Preemptive round-robin, up to 64 programs and threads, per-process CR3
+- **Threads**: Linux-compatible `clone` and `futex`, so pthreads from musl work (test: `threadtest`)
 - **Processes**: copy-on-write `fork` / `exec` / `waitpid` / `exit`, ELF64 loader, argv/envp (SysV ABI)
 - **Memory**: Physical frame allocator, `mmap(MAP_ANONYMOUS)`, real `munmap`, `brk/sbrk`
 - **Signals**: `sigaction`, `sigreturn`, trampoline page
@@ -157,7 +158,7 @@ Network:      wget nc (netcat — TCP/UDP), ping
 Editor:       edit (nano-like)
 GUI apps:     terminal filemanager notepad sysmon browser textbrowser
 System:       install (live disk installer)
-musl/C:       hello_musl musl_test
+musl/C:       hello_musl musl_test threadtest
 Interpreters: lua busybox (embedded), python3 (loaded from /disk at runtime)
 ```
 

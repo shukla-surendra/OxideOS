@@ -1309,6 +1309,11 @@ unsafe fn map_phys_leaf(
 /// Walk the *current* CR3's page tables to check if `virt` has a present leaf mapping.
 /// Used by syscall path to safely read user strings without faulting on unmapped pages.
 pub unsafe fn is_page_mapped_current(virt: u64) -> bool {
+    unsafe { leaf_entry_current(virt).is_some() }
+}
+
+/// The last-level page table entry that maps `virt` in the current page table.
+unsafe fn leaf_entry_current(virt: u64) -> Option<*mut u64> {
     const HHO: u64 = 0xFFFF_8000_0000_0000;
     let cr3: u64;
     unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3); }
@@ -1322,21 +1327,64 @@ pub unsafe fn is_page_mapped_current(virt: u64) -> bool {
     unsafe {
         let l4 = (l4_phys + HHO) as *const u64;
         let l4e = *l4.add(l4i);
-        if l4e & 1 == 0 { return false; }
+        if l4e & 1 == 0 { return None; }
 
         let l3 = ((l4e & 0x000F_FFFF_FFFF_F000) + HHO) as *const u64;
         let l3e = *l3.add(l3i);
-        if l3e & 1 == 0 { return false; }
-        if l3e & (1 << 7) != 0 { return true; } // 1 GB huge page
+        if l3e & 1 == 0 { return None; }
+        if l3e & (1 << 7) != 0 { return Some(l3.add(l3i) as *mut u64); } // 1 GB huge page
 
         let l2 = ((l3e & 0x000F_FFFF_FFFF_F000) + HHO) as *const u64;
         let l2e = *l2.add(l2i);
-        if l2e & 1 == 0 { return false; }
-        if l2e & (1 << 7) != 0 { return true; } // 2 MB huge page
+        if l2e & 1 == 0 { return None; }
+        if l2e & (1 << 7) != 0 { return Some(l2.add(l2i) as *mut u64); } // 2 MB huge page
 
         let l1 = ((l2e & 0x000F_FFFF_FFFF_F000) + HHO) as *const u64;
         let l1e = *l1.add(l1i);
-        l1e & 1 != 0
+        (l1e & 1 != 0).then(|| l1.add(l1i) as *mut u64)
+    }
+}
+
+/// Store a 32-bit value for the running program. False, with nothing written,
+/// if `addr` is not aligned, not mapped, or not the program's to write.
+pub unsafe fn put_user_u32(addr: u64, value: u32) -> bool {
+    if addr % 4 != 0 || addr >= 1 << 47 { return false; }
+    let Some(entry) = (unsafe { leaf_entry_current(addr) }) else { return false };
+    let flags = PageTableFlags(unsafe { *entry });
+    if flags.0 & PageTableFlags::USER == 0 || !(flags.is_writable() || flags.is_cow()) { return false; }
+    unsafe { (addr as *mut u32).write_volatile(value); }
+    true
+}
+
+/// Load a 32-bit value of the running program, under the same conditions.
+pub unsafe fn get_user_u32(addr: u64) -> Option<u32> {
+    if addr % 4 != 0 || addr >= 1 << 47 { return None; }
+    let entry = unsafe { *leaf_entry_current(addr)? };
+    (entry & PageTableFlags::USER != 0).then(|| unsafe { (addr as *const u32).read_volatile() })
+}
+
+/// Run `f` with another program's page table.
+pub unsafe fn with_page_table<T>(cr3_phys: u64, f: impl FnOnce() -> T) -> T {
+    let saved: u64;
+    unsafe {
+        core::arch::asm!("mov {}, cr3", out(reg) saved, options(nostack));
+        core::arch::asm!("mov cr3, {}", in(reg) cr3_phys, options(nostack));
+        let r = f();
+        core::arch::asm!("mov cr3, {}", in(reg) saved, options(nostack));
+        r
+    }
+}
+
+/// Let the running program use its pages from `addr` on, or not at all: the
+/// PROT_NONE kind of protection, which thread libraries put below each stack.
+pub unsafe fn set_user_access_current(addr: u64, num_pages: usize, allowed: bool) {
+    for page in 0..num_pages {
+        let virt = addr + (page * 4096) as u64;
+        let Some(entry) = (unsafe { leaf_entry_current(virt) }) else { continue };
+        unsafe {
+            if allowed { *entry |= PageTableFlags::USER } else { *entry &= !PageTableFlags::USER }
+            core::arch::asm!("invlpg [{}]", in(reg) virt);
+        }
     }
 }
 

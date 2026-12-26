@@ -9,6 +9,14 @@
 //! Code: `0x0040_0000`  Stack top: `0x0080_0000`
 //! All tasks share the same virtual addresses — per-process CR3 maps them to
 //! different physical frames.
+//!
+//! # Threads
+//! Every thread is a task of its own: registers, TLS pointer, signal mask,
+//! pending signals. What the threads of a process share (memory, open files,
+//! working directory, signal handlers, terminal output) lives in the slot of
+//! the process's first thread, which `Task::leader` names; for that one it is
+//! its own slot. The slot is kept until the last thread is gone. A thread id
+//! is the task's `pid`, and the process id is the `pid` of the leader.
 
 use crate::kernel::paging_allocator;
 use crate::kernel::serial::SERIAL_PORT;
@@ -17,7 +25,7 @@ use crate::kernel::fs::ramfs::FdTable;
 use super::fpu::FpuState;
 use super::mmap::MmapTable;
 
-pub const MAX_TASKS:       usize = 8;
+pub const MAX_TASKS:       usize = 64;
 const  PAGE_SIZE:          usize = 4096;
 const  USER_CODE_ADDR:     u64   = 0x0040_0000;
 const  USER_STACK_TOP:     u64   = 0x0080_0000;
@@ -42,8 +50,17 @@ pub enum TaskState {
     Sleeping(u64),           // wake at this tick
     Waiting(u8),             // waiting for child with this PID to die
     WaitingForMsg(u32, u64), // blocking msgrcv: (queue_id, user msg_out ptr)
+    /// Blocked in FUTEX_WAIT on this key, until this tick.
+    Futex(FutexKey, u64),
+    /// The first thread of a process ended, with this code; others still run.
+    ThreadDone(i64),
     Dead(i64),               // exit code (pages already freed)
 }
+
+/// What a futex address stands for: a process (its slot) and an address in it,
+/// or a shared memory segment and an offset, equal in every process.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum FutexKey { Private(usize, u64), Shared(u32, u64) }
 
 impl TaskState {
     pub fn exit_code(self) -> Option<i64> {
@@ -123,6 +140,13 @@ pub struct Task {
     pub entry:      u64,
     pub cr3:        u64,
     pub pid:        u8,
+    /// Slot of the first thread of this task's process; its own if it is that.
+    pub leader:     usize,
+    /// Where to store 0 and wake a waiter when the thread ends; 0 = nowhere.
+    pub clear_tid:  u64,
+    /// For a task in `TaskState::Futex`: when it came, and its wake-up bits.
+    futex_seq:      u64,
+    futex_bits:     u32,
     /// PID of the parent that fork'd this task; 0 = no parent.
     pub parent_pid: u8,
     /// Process group ID. 0 means "same as pid" (set on first use).
@@ -176,6 +200,10 @@ impl Task {
             entry:      USER_CODE_ADDR,
             cr3:        0,
             pid:        0,
+            leader:     0,
+            clear_tid:  0,
+            futex_seq:  0,
+            futex_bits: 0,
             parent_pid: 0,
             pgid:       0,
             fs_base:    0,
@@ -227,6 +255,9 @@ pub static mut SCHED: Scheduler = Scheduler::new();
 /// Read by the timer ISR and by `output_write_for_task`.
 pub static mut CURRENT_TASK_IDX: usize = 0;
 
+/// Slot holding what the threads of the current task's process share.
+pub static mut CURRENT_PROC_IDX: usize = 0;
+
 // ── Per-task output capture ────────────────────────────────────────────────
 
 /// Append bytes to the running task's output buffer.
@@ -271,24 +302,47 @@ pub fn output_drain_task(idx: usize, mut f: impl FnMut(&str)) {
 ///   [rsp +  8+argc*8]                 = NULL  (end of argv)
 ///   [rsp +  8+(argc+1)*8 .. ...]      = envp[0..envc] ptrs
 ///   [rsp +  8+(argc+1+envc)*8]        = NULL  (end of envp)
-///   [rsp + ptr_section_size]          = argv strings, then envp "K=V\0" strings
+///   then the auxiliary vector: (type, value) pairs, ended by (0, 0)
+///   [rsp + ptr_section_size]          = 16 random bytes, argv strings, then
+///                                       envp "K=V\0" strings
 ///
 /// `stack_top` is the first byte **above** the mapped stack region.
-pub unsafe fn write_argv_to_stack(cr3: u64, stack_top: u64, args: &[&str]) -> u64 {
+/// `phdrs` is what `elf_loader::program_headers` says about the program.
+pub unsafe fn write_argv_to_stack(
+    cr3: u64, stack_top: u64, args: &[&str], phdrs: Option<(u64, u64, u64)>,
+) -> u64 {
     let argc = args.len().min(31);
 
     // Collect all env vars as "KEY=VALUE\0" strings into a temporary buffer.
     let mut env_raw = [0u8; 1024];
     let (envc, env_raw_len) = crate::kernel::env::write_env_strings(&mut env_raw);
 
-    // Pointer table: [argc] + [argv*argc] + [NULL] + [envp*envc] + [NULL]
-    let ptr_table_bytes = 8 * (1 + argc + 1 + envc + 1);
+    // Auxiliary vector (Linux numbers).
+    const AT_PHDR: u64 = 3;
+    const AT_PHENT: u64 = 4;
+    const AT_PHNUM: u64 = 5;
+    const AT_PAGESZ: u64 = 6;
+    const AT_RANDOM: u64 = 25;
+    let mut random = [0u8; 16];
+    let mut aux = [(0u64, 0u64); 6];
+    aux[0] = (AT_PAGESZ, PAGE_SIZE as u64);
+    let mut auxc = 1;
+    if let Some((addr, size, count)) = phdrs {
+        aux[1..4].copy_from_slice(&[(AT_PHDR, addr), (AT_PHENT, size), (AT_PHNUM, count)]);
+        auxc = 4;
+    }
+    let random_aux = crate::kernel::random::fill(&mut random).then_some(auxc);
+    if random_aux.is_some() { auxc += 1; } // its address is not known yet
+
+    // Pointer table: [argc] + [argv*argc] + [NULL] + [envp*envc] + [NULL] + aux + (0, 0)
+    let aux_off = 8 * (1 + argc + 1 + envc + 1);
+    let ptr_table_bytes = aux_off + 16 * (auxc + 1);
 
     let mut argv_str_bytes = 0usize;
     for a in &args[..argc] { argv_str_bytes += a.len() + 1; }
 
     // Total = pointer table + argv strings + envp strings, aligned.
-    let raw_total = ptr_table_bytes + argv_str_bytes + env_raw_len;
+    let raw_total = ptr_table_bytes + random.len() + argv_str_bytes + env_raw_len;
     let total = ((raw_total + 15) & !15) + 8;
 
     if total > 2048 { return stack_top - 8; }
@@ -299,8 +353,16 @@ pub unsafe fn write_argv_to_stack(cr3: u64, stack_top: u64, args: &[&str]) -> u6
     // argc
     buf[0..8].copy_from_slice(&(argc as u64).to_le_bytes());
 
+    if let Some(i) = random_aux { aux[i] = (AT_RANDOM, initial_rsp + ptr_table_bytes as u64); }
+    for (i, (kind, value)) in aux[..auxc].iter().enumerate() {
+        let at = aux_off + 16 * i;
+        buf[at..at + 8].copy_from_slice(&kind.to_le_bytes());
+        buf[at + 8..at + 16].copy_from_slice(&value.to_le_bytes());
+    }
+    buf[ptr_table_bytes..ptr_table_bytes + random.len()].copy_from_slice(&random);
+
     // argv pointers + argv strings
-    let mut str_off = ptr_table_bytes;
+    let mut str_off = ptr_table_bytes + random.len();
     for i in 0..argc {
         let va = initial_rsp + str_off as u64;
         let slot = 8 + i * 8;
@@ -352,11 +414,15 @@ pub fn task_infos() -> [TaskInfo; MAX_TASKS] {
         let mut out = [TaskInfo { pid: 0, name: [0u8; 16], name_len: 0, state: TaskState::Empty }; MAX_TASKS];
         for i in 0..MAX_TASKS {
             let t = &(*sched).tasks[i];
+            if is_extra_thread(i) { continue; }
             out[i] = TaskInfo {
                 pid:      t.pid,
                 name:     t.name,
                 name_len: t.name_len,
-                state:    t.state,
+                state:    match t.state {
+                    TaskState::Futex(..) | TaskState::ThreadDone(_) => TaskState::Sleeping(0),
+                    other => other,
+                },
             };
         }
         out
@@ -373,9 +439,7 @@ pub unsafe fn spawn(code: &[u8], name: &str) -> Result<u8, &'static str> {
     let sched = &raw mut SCHED;
 
     // Find a free slot.
-    let slot = (0..MAX_TASKS).find(|&i| {
-        slot_is_free(&(*sched).tasks[i])
-    }).ok_or("max tasks reached (8)")?;
+    let slot = free_slot().ok_or("too many programs and threads are running")?;
 
     // Create per-process page table (copies kernel higher-half entries).
     let cr3 = paging_allocator::create_user_page_table()
@@ -412,7 +476,10 @@ pub unsafe fn spawn(code: &[u8], name: &str) -> Result<u8, &'static str> {
     (*task).entry           = entry;
     (*task).cr3             = cr3;
     (*task).pid             = pid;
+    (*task).leader          = slot;
+    (*task).clear_tid       = 0;
     (*task).parent_pid      = 0;
+    (*task).pgid            = 0;
     (*task).fs_base         = 0;
     (*task).heap_end        = 0;
     (*task).output_len          = 0;
@@ -438,7 +505,8 @@ pub unsafe fn spawn(code: &[u8], name: &str) -> Result<u8, &'static str> {
     }
 
     // Build the System V AMD64 argv block on the user stack (argv[0] = name).
-    let initial_rsp = unsafe { write_argv_to_stack(cr3, USER_STACK_TOP, &[name]) };
+    let initial_rsp = unsafe { write_argv_to_stack(cr3, USER_STACK_TOP, &[name],
+        crate::kernel::elf_loader::program_headers(code)) };
     (*task).initial_rsp = initial_rsp;
 
     let bytes = name.as_bytes();
@@ -472,28 +540,74 @@ fn slot_is_free(task: &Task) -> bool {
     }
 }
 
+/// A slot for a new task. One that still holds an exit code nobody has asked
+/// for is only taken when there is no other.
+unsafe fn free_slot() -> Option<usize> {
+    let sched = &raw const SCHED;
+    (0..MAX_TASKS).find(|&i| (*sched).tasks[i].state == TaskState::Empty)
+        .or_else(|| (0..MAX_TASKS).find(|&i| slot_is_free(&(*sched).tasks[i])))
+}
+
+/// True for a thread that is not the first of its process.
+unsafe fn is_extra_thread(i: usize) -> bool {
+    let sched = &raw const SCHED;
+    (*sched).tasks[i].state != TaskState::Empty && (*sched).tasks[i].leader != i
+}
+
+/// The threads of the process in slot `proc` that have not ended.
+unsafe fn live_threads(proc: usize) -> impl Iterator<Item = usize> {
+    (0..MAX_TASKS).filter(move |&i| {
+        let task = unsafe { &(*(&raw const SCHED)).tasks[i] };
+        task.leader == proc && !matches!(task.state,
+            TaskState::Empty | TaskState::Dead(_) | TaskState::ThreadDone(_))
+    })
+}
+
+/// Do away with every thread of `proc` but the first.
+unsafe fn drop_threads(proc: usize) {
+    let sched = &raw mut SCHED;
+    for i in 0..MAX_TASKS {
+        if i != proc && is_extra_thread(i) && (*sched).tasks[i].leader == proc {
+            (*sched).tasks[i].state = TaskState::Empty;
+            (*sched).tasks[i].pid   = 0;
+        }
+    }
+}
+
+/// End the process in slot `proc` with all its threads, and tell its parent.
+/// Must run on the kernel's page table: the process's own is freed at once,
+/// since waitpid only needs the exit code.
+unsafe fn end_process(proc: usize, code: i64) -> (u8, i64) {
+    let sched = &raw mut SCHED;
+    let task  = &raw mut (*sched).tasks[proc];
+    (*task).state = TaskState::Dead(code);
+    drop_threads(proc);
+    close_files(proc);
+    if (*task).cr3 != 0 {
+        paging_allocator::free_user_page_table((*task).cr3);
+        (*task).cr3 = 0;
+    }
+    // So that bash and other shells notice.
+    if (*task).parent_pid != 0 { send_signal((*task).parent_pid, SIGCHLD); }
+    ((*task).pid, code)
+}
+
 /// Finish one task that SIGKILL ended from outside: free its memory, tell its
 /// parent, and return its pid and exit code.
 unsafe fn reap_killed() -> Option<(u8, i64)> {
-    let sched = &raw mut SCHED;
+    let sched = &raw const SCHED;
     for i in 0..MAX_TASKS {
-        let task = &raw mut (*sched).tasks[i];
-        let TaskState::Dead(code) = (*task).state else { continue };
-        if (*task).cr3 == 0 { continue; }
-        paging_allocator::free_user_page_table((*task).cr3);
-        (*task).cr3 = 0;
-        if (*task).parent_pid != 0 { send_signal((*task).parent_pid, SIGCHLD); }
-        return Some(((*task).pid, code));
+        let TaskState::Dead(code) = (*sched).tasks[i].state else { continue };
+        if (*sched).tasks[i].cr3 != 0 { return Some(end_process(i, code)); }
     }
     None
 }
 
-static mut USED_WHOLE_SLICE: bool = false;
-
-/// The task that just ran was still computing when its time was up, so the
-/// main loop should come straight back instead of idling until the next
-/// interrupt. False for a task that only waits and yields.
-pub fn has_more_to_run() -> bool { unsafe { USED_WHOLE_SLICE } }
+/// Some task could run right now, so the main loop should come straight back
+/// instead of idling until the next interrupt.
+pub fn has_more_to_run() -> bool {
+    unsafe { (*(&raw const SCHED)).tasks.iter().any(|t| t.state == TaskState::Ready) }
+}
 
 /// Close the files and sockets of the task in slot `idx`, which has ended.
 unsafe fn close_files(idx: usize) {
@@ -508,12 +622,23 @@ unsafe fn close_files(idx: usize) {
 
 /// Advance the scheduler by one GUI frame (round-robin).
 ///
-/// Wakes sleeping tasks, picks the next Ready task, runs it for one slice.
-/// Returns `Some((pid, exit_code))` when a task permanently exits, else `None`.
+/// Runs one task for a slice. When it blocks before the slice is over, the next
+/// one gets its turn right away, for up to a timer tick: threads that hand work
+/// to each other must not wait for a frame every time.
+/// Returns `Some((pid, exit_code))` when a process ends, else `None`.
 pub unsafe fn tick() -> Option<(u8, i64)> {
+    let start = crate::kernel::timer::get_ticks();
+    loop {
+        let ended = run_next();
+        if ended.is_some() || !has_more_to_run()
+            || crate::kernel::timer::get_ticks() != start { return ended; }
+    }
+}
+
+/// Wake the tasks whose wait is over, then run the next Ready one.
+unsafe fn run_next() -> Option<(u8, i64)> {
     let sched = &raw mut SCHED;
     let now   = crate::kernel::timer::get_ticks();
-    USED_WHOLE_SLICE = false;
 
     let killed = reap_killed();
     if killed.is_some() { return killed; }
@@ -522,6 +647,9 @@ pub unsafe fn tick() -> Option<(u8, i64)> {
     for i in 0..MAX_TASKS {
         if let TaskState::Sleeping(wake) = (*sched).tasks[i].state {
             if now >= wake { (*sched).tasks[i].state = TaskState::Ready; }
+        }
+        if let TaskState::Futex(_, until) = (*sched).tasks[i].state {
+            if now >= until { wake_futex_task(i, ETIMEDOUT); }
         }
     }
 
@@ -553,8 +681,10 @@ pub unsafe fn tick() -> Option<(u8, i64)> {
     // Wake tasks waiting for a child that has died, and reap the child.
     for i in 0..MAX_TASKS {
         if let TaskState::Waiting(child_pid) = (*sched).tasks[i].state {
+            let mut found = false;
             for j in 0..MAX_TASKS {
                 if (*sched).tasks[j].pid == child_pid {
+                    found = true;
                     if let TaskState::Dead(code) = (*sched).tasks[j].state {
                         (*sched).tasks[i].ctx.rax = code as u64;
                         (*sched).tasks[i].state   = TaskState::Ready;
@@ -564,6 +694,10 @@ pub unsafe fn tick() -> Option<(u8, i64)> {
                     }
                     break;
                 }
+            }
+            if !found { // another thread was told first
+                (*sched).tasks[i].ctx.rax = ECHILD as u64;
+                (*sched).tasks[i].state   = TaskState::Ready;
             }
         }
     }
@@ -582,20 +716,13 @@ pub unsafe fn tick() -> Option<(u8, i64)> {
     let idx = chosen?;
     (*sched).current     = idx;
     CURRENT_TASK_IDX     = idx;
+    let proc = (*sched).tasks[idx].leader;
+    CURRENT_PROC_IDX     = proc;
 
     // Deliver any pending signals before the task runs.
     if (*sched).tasks[idx].pending_signals != 0 {
-        if unsafe { deliver_pending_signals(idx) } {
-            // Task was killed by default action — reap it.
-            close_files(idx);
-            let pid = (*sched).tasks[idx].pid;
-            let cr3 = (*sched).tasks[idx].cr3;
-            if cr3 != 0 {
-                paging_allocator::free_user_page_table(cr3);
-                (*sched).tasks[idx].cr3 = 0;
-            }
-            return Some((pid, (*sched).tasks[idx].state
-                .exit_code().unwrap_or(-1)));
+        if let Some(code) = deliver_pending_signals(idx) {
+            return Some(end_process(proc, code));
         }
     }
 
@@ -604,7 +731,7 @@ pub unsafe fn tick() -> Option<(u8, i64)> {
 
     let first  = (*sched).tasks[idx].first_run;
     let entry  = (*sched).tasks[idx].entry;
-    let cr3    = (*sched).tasks[idx].cr3;
+    let cr3    = (*sched).tasks[proc].cr3;
 
     let initial_rsp = (*sched).tasks[idx].initial_rsp;
 
@@ -629,8 +756,10 @@ pub unsafe fn tick() -> Option<(u8, i64)> {
         crate::kernel::user_mode::resume_user_context(&*ctx_ptr, cr3)
     };
 
+    // A thread that exec'd has taken over the slot of the first one.
+    let idx = CURRENT_TASK_IDX;
     // A task that exec'd starts over with the clean state exec gave it.
-    if !(*sched).tasks[idx].first_run { FpuState::save(fpu); }
+    if !(*sched).tasks[idx].first_run { FpuState::save(&raw mut (*sched).tasks[idx].fpu); }
 
     match exit_code {
         EXIT_PREEMPTED => {
@@ -638,30 +767,18 @@ pub unsafe fn tick() -> Option<(u8, i64)> {
             if (*sched).tasks[idx].state == TaskState::Running {
                 (*sched).tasks[idx].state = TaskState::Ready;
             }
-            USED_WHOLE_SLICE = (*sched).slice_remaining == 0;
             None
         }
         EXIT_SLEEPING => None,
         code => {
-            let pid        = (*sched).tasks[idx].pid;
-            let parent_pid = (*sched).tasks[idx].parent_pid;
-            (*sched).tasks[idx].state = TaskState::Dead(code);
-            close_files(idx);
-
-            // Free user-space physical frames immediately — waitpid only needs the
-            // exit code which is stored in the Dead variant.
-            let cr3 = (*sched).tasks[idx].cr3;
-            if cr3 != 0 {
-                paging_allocator::free_user_page_table(cr3);
-                (*sched).tasks[idx].cr3 = 0;
-            }
+            let (pid, _) = end_process(proc, code);
             unsafe {
                 SERIAL_PORT.write_str("scheduler: pid=");
                 SERIAL_PORT.write_decimal(pid as u32);
                 SERIAL_PORT.write_str(" '");
-                let nlen = (*sched).tasks[idx].name_len;
+                let nlen = (*sched).tasks[proc].name_len;
                 let mut nb = [0u8; 16];
-                let nsrc = core::ptr::addr_of!((*sched).tasks[idx].name) as *const u8;
+                let nsrc = core::ptr::addr_of!((*sched).tasks[proc].name) as *const u8;
                 core::ptr::copy_nonoverlapping(nsrc, nb.as_mut_ptr(), nlen);
                 if let Ok(s) = core::str::from_utf8(&nb[..nlen]) {
                     SERIAL_PORT.write_str(s);
@@ -669,11 +786,6 @@ pub unsafe fn tick() -> Option<(u8, i64)> {
                 SERIAL_PORT.write_str("' exited (code ");
                 SERIAL_PORT.write_decimal(code as u32);
                 SERIAL_PORT.write_str(")\n");
-            }
-
-            // Deliver SIGCHLD to parent so bash/shells notice child exit.
-            if parent_pid != 0 {
-                send_signal(parent_pid, SIGCHLD);
             }
 
             Some((pid, code))
@@ -714,34 +826,68 @@ pub unsafe fn sleep_and_restart_syscall(wake_tick: u64, mut ctx: TaskContext) ->
     crate::kernel::user_mode::exit_to_kernel(EXIT_SLEEPING)
 }
 
-/// Send `signum` to the task with the given pid.
+/// Send `signum` to the process with the given pid.
 ///
 /// SIGKILL kills immediately; all other signals set a pending bit for delivery
 /// before the next time the task runs.  Returns `false` if pid not found.
 pub unsafe fn send_signal(pid: u8, signum: u8) -> bool {
     if signum == 0 || signum as usize >= NSIG { return false; }
+    let Some(i) = find_live(pid) else { return false };
     let sched = &raw mut SCHED;
-    for i in 0..MAX_TASKS {
-        let task = &raw mut (*sched).tasks[i];
-        if (*task).pid != pid { continue; }
-        if matches!((*task).state, TaskState::Empty | TaskState::Dead(_)) { break; }
+    let proc  = (*sched).tasks[i].leader;
 
-        if signum == SIGKILL {
-            // SIGKILL cannot be caught or ignored — kill immediately.
-            (*task).state = TaskState::Dead(128 + signum as i64);
-            close_files(i);
-            return true;
-        }
-
-        // Set the pending bit.
-        (*task).pending_signals |= 1u32 << (signum as u32 - 1);
-        // If the task is sleeping, wake it so it can process the signal.
-        if matches!((*task).state, TaskState::Sleeping(_)) {
-            (*task).state = TaskState::Ready;
-        }
+    if signum == SIGKILL {
+        // SIGKILL cannot be caught or ignored — kill immediately. The memory
+        // is still in use if the process did it to itself; `reap_killed` frees it.
+        (*sched).tasks[proc].state = TaskState::Dead(128 + signum as i64);
+        drop_threads(proc);
+        close_files(proc);
         return true;
     }
-    false
+
+    // Any thread that lets the signal through will do.
+    let bit = 1u32 << (signum - 1);
+    let open = live_threads(proc).find(|&t| (*sched).tasks[t].signal_mask & bit == 0);
+    if let Some(t) = open.or_else(|| live_threads(proc).next()) { queue_signal(t, signum); }
+    true
+}
+
+/// Send `signum` to one thread. The default action still ends the whole process.
+pub unsafe fn send_signal_to_thread(tid: u8, signum: u8) -> bool {
+    if signum == SIGKILL { return send_signal(tid, signum); }
+    if signum == 0 || signum as usize >= NSIG { return false; }
+    match find_live(tid) {
+        Some(i) => { queue_signal(i, signum); true }
+        None => false,
+    }
+}
+
+/// The slot of the task with this pid or thread id, unless it has ended.
+pub unsafe fn find_live(pid: u8) -> Option<usize> {
+    let sched = &raw const SCHED;
+    (0..MAX_TASKS).find(|&i| (*sched).tasks[i].pid == pid && pid != 0
+        && !matches!((*sched).tasks[i].state, TaskState::Empty | TaskState::Dead(_)))
+}
+
+/// Mark `signum` pending for the task in slot `i` and end its sleep.
+unsafe fn queue_signal(i: usize, signum: u8) {
+    let sched = &raw mut SCHED;
+    let task  = &raw mut (*sched).tasks[i];
+    let bit   = 1u32 << (signum - 1);
+    (*task).pending_signals |= bit;
+    match (*task).state {
+        TaskState::Sleeping(_) => (*task).state = TaskState::Ready,
+        TaskState::Futex(..) => {
+            // Only a signal that does something interrupts the wait.
+            let ignored = match (*sched).tasks[(*task).leader].signal_handlers[signum as usize] {
+                SIG_IGN => true,
+                SIG_DFL => matches!(signum, SIGCHLD | SIGCONT),
+                _ => false,
+            };
+            if !ignored && (*task).signal_mask & bit == 0 { wake_futex_task(i, EINTR); }
+        }
+        _ => {}
+    }
 }
 
 /// Fix up every task's open files after `RamFs::remove_file` removed `idx`.
@@ -760,17 +906,18 @@ pub unsafe fn kill(pid: u8) -> bool {
 /// Deliver any pending signals for the task at `idx`.
 ///
 /// Called from `tick()` just before running the task.
-/// Returns `true` if the task was killed by a default-action signal.
-unsafe fn deliver_pending_signals(idx: usize) -> bool {
+/// Returns the exit code if a default action ends the process.
+unsafe fn deliver_pending_signals(idx: usize) -> Option<i64> {
     let sched = &raw mut SCHED;
     let task  = &raw mut (*sched).tasks[idx];
+    let proc  = &raw const (*sched).tasks[(*task).leader];
 
     // SIGKILL (9) and SIGSTOP (19) cannot be blocked; all other signals
     // respect signal_mask.
     let always_deliverable = (1u32 << (SIGKILL as u32 - 1)) | (1u32 << (SIGSTOP as u32 - 1));
     let deliverable = ((*task).pending_signals & !(*task).signal_mask)
                     | ((*task).pending_signals &  always_deliverable);
-    if deliverable == 0 { return false; }
+    if deliverable == 0 { return None; }
 
     // Work only on deliverable bits; leave masked signals in pending_signals.
     let mut to_deliver = deliverable;
@@ -783,7 +930,7 @@ unsafe fn deliver_pending_signals(idx: usize) -> bool {
         to_deliver &= !(1u32 << bit);
 
         let handler = if (signum as usize) < NSIG {
-            (*task).signal_handlers[signum as usize]
+            (*proc).signal_handlers[signum as usize]
         } else {
             SIG_DFL
         };
@@ -796,15 +943,12 @@ unsafe fn deliver_pending_signals(idx: usize) -> bool {
             // Default action: most signals terminate the process.
             match signum {
                 SIGCHLD | SIGCONT => continue, // default = ignore
-                _ => {
-                    (*task).state = TaskState::Dead(128 + signum as i64);
-                    return true;
-                }
+                _ => return Some(128 + signum as i64),
             }
         }
 
         // User-defined handler: set up a signal frame on the user stack.
-        let cr3 = (*task).cr3;
+        let cr3 = (*proc).cr3;
         let rsp = (*task).ctx.rsp;
 
         // Push trampoline address (return address for the handler).
@@ -852,10 +996,11 @@ unsafe fn deliver_pending_signals(idx: usize) -> bool {
         // Only deliver one signal per tick to avoid stack overflow.
         break;
     }
-    false
+    None
 }
 
-/// Create a child process that is a full copy of the task at `parent_idx`.
+/// Create a child process that is a full copy of the process of the task at
+/// `parent_idx`. Of its threads only that one exists in the child.
 ///
 /// `child_ctx` is the register snapshot to use for the child (caller sets
 /// `rax = 0` so the child returns 0 from `fork`).  Returns the child's PID
@@ -866,11 +1011,9 @@ pub unsafe fn fork_task(
 ) -> Result<u8, &'static str> {
     let sched = &raw mut SCHED;
 
-    // Find a free slot (any slot other than the parent's).
-    let child_slot = (0..MAX_TASKS)
-        .find(|&i| i != parent_idx
-            && slot_is_free(&(*sched).tasks[i]))
-        .ok_or("max tasks reached")?;
+    let child_slot    = free_slot().ok_or("max tasks reached")?;
+    let parent_fsbase = (*sched).tasks[parent_idx].fs_base;
+    let parent_idx    = (*sched).tasks[parent_idx].leader; // the rest is shared
 
     let parent_cr3 = (*sched).tasks[parent_idx].cr3;
 
@@ -900,7 +1043,6 @@ pub unsafe fn fork_task(
     let parent_fd       = (*sched).tasks[parent_idx].fd_table;
     let parent_heap     = (*sched).tasks[parent_idx].heap_end;
     let parent_mmap     = (*sched).tasks[parent_idx].mmap;
-    let parent_fsbase   = (*sched).tasks[parent_idx].fs_base;
     let parent_entry   = (*sched).tasks[parent_idx].entry;
     let parent_name    = (*sched).tasks[parent_idx].name;
     let parent_nlen    = (*sched).tasks[parent_idx].name_len;
@@ -915,6 +1057,8 @@ pub unsafe fn fork_task(
     (*child).entry      = parent_entry;
     (*child).cr3        = child_cr3;
     (*child).pid        = child_pid;
+    (*child).leader     = child_slot;
+    (*child).clear_tid  = 0;
     (*child).parent_pid = parent_pid;
     (*child).pgid       = (*sched).tasks[parent_idx].pgid; // inherit parent's pgid
     (*child).heap_end   = parent_heap;
@@ -950,6 +1094,171 @@ pub unsafe fn fork_task(
     }
 
     Ok(child_pid)
+}
+
+/// Start a thread in the process of the running task. `ctx` is the state it
+/// starts in, `fs_base` its TLS pointer. Returns the thread id.
+pub unsafe fn spawn_thread(ctx: TaskContext, fs_base: u64, clear_tid: u64) -> Option<u8> {
+    let sched  = &raw mut SCHED;
+    let slot   = free_slot()?;
+    let maker  = &raw const (*sched).tasks[CURRENT_TASK_IDX];
+    let thread = &raw mut (*sched).tasks[slot];
+    (*thread).state             = TaskState::Ready;
+    (*thread).ctx               = ctx;
+    (*thread).first_run         = false; // resume via context restore
+    (*thread).cr3               = 0;     // the leader's is used
+    (*thread).pid               = (slot + 1) as u8;
+    (*thread).leader            = CURRENT_PROC_IDX;
+    (*thread).clear_tid         = clear_tid;
+    (*thread).parent_pid        = 0;
+    (*thread).pgid              = 0;
+    (*thread).fs_base           = fs_base;
+    (*thread).output_len        = 0;
+    (*thread).pending_signals   = 0;
+    (*thread).signal_mask       = (*maker).signal_mask;
+    (*thread).saved_signal_mask = 0;
+    (*thread).in_sigsuspend     = false;
+    (*thread).alarm_deadline    = 0;
+    (*thread).name              = (*maker).name;
+    (*thread).name_len          = (*maker).name_len;
+    // Rounding mode and the like carry over; they are still in the CPU.
+    FpuState::save(&raw mut (*thread).fpu);
+    Some((*thread).pid)
+}
+
+/// End the running thread. The last one takes the process with it.
+pub unsafe fn exit_thread(code: i64) -> ! {
+    use crate::kernel::user_mode::exit_to_kernel;
+    let sched = &raw mut SCHED;
+    let idx   = CURRENT_TASK_IDX;
+    let proc  = CURRENT_PROC_IDX;
+    let task  = &raw mut (*sched).tasks[idx];
+
+    if live_threads(proc).all(|t| t == idx) {
+        // The first thread's code is the one that counts.
+        let first = (*sched).tasks[proc].state;
+        exit_to_kernel(if let TaskState::ThreadDone(c) = first { c } else { code });
+    }
+
+    // This is what pthread_join waits for.
+    let addr = (*task).clear_tid;
+    if addr != 0 && paging_allocator::put_user_u32(addr, 0) {
+        futex_wake(futex_key(addr), 1, !0);
+    }
+    if idx == proc {
+        (*task).state = TaskState::ThreadDone(code);
+    } else {
+        (*task).state = TaskState::Empty;
+        (*task).pid   = 0;
+    }
+    exit_to_kernel(EXIT_SLEEPING)
+}
+
+/// exec: the running thread becomes the only one of its process, and moves to
+/// the first thread's slot so that the process keeps its id.
+pub unsafe fn become_only_thread() {
+    let sched = &raw mut SCHED;
+    let idx   = CURRENT_TASK_IDX;
+    let proc  = CURRENT_PROC_IDX;
+    let first = &raw mut (*sched).tasks[proc];
+    if idx != proc {
+        (*first).state           = TaskState::Running;
+        (*first).signal_mask     = (*sched).tasks[idx].signal_mask;
+        (*first).pending_signals |= (*sched).tasks[idx].pending_signals;
+        (*sched).current = proc;
+        CURRENT_TASK_IDX = proc;
+    }
+    (*first).clear_tid = 0;
+    drop_threads(proc);
+}
+
+/// True while the process of the running task has not been killed.
+pub unsafe fn current_process_alive() -> bool {
+    !matches!((*(&raw const SCHED)).tasks[CURRENT_PROC_IDX].state,
+        TaskState::Empty | TaskState::Dead(_))
+}
+
+/// Let the other tasks run first. Returns at once when there are none.
+pub unsafe fn yield_now(mut ctx: TaskContext) {
+    if !has_more_to_run() { return; }
+    ctx.rax = 0;
+    let sched = &raw mut SCHED;
+    let cur   = (*sched).current;
+    (*sched).tasks[cur].ctx   = ctx;
+    (*sched).tasks[cur].state = TaskState::Ready;
+    crate::kernel::user_mode::exit_to_kernel(EXIT_SLEEPING)
+}
+
+// ── Futexes ────────────────────────────────────────────────────────────────
+
+// What the wait returns (Linux error numbers).
+const EINTR:     i64 = -4;
+const ECHILD:    i64 = -10;
+const ETIMEDOUT: i64 = -110;
+
+/// What the futex at `addr` in the running process is waited for by.
+pub unsafe fn futex_key(addr: u64) -> FutexKey {
+    for a in &(*(&raw const SCHED)).tasks[CURRENT_PROC_IDX].shm_attaches {
+        if !a.active || addr < a.vaddr { continue; }
+        let len = (crate::kernel::shm::segment_pages(a.shmid) * PAGE_SIZE) as u64;
+        if addr - a.vaddr < len { return FutexKey::Shared(a.shmid as u32, addr - a.vaddr); }
+    }
+    FutexKey::Private(CURRENT_PROC_IDX, addr)
+}
+
+/// Block the running task until it is woken with one of `bits`, or until the
+/// tick `until`. The caller has compared the futex's value.
+pub unsafe fn futex_wait(key: FutexKey, bits: u32, until: u64, mut ctx: TaskContext) -> ! {
+    static mut ARRIVALS: u64 = 0;
+    ARRIVALS += 1;
+    ctx.rax = 0;
+    let task = &raw mut (*(&raw mut SCHED)).tasks[CURRENT_TASK_IDX];
+    (*task).ctx        = ctx;
+    (*task).futex_seq  = ARRIVALS;
+    (*task).futex_bits = bits;
+    (*task).state      = TaskState::Futex(key, until);
+    crate::kernel::user_mode::exit_to_kernel(EXIT_SLEEPING)
+}
+
+unsafe fn wake_futex_task(i: usize, result: i64) {
+    let task = &raw mut (*(&raw mut SCHED)).tasks[i];
+    (*task).ctx.rax = result as u64;
+    (*task).state   = TaskState::Ready;
+}
+
+/// The task that has waited longest on `key` for one of `bits`.
+unsafe fn first_waiter(key: FutexKey, bits: u32) -> Option<usize> {
+    let sched = &raw const SCHED;
+    (0..MAX_TASKS)
+        .filter(|&i| matches!((*sched).tasks[i].state, TaskState::Futex(k, _) if k == key)
+            && (*sched).tasks[i].futex_bits & bits != 0)
+        .min_by_key(|&i| (*sched).tasks[i].futex_seq)
+}
+
+/// Wake up to `max` waiters, longest-waiting first. Returns how many.
+pub unsafe fn futex_wake(key: FutexKey, max: u32, bits: u32) -> i64 {
+    let mut n = 0;
+    while n < max {
+        let Some(i) = first_waiter(key, bits) else { break };
+        wake_futex_task(i, 0);
+        n += 1;
+    }
+    n as i64
+}
+
+/// Make up to `max` waiters of `from` wait on `to` instead.
+pub unsafe fn futex_requeue(from: FutexKey, to: FutexKey, max: u32) -> i64 {
+    if from == to { return 0; }
+    let sched = &raw mut SCHED;
+    let mut n = 0;
+    while n < max {
+        let Some(i) = first_waiter(from, !0) else { break };
+        if let TaskState::Futex(_, until) = (*sched).tasks[i].state {
+            (*sched).tasks[i].state = TaskState::Futex(to, until);
+        }
+        n += 1;
+    }
+    n as i64
 }
 
 /// Block the task at `parent_idx` until the child with `child_pid` dies.
@@ -1002,6 +1311,7 @@ pub fn task_count() -> usize {
         (0..MAX_TASKS).filter(|&i| matches!((*sched).tasks[i].state,
             TaskState::Ready | TaskState::Running
             | TaskState::Sleeping(_) | TaskState::Waiting(_)
-            | TaskState::WaitingForMsg(_, _))).count()
+            | TaskState::WaitingForMsg(_, _) | TaskState::Futex(..)
+            | TaskState::ThreadDone(_)) && !is_extra_thread(i)).count()
     }
 }

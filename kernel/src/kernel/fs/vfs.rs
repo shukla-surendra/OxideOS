@@ -60,11 +60,11 @@ pub fn resolve<'a>(path: &'a str) -> Resolved<'a> {
 /// repeated or trailing slashes. Relative paths start at the current task's
 /// working directory. Trailing NULs, left by the C-string ABI, are dropped.
 pub fn absolute(path: &str) -> String {
-    use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX};
+    use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
     let path = path.trim_end_matches('\0');
     let mut parts: Vec<&str> = Vec::new();
     if !path.starts_with('/') {
-        let task = unsafe { &(*(&raw const SCHED)).tasks[CURRENT_TASK_IDX] };
+        let task = unsafe { &(*(&raw const SCHED)).tasks[CURRENT_PROC_IDX] };
         parts.extend(core::str::from_utf8(&task.cwd[..task.cwd_len]).unwrap_or("/").split('/'));
     }
     parts.extend(path.split('/'));
@@ -85,9 +85,9 @@ pub fn absolute(path: &str) -> String {
 // ── vfs_open ──────────────────────────────────────────────────────────────
 
 pub unsafe fn vfs_open(path: &str, flags: u32) -> i64 {
-    use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX};
+    use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
     let sched = &raw mut SCHED;
-    let idx   = CURRENT_TASK_IDX;
+    let idx   = CURRENT_PROC_IDX;
     let fdt   = &raw mut (*sched).tasks[idx].fd_table;
 
     match resolve(path) {
@@ -241,7 +241,7 @@ pub unsafe fn vfs_mkdir(path: &str) -> i64 {
 // ── vfs_chdir ─────────────────────────────────────────────────────────────
 
 pub unsafe fn vfs_chdir(path: &str) -> i64 {
-    use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX, CWD_MAX};
+    use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX, CWD_MAX};
 
     let exists = match resolve(path) {
         Resolved::Fat16 { fat_path } => {
@@ -280,7 +280,7 @@ pub unsafe fn vfs_chdir(path: &str) -> i64 {
 
     unsafe {
         let sched = &raw mut SCHED;
-        let idx   = CURRENT_TASK_IDX;
+        let idx   = CURRENT_PROC_IDX;
         let task  = &raw mut (*sched).tasks[idx];
         core::ptr::copy_nonoverlapping(path.as_ptr(), (*task).cwd.as_mut_ptr(), path.len());
         (*task).cwd_len = path.len();

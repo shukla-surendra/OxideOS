@@ -1141,6 +1141,8 @@ impl TerminalApp {
                         TaskState::Waiting(_)         => "waiting",
                         TaskState::WaitingForMsg(_,_) => "ipc-wait",
                         TaskState::Dead(_)            => "dead",
+                        #[cfg(target_arch = "x86_64")]
+                        TaskState::Futex(..) | TaskState::ThreadDone(_) => "waiting",
                     };
                     self.push_line(&format!("  [{}] {} ({})", info.pid, name, state_str));
                     any = true;

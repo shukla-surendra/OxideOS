@@ -178,12 +178,20 @@ unsafe extern "C" fn syscall_handler_wrapper(ctx: *const TaskContext) -> i64 {
             return -19;
         }
         let result = match c.rax {
+            // pipe(int fds[2]) and pipe2(fds, flags); ours takes two pointers
+            22  => handle_syscall(22, c.rdi, c.rdi.wrapping_add(4), 0, 0, 0),
+            293 => handle_syscall(293, c.rdi, c.rdi.wrapping_add(4), c.rsi, 0, 0),
             35 => handle_syscall(NANOSLEEP, c.rdi, 0, 0, 0, 0),
             // clock_nanosleep(clock, flags, request, _), relative times only
             230 if c.rsi == 0 => handle_syscall(NANOSLEEP, c.rdx, 0, 0, 0, 0),
             _ => handle_syscall(c.rax, c.rdi, c.rsi, c.rdx, c.r10, c.r8),
         };
         CURRENT_SYSCALL_CTX = None;
+        if c.rax == 9 && c.rdx == 0 && result.value > 0 {
+            // PROT_NONE: a guard page, or room that mprotect opens later.
+            let pages = c.rsi.div_ceil(4096) as usize;
+            crate::kernel::paging_allocator::set_user_access_current(result.value as u64, pages, false);
+        }
         result.value
     }
 }

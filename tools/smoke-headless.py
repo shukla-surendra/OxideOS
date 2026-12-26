@@ -179,6 +179,16 @@ def run(args):
         # the SIGINT reached the child.
         s.expect(PROMPT, 15, "prompt after Ctrl+C")
 
+        step("threads: threadtest passes, Ctrl+C ends a program with threads")
+        s.send(b"threadtest\r")
+        s.expect(b"threadtest: ALL OK", 60, "threadtest to pass")
+        s.expect(PROMPT, 10, "prompt after threadtest")
+        s.send(b"threadtest spin\r")
+        s.expect(b"threadtest spin", 10, "the shell echoing the command")
+        time.sleep(1)
+        s.send(b"\x03")
+        s.expect(PROMPT, 15, "prompt after Ctrl+C with threads")
+
         step("exit respawns the shell")
         s.send(b"exit\r")
         s.expect(b"shell exited", 10, "the console noticing the shell exit")

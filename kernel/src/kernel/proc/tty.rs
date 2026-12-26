@@ -207,7 +207,7 @@ pub unsafe fn ioctl(fd: i32, request: u64, arg: u64) -> i64 {
             }
             let pid = unsafe {
                 let sched = &raw const crate::kernel::scheduler::SCHED;
-                let idx   = crate::kernel::scheduler::CURRENT_TASK_IDX;
+                let idx   = crate::kernel::scheduler::CURRENT_PROC_IDX;
                 (*sched).tasks[idx].pid as u32
             };
             unsafe { core::ptr::write_unaligned(arg as *mut u32, pid); }
