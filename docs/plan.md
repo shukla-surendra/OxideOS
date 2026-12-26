@@ -98,9 +98,8 @@ Work items:
   (Low-level `write_block_from_scratch` and in-place overwrite already exist.)
 - ✅ **Block cache** (P12.2): 64-block write-through cache for ext2. FAT16
   still reads the disk every time.
-- ⬜ **Symbolic + hard links** (P12.4/12.5): `symlink`(88)/`readlink`(89)
-  (currently EINVAL stubs), `link`(86) with inode refcounts, VFS follows up
-  to 8 hops, `ls -l` shows `->`.
+- ✅ **Symbolic + hard links** (P12.4/12.5): `symlink`, `readlink`, `link` and
+  the `*at` calls. ⬜ `ls -l` does not show `->`.
 - ⬜ **FHS completion** (P12.7): add `/sbin /usr/bin /usr/lib /var /mnt`;
   seed `/etc/hostname`, `/etc/hosts`, `/etc/resolv.conf`.
 
@@ -247,6 +246,8 @@ Work items:
   (see `memory.md`).
 - **oxide-libc** (P20.2): shared minimal libc (malloc, stdio, string,
   process, `libm` math) — complements static musl, shrinks every binary.
+- ✅ **Package installer**: `pkg`, with Alpine's packages; see
+  [packages.md](packages.md). It replaces the plan that follows.
 - **Package manager `opkg`** (P21.2): gzip'd tar packages via `miniz_oxide`,
   install/remove/list, fetched over HTTP (M5's httpd as test server),
   `opkg upgrade` with Limine fallback boot entry (P22.6).

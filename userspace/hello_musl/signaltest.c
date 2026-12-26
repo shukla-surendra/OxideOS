@@ -1,0 +1,285 @@
+/* Tests of signals: handlers, masks, stacks, interrupted calls, crashes. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <ucontext.h>
+#include <unistd.h>
+
+static int failures;
+#define CHECK(x) do { if (!(x)) { failures++; \
+    printf("  line %d: %s (errno %d)\n", __LINE__, #x, errno); } } while (0)
+#define RUN(x) do { printf("signaltest: %s\n", #x); x; } while (0)
+
+static volatile sig_atomic_t count, last, nested;
+static void *volatile seen_address, *volatile seen_stack;
+static sigjmp_buf back;
+
+static void on(int sig, void (*f)(int, siginfo_t *, void *), int flags)
+{
+    struct sigaction a = { .sa_sigaction = f, .sa_flags = SA_SIGINFO | flags };
+    CHECK(sigaction(sig, &a, NULL) == 0);
+}
+
+static void counter(int sig, siginfo_t *info, void *context)
+{
+    volatile double clobber = 1.0;
+    for (int i = 0; i < 20; i++) clobber = clobber * 1.5 + i; /* other values in the FPU registers */
+    count++;
+    last = info->si_signo == sig ? sig : -1;
+    seen_stack = __builtin_frame_address(0);
+}
+
+static void handlers(void)
+{
+    struct sigaction old;
+    double x = 0.1, sum = 0;
+    on(SIGUSR1, counter, 0);
+    count = 0;
+    for (int i = 1; i <= 100; i++) {
+        sum += x * i;
+        raise(SIGUSR1);
+        if (count != i) break; /* raise returns after the handler ran */
+    }
+    CHECK(count == 100 && last == SIGUSR1 && sum > 504.99 && sum < 505.01);
+    CHECK(kill(getpid(), SIGUSR1) == 0 && count == 101);
+    CHECK(sigaction(SIGUSR1, NULL, &old) == 0 && old.sa_sigaction == counter && old.sa_flags & SA_SIGINFO);
+    errno = 0;
+    CHECK(sigaction(SIGKILL, &old, NULL) == -1 && errno == EINVAL);
+    signal(SIGUSR1, SIG_IGN);
+    CHECK(raise(SIGUSR1) == 0 && count == 101);
+    on(SIGUSR1, counter, SA_RESETHAND);
+    raise(SIGUSR1);
+    CHECK(count == 102 && sigaction(SIGUSR1, NULL, &old) == 0 && old.sa_handler == SIG_DFL);
+    /* one of the numbers above 31 */
+    on(SIGRTMIN + 3, counter, 0);
+    CHECK(raise(SIGRTMIN + 3) == 0 && count == 103 && last == SIGRTMIN + 3);
+}
+
+static void nest(int sig, siginfo_t *info, void *context)
+{
+    if (++nested > 3) return;
+    int before = nested;
+    raise(sig);
+    if (nested != before) last = 1; /* it ran inside of this one */
+}
+
+static void masks(void)
+{
+    sigset_t set, old, pending;
+    on(SIGUSR1, counter, 0);
+    on(SIGUSR2, counter, 0);
+    count = 0;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    CHECK(sigprocmask(SIG_BLOCK, &set, &old) == 0 && !sigismember(&old, SIGUSR1));
+    raise(SIGUSR1);
+    raise(SIGUSR1);
+    CHECK(count == 0 && sigpending(&pending) == 0 && sigismember(&pending, SIGUSR1) && !sigismember(&pending, SIGUSR2));
+    raise(SIGUSR2);
+    CHECK(count == 1 && last == SIGUSR2);
+    CHECK(sigprocmask(SIG_SETMASK, &old, &set) == 0 && sigismember(&set, SIGUSR1) && count == 2 && last == SIGUSR1);
+    /* blocked in its own handler, unless SA_NODEFER */
+    nested = 0;
+    on(SIGUSR1, nest, 0);
+    last = 0;
+    raise(SIGUSR1);
+    CHECK(nested == 4 && last == 0);
+    nested = 0;
+    on(SIGUSR1, nest, SA_NODEFER);
+    raise(SIGUSR1);
+    CHECK(nested == 4 && last == 1);
+    CHECK(sigprocmask(SIG_SETMASK, NULL, &set) == 0 && !sigismember(&set, SIGUSR1));
+}
+
+static void on_other_stack(void)
+{
+    static char stack[32768];
+    stack_t s = { .ss_sp = stack, .ss_size = sizeof stack }, old;
+    CHECK(sigaltstack(&s, &old) == 0 && old.ss_flags & SS_DISABLE);
+    on(SIGUSR1, counter, SA_ONSTACK);
+    raise(SIGUSR1);
+    CHECK((char *)seen_stack > stack && (char *)seen_stack < stack + sizeof stack);
+    on(SIGUSR1, counter, 0);
+    raise(SIGUSR1);
+    CHECK((char *)seen_stack < stack || (char *)seen_stack > stack + sizeof stack);
+    s.ss_flags = SS_DISABLE;
+    CHECK(sigaltstack(&s, &old) == 0 && old.ss_sp == stack);
+}
+
+static void crash(int sig, siginfo_t *info, void *context)
+{
+    seen_address = info->si_addr;
+    last = sig;
+    siglongjmp(back, 1);
+}
+
+static void make_writable(int sig, siginfo_t *info, void *context)
+{
+    count++;
+    mprotect((void *)((uintptr_t)info->si_addr & ~4095UL), 4096, PROT_READ | PROT_WRITE);
+}
+
+static void skip_instruction(int sig, siginfo_t *info, void *context)
+{
+    ((ucontext_t *)context)->uc_mcontext.gregs[REG_RIP] += 2; /* ud2 */
+    count++;
+}
+
+static void crashes(void)
+{
+    sigset_t set;
+    on(SIGSEGV, crash, 0);
+    if (!sigsetjmp(back, 1)) *(volatile int *)0x1234 = 1;
+    CHECK(last == SIGSEGV && seen_address == (void *)0x1234);
+    CHECK(sigprocmask(SIG_SETMASK, NULL, &set) == 0 && !sigismember(&set, SIGSEGV));
+    /* memory made usable when it is first used, as garbage collectors do */
+    volatile char *p = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    count = 0;
+    on(SIGSEGV, make_writable, 0);
+    p[7] = 42;
+    CHECK(count == 1 && p[7] == 42);
+    on(SIGILL, skip_instruction, 0);
+    __asm__ volatile("ud2");
+    CHECK(count == 2);
+    on(SIGFPE, crash, 0);
+    if (!sigsetjmp(back, 1)) __asm__ volatile("xor %%ecx, %%ecx; mov $1, %%eax; cltd; idivl %%ecx" ::: "eax", "ecx", "edx");
+    CHECK(last == SIGFPE);
+    signal(SIGSEGV, SIG_DFL);
+    int status;
+    if (fork() == 0) { *(volatile int *)0x1234 = 1; _exit(0); }
+    CHECK(wait(&status) > 0 && WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV);
+}
+
+static void timer(long first_us, long every_us)
+{
+    struct itimerval t = { { 0, every_us }, { 0, first_us } };
+    CHECK(setitimer(ITIMER_REAL, &t, NULL) == 0);
+}
+
+static void interrupted(void)
+{
+    int p[2], status;
+    char c = 0;
+    struct timespec from, to, second = { 1, 0 };
+    pipe(p);
+    count = 0;
+    on(SIGALRM, counter, 0);
+    timer(50000, 0);
+    errno = 0;
+    CHECK(read(p[0], &c, 1) == -1 && errno == EINTR && count == 1);
+    timer(50000, 0);
+    clock_gettime(CLOCK_MONOTONIC, &from);
+    CHECK(nanosleep(&second, NULL) == -1 && errno == EINTR && count == 2);
+    clock_gettime(CLOCK_MONOTONIC, &to);
+    CHECK((to.tv_sec - from.tv_sec) * 1000 + (to.tv_nsec - from.tv_nsec) / 1000000 < 700);
+    timer(50000, 0);
+    CHECK(pause() == -1 && errno == EINTR && count == 3);
+    /* and made again: the child writes only after several signals */
+    on(SIGALRM, counter, SA_RESTART);
+    timer(20000, 20000);
+    pid_t child = fork();
+    if (child == 0) { usleep(200000); usleep(100000); write(p[1], "x", 1); usleep(100000); _exit(7); }
+    CHECK(read(p[0], &c, 1) == 1 && c == 'x' && count > 6);
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 7);
+    timer(0, 0);
+    int now = count;
+    usleep(60000);
+    CHECK(count == now);
+    /* a signal that does nothing interrupts nothing */
+    signal(SIGCHLD, SIG_DFL);
+    if (fork() == 0) _exit(0);
+    second.tv_sec = 0;
+    second.tv_nsec = 200000000;
+    CHECK(nanosleep(&second, NULL) == 0);
+    wait(NULL);
+    close(p[0]);
+    close(p[1]);
+}
+
+/* The way shells wait for their children. */
+static void children(void)
+{
+    sigset_t block, old;
+    on(SIGCHLD, counter, SA_RESTART);
+    sigemptyset(&block);
+    sigaddset(&block, SIGCHLD);
+    for (int i = 0; i < 20; i++) {
+        int status;
+        count = 0;
+        sigprocmask(SIG_BLOCK, &block, &old);
+        pid_t child = fork();
+        if (child == 0) { if (i % 2) usleep(20000); _exit(i); }
+        while (!count) sigsuspend(&old);
+        CHECK(waitpid(child, &status, WNOHANG) == child && WEXITSTATUS(status) == i);
+        sigprocmask(SIG_SETMASK, &old, NULL);
+    }
+    signal(SIGCHLD, SIG_DFL);
+}
+
+static void through_exec(const char *self)
+{
+    int status;
+    on(SIGUSR1, counter, 0);
+    signal(SIGUSR2, SIG_IGN);
+    if (fork() == 0) { execl(self, self, "child", NULL); _exit(99); }
+    CHECK(wait(&status) > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static int child(void)
+{
+    struct sigaction a, b;
+    sigaction(SIGUSR1, NULL, &a);
+    sigaction(SIGUSR2, NULL, &b);
+    return !(a.sa_handler == SIG_DFL && b.sa_handler == SIG_IGN);
+}
+
+static volatile int stop;
+static void *spin(void *arg)
+{
+    volatile double x = 1;
+    while (!stop) x = x * 1.0000001;
+    return NULL;
+}
+
+static void *sleeper(void *arg) { for (;;) sleep(10); return arg; }
+
+static void threads(void)
+{
+    pthread_t t, s;
+    void *result;
+    on(SIGUSR1, counter, 0);
+    pthread_create(&t, NULL, spin, NULL);
+    count = 0;
+    for (int i = 0; i < 20; i++) { CHECK(pthread_kill(t, SIGUSR1) == 0); usleep(20000); }
+    stop = 1;
+    pthread_join(t, NULL);
+    CHECK(count == 20);
+    pthread_create(&s, NULL, sleeper, NULL);
+    usleep(20000);
+    CHECK(pthread_cancel(s) == 0 && pthread_join(s, &result) == 0 && result == PTHREAD_CANCELED);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1) return child();
+    RUN(handlers());
+    RUN(masks());
+    RUN(on_other_stack());
+    RUN(crashes());
+    RUN(interrupted());
+    RUN(children());
+    RUN(through_exec("/bin/signaltest"));
+    RUN(threads());
+    puts(failures ? "signaltest: FAILED" : "signaltest: ALL OK");
+    return failures != 0;
+}

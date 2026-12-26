@@ -44,9 +44,9 @@
 
 #define SYS_SOCKET 41
 #define SYS_CONNECT 42
-#define SYS_SEND 406
-#define SYS_RECV 407
-#define SYS_CLOSESOCKET 408
+#define SYS_SEND 1406
+#define SYS_RECV 1407
+#define SYS_CLOSESOCKET 1408
 #define EAGAIN_ (-11)
 #define DNS_PENDING (-6)
 

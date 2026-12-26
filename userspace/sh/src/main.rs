@@ -10,8 +10,14 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+mod parse;
+
+use alloc::string::String;
+use alloc::vec::Vec;
 use oxide_rt::{
-    exit, fork, waitpid, exec_args, getchar, sleep_ms,
+    exit, fork, waitpid, exec_argv, getchar, sleep_ms,
     print_str, print_bytes, open, write, close, dup2, pipe,
     setenv, getenv_bytes, chdir, getcwd,
 };
@@ -58,24 +64,6 @@ fn readline(buf: &mut [u8]) -> usize {
         }
     }
     len
-}
-
-// ── Byte-slice helpers ────────────────────────────────────────────────────────
-
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.len() > haystack.len() { return None; }
-    for i in 0..=(haystack.len() - needle.len()) {
-        if &haystack[i..i + needle.len()] == needle { return Some(i); }
-    }
-    None
-}
-fn find_byte(haystack: &[u8], b: u8) -> Option<usize> {
-    haystack.iter().position(|&x| x == b)
-}
-fn trim_bytes(s: &[u8]) -> &[u8] {
-    let s = if let Some(i) = s.iter().position(|&b| b != b' ' && b != b'\t') { &s[i..] } else { s };
-    let end = s.iter().rposition(|&b| b != b' ' && b != b'\t').map(|i| i + 1).unwrap_or(0);
-    &s[..end]
 }
 
 // ── Job table ─────────────────────────────────────────────────────────────────
@@ -131,90 +119,27 @@ impl JobTable {
     }
 }
 
-// ── Redirect parser ───────────────────────────────────────────────────────────
+// ── Variables ─────────────────────────────────────────────────────────────────
 
-fn parse_redirect(line: &[u8]) -> (&[u8], Option<(bool, &[u8])>) {
-    if let Some(pos) = find_bytes(line, b">>") {
-        let before = trim_bytes(&line[..pos]);
-        let after  = trim_bytes(&line[pos + 2..]);
-        return (before, Some((true, after)));
-    }
-    if let Some(pos) = find_byte(line, b'>') {
-        let before = trim_bytes(&line[..pos]);
-        let after  = trim_bytes(&line[pos + 1..]);
-        return (before, Some((false, after)));
-    }
-    (line, None)
+fn variable(name: &str) -> String {
+    let mut buf = [0u8; 256];
+    let n = getenv_bytes(name, &mut buf).clamp(0, 256) as usize;
+    String::from_utf8_lossy(&buf[..n]).into_owned()
 }
 
-// ── Variable expansion ────────────────────────────────────────────────────────
-// Replaces $VAR occurrences with the value from the env store.
-// Works on raw byte slices; output written to `out`, returns bytes written.
-
-fn expand_vars(input: &[u8], out: &mut [u8; 512]) -> usize {
-    let mut i = 0usize;
-    let mut o = 0usize;
-    while i < input.len() && o < out.len() - 1 {
-        if input[i] == b'$' {
-            // Find end of variable name (alphanumeric + _).
-            let start = i + 1;
-            let mut end = start;
-            while end < input.len() && (input[end].is_ascii_alphanumeric() || input[end] == b'_') {
-                end += 1;
-            }
-            if end > start {
-                let varname = &input[start..end];
-                let mut vbuf = [0u8; 256];
-                let key_str = match core::str::from_utf8(varname) { Ok(s) => s, Err(_) => { i += 1; continue; } };
-                let n = getenv_bytes(key_str, &mut vbuf);
-                if n > 0 {
-                    let n = n as usize;
-                    let copy = n.min(out.len() - 1 - o);
-                    out[o..o + copy].copy_from_slice(&vbuf[..copy]);
-                    o += copy;
-                }
-                i = end;
-                continue;
-            }
-        }
-        out[o] = input[i];
-        o += 1;
-        i += 1;
-    }
-    o
-}
-
-// ── Pipeline split ────────────────────────────────────────────────────────────
-// Splits `line` on '|' into up to 8 trimmed segments.
-// Returns the number of segments found.
-
-fn split_pipes<'a>(line: &'a [u8], segs: &mut [&'a [u8]; 8]) -> usize {
-    let mut n = 0usize;
-    let mut rest = line;
-    loop {
-        if n >= 8 { break; }
-        match find_byte(rest, b'|') {
-            Some(pos) => {
-                segs[n] = trim_bytes(&rest[..pos]);
-                n += 1;
-                rest = &rest[pos + 1..];
-            }
-            None => {
-                segs[n] = trim_bytes(rest);
-                n += 1;
-                break;
-            }
-        }
-    }
-    n
+/// Become the program that `words` names; ends the process if there is none.
+fn exec_words(words: &[String]) -> ! {
+    exec_argv(&words[0], &words[1..]);
+    for part in ["sh: ", &words[0], ": not found\n"] { print_str(part); }
+    exit(127);
 }
 
 // ── Pipeline executor ─────────────────────────────────────────────────────────
-// Runs a slice of command segments as a pipeline.
+// Runs commands as a pipeline.
 // If `final_out_fd >= 0` it replaces stdout of the last stage.
 
-fn run_pipeline(segs: &[&[u8]], final_out_fd: i32) {
-    let n = segs.len();
+fn run_pipeline(commands: &[Vec<String>], final_out_fd: i32) {
+    let n = commands.len().min(8);
     if n == 0 { return; }
 
     // Allocate n-1 pipes.
@@ -245,20 +170,7 @@ fn run_pipeline(segs: &[&[u8]], final_out_fd: i32) {
             }
             if final_out_fd >= 0 { close(final_out_fd); }
 
-            // Parse and exec this segment.
-            let seg = segs[i];
-            if seg.is_empty() { exit(0); }
-            let seg_str = match core::str::from_utf8(seg) { Ok(s) => s.trim(), Err(_) => exit(1) };
-            if seg_str.is_empty() { exit(0); }
-            let (prog, args) = match seg_str.find(' ') {
-                Some(idx) => (seg_str[..idx].trim(), seg_str[idx + 1..].trim()),
-                None      => (seg_str, ""),
-            };
-            exec_args(prog, args);
-            print_str("sh: ");
-            print_str(prog);
-            print_str(": not found\n");
-            exit(127);
+            exec_words(&commands[i]);
         } else if pid > 0 {
             child_pids[i] = pid as u32;
         } else {
@@ -297,6 +209,7 @@ fn print_help() {
     print_str("  ps cp mkdir rm mv wget edit nc filemanager terminal\n");
     print_str("\nPipelines:   cmd1 | cmd2 | cmd3\n");
     print_str("Redirects:   cmd > file   cmd >> file\n");
+    print_str("Quotes:      \"a b\" or 'a b' is one argument\n");
     print_str("Variables:   export PATH=/bin    echo $HOME\n");
     print_str("Background:  sleep 5 &\n");
 }
@@ -339,8 +252,7 @@ pub extern "C" fn oxide_main() {
     print_str("\nOxideOS Shell v0.3\n");
     print_str("Type 'help' for available commands.\n\n");
 
-    let mut line_buf   = [0u8; 256];
-    let mut expand_buf = [0u8; 512];
+    let mut line_buf   = [0u8; 1024];
     let mut cwd_buf    = [0u8; 160];
     let mut jobs       = JobTable::new();
 
@@ -352,67 +264,41 @@ pub extern "C" fn oxide_main() {
         print_str(" $ ");
 
         let len = readline(&mut line_buf);
-        if len == 0 { continue; }
-
-        let raw_bytes = &line_buf[..len];
-
-        // ── Detect trailing '&' (before redirect parsing) ─────────────────────
-        let (raw_bytes, background) = {
-            let trimmed = trim_bytes(raw_bytes);
-            if trimmed.last() == Some(&b'&') {
-                (&trimmed[..trimmed.len() - 1], true)
-            } else {
-                (trimmed, false)
-            }
+        let text = String::from_utf8_lossy(&line_buf[..len]);
+        let line = match parse::parse(&text, &variable) {
+            Ok(line) => line,
+            Err(e) => { for part in ["sh: ", e, "\n"] { print_str(part); } continue; }
         };
-
-        // ── Redirect parsing ──────────────────────────────────────────────────
-        let (cmd_bytes_raw, redir) = parse_redirect(raw_bytes);
-
-        // ── Variable expansion ────────────────────────────────────────────────
-        let exp_len = expand_vars(cmd_bytes_raw, &mut expand_buf);
-        let cmd_bytes = &expand_buf[..exp_len];
-
-        // ── Pipeline split ────────────────────────────────────────────────────
-        let mut pipe_segs: [&[u8]; 8] = [b""; 8];
-        let n_segs = split_pipes(cmd_bytes, &mut pipe_segs);
+        let background = line.background;
 
         // Open the redirect file if any (applies to last pipeline stage).
-        let redir_fd: i32 = if let Some((append, path_bytes)) = redir {
-            let path_str = match core::str::from_utf8(path_bytes) {
-                Ok(s) => s.trim(),
-                Err(_) => { print_str("sh: bad redirect path\n"); continue; }
-            };
-            let flags = O_WRONLY | O_CREAT | if append { O_APPEND } else { O_TRUNC };
-            let fd = open(path_str, flags);
+        let redir_fd: i32 = if let Some((path, append)) = &line.output {
+            let flags = O_WRONLY | O_CREAT | if *append { O_APPEND } else { O_TRUNC };
+            let fd = open(path, flags);
             if fd < 0 {
-                print_str("sh: cannot open '"); print_str(path_str); print_str("' for writing\n");
+                print_str("sh: cannot open '"); print_str(path); print_str("' for writing\n");
                 continue;
             }
-            fd as i32
+            fd
         } else {
             -1
         };
 
         // ── Pipeline: 2 or more stages → run_pipeline ─────────────────────────
-        if n_segs > 1 {
-            run_pipeline(&pipe_segs[..n_segs], redir_fd);
-            line_buf[..len].fill(0);
-            expand_buf[..exp_len].fill(0);
+        if line.commands.len() > 1 {
+            run_pipeline(&line.commands, redir_fd);
             continue;
         }
 
         // ── Single command ────────────────────────────────────────────────────
-        let line = match core::str::from_utf8(pipe_segs[0]) {
-            Ok(s)  => s.trim(),
-            Err(_) => continue,
+        let Some(words) = line.commands.first() else {
+            if redir_fd >= 0 { close(redir_fd); }
+            continue;
         };
-        if line.is_empty() { if redir_fd >= 0 { close(redir_fd); } continue; }
-
-        let (cmd, args) = match line.find(' ') {
-            Some(i) => (line[..i].trim(), line[i + 1..].trim()),
-            None    => (line, ""),
-        };
+        let cmd = words[0].as_str();
+        // What the built-ins get: the words behind the command as one text.
+        let args = words[1..].join(" ");
+        let args = args.as_str();
 
         // These built-ins print to fd 1; point it at the redirect target while
         // they run.
@@ -518,18 +404,12 @@ pub extern "C" fn oxide_main() {
                 }
             }
 
-            _ if cmd.is_empty() => {
-                if redir_fd >= 0 { close(redir_fd); }
-            }
-
             // External program: fork → exec → waitpid (or background).
             prog => {
                 let pid = fork();
                 if pid == 0 {
                     if redir_fd >= 0 { dup2(redir_fd, 1); close(redir_fd); }
-                    exec_args(prog, args);
-                    print_str("sh: "); print_str(prog); print_str(": not found\n");
-                    exit(127);
+                    exec_words(words);
                 } else if pid > 0 {
                     if redir_fd >= 0 { close(redir_fd); }
                     if background {
@@ -558,8 +438,5 @@ pub extern "C" fn oxide_main() {
             // Built-ins with no output to redirect.
             close(redir_fd);
         }
-
-        line_buf[..len].fill(0);
-        expand_buf[..exp_len].fill(0);
     }
 }

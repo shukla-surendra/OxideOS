@@ -180,6 +180,10 @@ pub static IPCTEST: &[u8] =
 pub static DISKTEST: &[u8] =
     include_bytes!("../../../../userspace/bin/disktest.elf");
 
+/// signaltest — tests signals: handlers, masks, interrupted calls, crashes.
+pub static SIGNALTEST: &[u8] =
+    include_bytes!("../../../../userspace/bin/signaltest.elf");
+
 /// pkg — installs programs from Alpine package repositories.
 pub static PKG: &[u8] =
     include_bytes!("../../../../userspace/bin/pkg.elf");
@@ -273,6 +277,7 @@ pub fn find(name: &str) -> Option<&'static [u8]> {
         "sharedtest" => Some(SHAREDTEST),
         "ipctest"    => Some(IPCTEST),
         "disktest"   => Some(DISKTEST),
+        "signaltest" => Some(SIGNALTEST),
         "pkg"        => Some(PKG),
         #[cfg(has_lua)]
         "lua"        => Some(LUA),
@@ -308,6 +313,7 @@ pub const NAMES: &[&str] = &[
     "sharedtest",
     "ipctest",
     "disktest",
+    "signaltest",
     "pkg",
     "lua",
     "busybox",

@@ -187,6 +187,11 @@ END
     $HOST-strip -o "$HERE/../bin/netsurf.elf" nsfb
 }
 
+# These files of the port are part of the libraries.
+for f in oxide_surface.c oxide_sys.h miniexpat.c expat.h; do
+    if [ "$HERE/$f" -nt "$B/.done-nslibs" ]; then rm -f "$B/.done-nslibs" "$B/.done-netsurf"; fi
+done
+
 step zlib build_zlib
 step png build_png
 step jpeg build_jpeg & J1=$!

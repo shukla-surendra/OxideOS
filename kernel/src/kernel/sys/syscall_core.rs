@@ -1575,7 +1575,8 @@ unsafe fn sys_exec<R: SyscallRuntime>(
     SyscallResult::err(err)
 }
 
-/// ExecArgs syscall: like Exec but also receives a space-separated args string.
+/// ExecArgs syscall: like Exec but also receives the arguments, separated by blanks. If
+/// there is a NUL among them, each ends with one instead, and may have blanks.
 /// arg1=path_ptr, arg2=path_len, arg3=args_ptr, arg4=args_len
 unsafe fn sys_exec_args<R: SyscallRuntime>(
     runtime: &mut R,

@@ -102,9 +102,7 @@ pub unsafe fn call(c: &TaskContext) -> Option<i64> {
             22  => pipe(a, 0),
             293 => pipe(a, b),
             319 => memory_file(a, b),
-            // close_range. Our own clipboard call has the same number, but it
-            // starts with an address.
-            436 if a < 4096 => close_range(a, b, d),
+            436 => close_range(a, b, d),
             _ => return super::files::call(c),
         })
     }
