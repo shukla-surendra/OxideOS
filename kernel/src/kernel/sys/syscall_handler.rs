@@ -195,7 +195,7 @@ unsafe fn dispatch(c: &TaskContext) -> i64 {
         const NANOSLEEP: u64 = 440;
         if c.rax == 9 {
             // Six arguments, one more than `handle_syscall` takes.
-            return super::syscall::linux_mmap(c.rdi, c.rsi, c.rdx, c.r10, c.r8 as i32, c.r9);
+            return crate::kernel::proc::vm::map(c.rdi, c.rsi, c.rdx, c.r10, c.r8 as i32, c.r9);
         }
         let result = match c.rax {
             // OxideOS's own calls start at 400, where Linux has others by now:

@@ -913,7 +913,7 @@ pub enum Source {
     Object(Id),
     /// A pipe end, by the kernel's number for it.
     Pipe(i32),
-    /// An internet socket, by its descriptor.
+    /// An internet socket, by its number.
     Internet(i32),
     Terminal,
     /// A file or directory: reads and writes never wait.
@@ -926,6 +926,7 @@ impl Source {
             FdBackend::Object => Self::Object(entry.raw_fd),
             FdBackend::Pipe   => Self::Pipe(entry.raw_fd),
             FdBackend::DevTty => Self::Terminal,
+            FdBackend::Internet => Self::Internet(entry.raw_fd),
             _ => Self::File,
         }
     }

@@ -60,6 +60,7 @@ pub unsafe fn call(c: &TaskContext) -> Option<i64> {
         262 => with!(b, |p| if p.is_empty() && e & AT_EMPTY_PATH != 0 {
             match dir(a) { Some(fd) => KernelRuntime.fstat_impl(fd, d), None => stat_at(None, b".", d, true) }
         } else { stat_at(dir(a), p, d, nofollow(e)) }),
+        332 => with!(b, |p| statx(dir(a), p, d, f)),
         21  => with!(a, |p| access_at(None, p, b, true)),
         269 => with!(b, |p| access_at(dir(a), p, d, true)),
         439 => with!(b, |p| access_at(dir(a), p, d, nofollow(e))),
@@ -164,6 +165,40 @@ pub fn stat_at(from: Dir, path: &[u8], out: u64, follow: bool) -> i64 {
         Ok(st) => unsafe { put(out, st) }.err().unwrap_or(0),
         Err(e) => e,
     }
+}
+
+/// statx: the same with other fields. Everything `stat` knows is given,
+/// whatever was asked for.
+fn statx(from: Dir, path: &[u8], flags: u64, out: u64) -> i64 {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Time { sec: i64, nsec: u32, _pad: u32 }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Statx {
+        mask: u32, blksize: u32, attributes: u64, nlink: u32, uid: u32, gid: u32, mode: u16, _pad: u16,
+        ino: u64, size: u64, blocks: u64, attributes_mask: u64, times: [Time; 4],
+        rdev_major: u32, rdev_minor: u32, dev_major: u32, dev_minor: u32, _rest: [u64; 14],
+    }
+    const _: () = assert!(size_of::<Statx>() == 256);
+    const BASIC: u32 = 0x7FF;
+
+    let mut st = LinuxStat::zeroed();
+    let r = match from {
+        Some(fd) if path.is_empty() && flags & AT_EMPTY_PATH != 0 => KernelRuntime.fstat_impl(fd, &raw mut st as u64),
+        None if path.is_empty() && flags & AT_EMPTY_PATH != 0 => locate(None, b".", true).and_then(|p| stat(&p)).map_or_else(|e| e, |s| { st = s; 0 }),
+        _ => locate(from, path, flags & AT_SYMLINK_NOFOLLOW == 0).and_then(|p| stat(&p)).map_or_else(|e| e, |s| { st = s; 0 }),
+    };
+    if r < 0 { return r; }
+    let time = |sec, nsec: i64| Time { sec, nsec: nsec as u32, _pad: 0 };
+    let made = Time { sec: 0, nsec: 0, _pad: 0 }; // not known, and not in the mask
+    unsafe { put(out, Statx {
+        mask: BASIC, blksize: st.st_blksize as u32, attributes: 0, nlink: st.st_nlink as u32,
+        uid: st.st_uid, gid: st.st_gid, mode: st.st_mode as u16, _pad: 0,
+        ino: st.st_ino, size: st.st_size as u64, blocks: st.st_blocks as u64, attributes_mask: 0,
+        times: [time(st.st_atime, st.st_atime_ns), made, time(st.st_ctime, st.st_ctime_ns), time(st.st_mtime, st.st_mtime_ns)],
+        rdev_major: 0, rdev_minor: st.st_rdev as u32, dev_major: 0, dev_minor: st.st_dev as u32, _rest: [0; 14],
+    }) }.err().unwrap_or(0)
 }
 
 fn access_at(from: Dir, path: &[u8], mode: u64, follow: bool) -> i64 {

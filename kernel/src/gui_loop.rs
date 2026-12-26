@@ -120,7 +120,7 @@ pub unsafe fn run_gui_with_mouse(
     { let _ = unsafe { scheduler::spawn(programs::BASH, "bash") }; }
 
     // Linux programs draw their windows through this one.
-    let mut wayland: Option<u8> = None;
+    let mut wayland: Option<scheduler::Pid> = None;
     let mut wayland_start = unsafe { timer::get_ticks() };
     let mut raw_pointer = gui_proc::Pointer::new();
 
@@ -553,7 +553,7 @@ pub unsafe fn run_gui_with_mouse(
         if unsafe { compositor::process_messages() } { did_draw = true; }
 
         if let Some(pid) = unsafe { gui_proc::overdue_close() } {
-            unsafe { scheduler::kill(pid as u8); }
+            unsafe { scheduler::kill(pid as scheduler::Pid); }
         }
         if let Some((pid, exit_code)) = unsafe { scheduler::tick() } {
             for term in terminals.iter_mut() { term.on_task_exit(pid, exit_code); }

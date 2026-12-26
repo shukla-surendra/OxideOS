@@ -638,15 +638,16 @@ impl WindowManager {
 
         // Title text — centered horizontally, clear of the left-side buttons
         let title_y = window.y + TITLEBAR_H / 2 - 4;
-        let title_len_px = window.title.len() as u64 * 9;
+        let title = fonts::cut_to_width(window.title, window.width.saturating_sub(68 + 12));
+        let title_len_px = fonts::get_text_width(title);
         // Center, but never overlap the three left buttons (3×18px + 10 margin = 64px)
         let title_x = {
             let centered = window.x + (window.width.saturating_sub(title_len_px)) / 2;
             centered.max(window.x + 68)
         };
         let title_color = if is_focused { 0xFFEEEEEE } else { 0xFF888888 };
-        fonts::draw_string(graphics, title_x + 1, title_y + 1, window.title, 0x80000000);
-        fonts::draw_string(graphics, title_x, title_y, window.title, title_color);
+        fonts::draw_string(graphics, title_x + 1, title_y + 1, title, 0x80000000);
+        fonts::draw_string(graphics, title_x, title_y, title, title_color);
 
         // Control buttons — LEFT side (GNOME style): [×] [-] [+]
         self.draw_close_button(graphics, window);
@@ -820,7 +821,8 @@ impl WindowManager {
             graphics.fill_rounded_rect(ind_x, TASKBAR_HEIGHT - 4, 4, 3, 1, 0xFF5294E2);
         }
 
-        fonts::draw_string(graphics, x + 12, ITEM_Y + 14, window.title, text_c);
+        let title = fonts::cut_to_width(window.title, TASKBAR_ITEM_WIDTH - 20);
+        fonts::draw_string(graphics, x + 12, ITEM_Y + 14, title, text_c);
     }
 
     // ── Context menu ───────────────────────────────────────────────────────────

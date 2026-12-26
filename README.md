@@ -131,15 +131,16 @@ Prefer to install manually? See `install_dep.sh` or the [dependency table](#depe
 
 - **Boot**: Limine v9 (BIOS + UEFI), GDT/TSS, IDT, PIC, PIT at 100 Hz
 - **CPU**: `int 0x80` legacy gate + `SYSCALL/SYSRET` fast path, Ring 3
-- **Scheduler**: Preemptive round-robin, up to 64 programs and threads, per-process CR3
+- **Scheduler**: Preemptive round-robin, up to 1000 programs and threads, per-process CR3
 - **Threads**: Linux-compatible `clone` and `futex`, so pthreads from musl work (test: `threadtest`)
 - **Processes**: copy-on-write `fork` / `exec` / `waitpid` / `exit`, ELF64 loader, argv/envp (SysV ABI)
 - **Shared libraries**: position-independent programs, `.so` files and `dlopen`, through musl's own dynamic linker (test: `sharedtest`)
 - **Links between programs**: Unix sockets with descriptor passing, `epoll`, `eventfd`, `timerfd`, `memfd` and shared memory; see [docs/ipc.md](docs/ipc.md) (test: `ipctest`)
-- **Memory**: Physical frame allocator, `mmap` of memory and files (private copies), `mprotect`, real `munmap`, `brk/sbrk`
+- **Memory**: Physical frame allocator, `mmap` with pages loaded when touched, a page cache shared between programs, shared file mappings, `mremap`, `brk/sbrk`; see [docs/memory.md](docs/memory.md) (test: `vmtest`)
 - **Signals**: handlers, masks, alternate stacks, real-time signals and timers as on Linux; see [docs/scheduler.md](docs/scheduler.md#signals) (test: `signaltest`)
 - **Packages**: `pkg` installs programs from Alpine Linux's repositories, signatures checked; see [docs/packages.md](docs/packages.md)
 - **Wayland**: graphical Linux programs open windows on the desktop; see [docs/wayland.md](docs/wayland.md) (test: `waylandtest`)
+- **Firefox**: Alpine Linux's own package installs with `pkg` and runs, slowly; see [docs/firefox.md](docs/firefox.md)
 
 ### Filesystems
 
@@ -148,7 +149,7 @@ Prefer to install manually? See `install_dep.sh` or the [dependency table](#depe
 | ext2 | Read/write, persistent, symbolic and hard links | `/` (and `/ext2`) |
 | RamFS | Read/write, volatile | `/tmp`, and `/` when no ext2 disk is attached |
 | FAT16 | Read/write | `/disk` |
-| procfs | Read-only | `/proc` (`version`, `cpuinfo`, `meminfo`, `uptime`, `mounts`) |
+| procfs | Read-only | `/proc` (`version`, `cpuinfo`, `meminfo`, `uptime`, `mounts`, `net/pnp`) |
 | diskfs | Read-only | `/store` (live view of on-disk records), `/diskinfo` |
 | VFS devices | — | `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom`, `/dev/tty` |
 
@@ -163,7 +164,7 @@ Editor:       edit (nano-like)
 GUI apps:     terminal filemanager notepad sysmon browser textbrowser
 System:       install (live disk installer), pkg (package installer)
 musl/C:       hello_musl musl_test threadtest sharedtest ipctest
-              disktest signaltest waylandtest
+              disktest signaltest waylandtest vmtest
 Interpreters: lua busybox (embedded), python3 (loaded from /disk at runtime)
 ```
 
@@ -210,6 +211,8 @@ memfd_create fallocate ppoll close_range … (+OxideOS's own: 400 and up through
 |:---:|:---:|
 | ![A Wikipedia article with pictures in the maximised browser](./docs/screenshots/browser-wikipedia.png) | ![The Hacker News front page in the browser](./docs/screenshots/browser-hackernews.png) |
 | **Browser** — Wikipedia, with its pictures | **Browser** — Hacker News |
+| ![Firefox showing a Wikipedia article](./docs/screenshots/firefox.png) | |
+| **Firefox** — Alpine Linux's package, unchanged | |
 | ![The file manager showing folders and files in the home folder](./docs/screenshots/files.png) | ![Terminal running primes, with the System Monitor app](./docs/screenshots/terminal-sysmon.png) |
 | **Files** — the file manager, over a terminal | **Terminal** and the **System Monitor** app |
 
@@ -624,6 +627,7 @@ known limitations for each subsystem:
 - [docs/ipc.md](docs/ipc.md)
 - [docs/packages.md](docs/packages.md)
 - [docs/wayland.md](docs/wayland.md)
+- [docs/firefox.md](docs/firefox.md)
 
 For step-by-step "how it works" walkthroughs instead, see
 [docs/oxide_cocepts/](docs/oxide_cocepts/) and [docs/study/](docs/study/).

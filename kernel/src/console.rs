@@ -11,7 +11,7 @@
 //! The shell is respawned whenever it exits.
 
 use crate::kernel::serial::SERIAL_PORT;
-use crate::kernel::scheduler::{self, TaskState};
+use crate::kernel::scheduler::{self, Pid, TaskState};
 use crate::kernel::{cpu, keyboard, net, programs, stdin};
 
 const SHELL: &str = "sh";
@@ -56,7 +56,7 @@ pub unsafe fn run() -> ! {
     }
 }
 
-unsafe fn spawn_shell() -> Option<u8> {
+unsafe fn spawn_shell() -> Option<Pid> {
     let result = match programs::find(SHELL) {
         Some(code) => unsafe { scheduler::spawn(code, SHELL) },
         None       => Err("not embedded in this build"),
@@ -76,7 +76,7 @@ unsafe fn spawn_shell() -> Option<u8> {
 
 /// With a single console every live non-shell task is effectively in the
 /// foreground, so Ctrl+C interrupts all of them and leaves the shell alone.
-unsafe fn interrupt_foreground(shell_pid: Option<u8>) {
+unsafe fn interrupt_foreground(shell_pid: Option<Pid>) {
     for task in scheduler::task_infos().iter() {
         let alive = !matches!(task.state, TaskState::Empty | TaskState::Dead(_));
         if alive && task.pid != 0 && Some(task.pid) != shell_pid {

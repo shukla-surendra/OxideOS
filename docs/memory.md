@@ -24,23 +24,11 @@ been given. Conflating them would mean every small kernel `Vec` allocation
 wastes a full page, or that physical-frame bookkeeping has to understand
 byte-granularity allocation — neither is worth it.
 
-## Bitmap frame allocator, capped at 256 MB
+## Bitmap frame allocator
 
-The frame allocator is a fixed `[u64; 1024]` bitmap covering exactly
-65536 frames (256 MB). Physical memory beyond that is invisible to the
-allocator — not detected incorrectly, just never tracked or handed out.
-
-- **Why a bitmap and not a free-list:** a bitmap is trivially correct (one
-  bit per frame, no pointer chasing, no use-after-free class of bugs) and
-  cheap to scan at boot. The known cost is allocation is O(n) in the worst
-  case (linear scan from `next_frame`), which is the explicit motivation
-  for Phase 11.6 in `docs/plan.md` (a stack-based free list for O(1)
-  alloc/free) — this is recognized debt, not an oversight.
-- **Why 256 MB:** it's a fixed, simple bound that comfortably covers a
-  QEMU/dev VM without dynamically sizing the bitmap from the Limine memory
-  map. The real cost is this is a hard ceiling, not a soft default — boot
-  on a host with more RAM than 256 MB doesn't crash, it just leaves the
-  rest of physical memory permanently unused.
+One bit per frame, for all the memory that Limine's map shows. A bitmap is
+trivially right (no pointers to follow, nothing to use after it is freed). The cost
+is that finding a free frame is a search, which starts where the last one ended.
 
 ## Copy-on-write fork: refcounted frames
 
@@ -59,18 +47,36 @@ many page tables currently point at that frame.
   address space up front would make every `fork()` pay for memory the
   child usually never even touches before calling `exec()`.
 
-## Files are mapped by copying; no swap
+## Memory of programs: regions first, pages when touched
 
-`mmap` of a file reads the bytes in at once, into memory of the program's own.
-That is all `MAP_PRIVATE` promises. What it does not give: programs that use
-the same library do not share its memory, and mapping a large file costs its
-full size at once. A `MAP_SHARED` mapping that can be written is refused
-(`ENODEV`), because the changes would never reach the file.
+`mmap` only notes a region in the process's table (`proc/mmap.rs`: start, end,
+what may be done with it, what is behind it). A page gets memory when it is first
+touched: the page-fault handler calls `vm::fault_in`, which looks up the region.
+So a program can reserve far more than there is, as Firefox does. `proc/vm.rs`
+has the calls: `mmap`, `munmap`, `mprotect`, `mremap`, `madvise`, `msync`.
 
-`PROT_NONE` and missing `PROT_EXEC` are enforced. Read-only is not: the kernel
-writes to program buffers without checking them first, and would fault itself.
+| Behind a region | The first touch gives |
+|---|---|
+| nothing | a page of zeros |
+| a file, private | the page from the page cache, copied when written to |
+| a file, shared | the same page for everybody; written back by `msync`, `munmap` or the end of the program |
+| an object in memory (`memfd`, `shm_open`, shared anonymous memory) | the object's own page |
 
-There is no swap: a workload that exceeds the available frames gets `ENOMEM`.
+The **page cache** (`mem/page_cache.rs`) keeps pages of ext2 files. Programs that
+use the same library share its memory. `read` and `write` see what is changed in a
+shared mapping. Pages nobody has mapped are given up when memory runs out.
+
+System calls run with interrupts off and can't be interrupted by reading a disk
+halfway, so buffers given to them are brought in when they are checked
+(`validate_user_range`, `user_can_access`).
+
+The stack is a region of 8 MB below `0x7F00_0000_0000`, filled in the same way.
+
+`PROT_NONE` and missing `PROT_EXEC` are enforced. Read-only is not, for private
+memory: the kernel writes to program buffers without looking at that.
+
+There is no swap: a program that touches a page when there is no memory left gets
+SIGSEGV.
 
 ## How a program with shared libraries starts
 
@@ -78,7 +84,7 @@ There is no swap: a workload that exceeds the available frames gets `ENOMEM`.
 
 1. `elf_loader` maps the program. One linked at a fixed address goes there; a
    position-independent one goes into the `mmap` area
-   (`0x0800_0000`-`0x2000_0000`).
+   (from `0x10_0000_0000`).
 2. If it has a `PT_INTERP` header, the dynamic linker named there is mapped
    too. `/lib/ld-musl-x86_64.so.1` is built into the kernel (it is musl's
    `libc.so`, taken from the build machine's toolchain); a file with that name

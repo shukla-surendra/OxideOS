@@ -4,16 +4,19 @@ For the process-lifecycle walkthrough, see
 [study/05_processes.md](study/05_processes.md). This doc covers the *why*
 behind the choices, grounded in `kernel/src/kernel/proc/scheduler.rs`.
 
-## Fixed 64-task array, not a dynamic list
+## Fixed array of 1000 tasks, not a dynamic list
 
-`MAX_TASKS = 64`: the task table is a fixed-size `[Task; 64]` array, not a
-heap-allocated list. Creating a 65th process or thread simply fails rather than
-growing the table.
+`MAX_TASKS = 1000`: the task table is a fixed-size array, not a heap-allocated
+list. Creating one more process or thread simply fails rather than growing the
+table. Firefox with a few tabs has over 300 threads.
 
+- Only slots that were ever used are looked at (`slots()`).
+- Whether a wait is over is checked for all tasks once per timer tick, or when a
+  process ended (`look_at`). At every other switch only the task that ran last is
+  checked: with hundreds of threads, looking at all of them each time took a
+  quarter of the processor.
 - A fixed array means the scheduler's hot path (find the next `Ready` task)
-  never allocates and never needs a lock around a resizable structure —
-  it's a bounded loop over a known-size array, which is exactly the kind
-  of code you want in an interrupt context.
+  never allocates and never needs a lock around a resizable structure.
 - The cost is an arbitrary ceiling on concurrent processes and threads. Raising it
   is a one-line constant change today (no design barrier), but doing it
   "properly" (a growable table) would mean deciding how task-table growth

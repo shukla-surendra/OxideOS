@@ -614,7 +614,8 @@ impl PagingAllocator {
         inner.slab_end = SLAB_START + SLAB_SIZE;
 
         inner.heap_start = SLAB_START;
-        inner.heap_end   = SLAB_START + (64 * 1024 * 1024); // 64 MB total
+        // Addresses only; ranges of sizes that don't come back are used up.
+        inner.heap_end   = SLAB_START + (64 << 30);
         // Page-granularity fallback starts right after the slab
         inner.next_virt_addr.store(SLAB_START + SLAB_SIZE, Ordering::Relaxed);
 
@@ -962,25 +963,6 @@ pub unsafe fn map_user_region_in(
     result
 }
 
-/// Unmap `num_pages` consecutive pages starting at `virt_addr` from the
-/// page table at `cr3_phys`, freeing the backing physical frames.
-/// Silently skips pages that are not mapped.
-pub unsafe fn unmap_user_region_in(cr3_phys: u64, virt_addr: u64, num_pages: usize) {
-    let inner = unsafe { &mut *ALLOCATOR.inner.get() };
-    if !inner.initialized.load(Ordering::Relaxed) { return; }
-    let ptm = match inner.page_table_manager.as_mut() {
-        Some(p) => p,
-        None    => return,
-    };
-    let saved = ptm.l4_table_phys;
-    ptm.l4_table_phys = cr3_phys;
-    for page in 0..num_pages {
-        let virt = virt_addr + (page * 4096) as u64;
-        let _ = unsafe { ptm.unmap(virt, &mut inner.frame_allocator) };
-    }
-    inner.page_table_manager.as_mut().unwrap().l4_table_phys = saved;
-}
-
 /// Walk the user-space half (L4 indices 0–255) of the page table at
 /// `cr3_phys`, free every mapped leaf frame and every intermediate
 /// page-table frame, then free the L4 frame itself.
@@ -1041,10 +1023,6 @@ pub unsafe fn free_user_page_table(cr3_phys: u64) {
 ///
 /// - Inside `shm_ranges`: shared verbatim (same frame, same flags, no
 ///   refcount change) — preserves shared-memory semantics across fork.
-/// - Inside `stack_range`: deep-copied into a fresh frame, exactly as
-///   `copy_user_page_table` does. This keeps the user stack always privately
-///   writable so kernel-side writes (e.g. signal-frame delivery via
-///   `copy_to_region_in`) never hit a read-only COW page.
 /// - Everything else: shared with the child via `inc_refcount`. If the page
 ///   was writable, both the parent's and child's PTE are rewritten to be
 ///   read-only with the COW bit set (the parent's live mapping is flushed
@@ -1054,7 +1032,6 @@ pub unsafe fn free_user_page_table(cr3_phys: u64) {
 /// exhausted.
 pub unsafe fn cow_fork_user_page_table(
     src_cr3:     u64,
-    stack_range: (u64, u64),
     shm_ranges:  &[(u64, u64)],
 ) -> Option<u64> {
     let inner = unsafe { &mut *ALLOCATOR.inner.get() };
@@ -1126,18 +1103,6 @@ pub unsafe fn cow_fork_user_page_table(
                     } else if flags.0 & PageTableFlags::SHARED != 0 {
                         fa.inc_refcount(src_frame);
                         unsafe { *dst_l1.add(l1i) = l1e; }
-                    } else if in_range(virt, stack_range) {
-                        // Stack: deep-copy so kernel-side writes (signal
-                        // frames) never land on a read-only COW page.
-                        let dst_frame_pa = fa.allocate_frame()?;
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                (src_frame + hho) as *const u8,
-                                (dst_frame_pa + hho) as *mut u8,
-                                4096,
-                            );
-                            *dst_l1.add(l1i) = dst_frame_pa | (l1e & ENTRY_FLAGS_MASK);
-                        }
                     } else {
                         // Private page: share with COW.
                         fa.inc_refcount(src_frame);
@@ -1313,10 +1278,31 @@ unsafe fn map_phys_leaf(
     Ok(())
 }
 
-/// Walk the *current* CR3's page tables to check if `virt` has a present leaf mapping.
-/// Used by syscall path to safely read user strings without faulting on unmapped pages.
+/// True if the running program has a page at `virt`; it is given its memory if
+/// it was not touched yet. For reading a program's strings without a fault.
 pub unsafe fn is_page_mapped_current(virt: u64) -> bool {
+    unsafe { user_entry(virt).is_some() }
+}
+
+/// True if the page at `virt` has its memory already.
+pub unsafe fn is_page_present(virt: u64) -> bool {
     unsafe { leaf_entry_current(virt).is_some() }
+}
+
+/// `leaf_entry_current` for the running program's memory, where a page gets its
+/// entry when it is first needed.
+unsafe fn user_entry(virt: u64) -> Option<*mut u64> {
+    unsafe {
+        if let Some(entry) = leaf_entry_current(virt) { return Some(entry); }
+        if !crate::kernel::proc::vm::fault_in(virt) { return None; }
+        leaf_entry_current(virt)
+    }
+}
+
+pub fn current_page_table() -> u64 {
+    let cr3: u64;
+    unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack)); }
+    cr3 & 0x000F_FFFF_FFFF_F000
 }
 
 /// The last-level page table entry that maps `virt` in the current page table.
@@ -1356,7 +1342,7 @@ unsafe fn leaf_entry_current(virt: u64) -> Option<*mut u64> {
 /// if `addr` is not aligned, not mapped, or not the program's to write.
 pub unsafe fn put_user_u32(addr: u64, value: u32) -> bool {
     if addr % 4 != 0 || addr >= 1 << 47 { return false; }
-    let Some(entry) = (unsafe { leaf_entry_current(addr) }) else { return false };
+    let Some(entry) = (unsafe { user_entry(addr) }) else { return false };
     let flags = PageTableFlags(unsafe { *entry });
     if flags.0 & PageTableFlags::USER == 0 || !(flags.is_writable() || flags.is_cow()) { return false; }
     unsafe { (addr as *mut u32).write_volatile(value); }
@@ -1366,7 +1352,7 @@ pub unsafe fn put_user_u32(addr: u64, value: u32) -> bool {
 /// Load a 32-bit value of the running program, under the same conditions.
 pub unsafe fn get_user_u32(addr: u64) -> Option<u32> {
     if addr % 4 != 0 || addr >= 1 << 47 { return None; }
-    let entry = unsafe { *leaf_entry_current(addr)? };
+    let entry = unsafe { *user_entry(addr)? };
     (entry & PageTableFlags::USER != 0).then(|| unsafe { (addr as *const u32).read_volatile() })
 }
 
@@ -1385,17 +1371,8 @@ pub unsafe fn with_page_table<T>(cr3_phys: u64, f: impl FnOnce() -> T) -> T {
 /// The frame behind `virt` in the running program, if processes share it.
 pub unsafe fn shared_frame_at(virt: u64) -> Option<u64> {
     if virt >= 1 << 47 { return None; }
-    let entry = unsafe { *leaf_entry_current(virt)? };
+    let entry = unsafe { *user_entry(virt)? };
     (entry & PageTableFlags::SHARED != 0).then_some(entry & 0x000F_FFFF_FFFF_F000)
-}
-
-/// From now on the running program shares these pages with its forks.
-pub unsafe fn mark_shared_current(addr: u64, num_pages: usize) {
-    for page in 0..num_pages {
-        if let Some(entry) = unsafe { leaf_entry_current(addr + (page * 4096) as u64) } {
-            unsafe { *entry |= PageTableFlags::SHARED; }
-        }
-    }
 }
 
 /// True if the running program may use all of these bytes: they are mapped, for
@@ -1405,7 +1382,7 @@ pub unsafe fn user_can_access(addr: u64, len: u64) -> bool {
     if addr < 4096 || end > 1 << 47 { return false; }
     let mut page = addr & !0xFFF;
     while page < end {
-        match unsafe { leaf_entry_current(page) } {
+        match unsafe { user_entry(page) } {
             Some(entry) if unsafe { *entry } & PageTableFlags::USER != 0 => {}
             _ => return false,
         }
@@ -1428,36 +1405,125 @@ pub fn release_frame(frame: u64) {
     unsafe { (*ALLOCATOR.inner.get()).frame_allocator.free_frame(frame); }
 }
 
+/// Hold a frame once more.
+pub fn hold_frame(frame: u64) {
+    unsafe { (*ALLOCATOR.inner.get()).frame_allocator.inc_refcount(frame); }
+}
+
+/// How often a frame is held.
+pub fn frame_holds(frame: u64) -> u16 {
+    unsafe { (*ALLOCATOR.inner.get()).frame_allocator.get_refcount(frame) }
+}
+
 /// The kernel's view of a frame.
 pub fn frame_bytes(frame: u64) -> &'static mut [u8; 4096] {
     unsafe { &mut *((frame + 0xFFFF_8000_0000_0000) as *mut [u8; 4096]) }
 }
 
-/// Map `frame` at `virt` in the page table `cr3_phys`, shared for good and with
-/// a hold of its own. Nothing may be mapped there yet.
-pub unsafe fn map_shared_frame_in(cr3_phys: u64, virt: u64, frame: u64, execute: bool) -> Result<(), &'static str> {
-    let inner = unsafe { &mut *ALLOCATOR.inner.get() };
-    let hho   = inner.page_table_manager.as_ref().ok_or("PTM None")?.higher_half_offset;
-    let ptm   = PageTableManager { l4_table_phys: cr3_phys, higher_half_offset: hho };
-    let mut flags = PageTableFlags::user_flags(true, execute);
-    flags.0 |= PageTableFlags::SHARED;
-    unsafe { map_phys_leaf(&ptm, virt, frame, flags, &mut inner.frame_allocator)?; }
-    inner.frame_allocator.inc_refcount(frame);
-    Ok(())
+/// How a program has a page.
+#[derive(Clone, Copy, PartialEq)]
+pub enum PageKind {
+    /// For itself; a fork makes it copy-on-write.
+    Private,
+    /// The frame is someone else's, too. Writing makes a copy.
+    CopyOnWrite,
+    /// Writing changes it for everyone, forks included.
+    Shared,
+    /// Like `Shared`, but the program is not to write. If the kernel does so for
+    /// it, a copy is made.
+    SharedForReading,
 }
 
-/// Set what the running program may do with `num_pages` pages at `addr`:
+/// Map `frame` at `virt` in the page table `cr3`, where nothing is mapped yet.
+/// The caller's hold on the frame goes to the page table. False if there is no
+/// memory for tables.
+pub unsafe fn map_page(cr3: u64, virt: u64, frame: u64, kind: PageKind, execute: bool) -> bool {
+    let mut flags = PageTableFlags::user_flags(matches!(kind, PageKind::Private | PageKind::Shared), execute);
+    if matches!(kind, PageKind::CopyOnWrite | PageKind::SharedForReading) { flags.0 |= PageTableFlags::COW; }
+    if matches!(kind, PageKind::Shared | PageKind::SharedForReading) { flags.0 |= PageTableFlags::SHARED; }
+    unsafe { set_leaf(cr3, virt, frame, flags) }
+}
+
+unsafe fn set_leaf(cr3: u64, virt: u64, frame: u64, flags: PageTableFlags) -> bool {
+    let ptm = PageTableManager { l4_table_phys: cr3, higher_half_offset: HHDM_BASE };
+    unsafe { map_phys_leaf(&ptm, virt, frame, flags, &mut (*ALLOCATOR.inner.get()).frame_allocator).is_ok() }
+}
+
+/// Call `f` with the address and the entry of every page that is present in
+/// `[start, end)` of the page table `cr3`. Quick to pass over what is not.
+unsafe fn for_entries(cr3: u64, start: u64, end: u64, mut f: impl FnMut(u64, &mut u64)) {
+    let mut virt = start & !0xFFF;
+    'next: while virt < end {
+        let mut table = cr3;
+        for shift in [39, 30, 21] {
+            let entry = unsafe { *((table + HHDM_BASE) as *const u64).add((virt >> shift) as usize & 511) };
+            if entry & PageTableFlags::PRESENT == 0 {
+                virt = ((virt >> shift) + 1) << shift;
+                continue 'next;
+            }
+            table = entry & FRAME_MASK;
+        }
+        let entries = unsafe { &mut *((table + HHDM_BASE) as *mut [u64; 512]) };
+        for entry in &mut entries[(virt >> 12) as usize & 511..] {
+            if virt >= end { break; }
+            if *entry & PageTableFlags::PRESENT != 0 { f(virt, entry); }
+            virt += 4096;
+        }
+    }
+}
+
+const FRAME_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+
+/// Forget what the CPU knows about a page. Harmless if `cr3` is not in use.
+fn flush(virt: u64) { unsafe { core::arch::asm!("invlpg [{}]", in(reg) virt, options(nostack)); } }
+
+/// Unmap everything in `[start, end)`, giving up the holds on the frames.
+pub unsafe fn unmap_range(cr3: u64, start: u64, end: u64) {
+    unsafe {
+        for_entries(cr3, start, end, |virt, entry| {
+            release_frame(*entry & FRAME_MASK);
+            *entry = 0;
+            flush(virt);
+        });
+    }
+}
+
+/// Set what the program may do with the pages that are present in the range:
 /// nothing at all, or read and write, and run code there if `execute`.
-/// Pages that are not mapped are skipped.
-pub unsafe fn set_access_current(addr: u64, num_pages: usize, access: bool, execute: bool) {
-    for page in 0..num_pages {
-        let virt = addr + (page * 4096) as u64;
-        let Some(entry) = (unsafe { leaf_entry_current(virt) }) else { continue };
-        unsafe {
+pub unsafe fn set_access(cr3: u64, start: u64, end: u64, access: bool, execute: bool) {
+    unsafe {
+        for_entries(cr3, start, end, |virt, entry| {
             if access { *entry |= PageTableFlags::USER } else { *entry &= !PageTableFlags::USER }
             if execute { *entry &= !PageTableFlags::NO_EXECUTE } else { *entry |= PageTableFlags::NO_EXECUTE & entry_flags_mask() }
-            core::arch::asm!("invlpg [{}]", in(reg) virt);
-        }
+            flush(virt);
+        });
+    }
+}
+
+/// Call `f` with the address and the frame of every shared page in the range
+/// that was written to since the last time.
+pub unsafe fn take_dirty_pages(cr3: u64, start: u64, end: u64, mut f: impl FnMut(u64, u64)) {
+    const DIRTY: u64 = 1 << 6; // set by the CPU
+    unsafe {
+        for_entries(cr3, start, end, |virt, entry| {
+            if *entry & (DIRTY | PageTableFlags::SHARED) != DIRTY | PageTableFlags::SHARED { return; }
+            *entry &= !DIRTY;
+            flush(virt);
+            f(virt, *entry & FRAME_MASK);
+        });
+    }
+}
+
+/// Map the pages in `[start, end)` at `to` instead. Stops when there is no
+/// memory for tables; what is left stays where it is.
+pub unsafe fn move_pages(cr3: u64, start: u64, end: u64, to: u64) {
+    unsafe {
+        for_entries(cr3, start, end, |virt, entry| {
+            if set_leaf(cr3, to + (virt - start), *entry & FRAME_MASK, PageTableFlags(*entry & ENTRY_FLAGS_MASK)) {
+                *entry = 0;
+                flush(virt);
+            }
+        });
     }
 }
 
@@ -1502,7 +1568,8 @@ pub unsafe fn try_resolve_cow_fault(fault_addr: u64) -> bool {
         if !flags.is_cow() { return false; }
 
         let frame     = l1e & 0x000F_FFFF_FFFF_F000;
-        let new_flags = flags.as_writable_no_cow();
+        // The copy is the program's own.
+        let new_flags = PageTableFlags(flags.as_writable_no_cow().0 & !PageTableFlags::SHARED);
 
         let inner = &mut *ALLOCATOR.inner.get();
         let fa    = &mut inner.frame_allocator;

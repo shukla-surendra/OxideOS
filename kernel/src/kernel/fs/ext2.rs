@@ -26,6 +26,7 @@ extern crate alloc;
 use alloc::{vec, vec::Vec};
 
 use crate::kernel::ata;
+use crate::kernel::page_cache;
 use crate::kernel::serial::SERIAL_PORT;
 use crate::kernel::fs::{ENOENT, EEXIST, ENOSPC, EACCES, ENOTEMPTY, ENOTDIR, EFBIG,
                          EBADF, EINVAL, EISDIR, EMFILE, EIO,
@@ -33,7 +34,7 @@ use crate::kernel::fs::{ENOENT, EEXIST, ENOSPC, EACCES, ENOTEMPTY, ENOTDIR, EFBI
 
 // ── Constant limits ─────────────────────────────────────────────────────────
 pub const EXT2_FD_BASE:  i32   = 80;
-const     EXT2_FD_COUNT: usize = 256;
+const     EXT2_FD_COUNT: usize = 2048;
 pub const     MAX_GROUPS:    usize = 1024;
 const     MAX_BLOCK:     usize = 4096; // max supported block size in bytes
 
@@ -255,6 +256,7 @@ fn reset_cache() {
         c.run = vec![0; RUN_BYTES];
     }
     for s in &mut c.slots { s.block = NO_BLOCK; s.dirty = false; }
+    page_cache::clear();
     c.dirty.clear();
     c.failed = false;
 }
@@ -816,6 +818,7 @@ unsafe fn free_blocks_from(state: &mut Ext2State, inode: &mut Inode, keep: u32) 
 unsafe fn resize_inode(state: &mut Ext2State, ino: u32, inode: &mut Inode, new_len: u32) -> i64 {
     let block_size = state.block_size;
     let shrinking  = new_len < inode.size_lo;
+    if shrinking { page_cache::truncate(ino, new_len as u64); }
     let mut old    = *inode;
 
     if shrinking && new_len % block_size != 0 {
@@ -857,6 +860,7 @@ unsafe fn resize_inode(state: &mut Ext2State, ino: u32, inode: &mut Inode, new_l
 /// Release an inode with no links left: its blocks, then the inode itself.
 unsafe fn destroy_inode(state: &mut Ext2State, ino: u32, inode: &mut Inode) {
     let is_dir = inode.is_dir();
+    page_cache::forget(ino);
     if !inode.is_short_link() {
         unsafe { free_blocks_from(state, inode, 0); }
     }
@@ -1305,7 +1309,17 @@ pub unsafe fn close(fd: i32) -> i64 {
 pub unsafe fn read_fd(fd: i32, buf: &mut [u8]) -> i64 {
     let state = unsafe { &mut *(&raw mut EXT2) };
     let Some(idx) = slot_of(state, fd) else { return EBADF };
-    let Ext2Fd { inode_no, offset, .. } = state.fds[idx];
+    let Ext2Fd { inode_no, offset, next, .. } = state.fds[idx];
+    let done = unsafe { read_inode_at(state, inode_no, offset, offset == next, buf) };
+    if done > 0 {
+        state.fds[idx].offset += done as u32;
+        state.fds[idx].next    = state.fds[idx].offset;
+    }
+    done
+}
+
+/// Read from a file. With `more`, what follows is read ahead.
+unsafe fn read_inode_at(state: &mut Ext2State, inode_no: u32, offset: u32, more: bool, buf: &mut [u8]) -> i64 {
     let mut inode = Inode::zero();
     if !unsafe { read_inode(state, inode_no, &mut inode) } { return EIO; }
 
@@ -1315,7 +1329,7 @@ pub unsafe fn read_fd(fd: i32, buf: &mut [u8]) -> i64 {
     let first = offset as usize / size;
     let last  = (offset as usize + to_read - 1) / size;
     // Loading goes this far at most.
-    let ahead = if offset == state.fds[idx].next { RUN_BYTES / size } else { 0 };
+    let ahead = if more { RUN_BYTES / size } else { 0 };
     let limit = (last + 1 + ahead).min((inode.size_lo as usize).div_ceil(size));
 
     let mut done = 0;
@@ -1347,9 +1361,37 @@ pub unsafe fn read_fd(fd: i32, buf: &mut [u8]) -> i64 {
         }
         done += n;
     }
-    state.fds[idx].offset += done as u32;
-    state.fds[idx].next    = state.fds[idx].offset;
+    page_cache::overlay(inode_no, offset as u64, &mut buf[..done]);
     done as i64
+}
+
+// What `mmap` needs of an open file.
+
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn inode_of(fd: i32) -> Option<u32> {
+    let state = unsafe { mounted() }?;
+    slot_of(state, fd).map(|idx| state.fds[idx].inode_no)
+}
+
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn size_of(fd: i32) -> u64 { unsafe { fstat(fd) }.map_or(0, |s| s.size as u64) }
+
+/// Read at `offset`, which stays apart from where `read_fd` goes on.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn read_at(fd: i32, offset: u64, buf: &mut [u8]) -> i64 {
+    let state = unsafe { &mut *(&raw mut EXT2) };
+    let Some(idx) = slot_of(state, fd) else { return EBADF };
+    let Ok(offset) = u32::try_from(offset) else { return 0 };
+    unsafe { read_inode_at(state, state.fds[idx].inode_no, offset, true, buf) }
+}
+
+/// Write at `offset`, whether or not the file was opened for writing.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn write_at(fd: i32, offset: u64, buf: &[u8]) -> i64 {
+    let state = unsafe { &mut *(&raw mut EXT2) };
+    let Some(idx) = slot_of(state, fd) else { return EBADF };
+    let Ok(offset) = u32::try_from(offset) else { return EFBIG };
+    unsafe { write_inode_at(state, state.fds[idx].inode_no, Some(offset), buf) }.0
 }
 
 /// Write `buf` to an open ext2 FD at its offset (or at the end, with
@@ -1357,14 +1399,21 @@ pub unsafe fn read_fd(fd: i32, buf: &mut [u8]) -> i64 {
 pub unsafe fn write_fd(fd: i32, buf: &[u8]) -> i64 {
     let state = unsafe { &mut *(&raw mut EXT2) };
     let Some(idx) = slot_of(state, fd) else { return EBADF };
-    let Ext2Fd { inode_no, mut offset, writable, append, .. } = state.fds[idx];
+    let Ext2Fd { inode_no, offset, writable, append, .. } = state.fds[idx];
     if !writable { return EACCES; }
     if buf.is_empty() { return 0; }
+    let (result, end) = unsafe { write_inode_at(state, inode_no, (!append).then_some(offset), buf) };
+    if let Some(end) = end { state.fds[idx].offset = end; }
+    result
+}
 
+/// Write to a file, at its end if there is no offset. Returns the bytes
+/// written or an error, and where the next write goes.
+unsafe fn write_inode_at(state: &mut Ext2State, inode_no: u32, offset: Option<u32>, buf: &[u8]) -> (i64, Option<u32>) {
     let mut inode = Inode::zero();
-    if !unsafe { read_inode(state, inode_no, &mut inode) } { return EIO; }
-    if append { offset = inode.size_lo; }
-    if offset as u64 + buf.len() as u64 > u32::MAX as u64 { return EFBIG; }
+    if !unsafe { read_inode(state, inode_no, &mut inode) } { return (EIO, None); }
+    let offset = offset.unwrap_or(inode.size_lo);
+    if offset as u64 + buf.len() as u64 > u32::MAX as u64 { return (EFBIG, None); }
 
     let group      = inode_to_group_bit(state, inode_no).0;
     let block_size = state.block_size as usize;
@@ -1391,9 +1440,9 @@ pub unsafe fn write_fd(fd: i32, buf: &[u8]) -> i64 {
         inode.ctime = inode.mtime;
     }
     // Even a failed write may have attached blocks, so always store the inode.
-    if !unsafe { write_inode(state, inode_no, &inode) && commit(state) } { return EIO; }
-    state.fds[idx].offset = end;
-    if done == 0 { err } else { done as i64 }
+    if !unsafe { write_inode(state, inode_no, &inode) && commit(state) } { return (EIO, None); }
+    page_cache::update(inode_no, offset as u64, &buf[..done]);
+    (if done == 0 { err } else { done as i64 }, Some(end))
 }
 
 /// Move an open fd's offset. `whence`: 0 = SET, 1 = CUR, 2 = END.

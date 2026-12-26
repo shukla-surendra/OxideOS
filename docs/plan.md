@@ -240,8 +240,8 @@ guard-page stack smash is caught, not silently corrupting.
 > libc, and users install software with one command.
 
 Work items:
-- **File-backed mmap** (P11.3): private copies work; still to do are loading
-  on demand, sharing pages between programs and MAP_SHARED write-through.
+- ~~**File-backed mmap** (P11.3)~~: done, with loading on demand, a page cache
+  and shared mappings (see `memory.md`).
 - ~~**Dynamic linking** (P15)~~: done, with musl's dynamic linker
   (see `memory.md`).
 - **oxide-libc** (P20.2): shared minimal libc (malloc, stdio, string,
@@ -249,7 +249,9 @@ Work items:
 - ✅ **Package installer**: `pkg`, with Alpine's packages; see
   [packages.md](packages.md). It replaces the plan that follows.
 - ✅ **Wayland**: graphical Linux programs on the desktop; see
-  [wayland.md](wayland.md). Next on the way to Firefox: several cores.
+  [wayland.md](wayland.md). 
+- ✅ **Firefox**: Alpine's package runs; see [firefox.md](firefox.md). To make it
+  practical: several cores, sound, and ARM user programs.
 - **Package manager `opkg`** (P21.2): gzip'd tar packages via `miniz_oxide`,
   install/remove/list, fetched over HTTP (M5's httpd as test server),
   `opkg upgrade` with Limine fallback boot entry (P22.6).

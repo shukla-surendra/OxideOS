@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use super::kobj::{self, Source};
 
 pub const PIPE_FD_BASE: i32 = 80;
-const PIPE_COUNT: usize = 64;
+const PIPE_COUNT: usize = 256;
 /// Bytes a pipe holds, less one.
 const PIPE_SIZE: usize = 64 * 1024;
 /// A write of up to this much is never split.

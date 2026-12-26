@@ -12,9 +12,18 @@
 // ── keyboard: real driver — drivers/keyboard decode pipeline fed by
 // arch/aarch64/virtio_input.rs (no stub needed any more) ─────────────────────
 
+// ── page_cache (x86: mem/page_cache) — nothing maps files here ───────────────
+pub mod page_cache {
+    pub fn update(_inode: u32, _pos: u64, _bytes: &[u8]) {}
+    pub fn overlay(_inode: u32, _pos: u64, _buf: &mut [u8]) {}
+    pub fn truncate(_inode: u32, _len: u64) {}
+    pub fn forget(_inode: u32) {}
+    pub fn clear() {}
+}
+
 // ── scheduler (x86: proc/scheduler) ──────────────────────────────────────────
 pub mod scheduler {
-    pub const MAX_TASKS: usize = 8;
+    pub type Pid = u16;
 
     pub fn has_more_to_run() -> bool { false }
 
@@ -31,30 +40,30 @@ pub mod scheduler {
 
     #[derive(Clone, Copy)]
     pub struct TaskInfo {
-        pub pid: u8,
+        pub pid: Pid,
         pub name: [u8; 16],
         pub name_len: usize,
         pub state: TaskState,
     }
 
     pub fn on_ramfs_inode_removed(_idx: usize) {}
-    pub fn task_infos() -> [TaskInfo; MAX_TASKS] {
-        [TaskInfo { pid: 0, name: [0u8; 16], name_len: 0, state: TaskState::Empty }; MAX_TASKS]
+    pub fn task_infos() -> alloc::vec::Vec<TaskInfo> {
+        alloc::vec::Vec::new()
     }
 
-    pub unsafe fn spawn(_code: &[u8], _name: &str) -> Result<u8, &'static str> {
+    pub unsafe fn spawn(_code: &[u8], _name: &str) -> Result<Pid, &'static str> {
         Err("processes not ported to aarch64 yet")
     }
 
-    pub unsafe fn kill(_pid: u8) -> bool { false }
+    pub unsafe fn kill(_pid: Pid) -> bool { false }
 
     // Used only by the headless console (Ctrl+C).
     #[allow(dead_code)]
     pub const SIGINT: u8 = 2;
     #[allow(dead_code)]
-    pub unsafe fn send_signal(_pid: u8, _signum: u8) -> bool { false }
+    pub unsafe fn send_signal(_pid: Pid, _signum: u8) -> bool { false }
 
-    pub unsafe fn tick() -> Option<(u8, i64)> { None }
+    pub unsafe fn tick() -> Option<(Pid, i64)> { None }
 
     pub fn task_count() -> usize { 0 }
 
@@ -84,6 +93,10 @@ pub mod net {
         pub unsafe fn sys_connect(_sfd: i64, _addr_ptr: *const u8, _addr_len: usize) -> i64 { -1 }
         pub unsafe fn tcp_is_connected(_sfd: i64) -> bool { false }
         pub unsafe fn sys_close_socket(_sfd: i64) -> i64 { 0 }
+        pub fn addref(_sfd: i64) {}
+        pub fn release(_sfd: i64) {}
+        pub unsafe fn sys_recv(_sfd: i64, _buf: *mut u8, _len: usize, _flags: u32) -> i64 { -9 }
+        pub unsafe fn sys_send(_sfd: i64, _buf: *const u8, _len: usize, _flags: u32) -> i64 { -9 }
     }
 }
 

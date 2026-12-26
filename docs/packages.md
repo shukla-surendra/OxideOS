@@ -17,7 +17,8 @@ pkg files <name>       list the files of an installed package
 ```
 
 These have been installed and run: `jq`, `tree`, `lua5.4`, `sqlite`, `bash`,
-`busybox`. Of `nano`, only `nano --version`.
+`busybox`, `firefox-esr` (see [firefox.md](firefox.md)). Of `nano`, only
+`nano --version`.
 
 ## Trust
 
