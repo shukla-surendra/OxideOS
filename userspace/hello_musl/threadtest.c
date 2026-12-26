@@ -142,6 +142,10 @@ int main(int argc, char **argv) {
     void *r;
     setvbuf(stdout, NULL, _IOLBF, 0);
 
+    if (argc > 1 && !strcmp(argv[1], "outlive")) {
+        pthread_create(&u, NULL, outlive, NULL);
+        pthread_exit(NULL);
+    }
     if (argc > 1 && !strcmp(argv[1], "spin")) { /* for testing kill by hand */
         pthread_create(&u, NULL, spin, NULL);
         for (;;) pause();
@@ -253,7 +257,10 @@ int main(int argc, char **argv) {
     if ((p = fork()) == 0) { pthread_create(&u, NULL, spin, NULL); usleep(30000); _exit(6); }
     CHECK("return from main ends busy threads", wait_code(p) == 6);
 
-    if ((p = fork()) == 0) { pthread_create(&u, NULL, outlive, NULL); pthread_exit(NULL); }
+    /* In a new program: in a fork, this hung with Ubuntu 22.04's musl (1.2.2).
+       After a fork, musl has to tell the kernel again which lock to release
+       when the first thread ends; 1.2.5 does. */
+    if ((p = fork()) == 0) { execl("/bin/threadtest", "threadtest", "outlive", NULL); _exit(1); }
     t0 = now_ms();
     w = wait_code(p);
     CHECK("the process lives on after main's pthread_exit", w == 0 && now_ms() - t0 >= 30);
