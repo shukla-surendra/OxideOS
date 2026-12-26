@@ -729,10 +729,18 @@ pub fn read(fd: i32, buf: &mut [u8]) -> i64 {
 /// The Linux system calls, for what the `int 0x80` table does not have.
 /// Results below 0 are Linux error numbers.
 unsafe fn linux(nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
+    unsafe { linux_call(nr, [a, b, c, d, 0, 0]) }
+}
+
+/// Any Linux system call.
+///
+/// # Safety
+/// The arguments must be what the call expects; it may write to memory.
+pub unsafe fn linux_call(nr: u64, [a, b, c, d, e, f]: [u64; 6]) -> i64 {
     let ret: i64;
     unsafe {
         core::arch::asm!("syscall", inlateout("rax") nr => ret,
-            in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d, in("r8") 0, in("r9") 0,
+            in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d, in("r8") e, in("r9") f,
             lateout("rcx") _, lateout("r11") _, options(nostack));
     }
     ret
@@ -1146,6 +1154,8 @@ mod gui_sys {
     pub const GUI_BLIT_SHM:   u64 = 432;
     pub const GUI_CLIPBOARD_SET: u64 = 436;
     pub const GUI_CLIPBOARD_GET: u64 = 437;
+    pub const GUI_BLIT:       u64 = 439;
+    pub const GUI_CONTROL:    u64 = 441;
 }
 
 /// Put `data` on the system-wide clipboard, shared with every other window
@@ -1184,6 +1194,11 @@ impl GuiEvent {
     pub const MOUSE_BTN:  u32 = 2;
     pub const FOCUS:      u32 = 3;
     pub const CLOSE:      u32 = 4;
+    pub const WHEEL:      u32 = 5;
+    // Only after `GuiControl::Events`; see the kernel's gui_proc.rs.
+    pub const RAW_KEY:    u32 = 6;
+    pub const LEAVE:      u32 = 7;
+    pub const RESIZE:     u32 = 8;
 
     const fn zero() -> Self { Self { kind: 0, data: [0; 12] } }
 
@@ -1225,6 +1240,51 @@ impl GuiEvent {
 }
 
 /// A handle to a GUI window.  Drop (or call `gui_destroy`) to remove it.
+/// What a display server asks of the desktop besides drawing.
+pub enum GuiControl<'a> {
+    Title(&'a str),
+    /// The size of the window's content.
+    Resize(u32, u32),
+    /// 0: normal, 1: maximized, 2: minimized
+    State(u8),
+    /// Send all kinds of events, and count up this eventfd for each.
+    Events(i32),
+}
+
+pub fn gui_control(win: i32, what: GuiControl) -> i64 {
+    let (what, a, b) = match what {
+        GuiControl::Title(t)     => (0, t.as_ptr() as u64, t.len() as u64),
+        GuiControl::Resize(w, h) => (1, w as u64, h as u64),
+        GuiControl::State(s)     => (2, s as u64, 0),
+        GuiControl::Events(fd)   => (3, fd as u64, 0),
+    };
+    unsafe { raw::syscall4(gui_sys::GUI_CONTROL, win as u64, what, a, b) }
+}
+
+/// Width and height of a window's content; `None` if it is gone.
+pub fn gui_size(win: i32) -> Option<(u32, u32)> {
+    let (mut w, mut h) = (0u32, 0u32);
+    let r = unsafe { raw::syscall4(gui_sys::GUI_GET_SIZE, win as u64, &mut w as *mut u32 as u64, &mut h as *mut u32 as u64, 0) };
+    (r >= 0).then_some((w, h))
+}
+
+/// Width and height of the screen.
+pub fn gui_screen() -> (u32, u32) {
+    let r = unsafe { raw::syscall4(gui_sys::GUI_CONTROL, 0, 4, 0, 0) };
+    if r < 0 { (0, 0) } else { (r as u32, (r >> 32) as u32) }
+}
+
+/// Copy a rectangle of pixels (rows `stride` apart, the first one at its top
+/// left) to `x`, `y` in the window. False if the window is gone.
+pub fn gui_blit(win: i32, pixels: &[u32], stride: u32, x: u32, y: u32, w: u32, h: u32) -> bool {
+    if w == 0 || h == 0 { return true; }
+    assert!(w <= stride && pixels.len() as u64 >= (h as u64 - 1) * stride as u64 + w as u64);
+    unsafe {
+        raw::syscall5(gui_sys::GUI_BLIT, win as u64, pixels.as_ptr() as u64, stride as u64,
+                      x as u64 | (y as u64) << 32, w as u64 | (h as u64) << 32) >= 0
+    }
+}
+
 #[derive(Copy, Clone)]
 pub struct GuiWindow {
     pub id:     i32,

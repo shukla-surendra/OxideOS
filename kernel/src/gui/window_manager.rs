@@ -1056,6 +1056,18 @@ impl WindowManager {
             .unwrap_or(false)
     }
 
+    /// As in `gui_proc::STATE_*`.
+    pub fn state_code(&self, window_id: usize) -> u8 {
+        match self.window_states.get(window_id) {
+            Some(WindowState::Maximized) => 1,
+            Some(WindowState::Minimized) => 2,
+            Some(WindowState::SnappedLeft | WindowState::SnappedRight) => 3,
+            _ => 0,
+        }
+    }
+
+    pub fn is_resizing(&self, window_id: usize) -> bool { self.resizing_window == Some(window_id) }
+
     pub fn is_dragging(&self) -> bool {
         self.dragging_window.is_some() || self.resizing_window.is_some()
     }

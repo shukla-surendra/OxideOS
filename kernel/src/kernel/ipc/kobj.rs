@@ -11,7 +11,7 @@
 //! needs no lock.
 
 extern crate alloc;
-use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, string::String, vec::Vec};
 
 use crate::kernel::fs::ramfs::{FdBackend, FdEntry};
 use crate::kernel::paging_allocator as pa;
@@ -831,6 +831,42 @@ fn memory(id: Id) -> Option<&'static mut Memory> {
 
 pub fn memory_file(sealable: bool) -> Result<Id, i64> {
     create(Kind::Memory(Memory { seals: if sealable { 0 } else { SEAL_SEAL }, ..Memory::default() }))
+}
+
+/// Files in memory that have a name in `/dev/shm`, where `shm_open` puts them.
+/// The name holds the file, until it is removed.
+static mut SHARED: Vec<(String, Id)> = Vec::new();
+
+fn shared() -> &'static mut Vec<(String, Id)> { unsafe { &mut *(&raw mut SHARED) } }
+fn find_shared(name: &str) -> Option<usize> { shared().iter().position(|(n, _)| n == name) }
+
+pub fn shared_names() -> impl Iterator<Item = &'static str> { shared().iter().map(|(n, _)| n.as_str()) }
+pub fn shared_size(name: &str) -> Option<u64> { memory(shared()[find_shared(name)?].1).map(|m| m.size) }
+
+/// Whoever opens it holds it, too. Unlike on Linux, the place where `read` and
+/// `write` go on is the same for all; programs map these files.
+pub fn open_shared(name: &str, flags: u32) -> Result<Id, i64> {
+    use crate::kernel::fs::{O_CREAT, O_TRUNC};
+    if name.len() > 255 { return Err(-36); } // ENAMETOOLONG
+    if name.contains('/') { return Err(ENOENT); }
+    let id = match find_shared(name) {
+        Some(i) => shared()[i].1,
+        None if flags & O_CREAT == 0 => return Err(ENOENT),
+        None => {
+            let id = memory_file(false)?;
+            shared().push((String::from(name), id));
+            id
+        }
+    };
+    if flags & O_TRUNC != 0 { resize(id, 0); }
+    addref(id);
+    Ok(id)
+}
+
+pub fn unlink_shared(name: &str) -> i64 {
+    let Some(i) = find_shared(name) else { return ENOENT };
+    release(shared().remove(i).1);
+    0
 }
 
 pub fn is_memory_file(id: Id) -> bool { memory(id).is_some() }

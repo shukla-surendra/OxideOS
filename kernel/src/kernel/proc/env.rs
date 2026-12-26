@@ -168,4 +168,9 @@ pub fn init_defaults() {
     setenv(b"USER",     b"oxide");
     setenv(b"SHELL",    b"/bin/sh");
     setenv(b"HOSTNAME", b"oxideos");
+    // Where graphical Linux programs find the `wayland` server.
+    if cfg!(feature = "gui") {
+        setenv(b"XDG_RUNTIME_DIR", b"/tmp");
+        setenv(b"WAYLAND_DISPLAY", b"wayland-0");
+    }
 }

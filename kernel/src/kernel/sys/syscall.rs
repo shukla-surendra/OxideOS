@@ -1588,6 +1588,14 @@ impl SyscallRuntime for KernelRuntime {
     }
 
     #[cfg(feature = "gui")]
+    fn gui_control_impl(&mut self, pid: u64, win_id: u32, what: u32, a: u64, b: u64, title: &[u8]) -> i64 {
+        use crate::kernel::gui_proc;
+        if what == gui_proc::CONTROL_TITLE { return unsafe { gui_proc::set_title(pid as u32, win_id, title) }; }
+        let events = if what == gui_proc::CONTROL_EVENTS { object_id(a as i32) } else { None };
+        unsafe { gui_proc::control(pid as u32, win_id, what, a, b, events) }
+    }
+
+    #[cfg(feature = "gui")]
     fn clipboard_set_impl(&mut self, data: &[u8]) -> i64 {
         crate::gui::clipboard::set(data);
         0
@@ -1736,6 +1744,10 @@ unsafe fn wait_for_change_and_restart_syscall() {
 impl KernelRuntime {
     /// Remove the file at an absolute path.
     pub(super) fn unlink_file(path_str: &str) -> i64 {
+        if let crate::kernel::vfs::Resolved::Shm { name } = crate::kernel::vfs::resolve(path_str) {
+            return crate::kernel::kobj::unlink_shared(name);
+        }
+
         if matches!(crate::kernel::vfs::resolve(path_str), crate::kernel::vfs::Resolved::Fat16 { .. }) {
             if !crate::kernel::ata::is_present() { return -19; } // ENODEV
             return unsafe { crate::kernel::fat::unlink(path_str.as_bytes()) };
@@ -1953,7 +1965,6 @@ impl KernelRuntime {
             (*task).initial_rsp = image.rsp;
             (*task).fd_table.close_on_exec();
             if !keep_files { (*task).fd_table.close_from(3); }
-            (*task).output_len  = 0;
             // The new image has none of the old one's memory or registers.
             (*task).heap_end    = 0;
             (*task).fs_base     = 0;

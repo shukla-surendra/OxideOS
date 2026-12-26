@@ -17,5 +17,6 @@ members = [
     "browser",
     "calculator",
     "pkg",
+    "wayland",
 ]
 resolver = "2"

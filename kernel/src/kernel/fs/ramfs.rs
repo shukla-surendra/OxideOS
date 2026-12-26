@@ -243,7 +243,7 @@ impl FdTable {
         Some(fd)
     }
 
-    fn add(&mut self, entry: FdEntry) -> i64 {
+    pub fn add(&mut self, entry: FdEntry) -> i64 {
         self.insert(entry, 3).map_or(EMFILE, |fd| fd as i64)
     }
 

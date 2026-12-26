@@ -58,7 +58,7 @@ pub mod scheduler {
 
     pub fn task_count() -> usize { 0 }
 
-    pub fn output_drain_task(_idx: usize, _f: impl FnOnce(&[u8])) {}
+    pub fn output_drain(_f: impl FnOnce(&[u8])) {}
 }
 
 // ── programs (x86: proc/programs — embedded userspace binaries) ──────────────
@@ -91,6 +91,8 @@ pub mod net {
 pub mod stdin {
     /// No producer/consumer yet — user processes arrive with the EL0 port step.
     pub fn push(_ch: u8) {}
+    pub fn typed(_ch: u8) {}
+    pub fn set_open(_open: bool) {}
     pub fn pop() -> Option<u8> { None }
     pub fn clear() {}
 }
@@ -281,4 +283,13 @@ pub mod gui_proc {
     pub unsafe fn composite_dirty(_graphics: &Graphics) -> Option<alloc::vec::Vec<(u64, u64, u64, u64)>> { None }
     pub unsafe fn composite_window(_graphics: &Graphics, _window_id: u32) -> bool { false }
     pub unsafe fn composite_all(_graphics: &Graphics) {}
+    pub fn is_raw(_window_id: usize) -> bool { false }
+    pub unsafe fn route_raw_keys(_window_id: Option<usize>) {}
+    pub unsafe fn ask_to_close(_window_id: u32) {}
+    pub unsafe fn tell_sizes() {}
+    pub struct Pointer;
+    impl Pointer {
+        pub const fn new() -> Self { Self }
+        pub unsafe fn update(&mut self, _under: Option<usize>, _at: (i64, i64), _buttons: [bool; 3]) {}
+    }
 }

@@ -561,6 +561,21 @@ static void memory(void)
     close(f);
     munmap(m, SIZE);
 
+    /* The same with a name, which is gone for others once it is removed */
+    int one = shm_open("/ipctest", O_CREAT | O_EXCL | O_RDWR, 0600), two = shm_open("/ipctest", O_RDWR, 0);
+    CHECK(one >= 0 && two >= 0 && ftruncate(one, 5000) == 0);
+    CHECK(stat("/dev/shm/ipctest", &st) == 0 && st.st_size == 5000 && S_ISREG(st.st_mode));
+    FAILS(shm_open("/ipctest", O_CREAT | O_EXCL | O_RDWR, 0600), EEXIST);
+    unsigned char *p1 = mmap(0, 5000, PROT_READ | PROT_WRITE, MAP_SHARED, one, 0), *p2 = mmap(0, 5000, PROT_READ, MAP_SHARED, two, 0);
+    CHECK(p1 != MAP_FAILED && p2 != MAP_FAILED);
+    p1[4999] = 42;
+    CHECK(p2[4999] == 42 && shm_unlink("/ipctest") == 0);
+    FAILS(shm_unlink("/ipctest"), ENOENT);
+    FAILS(shm_open("/ipctest", O_RDWR, 0), ENOENT);
+    close(one); close(two);
+    CHECK(p2[4999] == 42);
+    munmap(p1, 5000); munmap(p2, 5000);
+
     /* Anonymous shared memory, with a lock and a condition for two processes */
     struct shared *h = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     pthread_mutexattr_t ma;

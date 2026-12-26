@@ -49,12 +49,9 @@ const USER_STACK_TOP: u64 = 0x0080_0000;
 const USER_STACK_PAGES: usize = 64;
 
 // ── Output capture ─────────────────────────────────────────────────────────
-// Routed to per-task buffers in the scheduler.
 
-/// Append bytes to the currently-running task's output buffer.
 pub fn output_write(bytes: &[u8]) {
-    let idx = unsafe { crate::kernel::scheduler::CURRENT_PROC_IDX };
-    crate::kernel::scheduler::output_write_for_task(idx, bytes);
+    crate::kernel::scheduler::output_push(bytes);
 }
 const USER_PROGRAM: [u8; 23] = [
     0x48, 0xC7, 0xC0, 0x28, 0x00, 0x00, 0x00,

@@ -248,6 +248,8 @@ Work items:
   process, `libm` math) — complements static musl, shrinks every binary.
 - ✅ **Package installer**: `pkg`, with Alpine's packages; see
   [packages.md](packages.md). It replaces the plan that follows.
+- ✅ **Wayland**: graphical Linux programs on the desktop; see
+  [wayland.md](wayland.md). Next on the way to Firefox: several cores.
 - **Package manager `opkg`** (P21.2): gzip'd tar packages via `miniz_oxide`,
   install/remove/list, fetched over HTTP (M5's httpd as test server),
   `opkg upgrade` with Limine fallback boot entry (P22.6).

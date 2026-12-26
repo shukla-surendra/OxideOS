@@ -1,0 +1,13 @@
+[package]
+name = "wayland"
+version = "0.1.0"
+edition = "2024"
+description = "Wayland server: shows the windows of graphical Linux programs on the OxideOS desktop"
+
+[[bin]]
+name = "wayland"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+oxide-rt = { path = "../oxide-rt" }
