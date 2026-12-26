@@ -31,7 +31,7 @@ pub(super) const PAGE_SIZE: usize = 4096;
 pub(super) const USER_CODE_ADDR: u64 = 0x0040_0000;
 pub(super) const USER_STACK_TOP: u64 = 0x0080_0000;
 pub(super) const USER_STACK_PAGES: usize = 64; // 256 KB — Rust programs need deep stacks
-const  TASK_OUTPUT_CAP:    usize = 2048;
+const  TASK_OUTPUT_CAP:    usize = 16 * 1024;
 
 /// Timer ticks a task runs before being preempted (100 Hz → 20 ms).
 pub const TICKS_PER_SLICE: u64 = 2;
@@ -75,13 +75,10 @@ impl TaskState {
 
 pub const CWD_MAX: usize = 128;
 
-/// Number of signal slots (POSIX requires at least 32).
-pub const NSIG: usize = 32;
+/// Number of signal slots: 1 to 64, as on Linux; 0 is none.
+pub const NSIG: usize = 65;
 
-/// SIG_DFL — use the default action for this signal (0).
-pub const SIG_DFL: u64 = 0;
-/// SIG_IGN — ignore this signal (1).
-pub const SIG_IGN: u64 = 1;
+use super::signals::{self, Action, AltStack, bit};
 
 // Common signal numbers (POSIX).
 pub const SIGHUP:  u8 = 1;
@@ -95,46 +92,17 @@ pub const SIGCONT: u8 = 18;
 pub const SIGSTOP: u8 = 19;
 pub const SIGTSTP: u8 = 20;
 
-// sigprocmask "how" values (Linux ABI)
-pub const SIG_BLOCK:   u32 = 0;
-pub const SIG_UNBLOCK: u32 = 1;
-pub const SIG_SETMASK: u32 = 2;
-
 /// Virtual address of the signal-return trampoline page mapped into every process.
 /// Sits between the stack (tops at 0x0080_0000) and the heap base (0x0100_0000).
 pub const USER_SIGTRAMP: u64 = 0x0090_0000;
 
-/// Trampoline machine code: `mov rax, 95; int 0x80; ud2`
-/// When a signal handler returns, it `ret`s here, which calls SIGRETURN.
+/// Trampoline machine code. When a signal handler of a program that brings none
+/// of its own returns, it `ret`s here, which calls rt_sigreturn.
 pub const SIGTRAMP_BYTES: &[u8] = &[
-    0x48, 0xc7, 0xc0, 95, 0, 0, 0,  // mov rax, 95
-    0xcd, 0x80,                       // int 0x80
-    0x0f, 0x0b,                       // ud2 (should not reach here)
+    0xb8, 15, 0, 0, 0,  // mov eax, 15
+    0x0f, 0x05,         // syscall
+    0x0f, 0x0b,         // ud2 (should not reach here)
 ];
-
-/// Signal frame saved on the user stack during signal delivery.
-/// The kernel pushes this before jumping to the handler; SIGRETURN pops it.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct SignalFrame {
-    pub rip:    u64,
-    pub rax:    u64,
-    pub rbx:    u64,
-    pub rcx:    u64,
-    pub rdx:    u64,
-    pub rsi:    u64,
-    pub rdi:    u64,
-    pub r8:     u64,
-    pub r9:     u64,
-    pub r10:    u64,
-    pub r11:    u64,
-    pub r12:    u64,
-    pub r13:    u64,
-    pub r14:    u64,
-    pub r15:    u64,
-    pub rbp:    u64,
-    pub rflags: u64,
-}
 
 pub struct Task {
     pub state:      TaskState,
@@ -176,18 +144,25 @@ pub struct Task {
     exe:            [u8; CWD_MAX],
     exe_len:        usize,
     /// Bitmask of pending signals (bit N = signal N+1 is pending).
-    pub pending_signals: u32,
+    pub pending_signals: u64,
     /// Bitmask of blocked signals (sigprocmask). SIGKILL/SIGSTOP can't be blocked.
-    pub signal_mask: u32,
+    pub signal_mask: u64,
     /// Saved mask to restore after sigsuspend's signal handler returns.
-    pub saved_signal_mask: u32,
+    pub saved_signal_mask: u64,
     /// Set while a sigsuspend is in progress; cleared by sigreturn.
     pub in_sigsuspend: bool,
     /// Tick at which SIGALRM fires; 0 = no alarm armed.
     pub alarm_deadline: u64,
-    /// Per-signal handler addresses (index = signal number).
-    /// 0 (SIG_DFL) = default action; 1 (SIG_IGN) = ignore.
-    pub signal_handlers: [u64; NSIG],
+    /// After that, SIGALRM comes again every so many ticks; 0 = never.
+    pub alarm_interval: u64,
+    /// What the process does about each signal (index = signal number).
+    pub signal_actions: [Action; NSIG],
+    /// Where handlers that ask for it run.
+    pub alt_stack: AltStack,
+    /// The error of the program behind a pending signal.
+    pub fault: Option<signals::Fault>,
+    /// `ctx` is just before a system call that is to be made again.
+    pub restarting: bool,
     /// Shared memory attachments for this process.
     pub shm_attaches: [crate::kernel::shm::ShmAttach; crate::kernel::shm::MAX_ATTACH],
     /// Initial RSP for the first-run launch — points to the argc value on the
@@ -234,7 +209,11 @@ impl Task {
             saved_signal_mask: 0,
             in_sigsuspend: false,
             alarm_deadline: 0,
-            signal_handlers: [0u64; NSIG],
+            alarm_interval: 0,
+            signal_actions: [Action::DEFAULT; NSIG],
+            alt_stack: AltStack::NONE,
+            fault: None,
+            restarting: false,
             shm_attaches: [const { crate::kernel::shm::ShmAttach::empty() }; crate::kernel::shm::MAX_ATTACH],
             initial_rsp: USER_STACK_TOP - 16,
             mmap:       MmapTable::new(),
@@ -291,19 +270,13 @@ pub fn output_write_for_task(idx: usize, bytes: &[u8]) {
 
 /// Drain task `idx`'s output buffer, calling `f` for each `\n`-terminated
 /// line.  Clears the buffer afterwards.
-pub fn output_drain_task(idx: usize, mut f: impl FnMut(&str)) {
+pub fn output_drain_task(idx: usize, f: impl FnOnce(&[u8])) {
     if idx >= MAX_TASKS { return; }
     unsafe {
-        let len = SCHED.tasks[idx].output_len;
-        if len == 0 { return; }
-        // Copy to stack buffer to avoid holding a reference into the static.
-        let mut tmp = [0u8; TASK_OUTPUT_CAP];
-        tmp[..len].copy_from_slice(&SCHED.tasks[idx].output[..len]);
-        SCHED.tasks[idx].output_len = 0;
-        let data = core::str::from_utf8(&tmp[..len]).unwrap_or("");
-        for line in data.split('\n') {
-            if !line.is_empty() { f(line); }
-        }
+        let task = &raw mut SCHED.tasks[idx];
+        if (*task).output_len == 0 { return; }
+        f(&(&(*task).output)[..(*task).output_len]);
+        (*task).output_len = 0;
     }
 }
 
@@ -381,7 +354,11 @@ pub unsafe fn spawn(code: &[u8], name: &str) -> Result<u8, &'static str> {
     (*task).saved_signal_mask   = 0;
     (*task).in_sigsuspend       = false;
     (*task).alarm_deadline      = 0;
-    (*task).signal_handlers     = [0u64; NSIG];
+    (*task).alarm_interval      = 0;
+    (*task).signal_actions      = [Action::DEFAULT; NSIG];
+    (*task).alt_stack           = AltStack::NONE;
+    (*task).fault               = None;
+    (*task).restarting          = false;
     (*task).shm_attaches    = [const { crate::kernel::shm::ShmAttach::empty() }; crate::kernel::shm::MAX_ATTACH];
     (*task).mmap            = image.mmap;
     (*task).fpu             = FpuState::new();
@@ -534,7 +511,8 @@ unsafe fn run_next() -> Option<(u8, i64)> {
     for i in 0..MAX_TASKS {
         let deadline = (*sched).tasks[i].alarm_deadline;
         if deadline != 0 && now >= deadline {
-            (*sched).tasks[i].alarm_deadline = 0;
+            let every = (*sched).tasks[i].alarm_interval;
+            (*sched).tasks[i].alarm_deadline = if every == 0 { 0 } else { now + every };
             let pid = (*sched).tasks[i].pid;
             if pid != 0 { unsafe { send_signal(pid, SIGALRM) }; }
         }
@@ -598,10 +576,12 @@ unsafe fn run_next() -> Option<(u8, i64)> {
 
     // Deliver any pending signals before the task runs.
     if (*sched).tasks[idx].pending_signals != 0 {
-        if let Some(code) = deliver_pending_signals(idx) {
-            return Some(end_process(proc, code));
+        if let Some(signum) = signals::deliver(idx) {
+            (*sched).tasks[proc].killed_by = signum;
+            return Some(end_process(proc, 128 + signum as i64));
         }
     }
+    (*sched).tasks[idx].restarting = false;
 
     (*sched).tasks[idx].state = TaskState::Running;
     (*sched).slice_remaining  = TICKS_PER_SLICE;
@@ -693,11 +673,12 @@ pub unsafe fn sleep_task(wake_tick: u64, mut ctx: TaskContext) -> ! {
 /// the middle of again. `ctx` is the state at syscall entry: `rip` is just past
 /// the 2-byte `int 0x80` and `rax` still holds the syscall number, so winding
 /// `rip` back makes the task issue the same call. A signal wakes the task
-/// early; its handler runs and the call then restarts, as with SA_RESTART.
+/// early; whether the call restarts after a handler is up to SA_RESTART.
 pub unsafe fn sleep_and_restart_syscall(wake_tick: u64, mut ctx: TaskContext) -> ! {
     ctx.rip -= 2;
     let sched = &raw mut SCHED;
     let cur   = (*sched).current;
+    (*sched).tasks[cur].restarting = true;
     (*sched).tasks[cur].ctx   = ctx;
     (*sched).tasks[cur].state = TaskState::Sleeping(wake_tick);
     crate::kernel::user_mode::exit_to_kernel(EXIT_SLEEPING)
@@ -724,8 +705,7 @@ pub unsafe fn send_signal(pid: u8, signum: u8) -> bool {
     }
 
     // Any thread that lets the signal through will do.
-    let bit = 1u32 << (signum - 1);
-    let open = live_threads(proc).find(|&t| (*sched).tasks[t].signal_mask & bit == 0);
+    let open = live_threads(proc).find(|&t| (*sched).tasks[t].signal_mask & bit(signum) == 0);
     if let Some(t) = open.or_else(|| live_threads(proc).next()) { queue_signal(t, signum); }
     true
 }
@@ -751,25 +731,29 @@ pub unsafe fn find_live(pid: u8) -> Option<usize> {
 unsafe fn queue_signal(i: usize, signum: u8) {
     let sched = &raw mut SCHED;
     let task  = &raw mut (*sched).tasks[i];
-    let bit   = 1u32 << (signum - 1);
-    (*task).pending_signals |= bit;
+    if (*task).signal_mask & bit(signum) != 0 {
+        (*task).pending_signals |= bit(signum);
+        return;
+    }
+    // Only a signal that does something interrupts a wait.
+    if (*sched).tasks[(*task).leader].signal_actions[signum as usize].ignores(signum) { return; }
+    (*task).pending_signals |= bit(signum);
     match (*task).state {
-        TaskState::Sleeping(_) => (*task).state = TaskState::Ready,
-        TaskState::Futex(..) | TaskState::Event(_) => {
-            // Only a signal that does something interrupts the wait.
-            let ignored = match (*sched).tasks[(*task).leader].signal_handlers[signum as usize] {
-                SIG_IGN => true,
-                SIG_DFL => matches!(signum, SIGCHLD | SIGCONT),
-                _ => false,
-            };
-            if ignored || (*task).signal_mask & bit != 0 { return; }
+        TaskState::Sleeping(_) => {
+            if !(*task).restarting { (*task).ctx.rax = EINTR as u64; }
+            (*task).state = TaskState::Ready;
+        }
+        TaskState::Futex(..) => wake_futex_task(i, EINTR),
+        TaskState::Event(_) => {
             // Calls that wait for a set of descriptors end; reads and the like
             // are made again.
-            let ends = !matches!((*task).state, TaskState::Event(_))
-                || matches!((*task).ctx.rax, 7 | 23 | 232 | 270 | 271 | 281);
-            if !ends { (*task).state = TaskState::Ready; return; }
-            if let TaskState::Event(_) = (*task).state { (*task).ctx.rip += 2; (*task).resume = None; }
-            wake_futex_task(i, EINTR);
+            if matches!((*task).ctx.rax, 7 | 23 | 232 | 270 | 271 | 281) {
+                (*task).ctx.rip += 2;
+                (*task).ctx.rax = EINTR as u64;
+                (*task).resume = None;
+                (*task).restarting = false;
+            }
+            (*task).state = TaskState::Ready;
         }
         _ => {}
     }
@@ -803,6 +787,7 @@ pub unsafe fn wait_for_event(until: u64, deadline: u64, done: usize, mut ctx: Ta
     let task = &raw mut (*(&raw mut SCHED)).tasks[CURRENT_TASK_IDX];
     (*task).resume = Some(Resume { rip: ctx.rip, rsp: ctx.rsp, deadline, done });
     ctx.rip -= 2; // back to the `syscall` or `int 0x80` instruction
+    (*task).restarting = true;
     (*task).ctx    = ctx;
     (*task).state  = TaskState::Event(until);
     crate::kernel::user_mode::exit_to_kernel(EXIT_SLEEPING)
@@ -814,105 +799,6 @@ pub fn wake_event_waiters() {
     for task in unsafe { (*(&raw mut SCHED)).tasks.iter_mut() } {
         if let TaskState::Event(_) = task.state { task.state = TaskState::Ready; }
     }
-}
-
-/// Deliver any pending signals for the task at `idx`.
-///
-/// Called from `tick()` just before running the task.
-/// Returns the exit code if a default action ends the process.
-unsafe fn deliver_pending_signals(idx: usize) -> Option<i64> {
-    let sched = &raw mut SCHED;
-    let task  = &raw mut (*sched).tasks[idx];
-    let proc  = &raw const (*sched).tasks[(*task).leader];
-
-    // SIGKILL (9) and SIGSTOP (19) cannot be blocked; all other signals
-    // respect signal_mask.
-    let always_deliverable = (1u32 << (SIGKILL as u32 - 1)) | (1u32 << (SIGSTOP as u32 - 1));
-    let deliverable = ((*task).pending_signals & !(*task).signal_mask)
-                    | ((*task).pending_signals &  always_deliverable);
-    if deliverable == 0 { return None; }
-
-    // Work only on deliverable bits; leave masked signals in pending_signals.
-    let mut to_deliver = deliverable;
-    (*task).pending_signals &= !deliverable; // will be restored if handler re-queues
-
-    while to_deliver != 0 {
-        // Find lowest set bit (signal number = bit position + 1).
-        let bit    = to_deliver.trailing_zeros();
-        let signum = (bit + 1) as u8;
-        to_deliver &= !(1u32 << bit);
-
-        let handler = if (signum as usize) < NSIG {
-            (*proc).signal_handlers[signum as usize]
-        } else {
-            SIG_DFL
-        };
-
-        if handler == SIG_IGN {
-            continue; // explicitly ignored
-        }
-
-        if handler == SIG_DFL {
-            // Default action: most signals terminate the process.
-            match signum {
-                SIGCHLD | SIGCONT => continue, // default = ignore
-                _ => {
-                    (*sched).tasks[(*task).leader].killed_by = signum;
-                    return Some(128 + signum as i64);
-                }
-            }
-        }
-
-        // User-defined handler: set up a signal frame on the user stack.
-        let cr3 = (*proc).cr3;
-        let rsp = (*task).ctx.rsp;
-
-        // Push trampoline address (return address for the handler).
-        let rsp = rsp - 8;
-        let tramp = USER_SIGTRAMP;
-        paging_allocator::copy_to_region_in(
-            cr3, rsp, &tramp.to_ne_bytes());
-
-        // Push SignalFrame below that.
-        let frame = SignalFrame {
-            rip:    (*task).ctx.rip,
-            rax:    (*task).ctx.rax,
-            rbx:    (*task).ctx.rbx,
-            rcx:    (*task).ctx.rcx,
-            rdx:    (*task).ctx.rdx,
-            rsi:    (*task).ctx.rsi,
-            rdi:    (*task).ctx.rdi,
-            r8:     (*task).ctx.r8,
-            r9:     (*task).ctx.r9,
-            r10:    (*task).ctx.r10,
-            r11:    (*task).ctx.r11,
-            r12:    (*task).ctx.r12,
-            r13:    (*task).ctx.r13,
-            r14:    (*task).ctx.r14,
-            r15:    (*task).ctx.r15,
-            rbp:    (*task).ctx.rbp,
-            rflags: (*task).ctx.rflags,
-        };
-        let frame_size = core::mem::size_of::<SignalFrame>() as u64;
-        let rsp = rsp - frame_size;
-        // Align to 16 bytes as required by the System V ABI.
-        let rsp = rsp & !0xF;
-
-        let frame_bytes = core::slice::from_raw_parts(
-            &frame as *const SignalFrame as *const u8,
-            frame_size as usize,
-        );
-        paging_allocator::copy_to_region_in(cr3, rsp, frame_bytes);
-
-        // Redirect execution to the handler.
-        (*task).ctx.rsp = rsp;
-        (*task).ctx.rip = handler;
-        (*task).ctx.rdi = signum as u64; // first argument: signal number
-
-        // Only deliver one signal per tick to avoid stack overflow.
-        break;
-    }
-    None
 }
 
 /// Create a child process that is a full copy of the process of the task at
@@ -929,6 +815,7 @@ pub unsafe fn fork_task(
 
     let child_slot    = free_slot().ok_or("max tasks reached")?;
     let parent_fsbase = (*sched).tasks[parent_idx].fs_base;
+    let (mask, alt_stack) = ((*sched).tasks[parent_idx].signal_mask, (*sched).tasks[parent_idx].alt_stack);
     let parent_idx    = (*sched).tasks[parent_idx].leader; // the rest is shared
 
     let parent_cr3 = (*sched).tasks[parent_idx].cr3;
@@ -964,7 +851,7 @@ pub unsafe fn fork_task(
     let parent_nlen    = (*sched).tasks[parent_idx].name_len;
     let parent_cwd     = (*sched).tasks[parent_idx].cwd;
     let parent_cwdl    = (*sched).tasks[parent_idx].cwd_len;
-    let parent_sighand = (*sched).tasks[parent_idx].signal_handlers;
+    let parent_actions = (*sched).tasks[parent_idx].signal_actions;
 
     let child = &raw mut (*sched).tasks[child_slot];
     (*child).state      = TaskState::Ready;
@@ -990,13 +877,17 @@ pub unsafe fn fork_task(
     (*child).cwd_len         = parent_cwdl;
     (*child).exe             = (*sched).tasks[parent_idx].exe;
     (*child).exe_len         = (*sched).tasks[parent_idx].exe_len;
-    // Children inherit signal handlers but start with clean pending mask, mask, alarm, and shm.
+    // Children inherit handlers and blocked signals, but not pending ones, alarm and shm.
     (*child).pending_signals   = 0;
-    (*child).signal_mask       = 0;
+    (*child).signal_mask       = mask;
     (*child).saved_signal_mask = 0;
     (*child).in_sigsuspend     = false;
     (*child).alarm_deadline    = 0;
-    (*child).signal_handlers   = parent_sighand;
+    (*child).alarm_interval    = 0;
+    (*child).signal_actions    = parent_actions;
+    (*child).alt_stack         = alt_stack;
+    (*child).fault             = None;
+    (*child).restarting        = false;
     (*child).shm_attaches    = [const { crate::kernel::shm::ShmAttach::empty() }; crate::kernel::shm::MAX_ATTACH];
     // The child holds every file and pipe end it inherited.
     for e in (*child).fd_table.entries.iter().flatten() { e.addref(); }
@@ -1040,6 +931,10 @@ pub unsafe fn spawn_thread(ctx: TaskContext, fs_base: u64, clear_tid: u64) -> Op
     (*thread).saved_signal_mask = 0;
     (*thread).in_sigsuspend     = false;
     (*thread).alarm_deadline    = 0;
+    (*thread).alarm_interval    = 0;
+    (*thread).alt_stack         = AltStack::NONE;
+    (*thread).fault             = None;
+    (*thread).restarting        = false;
     (*thread).name              = (*maker).name;
     (*thread).name_len          = (*maker).name_len;
     // Rounding mode and the like carry over; they are still in the CPU.

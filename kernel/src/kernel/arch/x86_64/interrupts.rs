@@ -346,6 +346,9 @@ unsafe fn handle_system_call(frame: *mut InterruptFrame) {
     // Clear context after normal (non-yielding) dispatch.
     crate::kernel::user_mode::CURRENT_SYSCALL_CTX = None;
     (*frame).rax = result.value as u64;
+    if crate::kernel::user_mode::is_active() {
+        crate::kernel::proc::signals::after_call(&frame_to_ctx(&*frame), result.value);
+    }
 }
 
 // ============================================================================
@@ -396,6 +399,9 @@ fn handle_cpu_exception_64(int_no: u64, err_code: u64, frame: *mut InterruptFram
             let fault_addr: u64 = if int_no == 14 {
                 let a; asm!("mov {}, cr2", out(reg) a, options(nomem, nostack)); a
             } else { 0 };
+
+            // Unless it handles that itself.
+            crate::kernel::proc::signals::on_fault(frame_to_ctx(&*frame), int_no, err_code, fault_addr);
 
             let sched = &raw mut SCHED;
             let idx   = CURRENT_TASK_IDX;

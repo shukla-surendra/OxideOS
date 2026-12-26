@@ -90,10 +90,11 @@ This attaches it as the primary IDE master — the same device the ATA driver pr
 
 ---
 
-## 4. ATA PIO Driver (`kernel/src/kernel/ata.rs`)
+## 4. ATA PIO Driver (`kernel/src/kernel/drivers/ata.rs`)
 
-The driver speaks to the disk over x86 I/O ports. No DMA or IRQs are used — all transfers
-are polled.
+The driver speaks to the disk over x86 I/O ports. It moves data by DMA where the PCI
+controller offers it and falls back to PIO, described here, where not. No IRQs are used;
+completion is polled.
 
 ### Port Map (Primary Bus)
 

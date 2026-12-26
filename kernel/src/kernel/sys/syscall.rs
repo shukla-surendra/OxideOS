@@ -1374,114 +1374,19 @@ impl SyscallRuntime for KernelRuntime {
     }
 
     fn sigaction_impl(&mut self, signum: u32, handler: u64, old_ptr: u64) -> i64 {
-        use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX, NSIG};
-        if signum == 0 || signum as usize >= NSIG { return -22; } // EINVAL
-        unsafe {
-            let sched = &raw mut SCHED;
-            let idx   = CURRENT_PROC_IDX;
-            let prev  = (*sched).tasks[idx].signal_handlers[signum as usize];
-            if old_ptr != 0 {
-                if let Err(_) = crate::kernel::syscall_core::validate_user_range(old_ptr, 8) {
-                    return -14; // EFAULT
-                }
-                core::ptr::write_unaligned(old_ptr as *mut u64, prev);
+        use crate::kernel::proc::signals::{Action, set_action};
+        if old_ptr != 0 && crate::kernel::syscall_core::validate_user_range(old_ptr, 8).is_err() { return -14; } // EFAULT
+        match unsafe { set_action(signum as u64, Action::native(handler)) } {
+            Ok(old) => {
+                if old_ptr != 0 { unsafe { core::ptr::write_unaligned(old_ptr as *mut u64, old.handler); } }
+                0
             }
-            (*sched).tasks[idx].signal_handlers[signum as usize] = handler;
+            Err(e) => e,
         }
-        0
-    }
-
-    fn sigreturn_impl(&mut self) -> i64 {
-        use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX, SignalFrame};
-        use crate::kernel::paging_allocator;
-        unsafe {
-            let sched = &raw mut SCHED;
-            let idx   = CURRENT_TASK_IDX;
-            let task  = &raw mut (*sched).tasks[idx];
-            let cr3   = (*task).cr3;
-
-            // RSP currently points at the saved SignalFrame.
-            let rsp = (*task).ctx.rsp;
-            let frame_size = core::mem::size_of::<SignalFrame>() as u64;
-
-            // Read the frame from user memory via a temporary CR3 switch.
-            let mut frame = SignalFrame {
-                rip: 0, rax: 0, rbx: 0, rcx: 0, rdx: 0,
-                rsi: 0, rdi: 0, r8:  0, r9:  0, r10: 0,
-                r11: 0, r12: 0, r13: 0, r14: 0, r15: 0,
-                rbp: 0, rflags: 0,
-            };
-            {
-                let saved_cr3: u64;
-                core::arch::asm!("mov {}, cr3", out(reg) saved_cr3, options(nostack, nomem));
-                core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nostack, nomem));
-                core::ptr::copy_nonoverlapping(
-                    rsp as *const u8,
-                    &raw mut frame as *mut u8,
-                    frame_size as usize,
-                );
-                core::arch::asm!("mov cr3, {}", in(reg) saved_cr3, options(nostack, nomem));
-            }
-
-            // Restore all general-purpose registers and RIP.
-            (*task).ctx.rip    = frame.rip;
-            (*task).ctx.rax    = frame.rax;
-            (*task).ctx.rbx    = frame.rbx;
-            (*task).ctx.rcx    = frame.rcx;
-            (*task).ctx.rdx    = frame.rdx;
-            (*task).ctx.rsi    = frame.rsi;
-            (*task).ctx.rdi    = frame.rdi;
-            (*task).ctx.r8     = frame.r8;
-            (*task).ctx.r9     = frame.r9;
-            (*task).ctx.r10    = frame.r10;
-            (*task).ctx.r11    = frame.r11;
-            (*task).ctx.r12    = frame.r12;
-            (*task).ctx.r13    = frame.r13;
-            (*task).ctx.r14    = frame.r14;
-            (*task).ctx.r15    = frame.r15;
-            (*task).ctx.rbp    = frame.rbp;
-            (*task).ctx.rflags = frame.rflags;
-            // Pop frame + return address (8 bytes) off the stack.
-            (*task).ctx.rsp    = rsp + frame_size + 8;
-
-            // Restore signal mask if we were in sigsuspend.
-            if (*task).in_sigsuspend {
-                (*task).in_sigsuspend = false;
-                (*task).signal_mask   = (*task).saved_signal_mask;
-            }
-        }
-        0
     }
 
     fn sigprocmask_impl(&mut self, how: u32, set_ptr: u64, old_ptr: u64) -> i64 {
-        use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX, SIGKILL, SIGSTOP,
-                                       SIG_BLOCK, SIG_UNBLOCK, SIG_SETMASK};
-        unsafe {
-            let sched = &raw mut SCHED;
-            let idx   = CURRENT_TASK_IDX;
-            let task  = &raw mut (*sched).tasks[idx];
-
-            // Write old mask (8-byte sigset_t on x86-64) if caller wants it.
-            if old_ptr != 0 {
-                let old = (*task).signal_mask as u64;
-                core::ptr::write_unaligned(old_ptr as *mut u64, old);
-            }
-
-            if set_ptr != 0 {
-                // sigset_t is 8 bytes on x86-64 Linux; we use the low 32 bits.
-                let raw = core::ptr::read_unaligned(set_ptr as *const u64) as u32;
-                // SIGKILL and SIGSTOP can never be blocked.
-                let unkillable = (1u32 << (SIGKILL as u32 - 1)) | (1u32 << (SIGSTOP as u32 - 1));
-                let new_mask = raw & !unkillable;
-                match how {
-                    SIG_BLOCK   => (*task).signal_mask |= new_mask,
-                    SIG_UNBLOCK => (*task).signal_mask &= !new_mask,
-                    SIG_SETMASK => (*task).signal_mask  = new_mask,
-                    _ => return -22, // EINVAL
-                }
-            }
-        }
-        0
+        unsafe { crate::kernel::proc::signals::change_mask(how as u64, set_ptr, old_ptr).err().unwrap_or(0) }
     }
 
     fn alarm_impl(&mut self, seconds: u32) -> i64 {
@@ -1499,6 +1404,7 @@ impl SyscallRuntime for KernelRuntime {
                 0
             };
 
+            (*task).alarm_interval = 0;
             if seconds == 0 {
                 (*task).alarm_deadline = 0; // cancel alarm
             } else {
@@ -1507,47 +1413,6 @@ impl SyscallRuntime for KernelRuntime {
 
             remaining as i64
         }
-    }
-
-    fn sigpending_impl(&mut self, set_ptr: u64, _sigset_size: u64) -> i64 {
-        use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX};
-        if set_ptr == 0 { return -14; } // EFAULT
-        unsafe {
-            let sched = &raw mut SCHED;
-            let idx   = CURRENT_TASK_IDX;
-            let task  = &raw mut (*sched).tasks[idx];
-            // Only signals that are both pending AND blocked are "pending" per POSIX.
-            let pending = ((*task).pending_signals & (*task).signal_mask) as u64;
-            core::ptr::write_unaligned(set_ptr as *mut u64, pending);
-        }
-        0
-    }
-
-    fn sigsuspend_impl(&mut self, mask_ptr: u64, _sigset_size: u64) -> i64 {
-        use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX, TaskState, SIGKILL, SIGSTOP};
-        unsafe {
-            let sched = &raw mut SCHED;
-            let idx   = CURRENT_TASK_IDX;
-            let task  = &raw mut (*sched).tasks[idx];
-
-            // Read the new temporary mask (8-byte sigset_t).
-            let raw_mask = if mask_ptr != 0 {
-                core::ptr::read_unaligned(mask_ptr as *const u64) as u32
-            } else {
-                0
-            };
-            let unkillable = (1u32 << (SIGKILL as u32 - 1)) | (1u32 << (SIGSTOP as u32 - 1));
-            let effective = raw_mask & !unkillable;
-
-            // Save current mask for restoration after signal handler returns.
-            (*task).saved_signal_mask = (*task).signal_mask;
-            (*task).in_sigsuspend     = true;
-            (*task).signal_mask       = effective;
-
-            // Put the task to sleep; send_signal will wake it when a signal arrives.
-            (*task).state = TaskState::Sleeping(u64::MAX / 2);
-        }
-        -4 // EINTR — returned after signal wakes us and handler runs
     }
 
     fn fs_open(&mut self, path: &[u8], flags: u32) -> i64 {
@@ -1925,13 +1790,17 @@ impl KernelRuntime {
         }
     }
 
-    /// exec for native programs: `args` is separated by blanks, argv[0] is the
+    /// exec for native programs: `args` is separated by blanks, or has a NUL
+    /// behind each argument; argv[0] is the
     /// program's name, and the environment is the system's.
     fn exec_native(&mut self, path: &[u8], args: &[u8]) -> i64 {
         let path = path.trim_ascii_end();
         let name = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
         let mut argv = alloc::vec![name];
-        argv.extend(args.split(u8::is_ascii_whitespace).filter(|a| !a.is_empty()));
+        match args.strip_suffix(&[0]) {
+            Some(args) => argv.extend(args.split(|&b| b == 0)),
+            None => argv.extend(args.split(u8::is_ascii_whitespace).filter(|a| !a.is_empty())),
+        }
         let mut exe = ProgramName::new();
         let image = match Self::load_program(path, &argv, &mut exe) {
             Ok((binary, argv)) => {
@@ -2090,6 +1959,9 @@ impl KernelRuntime {
             (*task).fs_base     = 0;
             (*task).mmap        = image.mmap;
             (*task).fpu         = crate::kernel::proc::fpu::FpuState::new();
+            for a in &mut (*task).signal_actions { *a = a.after_exec(); }
+            (*task).alt_stack   = crate::kernel::proc::signals::AltStack::NONE;
+            (*task).fault       = None;
         }
 
         // Free old page table (user half only; kernel half is shared).

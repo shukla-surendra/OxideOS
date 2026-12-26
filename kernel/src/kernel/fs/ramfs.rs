@@ -284,6 +284,8 @@ impl FdTable {
     pub fn close(&mut self, fd: i32) -> i64 {
         if fd < 0 || fd as usize >= MAX_FD { return EBADF; }
         match self.entries[fd as usize].take() {
+            // The first three are the terminal when nothing else is there.
+            None if fd < 3 => 0,
             None    => EBADF,
             Some(e) => {
                 e.release();

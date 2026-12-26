@@ -18,6 +18,9 @@ impl FpuState {
         Self(s)
     }
 
+    /// Make an image that a program wrote loadable: the CPU refuses unknown MXCSR bits.
+    pub fn sanitize(&mut self) { self.0[26..28].fill(0); }
+
     /// Copy the CPU's registers into this image.
     #[inline]
     pub unsafe fn save(this: *mut Self) {

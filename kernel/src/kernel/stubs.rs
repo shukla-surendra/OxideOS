@@ -58,7 +58,7 @@ pub mod scheduler {
 
     pub fn task_count() -> usize { 0 }
 
-    pub fn output_drain_task(_idx: usize, _f: impl FnMut(&str)) {}
+    pub fn output_drain_task(_idx: usize, _f: impl FnOnce(&[u8])) {}
 }
 
 // ── programs (x86: proc/programs — embedded userspace binaries) ──────────────

@@ -137,30 +137,32 @@ Prefer to install manually? See `install_dep.sh` or the [dependency table](#depe
 - **Shared libraries**: position-independent programs, `.so` files and `dlopen`, through musl's own dynamic linker (test: `sharedtest`)
 - **Links between programs**: Unix sockets with descriptor passing, `epoll`, `eventfd`, `timerfd`, `memfd` and shared memory; see [docs/ipc.md](docs/ipc.md) (test: `ipctest`)
 - **Memory**: Physical frame allocator, `mmap` of memory and files (private copies), `mprotect`, real `munmap`, `brk/sbrk`
-- **Signals**: `sigaction`, `sigreturn`, trampoline page
+- **Signals**: handlers, masks, alternate stacks, real-time signals and timers as on Linux; see [docs/scheduler.md](docs/scheduler.md#signals) (test: `signaltest`)
+- **Packages**: `pkg` installs programs from Alpine Linux's repositories, signatures checked; see [docs/packages.md](docs/packages.md)
 
 ### Filesystems
 
 | Filesystem | Access | Mounted at |
 |-----------|--------|-----------|
-| ext2 | Read/write, persistent | `/` (and `/ext2`) |
+| ext2 | Read/write, persistent, symbolic and hard links | `/` (and `/ext2`) |
 | RamFS | Read/write, volatile | `/tmp`, and `/` when no ext2 disk is attached |
 | FAT16 | Read/write | `/disk` |
 | procfs | Read-only | `/proc` (`version`, `cpuinfo`, `meminfo`, `uptime`, `mounts`) |
 | diskfs | Read-only | `/store` (live view of on-disk records), `/diskinfo` |
-| VFS devices | — | `/dev/null`, `/dev/tty` |
+| VFS devices | — | `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom`, `/dev/tty` |
 
 ### Userspace Programs
 
 ```
-Shells:       sh (pipes, $VAR, export, redirection), bash
+Shells:       sh (pipes, quotes, $VAR, export, redirection), bash
 Coreutils:    ls cat ps cp mv rm mkdir pwd echo grep wc
               head tail sort sleep kill touch true false
 Network:      wget nc (netcat — TCP/UDP), ping
 Editor:       edit (nano-like)
 GUI apps:     terminal filemanager notepad sysmon browser textbrowser
-System:       install (live disk installer)
+System:       install (live disk installer), pkg (package installer)
 musl/C:       hello_musl musl_test threadtest sharedtest ipctest
+              disktest signaltest
 Interpreters: lua busybox (embedded), python3 (loaded from /disk at runtime)
 ```
 
@@ -184,16 +186,17 @@ OxideOS uses Linux x86-64 syscall numbers so musl-compiled binaries run without 
 
 ```
 read write open close stat fstat lstat poll lseek mmap mprotect munmap brk
-sigaction sigprocmask sigreturn ioctl readv writev access pipe sched_yield
+sigaction sigprocmask sigreturn sigsuspend sigaltstack setitimer ioctl readv writev access pipe sched_yield
 mremap madvise dup dup2 nanosleep getpid fork vfork execve exit waitpid
 kill uname fcntl fsync truncate ftruncate getdents64 getcwd chdir rename
-mkdir rmdir unlink readlink chmod fchmod chown fchown umask gettimeofday
+mkdir rmdir unlink link symlink readlink openat fstatat … chmod fchmod chown fchown umask gettimeofday
 getrlimit getrusage sysinfo getuid getgid getpgrp setsid getppid gettid
 arch_prctl set_tid_address clock_gettime exit_group pipe2 pread64 pwrite64
 socket bind connect listen accept accept4 sendto recvfrom sendmsg recvmsg
 shutdown socketpair getsockname getpeername getsockopt setsockopt fcntl dup3
 epoll_create1 epoll_ctl epoll_wait eventfd2 timerfd_create timerfd_settime
-memfd_create fallocate ppoll close_range … (+OxideOS-specific ≥400)
+memfd_create fallocate ppoll close_range … (+OxideOS's own: 400 and up through int 0x80,
+1400 and up through syscall)
 ```
 
 ---
@@ -600,7 +603,9 @@ See [docs/plan.md](docs/plan.md) for the full feature roadmap. Key upcoming mile
 - [x] Copy-on-write fork
 - [x] ext2 write support
 - [ ] Job control (`bg`, `fg`, `Ctrl+Z`)
-- [ ] Shared memory (`shm`) syscalls
+- [x] Shared memory (`memfd`, shared `mmap`; System V `shm` calls are missing)
+- [x] Package installer
+- [ ] Wayland display support for Linux programs
 - [ ] SMP (multi-core)
 
 ---
@@ -615,6 +620,8 @@ known limitations for each subsystem:
 - [docs/memory.md](docs/memory.md)
 - [docs/scheduler.md](docs/scheduler.md)
 - [docs/filesystem.md](docs/filesystem.md)
+- [docs/ipc.md](docs/ipc.md)
+- [docs/packages.md](docs/packages.md)
 
 For step-by-step "how it works" walkthroughs instead, see
 [docs/oxide_cocepts/](docs/oxide_cocepts/) and [docs/study/](docs/study/).

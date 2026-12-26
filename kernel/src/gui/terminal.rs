@@ -196,6 +196,10 @@ pub struct TerminalApp {
     fg_pid:           Option<u8>,
     /// Characters typed while a program is running (for visual echo only).
     passthrough_input: String,
+    /// The last line of the history is output that may go on.
+    line_open:         bool,
+    /// The start of a character or escape sequence whose rest is yet to come.
+    unfinished:        Vec<u8>,
     /// Lines scrolled back from the bottom (0 = follow tail).
     scroll_offset:    usize,
     /// When true the compositor (userspace terminal) owns this window's content
@@ -226,6 +230,8 @@ impl TerminalApp {
             passthrough_mode: false,
             fg_pid:           None,
             passthrough_input: String::new(),
+            line_open:         false,
+            unfinished:        Vec::new(),
             scroll_offset:    0,
             compositor_mode:  false,
             trimmed:          0,
@@ -323,17 +329,14 @@ impl TerminalApp {
         let was_compositor_fg = self.compositor_mode && self.fg_pid == Some(pid);
 
         // Final drain of any buffered output
-        let mut lines: Vec<String> = Vec::new();
-        crate::kernel::scheduler::output_drain_task(
-            (pid as usize).saturating_sub(1),
-            |line| lines.push(String::from(line)),
-        );
-        for line in &lines { self.push_line(line); }
+        crate::kernel::scheduler::output_drain_task((pid as usize).saturating_sub(1), |bytes| self.push_output(bytes));
 
+        // Children of the program in front are its own business.
+        let tell = !self.passthrough_mode || self.fg_pid == Some(pid);
         if self.fg_pid == Some(pid) {
             self.exit_passthrough();
         }
-        if exit_code != 0 {
+        if exit_code != 0 && tell {
             self.push_line(&format!("[pid {}] exited: {}", pid, exit_code));
         }
 
@@ -349,14 +352,13 @@ impl TerminalApp {
     /// Drain stdout from all running tasks into history. Returns true if any
     /// new output was flushed (so the caller can trigger a redraw).
     pub fn poll_task_outputs(&mut self) -> bool {
-        let mut lines: Vec<String> = Vec::new();
+        let mut any = false;
         for idx in 0..crate::kernel::scheduler::MAX_TASKS {
-            crate::kernel::scheduler::output_drain_task(idx, |line| {
-                lines.push(String::from(line));
+            crate::kernel::scheduler::output_drain_task(idx, |bytes| {
+                self.push_output(bytes);
+                any = true;
             });
         }
-        let any = !lines.is_empty();
-        for line in &lines { self.push_line(line); }
         any
     }
 
@@ -1292,7 +1294,8 @@ impl TerminalApp {
             }
 
             _ => {
-                self.push_line(&format!("unknown: {}  (try 'help')", command));
+                self.push_line(&format!("unknown: {}", command));
+                self.push_line("Try 'help', or 'sh' for the shell, which also runs installed programs.");
             }
         }
     }
@@ -1384,15 +1387,90 @@ impl TerminalApp {
                 while i < bytes.len() && !bytes[i].is_ascii_alphabetic() { i += 1; }
                 if i < bytes.len() { i += 1; }
             } else {
-                out.push(bytes[i] as char);
+                // The history is ASCII only, so it can be cut anywhere.
+                out.push(if bytes[i].is_ascii() { bytes[i] as char } else { '?' });
                 i += 1;
             }
         }
         out
     }
 
+    /// Output of a program, in whatever pieces it comes.
+    fn push_output(&mut self, bytes: &[u8]) {
+        let mut data = core::mem::take(&mut self.unfinished);
+        data.extend_from_slice(bytes);
+        self.scroll_offset = 0;
+        let mut at = 0;
+        while at < data.len() {
+            let rest = &data[at..];
+            let len = match rest[0] {
+                0x1b => match rest.get(1) {
+                    None => None,
+                    Some(b'[') => rest[2..].iter().position(|b| (0x40..=0x7e).contains(b)).map(|n| n + 3),
+                    // Window titles and the like, up to BEL or ESC \
+                    Some(b']') => rest.iter().position(|b| *b == 7).map(|n| n + 1)
+                        .or(rest.windows(2).position(|w| w == b"\x1b\\").map(|n| n + 2)),
+                    Some(_) => Some(2),
+                },
+                0xc0..=0xdf => Some(2),
+                0xe0..=0xef => Some(3),
+                0xf0..=0xf7 => Some(4),
+                _ => Some(1),
+            }.filter(|n| *n <= rest.len());
+            let Some(len) = len else {
+                // One that never ends is not worth waiting for.
+                if rest.len() < 256 { self.unfinished = rest.to_vec(); }
+                break;
+            };
+            match rest[0] {
+                0x1b => {}
+                b'\n' => {
+                    if !self.line_open { self.history.push(String::new()); }
+                    self.line_open = false;
+                }
+                // What follows writes over the line.
+                b'\r' => if self.line_open && !matches!(rest.get(1), None | Some(b'\n')) {
+                    if let Some(line) = self.history.last_mut() { line.clear(); }
+                },
+                8 => if self.line_open { if let Some(line) = self.history.last_mut() { line.pop(); } },
+                b'\t' => {
+                    let column = if self.line_open { self.history.last().map_or(0, |l| l.len()) } else { 0 };
+                    for _ in 0..8 - column % 8 { self.push_char(' '); }
+                }
+                0..=0x1f | 0x7f => {}
+                _ => {
+                    let c = core::str::from_utf8(&rest[..len]).ok().and_then(|s| s.chars().next());
+                    self.push_char(match c.unwrap_or('?') {
+                        c if c.is_ascii() => c,
+                        '─' | '━' | '═' | '╌' | '–' | '—' => '-',
+                        '│' | '┃' | '║' => '|',
+                        '\u{2500}'..='\u{257f}' => '+',
+                        '\u{a0}' => ' ',
+                        '‘' | '’' => '\'',
+                        '“' | '”' => '"',
+                        '•' | '·' => '*',
+                        _ => '?',
+                    });
+                }
+            }
+            at += len;
+        }
+        self.trim_history();
+    }
+
+    fn push_char(&mut self, c: char) {
+        if !self.line_open || self.history.last().is_none_or(|l| l.len() >= Self::MAX_CHARS) {
+            self.history.push(String::new());
+            self.line_open = true;
+        }
+        if let Some(line) = self.history.last_mut() { line.push(c); }
+    }
+
+    const MAX_CHARS: usize = 72;
+
     fn push_line(&mut self, raw: &str) {
-        const MAX_CHARS: usize = 72;
+        const MAX_CHARS: usize = TerminalApp::MAX_CHARS;
+        self.line_open = false;
 
         // 1. Strip ANSI escape codes
         let cleaned = Self::strip_ansi(raw);

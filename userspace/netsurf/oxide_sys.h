@@ -1,17 +1,18 @@
-/* OxideOS system calls the NetSurf port uses besides the Linux ones. */
+/* OxideOS system calls the NetSurf port uses besides the Linux ones: 1000
+ * and the kernel's number, since Linux has calls of its own from 400 on. */
 #ifndef OXIDE_SYS_H
 #define OXIDE_SYS_H
 
 enum {
-    OXIDE_GUI_CREATE = 425,
-    OXIDE_GUI_DESTROY = 426,
-    OXIDE_GUI_PRESENT = 429,
-    OXIDE_GUI_POLL_EVENT = 430,
-    OXIDE_GUI_GET_SIZE = 431,
-    OXIDE_DNS_RESOLVE = 435,
-    OXIDE_CLIPBOARD_SET = 436,
-    OXIDE_CLIPBOARD_GET = 437,
-    OXIDE_GUI_BLIT = 439,
+    OXIDE_GUI_CREATE = 1425,
+    OXIDE_GUI_DESTROY = 1426,
+    OXIDE_GUI_PRESENT = 1429,
+    OXIDE_GUI_POLL_EVENT = 1430,
+    OXIDE_GUI_GET_SIZE = 1431,
+    OXIDE_DNS_RESOLVE = 1435,
+    OXIDE_CLIPBOARD_SET = 1436,
+    OXIDE_CLIPBOARD_GET = 1437,
+    OXIDE_GUI_BLIT = 1439,
 };
 
 /* Returns the kernel's result as is: negative numbers are errors. */

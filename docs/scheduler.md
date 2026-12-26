@@ -89,5 +89,21 @@ threads that hand work to each other would wait for a screen frame every time.
 thread libraries guard the end of each stack. Other protection changes are
 accepted and ignored.
 
-Not done: running threads on more than one processor core, and
-`pthread_cancel`, which needs real-time signals.
+Not done: running threads on more than one processor core.
+
+## Signals
+
+`proc/signals.rs` (x86-64 only). A signal is noted in `Task::pending_signals` and
+acted on just before that task next runs, so there is one place where handlers
+start, whatever sent the signal.
+
+- The registers, FPU state included, are saved on the program's stack in Linux's
+  layout, because programs look into it and change it. What comes back through
+  `sigreturn` is therefore untrusted and is cleaned before use.
+- A signal ends a waiting system call with `EINTR`, or restarts it if the
+  handler has `SA_RESTART`.
+- A fault (bad address, division by zero, …) becomes a signal if the program
+  handles it; otherwise it ends the program.
+- `exec` resets handlers; `fork` copies them.
+
+Not done: stopping and continuing (`Ctrl+Z`, `SIGSTOP`), and `SIGPIPE`.

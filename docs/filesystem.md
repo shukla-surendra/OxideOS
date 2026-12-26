@@ -63,6 +63,16 @@ the VM loses nothing that was already written.
   released when a task exits. A file deleted while open is freed when its
   last descriptor closes.
 
+## Links and the block cache
+
+`rootfs::follow` resolves symbolic links before a path reaches ext2, so the
+functions in `ext2.rs` never follow one themselves.
+
+Changes gather in the block cache and are written at the end of each operation,
+in runs where blocks are neighbours. Nothing is pending between two system calls,
+but the drive may hold data in its own cache until `sync`. On x86-64 transfers use
+DMA where the controller offers it, and otherwise the CPU copies the data (PIO).
+
 ## Nothing writes to a disk it doesn't recognise
 
 `/store` used to format any disk that wasn't obviously something else. On a
@@ -97,12 +107,12 @@ ext2 filesystem, corrupting it.
 
 ## Current limitations
 
-- No symbolic links, hard links, or file locking on ext2 (separate, later
-  plan phases).
+- No file locking on ext2.
+- A file can have 64 MB on a disk with 1 KB blocks, 4 GB with 4 KB blocks.
 - ext2 has no journal. Writes are ordered so that losing power mid-operation
   should leak space rather than cross-link files in the common cases, but run
   `e2fsck` on the image after a crash.
-- An ext2 root is limited to 4 GB (32 block groups).
+- An ext2 root is limited to 1024 block groups: 128 GB with 4 KB blocks.
 - No per-process `/proc/PID/*` yet — procfs is system-wide only
   (`/proc/version`, `/proc/meminfo`, etc.).
 - File permissions (uid/gid/mode) are stored but not enforced —

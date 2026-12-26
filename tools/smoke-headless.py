@@ -193,6 +193,11 @@ def run(args):
         s.expect(b"ipctest: ALL OK", 60, "ipctest to pass")
         s.expect(PROMPT, 10, "prompt after ipctest")
 
+        step("signals: signaltest passes")
+        s.send(b"signaltest\r")
+        s.expect(b"signaltest: ALL OK", 60, "signaltest to pass")
+        s.expect(PROMPT, 10, "prompt after signaltest")
+
         step("threads: threadtest passes, Ctrl+C ends a program with threads")
         s.send(b"threadtest\r")
         s.expect(b"threadtest: ALL OK", 60, "threadtest to pass")

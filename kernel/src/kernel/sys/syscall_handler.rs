@@ -167,21 +167,47 @@ unsafe extern "C" fn syscall_handler_wrapper(ctx: *const TaskContext) -> i64 {
         if (&raw const SYSCALL_STACK as *const u64).read_volatile() != STACK_GUARD {
             panic!("system call stack overflow");
         }
-        let c = *ctx;
-        CURRENT_SYSCALL_CTX = Some(c);
-        if let Some(result) = super::linux::call(&c) {
-            CURRENT_SYSCALL_CTX = None;
-            return result;
+        let mut c = *ctx;
+        // preadv2 and pwritev2, which musl uses for pwrite, are another of the
+        // reads and writes unless they ask for something special. RWF_NOAPPEND
+        // (0x20) is how our pwrite is anyway.
+        if let 327 | 328 = c.rax && c.r9 & !0x20 == 0 {
+            let write = c.rax - 327;
+            if c.r10 as i64 == -1 {
+                c.rax = 19 + write;
+            } else if c.rdx == 1 && crate::kernel::paging_allocator::user_can_access(c.rsi, 16) {
+                let [ptr, len] = (c.rsi as *const [u64; 2]).read_unaligned();
+                (c.rax, c.rsi, c.rdx) = (17 + write, ptr, len);
+            }
         }
+        CURRENT_SYSCALL_CTX = Some(c);
+        let result = dispatch(&c);
+        CURRENT_SYSCALL_CTX = None;
+        crate::kernel::proc::signals::after_call(&c, result);
+        result
+    }
+}
+
+unsafe fn dispatch(c: &TaskContext) -> i64 {
+    unsafe {
+        if let Some(result) = super::linux::call(c).or_else(|| crate::kernel::proc::signals::call(c)) { return result; }
         // Linux's sleep calls take a timespec; see `Syscall::Nanosleep`.
         const NANOSLEEP: u64 = 440;
         if c.rax == 9 {
             // Six arguments, one more than `handle_syscall` takes.
-            let addr = super::syscall::linux_mmap(c.rdi, c.rsi, c.rdx, c.r10, c.r8 as i32, c.r9);
-            CURRENT_SYSCALL_CTX = None;
-            return addr;
+            return super::syscall::linux_mmap(c.rdi, c.rsi, c.rdx, c.r10, c.r8 as i32, c.r9);
         }
         let result = match c.rax {
+            // OxideOS's own calls start at 400, where Linux has others by now:
+            // its pidfd_open is our InstallBegin. Programs that enter here find
+            // ours 1000 higher.
+            n @ 400..1000 => {
+                SERIAL_PORT.write_str("[sys] no such Linux call: ");
+                SERIAL_PORT.write_decimal(n as u32);
+                SERIAL_PORT.write_str("\n");
+                SyscallResult::err(-38) // ENOSYS
+            }
+            n @ 1400..2000 => handle_syscall(n - 1000, c.rdi, c.rsi, c.rdx, c.r10, c.r8),
             // chdir(path) and mkdir(path, mode); ours take the path's length
             80 | 83 => match super::syscall::user_string(c.rdi) {
                 Some(path) => handle_syscall(c.rax, c.rdi, path.len() as u64, 0, 0, 0),
@@ -202,7 +228,6 @@ unsafe extern "C" fn syscall_handler_wrapper(ctx: *const TaskContext) -> i64 {
             }
             _ => handle_syscall(c.rax, c.rdi, c.rsi, c.rdx, c.r10, c.r8),
         };
-        CURRENT_SYSCALL_CTX = None;
         result.value
     }
 }

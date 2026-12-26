@@ -681,6 +681,14 @@ pub fn exec_args(path: &str, args: &str) -> i64 {
     }
 }
 
+/// Execute the program at `path` with exactly these arguments, which may be
+/// empty or have blanks in them. Only returns on error.
+pub fn exec_argv(path: &str, args: &[alloc::string::String]) -> i64 {
+    let mut joined = alloc::string::String::new();
+    for a in args { joined.push_str(a); joined.push('\0'); }
+    exec_args(path, &joined)
+}
+
 /// Longest path, in bytes, that `open`, `stat` and `chdir` accept.
 const PATH_MAX: usize = 512;
 
