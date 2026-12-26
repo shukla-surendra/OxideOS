@@ -53,15 +53,19 @@ pub enum TaskState {
     WaitingForMsg(u32, u64), // blocking msgrcv: (queue_id, user msg_out ptr)
     /// Blocked in FUTEX_WAIT on this key, until this tick.
     Futex(FutexKey, u64),
+    /// Waiting for something `wake_event_waiters` announces, until this tick.
+    /// Then the task makes its system call again.
+    Event(u64),
     /// The first thread of a process ended, with this code; others still run.
     ThreadDone(i64),
     Dead(i64),               // exit code (pages already freed)
 }
 
 /// What a futex address stands for: a process (its slot) and an address in it,
-/// or a shared memory segment and an offset, equal in every process.
+/// or a shared memory segment and an offset, equal in every process. Memory
+/// from `mmap` that processes share goes by its physical address.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum FutexKey { Private(usize, u64), Shared(u32, u64) }
+pub enum FutexKey { Private(usize, u64), Shared(u32, u64), Physical(u64) }
 
 impl TaskState {
     pub fn exit_code(self) -> Option<i64> {
@@ -150,6 +154,8 @@ pub struct Task {
     /// For a task in `TaskState::Futex`: when it came, and its wake-up bits.
     futex_seq:      u64,
     futex_bits:     u32,
+    /// Deadline of the call the task is making again after `wait_for_event`.
+    pub resume:     Option<Resume>,
     /// PID of the parent that fork'd this task; 0 = no parent.
     pub parent_pid: u8,
     /// Process group ID. 0 means "same as pid" (set on first use).
@@ -211,6 +217,7 @@ impl Task {
             clear_tid:  0,
             futex_seq:  0,
             futex_bits: 0,
+            resume:     None,
             parent_pid: 0,
             pgid:       0,
             fs_base:    0,
@@ -323,7 +330,7 @@ pub fn task_infos() -> [TaskInfo; MAX_TASKS] {
                 name:     t.name,
                 name_len: t.name_len,
                 state:    match t.state {
-                    TaskState::Futex(..) | TaskState::ThreadDone(_) => TaskState::Sleeping(0),
+                    TaskState::Futex(..) | TaskState::Event(_) | TaskState::ThreadDone(_) => TaskState::Sleeping(0),
                     other => other,
                 },
             };
@@ -358,6 +365,7 @@ pub unsafe fn spawn(code: &[u8], name: &str) -> Result<u8, &'static str> {
     (*task).leader          = slot;
     (*task).killed_by       = 0;
     (*task).clear_tid       = 0;
+    (*task).resume          = None;
     (*task).parent_pid      = 0;
     (*task).pgid            = 0;
     (*task).fs_base         = 0;
@@ -514,7 +522,7 @@ unsafe fn run_next() -> Option<(u8, i64)> {
 
     // Wake sleeping tasks.
     for i in 0..MAX_TASKS {
-        if let TaskState::Sleeping(wake) = (*sched).tasks[i].state {
+        if let TaskState::Sleeping(wake) | TaskState::Event(wake) = (*sched).tasks[i].state {
             if now >= wake { (*sched).tasks[i].state = TaskState::Ready; }
         }
         if let TaskState::Futex(_, until) = (*sched).tasks[i].state {
@@ -747,14 +755,21 @@ unsafe fn queue_signal(i: usize, signum: u8) {
     (*task).pending_signals |= bit;
     match (*task).state {
         TaskState::Sleeping(_) => (*task).state = TaskState::Ready,
-        TaskState::Futex(..) => {
+        TaskState::Futex(..) | TaskState::Event(_) => {
             // Only a signal that does something interrupts the wait.
             let ignored = match (*sched).tasks[(*task).leader].signal_handlers[signum as usize] {
                 SIG_IGN => true,
                 SIG_DFL => matches!(signum, SIGCHLD | SIGCONT),
                 _ => false,
             };
-            if !ignored && (*task).signal_mask & bit == 0 { wake_futex_task(i, EINTR); }
+            if ignored || (*task).signal_mask & bit != 0 { return; }
+            // Calls that wait for a set of descriptors end; reads and the like
+            // are made again.
+            let ends = !matches!((*task).state, TaskState::Event(_))
+                || matches!((*task).ctx.rax, 7 | 23 | 232 | 270 | 271 | 281);
+            if !ends { (*task).state = TaskState::Ready; return; }
+            if let TaskState::Event(_) = (*task).state { (*task).ctx.rip += 2; (*task).resume = None; }
+            wake_futex_task(i, EINTR);
         }
         _ => {}
     }
@@ -765,12 +780,40 @@ pub fn on_ramfs_inode_removed(idx: usize) {
     for task in unsafe { (*(&raw mut SCHED)).tasks.iter_mut() } {
         task.fd_table.on_inode_removed(idx);
     }
+    crate::kernel::kobj::on_inode_removed(idx);
 }
 
 /// Forcibly terminate the task with the given pid (sends SIGKILL).
 /// Kept for backward compatibility; callers can also use `send_signal`.
 pub unsafe fn kill(pid: u8) -> bool {
     unsafe { send_signal(pid, SIGKILL) }
+}
+
+/// The call a task was making when it began to wait, by where it returns to and
+/// the stack pointer, the tick at which the call gives up, and how many bytes
+/// it has sent already.
+#[derive(Clone, Copy)]
+pub struct Resume { pub rip: u64, pub rsp: u64, pub deadline: u64, pub done: usize }
+
+/// Let the running task wait until something happens to a pipe or a kernel
+/// object, or until the tick `until`; then it makes its system call again.
+/// `deadline` is when the whole call gives up, and `done` what it has sent, for
+/// the next attempt to know.
+pub unsafe fn wait_for_event(until: u64, deadline: u64, done: usize, mut ctx: TaskContext) -> ! {
+    let task = &raw mut (*(&raw mut SCHED)).tasks[CURRENT_TASK_IDX];
+    (*task).resume = Some(Resume { rip: ctx.rip, rsp: ctx.rsp, deadline, done });
+    ctx.rip -= 2; // back to the `syscall` or `int 0x80` instruction
+    (*task).ctx    = ctx;
+    (*task).state  = TaskState::Event(until);
+    crate::kernel::user_mode::exit_to_kernel(EXIT_SLEEPING)
+}
+
+/// Something that a task may be waiting for has happened. They all look again:
+/// there are few, and it saves keeping track of who waits for what.
+pub fn wake_event_waiters() {
+    for task in unsafe { (*(&raw mut SCHED)).tasks.iter_mut() } {
+        if let TaskState::Event(_) = task.state { task.state = TaskState::Ready; }
+    }
 }
 
 /// Deliver any pending signals for the task at `idx`.
@@ -933,6 +976,7 @@ pub unsafe fn fork_task(
     (*child).leader     = child_slot;
     (*child).killed_by  = 0;
     (*child).clear_tid  = 0;
+    (*child).resume     = None;
     (*child).parent_pid = parent_pid;
     (*child).pgid       = (*sched).tasks[parent_idx].pgid; // inherit parent's pgid
     (*child).heap_end   = parent_heap;
@@ -1094,7 +1138,10 @@ pub unsafe fn futex_key(addr: u64) -> FutexKey {
         let len = (crate::kernel::shm::segment_pages(a.shmid) * PAGE_SIZE) as u64;
         if addr - a.vaddr < len { return FutexKey::Shared(a.shmid as u32, addr - a.vaddr); }
     }
-    FutexKey::Private(CURRENT_PROC_IDX, addr)
+    match paging_allocator::shared_frame_at(addr) {
+        Some(frame) => FutexKey::Physical(frame + addr % PAGE_SIZE as u64),
+        None => FutexKey::Private(CURRENT_PROC_IDX, addr),
+    }
 }
 
 /// Block the running task until it is woken with one of `bits`, or until the
@@ -1202,7 +1249,7 @@ pub fn task_count() -> usize {
         (0..MAX_TASKS).filter(|&i| matches!((*sched).tasks[i].state,
             TaskState::Ready | TaskState::Running
             | TaskState::Sleeping(_) | TaskState::Waiting(_)
-            | TaskState::WaitingForMsg(_, _) | TaskState::Futex(..)
+            | TaskState::WaitingForMsg(_, _) | TaskState::Futex(..) | TaskState::Event(_)
             | TaskState::ThreadDone(_)) && !is_extra_thread(i)).count()
     }
 }

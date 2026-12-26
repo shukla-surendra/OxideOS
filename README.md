@@ -135,6 +135,7 @@ Prefer to install manually? See `install_dep.sh` or the [dependency table](#depe
 - **Threads**: Linux-compatible `clone` and `futex`, so pthreads from musl work (test: `threadtest`)
 - **Processes**: copy-on-write `fork` / `exec` / `waitpid` / `exit`, ELF64 loader, argv/envp (SysV ABI)
 - **Shared libraries**: position-independent programs, `.so` files and `dlopen`, through musl's own dynamic linker (test: `sharedtest`)
+- **Links between programs**: Unix sockets with descriptor passing, `epoll`, `eventfd`, `timerfd`, `memfd` and shared memory; see [docs/ipc.md](docs/ipc.md) (test: `ipctest`)
 - **Memory**: Physical frame allocator, `mmap` of memory and files (private copies), `mprotect`, real `munmap`, `brk/sbrk`
 - **Signals**: `sigaction`, `sigreturn`, trampoline page
 
@@ -159,7 +160,7 @@ Network:      wget nc (netcat — TCP/UDP), ping
 Editor:       edit (nano-like)
 GUI apps:     terminal filemanager notepad sysmon browser textbrowser
 System:       install (live disk installer)
-musl/C:       hello_musl musl_test threadtest sharedtest
+musl/C:       hello_musl musl_test threadtest sharedtest ipctest
 Interpreters: lua busybox (embedded), python3 (loaded from /disk at runtime)
 ```
 
@@ -189,7 +190,10 @@ kill uname fcntl fsync truncate ftruncate getdents64 getcwd chdir rename
 mkdir rmdir unlink readlink chmod fchmod chown fchown umask gettimeofday
 getrlimit getrusage sysinfo getuid getgid getpgrp setsid getppid gettid
 arch_prctl set_tid_address clock_gettime exit_group pipe2 pread64 pwrite64
-socket bind connect listen accept sendto recvfrom … (+OxideOS-specific ≥400)
+socket bind connect listen accept accept4 sendto recvfrom sendmsg recvmsg
+shutdown socketpair getsockname getpeername getsockopt setsockopt fcntl dup3
+epoll_create1 epoll_ctl epoll_wait eventfd2 timerfd_create timerfd_settime
+memfd_create fallocate ppoll close_range … (+OxideOS-specific ≥400)
 ```
 
 ---
@@ -293,7 +297,7 @@ OxideOS/
 │           ├── fs/              # vfs, ramfs, fat, ext2, procfs, diskfs, mbr
 │           ├── drivers/         # ata, pic, timer, keyboard, serial
 │           │   └── net/         # rtl8139, e1000, pcnet, smoltcp glue, dns
-│           ├── ipc/             # pipes, shared memory
+│           ├── ipc/             # pipes, shared memory, Unix sockets, epoll
 │           └── arch/            # gdt, idt, interrupts
 ├── userspace/                   # Rust userspace crates (workspace)
 │   ├── oxide-rt/                # no_std syscall wrappers

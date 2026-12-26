@@ -184,6 +184,11 @@ def run(args):
         s.expect(b"sharedtest: ALL OK", 60, "sharedtest to pass")
         s.expect(PROMPT, 10, "prompt after sharedtest")
 
+        step("sockets, epoll, shared memory: ipctest passes")
+        s.send(b"ipctest\r")
+        s.expect(b"ipctest: ALL OK", 60, "ipctest to pass")
+        s.expect(PROMPT, 10, "prompt after ipctest")
+
         step("threads: threadtest passes, Ctrl+C ends a program with threads")
         s.send(b"threadtest\r")
         s.expect(b"threadtest: ALL OK", 60, "threadtest to pass")

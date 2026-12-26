@@ -169,6 +169,10 @@ unsafe extern "C" fn syscall_handler_wrapper(ctx: *const TaskContext) -> i64 {
         }
         let c = *ctx;
         CURRENT_SYSCALL_CTX = Some(c);
+        if let Some(result) = super::linux::call(&c) {
+            CURRENT_SYSCALL_CTX = None;
+            return result;
+        }
         // Linux's sleep calls take a timespec; see `Syscall::Nanosleep`.
         const NANOSLEEP: u64 = 440;
         if c.rax == 9 {
@@ -178,9 +182,6 @@ unsafe extern "C" fn syscall_handler_wrapper(ctx: *const TaskContext) -> i64 {
             return addr;
         }
         let result = match c.rax {
-            // pipe(int fds[2]) and pipe2(fds, flags); ours takes two pointers
-            22  => handle_syscall(22, c.rdi, c.rdi.wrapping_add(4), 0, 0, 0),
-            293 => handle_syscall(293, c.rdi, c.rdi.wrapping_add(4), c.rsi, 0, 0),
             // chdir(path) and mkdir(path, mode); ours take the path's length
             80 | 83 => match super::syscall::user_string(c.rdi) {
                 Some(path) => handle_syscall(c.rax, c.rdi, path.len() as u64, 0, 0, 0),

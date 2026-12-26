@@ -77,7 +77,7 @@ pub use arch::aarch64::psci as shutdown;
 #[cfg(target_arch = "aarch64")]
 pub use stubs::{
     ata, disk_store, diskfs, ext2, fat, fs, interrupts,
-    mbr, net, pipe, programs, scheduler, stdin, syscall, user_mode,
+    kobj, mbr, net, pipe, programs, scheduler, stdin, syscall, user_mode,
 };
 #[cfg(all(target_arch = "aarch64", feature = "gui"))]
 pub use stubs::{compositor, gui_proc};
@@ -117,6 +117,8 @@ pub use proc::tty;
 // ipc/ (ipc::Message etc. are re-exported at the ipc module level via ipc/mod.rs)
 #[cfg(target_arch = "x86_64")]
 pub use ipc::pipe;
+#[cfg(target_arch = "x86_64")]
+pub use ipc::kobj;
 #[cfg(target_arch = "x86_64")]
 pub use ipc::shm;
 #[cfg(target_arch = "x86_64")]

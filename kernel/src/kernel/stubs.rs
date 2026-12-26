@@ -118,6 +118,13 @@ pub mod pipe {
     pub unsafe fn close(_fd: i32) -> i64 { 0 }
 }
 
+pub mod kobj {
+    pub fn addref(_id: i32) {}
+    pub fn release(_id: i32) {}
+    pub unsafe fn write(_id: i32, _data: &[u8]) -> i64 { -9 }
+    pub unsafe fn read(_id: i32, _buf: &mut [u8]) -> i64 { -9 }
+}
+
 #[path = "fs/ext2.rs"]
 pub mod ext2;
 
