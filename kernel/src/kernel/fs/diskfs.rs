@@ -39,7 +39,8 @@ pub fn populate() {
     push_str(&mut info, "ATA Drives:\n");
     let labels = ["disk0 (primary master)",  "disk1 (primary slave)",
                   "disk2 (secondary master)","disk3 (secondary slave)"];
-    let mounts = ["/disk", "(no mount)", "/ext2", "(no mount)"];
+    let ext2 = crate::kernel::ext2::is_ready();
+    let mounts = ["/disk", "(no mount)", "(no mount)", if ext2 { "/" } else { "(no mount)" }];
     for i in 0..4usize {
         push_str(&mut info, "  ");
         push_str(&mut info, labels[i]);
@@ -71,9 +72,12 @@ pub fn populate() {
     push_str(&mut info, "\n");
 
     push_str(&mut info, "\nMount Points:\n");
-    push_str(&mut info, "  /        ramfs  (volatile, cleared on reboot)\n");
+    push_str(&mut info, if ext2 {
+        "  /        ext2   (persistent, also at /ext2)\n  /tmp     ramfs  (volatile, cleared on reboot)\n"
+    } else {
+        "  /        ramfs  (volatile, cleared on reboot; no ext2 disk found)\n"
+    });
     push_str(&mut info, "  /disk    fat16  (persistent, primary disk)\n");
-    push_str(&mut info, "  /ext2    ext2   (read-only, secondary disk)\n");
     push_str(&mut info, "  /store   oxds   (persistent record store, primary disk)\n");
     push_str(&mut info, "  /dev     devfs  (devices: null, tty)\n");
     push_str(&mut info, "  /proc    procfs (runtime info: uptime, meminfo, ...)\n");

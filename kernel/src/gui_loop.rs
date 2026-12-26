@@ -16,7 +16,8 @@ use core::ptr;
 
 use crate::gui::graphics::{Graphics, BackgroundStyle};
 use crate::gui::window_manager::WindowManager;
-use crate::gui::{colors, terminal, notepad, widgets, mouse, clipboard};
+use crate::gui::{colors, terminal, notepad, widgets, mouse, clipboard, fileops};
+use crate::gui::file_manager::{Action as FileAction, FileManager};
 use crate::gui::launcher::LauncherApp;
 use crate::gui::start_menu::StartMenu;
 use crate::gui::overview::Overview;
@@ -88,6 +89,7 @@ pub unsafe fn run_gui_with_mouse(
     let mut last_cursor_pos   = (-1i64, -1i64);
     let mut saved_pixels      = [[0u32; 11]; 19];
     let mut last_left_button  = false;
+    let mut pressed_again     = false;
     let mut last_right_button = false;
     let mut needs_redraw      = true;
     let mut terminal_dirty    = false;
@@ -97,6 +99,7 @@ pub unsafe fn run_gui_with_mouse(
     let mut terminals: Vec<terminal::TerminalApp> = Vec::new();
     terminals.push(terminal::TerminalApp::new(terminal_window_id));
     let mut notepads:      Vec<notepad::NotepadApp> = Vec::new();
+    let mut file_managers: Vec<FileManager> = Vec::new();
     let mut launcher_app   = LauncherApp::new();
     let mut start_menu     = StartMenu::new();
     let mut overview       = Overview::new();
@@ -129,8 +132,13 @@ pub unsafe fn run_gui_with_mouse(
         let cursor_pos   = mouse::get_mouse_position();
         // A press latched since the last frame counts even if the button is
         // already up again, so a click is never lost to a slow frame.
-        let left_button  = mouse::is_mouse_button_pressed(mouse::MouseButton::Left)
-            || (mouse::take_left_press() && !last_left_button);
+        // Released and pressed again since the last frame, as in a double click
+        // while drawing is slow: show the release now and the press next frame.
+        let new_press    = mouse::take_left_press();
+        let press_again  = new_press && last_left_button;
+        let left_button  = !press_again && (new_press || pressed_again
+            || mouse::is_mouse_button_pressed(mouse::MouseButton::Left));
+        pressed_again = press_again;
         let right_button = mouse::is_mouse_button_pressed(mouse::MouseButton::Right);
 
         let focused_id = unsafe { (*wm).get_focused() };
@@ -139,6 +147,13 @@ pub unsafe fn run_gui_with_mouse(
         for np in notepads.iter_mut() {
             let focused = Some(np.window_id()) == focused_id;
             if np.process_input(focused) { terminal_dirty = true; }
+        }
+        let mut file_action = FileAction::None;
+        for fm in file_managers.iter_mut() {
+            match fm.process_input(Some(fm.window_id()) == focused_id) {
+                FileAction::None => {}
+                action => { needs_redraw = true; file_action = action; }
+            }
         }
         for term in terminals.iter_mut() {
             let focused = !focused_is_notepad && Some(term.window_id()) == focused_id;
@@ -188,7 +203,10 @@ pub unsafe fn run_gui_with_mouse(
                 if start_menu.handle_mouse_move(mx as u64, my as u64) { needs_redraw = true; }
                 if launcher_app.handle_mouse_move(mx as u64, my as u64, screen_h) { needs_redraw = true; }
                 for np in notepads.iter_mut() {
-                    if np.handle_mouse_move(mx as u64, my as u64, unsafe { &*wm }) { needs_redraw = true; }
+                    if np.handle_mouse_move(mx as u64, my as u64, left_button, unsafe { &*wm }) { needs_redraw = true; }
+                }
+                for fm in file_managers.iter_mut() {
+                    if fm.mouse_move(mx as u64, my as u64, left_button, unsafe { &*wm }) { needs_redraw = true; }
                 }
                 // Extend a terminal text selection while the button is held.
                 if left_button {
@@ -231,7 +249,7 @@ pub unsafe fn run_gui_with_mouse(
                 } else if overview.is_visible() {
                     let (_, _) = overview.handle_click(mx64, my64, unsafe { &mut *wm }, screen_w, screen_h);
                     if let Some(closed_id) = overview.take_last_closed() {
-                        handle_window_close(closed_id, &mut terminals, &mut notepads, terminal_window_id);
+                        handle_window_close(closed_id, &mut terminals, &mut notepads, &mut file_managers, terminal_window_id);
                     }
                     needs_redraw = true;
                 } else if quick_settings.visible {
@@ -251,7 +269,7 @@ pub unsafe fn run_gui_with_mouse(
                         quick_settings.close(); start_menu.close();
                         needs_redraw = true;
                     } else if let Some(name) = prog_name {
-                        spawn_program(name, &mut terminals, &mut notepads, graphics, unsafe { &mut *wm });
+                        spawn_program(name, &mut terminals, &mut notepads, &mut file_managers, graphics, unsafe { &mut *wm });
                         notifications.push(name, "Application started", 0xFF26A269);
                         needs_redraw = true;
                     } else if sm_action == 1 { shutdown::poweroff();
@@ -259,7 +277,7 @@ pub unsafe fn run_gui_with_mouse(
                     } else if sm_consumed { needs_redraw = true;
                     } else if launcher_app.visible {
                         if let Some(prog) = launcher_app.handle_click(mx64, my64, screen_h) {
-                            spawn_program(prog, &mut terminals, &mut notepads, graphics, unsafe { &mut *wm });
+                            spawn_program(prog, &mut terminals, &mut notepads, &mut file_managers, graphics, unsafe { &mut *wm });
                             notifications.push(prog, "Application started", 0xFF26A269);
                         }
                         needs_redraw = true;
@@ -279,12 +297,19 @@ pub unsafe fn run_gui_with_mouse(
                         }
                         if let Some(exit_wid) = np_exit_id {
                             unsafe { (*wm).remove_window(exit_wid); }
-                            handle_window_close(exit_wid, &mut terminals, &mut notepads, terminal_window_id);
+                            handle_window_close(exit_wid, &mut terminals, &mut notepads, &mut file_managers, terminal_window_id);
                         }
                         if !np_consumed {
                             let consumed = unsafe { (*wm).handle_context_menu_click(mx64, my64) };
                             if !consumed {
+                                // Looked up first: the click may move or resize windows.
+                                let pressed = content_window_at(unsafe { &*wm }, mx64, my64);
                                 unsafe { (*wm).handle_click(mx64, my64); }
+                                if !unsafe { (*wm).is_dragging() } {
+                                    if let Some(fm) = file_managers.iter_mut().find(|f| Some(f.window_id()) == pressed) {
+                                        file_action = fm.click(mx64, my64);
+                                    }
+                                }
                                 // A press on a terminal's text starts a selection
                                 // (the click above has already focused it).
                                 if !unsafe { (*wm).is_dragging() } {
@@ -299,7 +324,7 @@ pub unsafe fn run_gui_with_mouse(
                                     calendar.toggle(); quick_settings.close(); start_menu.close();
                                 }
                                 if let Some(closed) = unsafe { (*wm).take_closed_window() } {
-                                    handle_window_close(closed, &mut terminals, &mut notepads, terminal_window_id);
+                                    handle_window_close(closed, &mut terminals, &mut notepads, &mut file_managers, terminal_window_id);
                                 }
                             }
                             needs_redraw = true;
@@ -335,11 +360,34 @@ pub unsafe fn run_gui_with_mouse(
                 }
             }
             if right_button && !last_right_button {
-                unsafe { (*wm).handle_right_click(mx as u64, my as u64); }
+                let (mx64, my64) = (mx as u64, my as u64);
+                unsafe { (*wm).handle_right_click(mx64, my64); }
+                let pressed = content_window_at(unsafe { &*wm }, mx64, my64);
+                if let Some(fm) = file_managers.iter_mut().find(|f| Some(f.window_id()) == pressed) {
+                    unsafe { (*wm).bring_to_front(fm.window_id()); }
+                    fm.right_click(mx64, my64);
+                }
                 needs_redraw = true;
             }
             last_left_button  = left_button;
             last_right_button = right_button;
+        }
+
+        if let FileAction::OpenFile(path) = file_action {
+            // Check first, so a file Notepad can't edit doesn't leave an empty window.
+            let opened = fileops::read(&path).ok_or("The file can't be read")
+                .and_then(|data| notepad::NotepadApp::check(&data))
+                .and_then(|()| {
+                    let before = notepads.len();
+                    spawn_program("notepad", &mut terminals, &mut notepads, &mut file_managers, graphics, unsafe { &mut *wm });
+                    if notepads.len() == before { return Err("Too many windows are open"); }
+                    notepads.last_mut().map_or(Ok(()), |np| np.open_path(&path))
+                });
+            if let Err(e) = opened {
+                let focused = unsafe { (*wm).get_focused() };
+                if let Some(fm) = file_managers.iter_mut().find(|f| Some(f.window_id()) == focused) { fm.show_error(e); }
+            }
+            needs_redraw = true;
         }
 
         if let Some(n) = clipboard::take_copy_notice() {
@@ -357,7 +405,7 @@ pub unsafe fn run_gui_with_mouse(
         // when userspace (GUI-proc) windows are present, since it doesn't repaint
         // the background or windows beneath them. Escalate to a full redraw so the
         // interleaved z-order compositing runs.
-        if terminal_dirty && unsafe { gui_proc::has_active_windows() } {
+        if terminal_dirty && (!file_managers.is_empty() || unsafe { gui_proc::has_active_windows() }) {
             needs_redraw = true;
         }
 
@@ -394,6 +442,9 @@ pub unsafe fn run_gui_with_mouse(
                 }
                 for np in notepads.iter_mut() {
                     if np.window_id() == wid { np.draw(graphics, unsafe { &*wm }); break; }
+                }
+                for fm in file_managers.iter_mut() {
+                    if fm.window_id() == wid { fm.draw(graphics, unsafe { &*wm }); break; }
                 }
                 if wid == sysinfo_window_id {
                     unsafe { draw_sysinfo_panel(graphics, &*wm, sysinfo_window_id, &net_probe); }
@@ -483,6 +534,7 @@ fn handle_window_close(
     closed_id: usize,
     terminals: &mut Vec<terminal::TerminalApp>,
     notepads:  &mut Vec<notepad::NotepadApp>,
+    file_managers: &mut Vec<FileManager>,
     terminal_window_id: usize,
 ) {
     if unsafe { gui_proc::is_proc_window(closed_id as u32) } {
@@ -493,6 +545,7 @@ fn handle_window_close(
     }
     terminals.retain(|t| t.window_id() != closed_id);
     notepads.retain(|n| n.window_id() != closed_id);
+    file_managers.retain(|f| f.window_id() != closed_id);
     if closed_id == terminal_window_id { unsafe { compositor::disable(); } }
 }
 
@@ -500,6 +553,7 @@ fn spawn_program(
     name: &str,
     terminals: &mut Vec<terminal::TerminalApp>,
     notepads:  &mut Vec<notepad::NotepadApp>,
+    file_managers: &mut Vec<FileManager>,
     graphics: &Graphics,
     wm: &mut WindowManager,
 ) {
@@ -511,6 +565,19 @@ fn spawn_program(
         if let Some(wid) = wm.add_window(widgets::Window::new(160 + offset, 70 + offset, win_w, win_h, "Notepad")) {
             wm.set_focused(Some(wid));
             notepads.push(notepad::NotepadApp::new(wid));
+        }
+        return;
+    }
+
+    if name == "filemanager" {
+        let (w, h) = graphics.get_dimensions();
+        let offset = (file_managers.len() as u64).min(4) * 24;
+        let win_w  = (w * 76 / 100).min(1440);
+        let win_h  = (h * 74 / 100).min(860);
+        let (x, y) = ((w - win_w) / 2 + offset, 64 + (h - 64 - win_h) / 3 + offset);
+        if let Some(wid) = wm.add_window(widgets::Window::new(x, y, win_w, win_h, "Files")) {
+            wm.set_focused(Some(wid));
+            file_managers.push(FileManager::new(wid));
         }
         return;
     }
@@ -532,6 +599,13 @@ fn spawn_program(
     } else {
         let _ = unsafe { scheduler::spawn(code, name) };
     }
+}
+
+/// The topmost window at a point, if the point is in its content rather than
+/// its title bar.
+fn content_window_at(wm: &WindowManager, mx: u64, my: u64) -> Option<usize> {
+    let id = wm.window_at(mx, my)?;
+    (my >= wm.get_window(id)?.y + 34).then_some(id)
 }
 
 /// Sync the compositor clip rect to the terminal window's content area.

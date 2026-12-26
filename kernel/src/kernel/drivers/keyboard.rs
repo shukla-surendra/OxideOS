@@ -65,6 +65,7 @@ pub enum ArrowKey {
     Right,
     PageUp,
     PageDown,
+    Delete,
 }
 
 static mut KEY_CALLBACK:       Option<KeyCallback>      = None;
@@ -157,13 +158,16 @@ pub unsafe fn poll() {
     }
 }
 
-/// Polling entry point on aarch64: drain pending virtio-input events.  The
-/// virtio driver dispatches keyboard events back into `process_scancode` and
+/// Polling entry point on aarch64: drain pending virtio and USB input.  The
+/// drivers dispatch keyboard events back into `process_scancode` and
 /// mouse events into the cursor/button state, so this single call services
 /// every input device.
 #[cfg(target_arch = "aarch64")]
 pub unsafe fn poll() {
-    unsafe { crate::kernel::arch::aarch64::virtio_input::poll(); }
+    unsafe {
+        crate::kernel::arch::aarch64::virtio_input::poll();
+        crate::kernel::arch::aarch64::xhci::poll();
+    }
 }
 
 // ============================================================================
@@ -186,6 +190,8 @@ pub unsafe fn process_scancode(scancode: u8) {
 
                 if let Some(decoded) = kb.process_keyevent(key_event) {
                     match decoded {
+                        // The layout reports Delete as DEL; it is a navigation key here.
+                        DecodedKey::Unicode('\x7F') => dispatch_raw_key(KeyCode::Delete),
                         DecodedKey::Unicode(c) => dispatch_unicode(c),
                         DecodedKey::RawKey(kc) => dispatch_raw_key(kc),
                     }
@@ -348,6 +354,7 @@ unsafe fn dispatch_raw_key(kc: KeyCode) {
                     KeyCode::ArrowRight => Some(ArrowKey::Right),
                     KeyCode::PageUp     => Some(ArrowKey::PageUp),
                     KeyCode::PageDown   => Some(ArrowKey::PageDown),
+                    KeyCode::Delete     => Some(ArrowKey::Delete),
                     _                   => None,
                 };
                 if let Some(a) = arrow {

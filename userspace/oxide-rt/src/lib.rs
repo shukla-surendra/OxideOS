@@ -500,13 +500,13 @@ pub fn msgq_len(id: u32) -> i64 {
     unsafe { raw::syscall1(sys::MSGQ_LEN, id as u64) }
 }
 
-/// Print raw bytes to the console.
+/// Print raw bytes to stdout: the console, unless redirected or piped.
 #[inline]
 pub fn print_bytes(s: &[u8]) {
-    unsafe { raw::syscall2(sys::PRINT, s.as_ptr() as u64, s.len() as u64) };
+    write(1, s);
 }
 
-/// Print a `&str` to the console.
+/// Print a `&str` to stdout.
 #[inline]
 pub fn print_str(s: &str) {
     print_bytes(s.as_bytes());
@@ -638,14 +638,23 @@ pub fn exec_args(path: &str, args: &str) -> i64 {
     }
 }
 
-/// Open a file. `flags`: 1 = read, 2 = write/create.
+/// Longest path, in bytes, that `open`, `stat` and `chdir` accept.
+const PATH_MAX: usize = 512;
+
+/// Call `f` with a NUL-terminated copy of `path`, as the kernel's Linux-ABI
+/// path syscalls expect. Paths that don't fit are an error (ENAMETOOLONG).
+fn with_c_path(path: &str, f: impl FnOnce(u64) -> i64) -> i64 {
+    let mut buf = [0u8; PATH_MAX];
+    if path.len() >= PATH_MAX { return -36; }
+    buf[..path.len()].copy_from_slice(path.as_bytes());
+    f(buf.as_ptr() as u64)
+}
+
+/// Open a file. `flags` are the Linux ones: 0 = read, 1 = write, 2 = both,
+/// plus 0x40 = create, 0x200 = truncate, 0x400 = append.
 /// Returns a file descriptor ≥ 3 on success, negative on error.
-#[inline]
 pub fn open(path: &str, flags: u32) -> i32 {
-    let r = unsafe {
-        raw::syscall3(sys::OPEN, path.as_ptr() as u64, path.len() as u64, flags as u64)
-    };
-    r as i32
+    with_c_path(path, |p| unsafe { raw::syscall3(sys::OPEN, p, flags as u64, 0o644) }) as i32
 }
 
 /// Close a file descriptor.
@@ -673,9 +682,8 @@ pub fn mkdir(path: &str) -> i64 {
 }
 
 /// Change the current working directory. Returns 0 on success.
-#[inline]
 pub fn chdir(path: &str) -> i64 {
-    unsafe { raw::syscall2(sys::CHDIR, path.as_ptr() as u64, path.len() as u64) }
+    with_c_path(path, |p| unsafe { raw::syscall1(sys::CHDIR, p) })
 }
 
 /// Get the current working directory into `buf`. Returns bytes written.
@@ -692,6 +700,9 @@ pub struct FileStat {
     /// Entry type: 0 = file, 1 = directory, 2 = device.
     pub kind: u32,
     pub _pad: u32,
+    /// Filesystem and file number: together they identify the file.
+    pub dev: u64,
+    pub ino: u64,
 }
 
 impl FileStat {
@@ -700,30 +711,51 @@ impl FileStat {
     pub const KIND_DEV:  u32 = 2;
 
     pub const fn zeroed() -> Self {
-        Self { size: 0, kind: 0, _pad: 0 }
+        Self { size: 0, kind: 0, _pad: 0, dev: 0, ino: 0 }
     }
 
     pub fn is_file(&self) -> bool { self.kind == Self::KIND_FILE }
     pub fn is_dir(&self)  -> bool { self.kind == Self::KIND_DIR  }
 }
 
-/// Stat `path`.  Fills `*out` and returns 0 on success.
-#[inline]
-pub fn stat(path: &str, out: &mut FileStat) -> i64 {
-    unsafe {
-        raw::syscall3(sys::STAT,
-            path.as_ptr() as u64,
-            path.len() as u64,
-            out as *mut FileStat as u64)
+/// The kernel's `struct stat` (Linux x86-64 layout, 144 bytes).
+#[repr(C, align(8))]
+struct RawStat([u8; 144]);
+
+impl RawStat {
+    fn unpack(&self, out: &mut FileStat) {
+        let b = &self.0;
+        let mode = u32::from_le_bytes([b[24], b[25], b[26], b[27]]);
+        out.kind = match mode & 0o170000 {
+            0o040000 => FileStat::KIND_DIR,
+            0o020000 => FileStat::KIND_DEV,
+            _        => FileStat::KIND_FILE,
+        };
+        let word = |i: usize| u64::from_le_bytes([b[i], b[i+1], b[i+2], b[i+3], b[i+4], b[i+5], b[i+6], b[i+7]]);
+        out.dev = word(0);
+        out.ino = word(8);
+        out.size = if out.kind == FileStat::KIND_FILE {
+            word(48)
+        } else { 0 };
     }
 }
 
+/// Stat `path`.  Fills `*out` and returns 0 on success.
+pub fn stat(path: &str, out: &mut FileStat) -> i64 {
+    let mut raw = RawStat([0; 144]);
+    let r = with_c_path(path, |p| unsafe {
+        raw::syscall2(sys::STAT, p, &mut raw as *mut RawStat as u64)
+    });
+    if r == 0 { raw.unpack(out); }
+    r
+}
+
 /// Stat an open file descriptor.  Fills `*out` and returns 0 on success.
-#[inline]
 pub fn fstat(fd: i32, out: &mut FileStat) -> i64 {
-    unsafe {
-        raw::syscall2(sys::FSTAT, fd as u64, out as *mut FileStat as u64)
-    }
+    let mut raw = RawStat([0; 144]);
+    let r = unsafe { raw::syscall2(sys::FSTAT, fd as u64, &mut raw as *mut RawStat as u64) };
+    if r == 0 { raw.unpack(out); }
+    r
 }
 
 // ── Networking ───────────────────────────────────────────────────────────────

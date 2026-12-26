@@ -36,9 +36,11 @@ ifeq ($(RUST_PROFILE),dev)
 endif
 
 # Default target.
+# pipefail: without it, tee hides a failed build and the old kernel gets used.
 .PHONY: all
+all: SHELL := /bin/bash
 all:
-	RUSTFLAGS="-C relocation-model=static" cargo build --target $(RUST_TARGET) --profile $(RUST_PROFILE) $(CARGO_FEATURES) 2>&1 | tee build.log
+	set -o pipefail; RUSTFLAGS="-C relocation-model=static" cargo build --target $(RUST_TARGET) --profile $(RUST_PROFILE) $(CARGO_FEATURES) 2>&1 | tee build.log
 	cp target/$(RUST_TARGET)/$(RUST_PROFILE_SUBDIR)/$$(cd target/$(RUST_TARGET)/$(RUST_PROFILE_SUBDIR) && find . -maxdepth 1 -perm -111 -type f) kernel
 
 .PHONY: doc

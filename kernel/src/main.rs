@@ -120,6 +120,11 @@ static MEMORY_MAP_REQUEST: MemoryMapRequest = MemoryMapRequest::new();
 #[used] #[unsafe(link_section = ".requests")]
 pub static HHDM_REQUEST: HhdmRequest = HhdmRequest::new();
 
+/// The wall-clock time at boot, for machines without an RTC we can drive.
+#[cfg(target_arch = "aarch64")]
+#[used] #[unsafe(link_section = ".requests")]
+pub static DATE_REQUEST: limine::request::DateAtBootRequest = limine::request::DateAtBootRequest::new();
+
 #[used] #[unsafe(link_section = ".requests")]
 pub static RSDP_REQUEST: RsdpRequest = RsdpRequest::new();
 
@@ -271,6 +276,7 @@ unsafe extern "C" fn kmain() -> ! {
     use kernel::arch::aarch64::exceptions;
 
     // ── Stage 1: Serial console (PL011 via Limine HHDM) ───────────────────
+    unsafe { kernel::arch::aarch64::platform::detect(); }
     unsafe { SERIAL_PORT.init(); }
     unsafe { SERIAL_PORT.write_str("\n=== OXIDEOS AARCH64 KERNEL BOOT ===\n"); }
     assert!(BASE_REVISION.is_supported());
@@ -303,57 +309,48 @@ unsafe extern "C" fn kmain() -> ! {
         hcf();
     }
 
-    // ── Stage 3.5: GICv2 + timer interrupt ─────────────────────────────────
-    // Everything below this point can sleep in `wfi` instead of spinning.
+    // ── Stage 3.5: Interrupt controller + timer interrupt ──────────────────
+    // Everything below this point can sleep in `wfi` instead of spinning, as
+    // long as interrupts really arrive; `cpu::wait_for_interrupt` checks.
     unsafe {
         use kernel::arch::aarch64::{gic, timer};
         use kernel::arch::cpu;
 
-        gic::init();
-        gic::enable(gic::INTID_TIMER);
-        timer::init_irq();
-        cpu::irq_enable();
+        if let Some(name) = gic::init() {
+            gic::enable(gic::INTID_TIMER);
+            timer::init_irq();
+            cpu::irq_enable();
+            SERIAL_PORT.write_fmt(format_args!(
+                "✓ {name} up ({} INTIDs), timer IRQ armed at {} Hz\n", gic::num_intids(), timer::TIMER_HZ));
 
-        SERIAL_PORT.write_str("✓ GICv2 up (");
-        SERIAL_PORT.write_decimal(gic::num_intids());
-        SERIAL_PORT.write_str(" INTIDs), timer IRQ armed at ");
-        SERIAL_PORT.write_decimal(timer::TIMER_HZ as u32);
-        SERIAL_PORT.write_str(" Hz\n");
-
-        // Prove interrupts actually arrive before anything depends on them.
-        // Sleeping in `wfi` is itself the test: without a working GIC no
-        // interrupt can ever become pending and this would hang forever.
-        let start = timer::get_ticks();
-        while timer::get_ticks().wrapping_sub(start) < 25 {
-            cpu::wait_for_interrupt();
+            for _ in 0..25 { timer::spin_until_next_tick(); }
+            let (spurious, unhandled) = exceptions::irq_anomaly_counts();
+            SERIAL_PORT.write_fmt(format_args!(
+                "{} Timer IRQs delivered: {} (spurious {spurious}, unhandled {unhandled})\n",
+                if timer::irqs_arrive() { "✓" } else { "✗" }, timer::irq_count()));
+        } else {
+            SERIAL_PORT.write_str("✗ No usable interrupt controller; idling will spin\n");
         }
-        let (spurious, unhandled) = exceptions::irq_anomaly_counts();
-        SERIAL_PORT.write_str("✓ Timer IRQs delivered: ");
-        SERIAL_PORT.write_decimal(timer::irq_count() as u32);
-        SERIAL_PORT.write_str(" (spurious ");
-        SERIAL_PORT.write_decimal(spurious as u32);
-        SERIAL_PORT.write_str(", unhandled ");
-        SERIAL_PORT.write_decimal(unhandled as u32);
-        SERIAL_PORT.write_str(")\n");
     }
 
     // ── Stage 4: Input (virtio-mmio keyboard + mouse, polled) ─────────────
     unsafe {
         kernel::keyboard::init();
         kernel::arch::aarch64::virtio_input::init();
+        kernel::arch::aarch64::xhci::init();
     }
 
-    // ── Stage 4.5: Storage (virtio-blk, polled) + filesystems ──────────────
-    // Same sequence as the x86 boot path: RamFS root, block driver, record
-    // store, mount-point population, then MBR parse + FAT16 mount.
+    // ── Stage 4.5: Storage (polled) + filesystems ──────────────────────────
+    // Same sequence as the x86 boot path.
     unsafe {
         kernel::fs::ramfs::RAMFS.init();
-        kernel::arch::aarch64::virtio_blk::init();
+        kernel::arch::aarch64::disks::init();
         if kernel::ata::is_present() { kernel::disk_store::mount(0); }
         if kernel::ata::is_present_sec() { kernel::disk_store::mount(3); }
-        kernel::diskfs::populate();
         kernel::mbr::init();
         kernel::fat::init();
+        kernel::fs::rootfs::mount();
+        kernel::diskfs::populate();
         SERIAL_PORT.write_str("✓ Storage initialised\n");
     }
     if STORAGE_BOOT_TEST {

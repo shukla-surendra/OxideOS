@@ -135,6 +135,7 @@ unsafe fn write_u16(p: *mut u8, v: u16) {
 /// Probe the virtio-mmio window and bring up every input device found.
 /// Requires the heap (ring allocations) and the Limine HHDM.
 pub unsafe fn init() {
+    if !super::platform::is_qemu_virt() { return; }
     let Some(hhdm) = crate::HHDM_REQUEST.get_response().map(|r| r.offset()) else {
         unsafe { SERIAL_PORT.write_str("virtio-input: no HHDM response, skipping\n"); }
         return;

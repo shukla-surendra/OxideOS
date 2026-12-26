@@ -101,13 +101,23 @@ unsafe fn is_fat_disk(disk: usize) -> bool {
     buf[0x36..0x3B].starts_with(b"FAT") || buf[0x52..0x57].starts_with(b"FAT")
 }
 
+/// True if the places where a partition table, boot sector, superblock or our
+/// own header would be are all empty.
+unsafe fn is_blank_disk(disk: usize) -> bool {
+    [0, 2, STORE_BASE_LBA].iter().all(|&lba| {
+        let mut buf = [0u8; 512];
+        let ok = unsafe { ata::read_sector(disk, lba, &mut buf) };
+        ok && buf.iter().all(|&b| b == 0)
+    })
+}
+
 // ── Public API ────────────────────────────────────────────────────────────
 
 /// Mount (or format) the record store on disk `idx`.
 ///
-/// If the store header is missing or corrupt the disk is formatted: the
-/// header is written and all record slots are zeroed.  Returns `false` if
-/// the disk is not present.
+/// A blank disk is formatted: the header is written and all record slots are
+/// zeroed. A disk that holds anything else is left alone. Returns `false` if
+/// there is no store to use.
 pub unsafe fn mount(disk: usize) -> bool {
     if !ata::is_present_at(disk) {
         unsafe { SERIAL_PORT.write_str("[store] disk not present\n"); }
@@ -153,6 +163,16 @@ pub unsafe fn mount(disk: usize) -> bool {
         unsafe { SERIAL_PORT.write_str("[store] disk"); }
         unsafe { SERIAL_PORT.write_decimal(disk as u32); }
         unsafe { SERIAL_PORT.write_str(" is an ext2 filesystem — not formatting\n"); }
+        return false;
+    }
+
+    // Only ever format a blank disk. The store's sectors start at LBA 2048,
+    // which on a partitioned disk is usually the first partition: formatting
+    // one, such as an installed OxideOS, would destroy its boot files.
+    if !unsafe { is_blank_disk(disk) } {
+        unsafe { SERIAL_PORT.write_str("[store] disk"); }
+        unsafe { SERIAL_PORT.write_decimal(disk as u32); }
+        unsafe { SERIAL_PORT.write_str(" is in use — not formatting\n"); }
         return false;
     }
 
@@ -284,6 +304,11 @@ pub unsafe fn list_records(disk: usize, out: &mut [u32]) -> usize {
         }
     }
     count
+}
+
+/// Stop using the store on `disk`, because its contents are being replaced.
+pub fn unmount(disk: usize) {
+    unsafe { STORE_MOUNTED[disk] = false; }
 }
 
 /// Returns `true` if the store on `disk` is mounted.

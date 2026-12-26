@@ -161,6 +161,11 @@ matter more once timeslices depend on it.
   the port. Parsing the DTB QEMU already passes is what real-hardware support
   (the ARM counterpart of Track A's M6 — Raspberry Pi 4/5) will need, and it
   is its own step.
+- **GICv3.** Done in `gicv3.rs`, for VMware Fusion and QEMU's `gic-version=3`.
+  `gic::init` looks in the ACPI MADT for one before falling back to the GICv2
+  above. Only private interrupts (the timer) are supported. If no timer
+  interrupt arrives during boot, `cpu::wait_for_interrupt` spins instead of
+  using `wfi`, so the machine still works, at the cost of a busy CPU.
 - **SMP.** GICv2 SGIs make multi-core plausible, but per-CPU interfaces and
   `ITARGETSR` routing beyond CPU 0 belong with Track A's M7.
 

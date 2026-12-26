@@ -6,10 +6,14 @@
 //! |--------------|---------------|
 //! | `/dev/*`     | DevFS         |
 //! | `/disk/*`    | FAT16         |
-//! | `/ext2/*`    | ext2          |
+//! | `/ext2/*`    | ext2 (alias of `/`) |
 //! | `/proc/*`    | procfs        |
 //! | `/store/*`   | DiskStore     |
-//! | `/`          | RamFS         |
+//! | `/tmp/*`     | RamFS         |
+//! | `/`          | ext2, or RamFS if no ext2 disk is attached |
+
+extern crate alloc;
+use alloc::{string::String, vec::Vec};
 
 use crate::kernel::fs::ramfs::FdBackend;
 
@@ -46,7 +50,36 @@ pub fn resolve<'a>(path: &'a str) -> Resolved<'a> {
     if path == "/store" || path.starts_with("/store/") {
         return Resolved::DiskStore { path };
     }
+    if crate::kernel::fs::rootfs::on_ext2(path) {
+        return Resolved::Ext2 { path: path.as_bytes() };
+    }
     Resolved::RamFS { path }
+}
+
+/// Turn a path from a program into an absolute one with no `.`, `..`,
+/// repeated or trailing slashes. Relative paths start at the current task's
+/// working directory. Trailing NULs, left by the C-string ABI, are dropped.
+pub fn absolute(path: &str) -> String {
+    use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX};
+    let path = path.trim_end_matches('\0');
+    let mut parts: Vec<&str> = Vec::new();
+    if !path.starts_with('/') {
+        let task = unsafe { &(*(&raw const SCHED)).tasks[CURRENT_TASK_IDX] };
+        parts.extend(core::str::from_utf8(&task.cwd[..task.cwd_len]).unwrap_or("/").split('/'));
+    }
+    parts.extend(path.split('/'));
+
+    let mut out: Vec<&str> = Vec::new();
+    for p in parts {
+        match p {
+            "" | "." => {}
+            ".."     => { out.pop(); }
+            p        => out.push(p),
+        }
+    }
+    let mut abs = String::from("/");
+    abs.push_str(&out.join("/"));
+    abs
 }
 
 // ── vfs_open ──────────────────────────────────────────────────────────────
@@ -154,7 +187,14 @@ pub fn vfs_readdir(path: &str, buf: &mut [u8]) -> i64 {
         }
         Resolved::Ext2 { path: ext2_path } => {
             if !crate::kernel::ext2::is_ready() { return -19; }
-            unsafe { crate::kernel::ext2::list_dir_raw(ext2_path, buf) }
+            let n = unsafe { crate::kernel::ext2::list_dir_raw(ext2_path, buf) };
+            // The one file in / that isn't on the disk.
+            const EXTRA: &[u8] = b"diskinfo\n";
+            if ext2_path == b"/" && n >= 0 && n as usize + EXTRA.len() <= buf.len() {
+                buf[n as usize..n as usize + EXTRA.len()].copy_from_slice(EXTRA);
+                return n + EXTRA.len() as i64;
+            }
+            n
         }
         Resolved::RamFS { path } => {
             match unsafe { crate::kernel::fs::ramfs::RAMFS.get() } {
@@ -283,6 +323,9 @@ pub struct LinuxStat {
     pub __unused: [i64; 3],
 }
 
+/// `st_dev` of the FAT disk; the others are 1 (devices), 2 (ext2), 4 (RamFS), 5 (/proc).
+const DEV_FAT: u64 = 3;
+
 impl LinuxStat {
     pub fn zeroed() -> Self { unsafe { core::mem::zeroed() } }
     pub fn fill_file(size: u64, ino: u64) -> Self {
@@ -297,6 +340,25 @@ impl LinuxStat {
         s.st_dev = 1; s.st_ino = ino; s.st_nlink = 2;
         s.st_mode = S_IFDIR | 0o755; s.st_uid = 1000; s.st_gid = 1000;
         s.st_blksize = 512; s
+    }
+    /// Set `st_dev` and `st_ino` for a filesystem that has no inode numbers.
+    /// These have no hard links, so a hash of the resolved path identifies the
+    /// file. FAT names ignore case, hence the uppercasing.
+    fn identify(mut self, dev: u64, path: &[u8]) -> Self {
+        let fold_case = dev == DEV_FAT;
+        self.st_dev = dev;
+        self.st_ino = path.iter().fold(0xCBF2_9CE4_8422_2325, |h: u64, b| {
+            (h ^ if fold_case { b.to_ascii_uppercase() } else { *b } as u64).wrapping_mul(0x100_0000_01B3)
+        });
+        self
+    }
+    pub fn from_ext2(st: &crate::kernel::ext2::Stat) -> Self {
+        let mut s = Self::zeroed();
+        s.st_dev = 2; s.st_ino = st.ino as u64; s.st_nlink = st.links as u64;
+        s.st_mode = st.mode as u32; s.st_uid = st.uid as u32; s.st_gid = st.gid as u32;
+        s.st_size = st.size as i64; s.st_blksize = 4096; s.st_blocks = st.blocks as i64;
+        s.st_atime = st.atime as i64; s.st_mtime = st.mtime as i64; s.st_ctime = st.ctime as i64;
+        s
     }
     pub fn fill_chardev(ino: u64) -> Self {
         let mut s = Self::zeroed();
@@ -326,38 +388,25 @@ pub unsafe fn vfs_stat_linux(path: &str, out: *mut LinuxStat) -> i64 {
             if fd < 0 { return -2; }
             let size = unsafe { crate::kernel::fat::file_size(fd as i32) } as u64;
             unsafe { crate::kernel::fat::close(fd as i32); }
-            unsafe { *out = LinuxStat::fill_file(size, 100 + fat_path.len() as u64); }
+            unsafe { *out = LinuxStat::fill_file(size, 0).identify(DEV_FAT, fat_path); }
             0
         }
         Resolved::Ext2 { path: ext2_path } => {
             if !crate::kernel::ext2::is_ready() { return -19; }
-            if ext2_path == b"/ext2" || ext2_path == b"/ext2/"
-                || crate::kernel::ext2::is_dir(ext2_path)
-            {
-                unsafe { *out = LinuxStat::fill_dir(4); }
-                return 0;
+            match unsafe { crate::kernel::ext2::stat(ext2_path) } {
+                Some(st) => { unsafe { *out = LinuxStat::from_ext2(&st); } 0 }
+                None     => -2,
             }
-            let fd = unsafe { crate::kernel::ext2::open(ext2_path, 0) };
-            if fd < 0 { return -2; }
-            let mut tmp = [0u8; 512]; let mut size = 0u64;
-            loop {
-                let n = unsafe { crate::kernel::ext2::read_fd(fd as i32, &mut tmp) };
-                if n <= 0 { break; }
-                size += n as u64;
-            }
-            unsafe { crate::kernel::ext2::close(fd as i32); }
-            unsafe { *out = LinuxStat::fill_file(size, 200 + ext2_path.len() as u64); }
-            0
         }
         Resolved::RamFS { path: rpath } => {
             match unsafe { crate::kernel::fs::ramfs::RAMFS.get() } {
                 None => -2,
                 Some(fs) => {
                     if let Some(data) = fs.read_file(rpath) {
-                        unsafe { *out = LinuxStat::fill_file(data.len() as u64, 300 + rpath.len() as u64); }
+                        unsafe { *out = LinuxStat::fill_file(data.len() as u64, 0).identify(4, rpath.as_bytes()); }
                         0
                     } else if fs.list_dir(rpath).is_some() {
-                        unsafe { *out = LinuxStat::fill_dir(400 + rpath.len() as u64); }
+                        unsafe { *out = LinuxStat::fill_dir(0).identify(4, rpath.as_bytes()); }
                         0
                     } else { -2 }
                 }
@@ -369,10 +418,10 @@ pub unsafe fn vfs_stat_linux(path: &str, out: *mut LinuxStat) -> i64 {
                 None => -2,
                 Some(fs) => {
                     if let Some(data) = fs.read_file(rpath) {
-                        unsafe { *out = LinuxStat::fill_file(data.len() as u64, 500 + rpath.len() as u64); }
+                        unsafe { *out = LinuxStat::fill_file(data.len() as u64, 0).identify(5, rpath.as_bytes()); }
                         0
                     } else if fs.list_dir(rpath).is_some() {
-                        unsafe { *out = LinuxStat::fill_dir(600 + rpath.len() as u64); }
+                        unsafe { *out = LinuxStat::fill_dir(0).identify(5, rpath.as_bytes()); }
                         0
                     } else { -2 }
                 }
@@ -427,23 +476,18 @@ pub unsafe fn vfs_stat(path: &str, out: *mut FileStat) -> i64 {
             }
             Resolved::Ext2 { path: ext2_path } => {
                 if !crate::kernel::ext2::is_ready() { return -19; }
-                if ext2_path == b"/ext2" || ext2_path == b"/ext2/"
-                    || crate::kernel::ext2::is_dir(ext2_path)
-                {
-                    (*out) = FileStat { size: 0, kind: StatKind::Directory as u32, _pad: 0 };
-                    return 0;
+                match crate::kernel::ext2::stat(ext2_path) {
+                    Some(st) => {
+                        let dir = st.mode as u32 & 0o170000 == S_IFDIR;
+                        (*out) = FileStat {
+                            size: if dir { 0 } else { st.size as u64 },
+                            kind: if dir { StatKind::Directory } else { StatKind::File } as u32,
+                            _pad: 0,
+                        };
+                        0
+                    }
+                    None => -7,
                 }
-                let fd = crate::kernel::ext2::open(ext2_path, 0);
-                if fd < 0 { return -7; }
-                let mut tmp = [0u8; 512]; let mut size = 0u64;
-                loop {
-                    let n = crate::kernel::ext2::read_fd(fd as i32, &mut tmp);
-                    if n <= 0 { break; }
-                    size += n as u64;
-                }
-                crate::kernel::ext2::close(fd as i32);
-                (*out) = FileStat { size, kind: StatKind::File as u32, _pad: 0 };
-                0
             }
             Resolved::RamFS { path: rpath } => {
                 match crate::kernel::fs::ramfs::RAMFS.get() {

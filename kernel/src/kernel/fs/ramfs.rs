@@ -61,7 +61,7 @@ pub enum FdBackend {
     RamFS,
     /// FAT16 disk file; `raw_fd` is the internal FAT slot (FAT_FD_BASE + i).
     Fat16,
-    /// ext2 disk file (read-only); `raw_fd` is the ext2 slot (EXT2_FD_BASE + i).
+    /// ext2 disk file; `raw_fd` is the ext2 slot (EXT2_FD_BASE + i).
     Ext2,
     /// Anonymous pipe end; `raw_fd` is the pipe's raw fd, `writable` tells direction.
     Pipe,
@@ -89,6 +89,32 @@ pub struct FdEntry {
     /// Dir: null-terminated path (up to 63 bytes + NUL).
     pub dir_path:  [u8; 64],
     pub dir_path_len: u8,
+}
+
+impl FdEntry {
+    /// Count another fd-table entry sharing this open file (dup, fork).
+    pub fn addref(&self) {
+        unsafe {
+            match self.backend {
+                FdBackend::Pipe  => crate::kernel::pipe::addref(self.raw_fd),
+                FdBackend::Fat16 => crate::kernel::fat::addref(self.raw_fd),
+                FdBackend::Ext2  => crate::kernel::ext2::addref(self.raw_fd),
+                _ => {}
+            }
+        }
+    }
+
+    /// Drop this entry's hold on the open file; the last holder closes it.
+    pub fn release(&self) {
+        unsafe {
+            match self.backend {
+                FdBackend::Pipe  => { crate::kernel::pipe::close(self.raw_fd); }
+                FdBackend::Fat16 => { crate::kernel::fat::close(self.raw_fd); }
+                FdBackend::Ext2  => { crate::kernel::ext2::close(self.raw_fd); }
+                _ => {}
+            }
+        }
+    }
 }
 
 // ── Per-task FD table ──────────────────────────────────────────────────────
@@ -185,8 +211,6 @@ impl FdTable {
     }
 
     /// Allocate one FD slot backed by an ext2 raw fd.
-    /// `writable` permits overwriting existing data via `ext2::write_fd`
-    /// (bounded to the file's already-allocated direct blocks).
     pub fn open_ext2(&mut self, ext2_raw_fd: i32, writable: bool) -> i64 {
         match self.alloc_fd() {
             None     => -24, // EMFILE
@@ -244,14 +268,16 @@ impl FdTable {
         match self.entries[fd as usize].take() {
             None    => EBADF,
             Some(e) => {
-                match e.backend {
-                    FdBackend::Pipe  => unsafe { crate::kernel::pipe::close(e.raw_fd); }
-                    FdBackend::Fat16 => unsafe { crate::kernel::fat::close(e.raw_fd); }
-                    FdBackend::Ext2  => unsafe { crate::kernel::ext2::close(e.raw_fd); }
-                    _ => {}
-                }
+                e.release();
                 0
             }
+        }
+    }
+
+    /// Close every fd from `first` up.  Used when a task exits or execs.
+    pub fn close_from(&mut self, first: usize) {
+        for slot in &mut self.entries[first..] {
+            if let Some(e) = slot.take() { e.release(); }
         }
     }
 
@@ -350,19 +376,9 @@ impl FdTable {
         match self.entries[old_fd as usize] {
             None    => -5,
             Some(e) => {
-                // Addref the resource being duplicated.
-                match e.backend {
-                    FdBackend::Pipe  => unsafe { crate::kernel::pipe::addref(e.raw_fd); }
-                    _ => {}
-                }
-                // Close whatever is currently at new_fd.
-                if let Some(old) = self.entries[new_fd as usize] {
-                    match old.backend {
-                        FdBackend::Pipe  => unsafe { crate::kernel::pipe::close(old.raw_fd); }
-                        FdBackend::Fat16 => unsafe { crate::kernel::fat::close(old.raw_fd); }
-                        _ => {}
-                    }
-                }
+                // Addref first: old_fd and new_fd may be the same file.
+                e.addref();
+                if let Some(old) = self.entries[new_fd as usize] { old.release(); }
                 self.entries[new_fd as usize] = Some(e);
                 new_fd as i64
             }
@@ -573,7 +589,19 @@ impl RamFs {
     pub fn remove_file(&mut self, path: &str) -> Result<usize, i64> {
         let idx = self.resolve(path).ok_or(ENOENT)?;
         if self.inodes[idx].kind == NodeKind::Directory { return Err(EISDIR); }
+        Ok(self.remove_inode(idx))
+    }
 
+    /// Remove an empty directory. Returns its inode index, like `remove_file`.
+    pub fn remove_dir(&mut self, path: &str) -> Result<usize, i64> {
+        let idx = self.resolve(path).ok_or(ENOENT)?;
+        if self.inodes[idx].kind != NodeKind::Directory { return Err(ENOTDIR); }
+        if idx == 0 { return Err(EINVAL); }
+        if self.inodes.iter().any(|n| n.parent_idx == idx) { return Err(super::ENOTEMPTY); }
+        Ok(self.remove_inode(idx))
+    }
+
+    fn remove_inode(&mut self, idx: usize) -> usize {
         // Shift all inode parent references that are above the removed index.
         for inode in self.inodes.iter_mut() {
             if inode.parent_idx != ROOT_PARENT && inode.parent_idx > idx {
@@ -581,7 +609,7 @@ impl RamFs {
             }
         }
         self.inodes.remove(idx);
-        Ok(idx)
+        idx
     }
 
     /// Rename a file from `old_path` to `new_path`.

@@ -6,6 +6,25 @@ fn main() {
     emit_version_info();
     encode_wallpaper();
     probe_optional_binaries();
+    if arch == "x86_64" { extract_limine_bios_stages(); }
+}
+
+/// Limine ships its hard-disk BIOS boot code only as a C array. Turn it back
+/// into a binary the installer can embed.
+fn extract_limine_bios_stages() {
+    let header = "../limine/limine-bios-hdd.h";
+    println!("cargo:rerun-if-changed={header}");
+    let text = std::fs::read_to_string(header)
+        .unwrap_or_else(|e| panic!("cannot read {header}: {e} (run `make limine/limine`)"));
+    let array = text.split_once('{').and_then(|(_, rest)| rest.split_once('}')).expect("no array in limine-bios-hdd.h").0;
+    let bytes: Vec<u8> = array
+        .split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| u8::from_str_radix(t.trim_start_matches("0x"), 16).expect("bad byte in limine-bios-hdd.h"))
+        .collect();
+    let out = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(format!("{out}/limine-bios-hdd.bin"), bytes).expect("failed to write limine-bios-hdd.bin");
 }
 
 // ── OxideOS version information ───────────────────────────────────────────────
