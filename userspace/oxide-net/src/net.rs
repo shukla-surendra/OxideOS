@@ -1,4 +1,4 @@
-//! Networking for OxideBrowser: URLs, TCP, TLS 1.3 and a small HTTP/1.1 client.
+//! URLs, TCP, TLS 1.3 and a small HTTP/1.1 client.
 //!
 //! Everything here is blocking; the browser runs it in a forked child so the
 //! window stays responsive.
@@ -6,9 +6,7 @@
 //! # HTTPS
 //!
 //! `https://` goes through `embedded-tls` (TLS 1.3, AES-128-GCM-SHA256, P-256
-//! key exchange). Server certificates are **not verified**: OxideOS ships no
-//! CA root store and has no trusted wall clock yet, so the connection is
-//! encrypted but not authenticated. The UI says so in the status bar.
+//! key exchange). `certs.rs` verifies the server's certificate.
 
 extern crate alloc;
 
@@ -386,15 +384,79 @@ fn build_request(u: &Url) -> String {
     )
 }
 
+/// Reads the next part of a response; 0 is the end.
+type Reader<'a> = &'a mut dyn FnMut(&mut [u8]) -> Result<usize, String>;
+
 fn request_plain(u: &Url) -> Result<Vec<u8>, String> {
+    with_plain(u, |read| read_response(read))
+}
+
+/// Ask for `u` and let `f` read the response.
+fn with_plain<T>(u: &Url, f: impl FnOnce(Reader) -> Result<T, String>) -> Result<T, String> {
     let mut tcp = TcpStream::connect(&u.host, u.port)?;
     tcp.write_all(build_request(u).as_bytes()).map_err(|e| io_err(e, &u.host))?;
-    read_response(|buf| tcp.read(buf).map_err(|e| io_err(e, &u.host)))
+    f(&mut |buf| tcp.read(buf).map_err(|e| io_err(e, &u.host)))
+}
+
+/// Fetch a file of any size, giving its parts to `sink` as they arrive, with
+/// the total size. An answer that ends early is an error.
+pub fn download(url: &str, sink: &mut dyn FnMut(&[u8], usize) -> Result<(), String>) -> Result<(), String> {
+    let mut current = url.to_string();
+    for _ in 0..=MAX_REDIRECTS {
+        let u = parse_url(&current).ok_or_else(|| format!("Invalid URL: {}", current))?;
+        let body = |read: Reader| save_body(read, &mut *sink, &u);
+        let redirect = if u.https { with_tls(&u, body)?.0 } else { with_plain(&u, body)? };
+        match redirect {
+            None => return Ok(()),
+            Some(to) if u.https && !resolve_url(&to, &current).starts_with("https://") =>
+                return Err(format!("{} sends us on to an insecure address", u.host)),
+            Some(to) => current = resolve_url(&to, &current),
+        }
+    }
+    Err("Too many redirects".to_string())
+}
+
+/// Give the body of a response to `sink`, or return where it redirects to.
+fn save_body(read: Reader, sink: &mut dyn FnMut(&[u8], usize) -> Result<(), String>, u: &Url) -> Result<Option<String>, String> {
+    let mut chunk = alloc::vec![0u8; 64 * 1024];
+    let mut raw: Vec<u8> = Vec::new();
+    let head = loop {
+        if let Some(head) = parse_head(&raw) { break head; }
+        let n = read(&mut chunk)?;
+        if n == 0 || raw.len() > 64 * 1024 { return Err(format!("{} sent no proper answer", u.host)); }
+        raw.extend_from_slice(&chunk[..n]);
+    };
+    match head.status {
+        200 => {}
+        301 | 302 | 303 | 307 | 308 => {
+            let to = head.header(&raw, "location").ok_or("Redirect without an address")?;
+            return Ok(Some(to.to_string()));
+        }
+        404 => return Err(format!("{} is not there", u.to_string())),
+        s   => return Err(format!("{} answered with error {}", u.host, s)),
+    }
+    let size: usize = head.header(&raw, "content-length").and_then(|v| v.trim().parse().ok())
+        .ok_or_else(|| format!("{} does not say how large the file is", u.host))?;
+    let first = &raw[head.body_start..];
+    let mut done = first.len().min(size);
+    sink(&first[..done], size)?;
+    while done < size {
+        let n = read(&mut chunk)?.min(size - done);
+        if n == 0 { return Err(format!("{} closed the connection too early", u.host)); }
+        sink(&chunk[..n], size)?;
+        done += n;
+    }
+    Ok(None)
 }
 
 /// Fetch over TLS 1.3, refusing servers whose certificate does not verify.
 /// Returns the raw response and a note on who vouched for the server.
 fn request_tls(u: &Url) -> Result<(Vec<u8>, String), String> {
+    with_tls(u, |read| read_response(read))
+}
+
+/// `with_plain` over TLS.
+fn with_tls<T>(u: &Url, f: impl FnOnce(Reader) -> Result<T, String>) -> Result<(T, String), String> {
     let tcp = TcpStream::connect(&u.host, u.port)?;
     // A TLS record is at most 16 KiB of plaintext plus overhead.
     let mut read_buf = alloc::vec![0u8; 16640];
@@ -425,7 +487,7 @@ fn request_tls(u: &Url) -> Result<(Vec<u8>, String), String> {
         .map_err(|e| format!("TLS write to {} failed ({:?})", u.host, e))?;
     let host = u.host.clone();
     let mut got_any = false;
-    let raw = read_response(|buf| match tls.read(buf) {
+    let raw = f(&mut |buf| match tls.read(buf) {
         Ok(n) => { if n > 0 { got_any = true; } Ok(n) }
         // Many servers just drop the TCP connection instead of sending
         // close_notify; after we have data that is a normal end of body.

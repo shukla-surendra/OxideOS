@@ -52,9 +52,6 @@ pub unsafe fn call(c: &TaskContext) -> Option<i64> {
             1  => send_from(fd, One(b, d), 0, 0, 0).unwrap_or_else(|| pipe_error(fd, forward())),
             19 => receive_into(fd, Many(b, d), 0, 0, 0).unwrap_or_else(|| pipe_error(fd, forward())),
             20 => send_from(fd, Many(b, d), 0, 0, 0).unwrap_or_else(|| pipe_error(fd, forward())),
-            // open and openat
-            2   => opened(forward(), b),
-            257 => opened(forward(), d),
             3 if fd >= INTERNET => internet::sys_close_socket(fd as i64),
             7  => poll(a, b, ms(d as i32)),
             16 => ioctl(fd, b as u32, d)?,
@@ -108,7 +105,7 @@ pub unsafe fn call(c: &TaskContext) -> Option<i64> {
             // close_range. Our own clipboard call has the same number, but it
             // starts with an address.
             436 if a < 4096 => close_range(a, b, d),
-            _ => return None,
+            _ => return super::files::call(c),
         })
     }
 }
@@ -182,7 +179,7 @@ unsafe fn get<T: Copy>(ptr: u64) -> Result<T, i64> {
     }
 }
 
-unsafe fn put<T: Copy>(ptr: u64, value: T) -> Result<(), i64> {
+pub(super) unsafe fn put<T: Copy>(ptr: u64, value: T) -> Result<(), i64> {
     unsafe {
         if !pa::user_can_access(ptr, size_of::<T>() as u64) { return Err(EFAULT); }
         (ptr as *mut T).write_unaligned(value);
@@ -190,7 +187,7 @@ unsafe fn put<T: Copy>(ptr: u64, value: T) -> Result<(), i64> {
     Ok(())
 }
 
-unsafe fn bytes(ptr: u64, len: u64) -> Result<&'static mut [u8], i64> {
+pub(super) unsafe fn bytes(ptr: u64, len: u64) -> Result<&'static mut [u8], i64> {
     if len == 0 { return Ok(&mut []); }
     unsafe {
         if !pa::user_can_access(ptr, len) { return Err(EFAULT); }
@@ -224,7 +221,7 @@ fn table() -> &'static mut FdTable {
 }
 
 /// What `fd` stands for. The first three are the terminal if nothing else.
-fn entry(fd: i32) -> Result<FdEntry, i64> {
+pub(super) fn entry(fd: i32) -> Result<FdEntry, i64> {
     match table().entries.get(usize::try_from(fd).map_err(|_| EBADF)?) {
         Some(Some(e)) => Ok(*e),
         Some(None) if fd < 3 => Ok(FdEntry::new(FdBackend::DevTty, 0, true)),
@@ -262,11 +259,8 @@ fn insert(entry: FdEntry, first: usize) -> i64 {
     }
 }
 
-fn opened(fd: i64, flags: u64) -> i64 {
-    if let (0.., Ok(_)) = (fd, entry(fd as i32)) {
-        if let Some(Some(e)) = table().entries.get_mut(fd as usize) { e.cloexec = flags & CLOEXEC != 0; }
-    }
-    fd
+pub fn set_cloexec(fd: i32, on: bool) {
+    if let Some(Some(e)) = table().entries.get_mut(fd as usize) { e.cloexec = on; }
 }
 
 /// Pipes and the terminal have error numbers of their own.
@@ -312,7 +306,7 @@ unsafe fn pipe(fds: u64, flags: u64) -> i64 {
     let r = unsafe { handle_syscall(22, fds, fds + 4, 0, 0, 0).value };
     if r < 0 { return if r == -6 { kobj::ENFILE } else { r }; }
     for fd in unsafe { *(fds as *const [i32; 2]) } {
-        opened(fd as i64, flags);
+        set_cloexec(fd as i32, flags & CLOEXEC != 0);
         if let Ok(e) = entry(fd) { unsafe { crate::kernel::pipe::set_nonblock(e.raw_fd, flags & NONBLOCK != 0); } }
     }
     r
@@ -443,7 +437,7 @@ unsafe fn unix_address(ptr: u64, len: u64) -> Result<(Vec<u8>, Vec<u8>), i64> {
     let text = core::str::from_utf8(path).map_err(|_| EINVAL)?;
     let mut stored: Vec<u8> = path.into();
     stored.push(0);
-    Ok((stored, crate::kernel::vfs::absolute(text).into_bytes()))
+    Ok((stored, crate::kernel::vfs::locate(text, true)?.into_bytes()))
 }
 
 /// Tell the program an address, cut off if there is no room; the length it is

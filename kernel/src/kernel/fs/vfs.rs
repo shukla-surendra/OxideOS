@@ -13,7 +13,7 @@
 //! | `/`          | ext2, or RamFS if no ext2 disk is attached |
 
 extern crate alloc;
-use alloc::{string::String, vec::Vec};
+use alloc::string::String;
 
 use crate::kernel::fs::ramfs::FdBackend;
 
@@ -23,20 +23,26 @@ pub enum Resolved<'a> {
     RamFS     { path: &'a str },
     Fat16     { fat_path: &'a [u8] },
     Ext2      { path: &'a [u8] },
-    Dev       { backend: FdBackend },
+    /// A device by its name; empty is `/dev` itself.
+    Dev       { name: &'a str },
     Proc      { path: &'a str },
     /// `/store` or `/store/<id>` — backed by the on-disk record store.
     DiskStore { path: &'a str },
 }
 
+fn device(name: &str) -> Option<FdBackend> {
+    Some(match name {
+        "tty"                => FdBackend::DevTty,
+        "null"               => FdBackend::DevNull,
+        "zero"               => FdBackend::DevZero,
+        "random" | "urandom" => FdBackend::DevRandom,
+        _ => return None,
+    })
+}
+
 pub fn resolve<'a>(path: &'a str) -> Resolved<'a> {
     if path.starts_with("/dev/") || path == "/dev" {
-        let dev_name = if path.len() > 5 { &path[5..] } else { "" };
-        let backend = match dev_name {
-            "tty" => FdBackend::DevTty,
-            _     => FdBackend::DevNull,
-        };
-        return Resolved::Dev { backend };
+        return Resolved::Dev { name: path.get(5..).unwrap_or("") };
     }
     if path == "/disk" || path.starts_with("/disk/") {
         return Resolved::Fat16 { fat_path: path.as_bytes() };
@@ -56,30 +62,21 @@ pub fn resolve<'a>(path: &'a str) -> Resolved<'a> {
     Resolved::RamFS { path }
 }
 
-/// Turn a path from a program into an absolute one with no `.`, `..`,
-/// repeated or trailing slashes. Relative paths start at the current task's
-/// working directory. Trailing NULs, left by the C-string ABI, are dropped.
-pub fn absolute(path: &str) -> String {
+/// Turn a path from a program into an absolute one with no `.`, `..`, extra
+/// slashes or symbolic links; see `rootfs::follow` for `last`. Relative paths
+/// start at the current task's working directory. Trailing NULs, left by the
+/// C-string ABI, are dropped.
+pub fn locate(path: &str, last: bool) -> Result<String, i64> {
     use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
-    let path = path.trim_end_matches('\0');
-    let mut parts: Vec<&str> = Vec::new();
-    if !path.starts_with('/') {
-        let task = unsafe { &(*(&raw const SCHED)).tasks[CURRENT_PROC_IDX] };
-        parts.extend(core::str::from_utf8(&task.cwd[..task.cwd_len]).unwrap_or("/").split('/'));
-    }
-    parts.extend(path.split('/'));
+    let task = unsafe { &(*(&raw const SCHED)).tasks[CURRENT_PROC_IDX] };
+    locate_from(core::str::from_utf8(&task.cwd[..task.cwd_len]).unwrap_or("/"), path, last)
+}
 
-    let mut out: Vec<&str> = Vec::new();
-    for p in parts {
-        match p {
-            "" | "." => {}
-            ".."     => { out.pop(); }
-            p        => out.push(p),
-        }
-    }
-    let mut abs = String::from("/");
-    abs.push_str(&out.join("/"));
-    abs
+/// The same, with relative paths starting at `dir`.
+pub fn locate_from(dir: &str, path: &str, last: bool) -> Result<String, i64> {
+    let path = path.trim_end_matches('\0');
+    if path.starts_with('/') { return crate::kernel::fs::rootfs::follow(path, last); }
+    crate::kernel::fs::rootfs::follow(&alloc::format!("{dir}/{path}"), last)
 }
 
 // ── vfs_open ──────────────────────────────────────────────────────────────
@@ -91,7 +88,11 @@ pub unsafe fn vfs_open(path: &str, flags: u32) -> i64 {
     let fdt   = &raw mut (*sched).tasks[idx].fd_table;
 
     match resolve(path) {
-        Resolved::Dev { backend } => (*fdt).open_dev(backend),
+        Resolved::Dev { name: "" } => (*fdt).open_dir(b"/dev"),
+        Resolved::Dev { name } => match device(name) {
+            Some(backend) => (*fdt).open_dev(backend),
+            None => crate::kernel::fs::ENOENT,
+        },
 
         Resolved::Fat16 { fat_path } => {
             if !crate::kernel::ata::is_present() { return -19; }
@@ -179,7 +180,7 @@ pub unsafe fn vfs_open(path: &str, flags: u32) -> i64 {
 pub fn vfs_readdir(path: &str, buf: &mut [u8]) -> i64 {
     match resolve(path) {
         Resolved::Dev { .. } => {
-            let listing = b"null\ntty\n";
+            let listing = b"null\nrandom\ntty\nurandom\nzero\n";
             let n = listing.len().min(buf.len());
             buf[..n].copy_from_slice(&listing[..n]);
             n as i64
@@ -265,7 +266,7 @@ pub unsafe fn vfs_chdir(path: &str) -> i64 {
                    .and_then(|fs| fs.list_dir(rpath))
                    .is_some()
         }
-        Resolved::Dev       { .. } => false,
+        Resolved::Dev       { name } => name.is_empty(),
         Resolved::Proc { path: rpath } => {
             rpath == "/proc"
             || unsafe { crate::kernel::fs::ramfs::RAMFS.get() }
@@ -309,6 +310,7 @@ pub enum StatKind { File = 0, Directory = 1, Device = 2 }
 pub struct FileStat { pub size: u64, pub kind: u32, pub _pad: u32 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct LinuxStat {
     pub st_dev: u64, pub st_ino: u64, pub st_nlink: u64,
     pub st_mode: u32, pub st_uid: u32, pub st_gid: u32, pub __pad0: u32,
@@ -382,8 +384,13 @@ impl LinuxStat {
 pub unsafe fn vfs_stat_linux(path: &str, out: *mut LinuxStat) -> i64 {
     unsafe { *out = LinuxStat::zeroed(); }
     match resolve(path) {
-        Resolved::Dev { .. } => {
-            unsafe { *out = LinuxStat::fill_chardev(1); }
+        Resolved::Dev { name: "" } => {
+            unsafe { *out = LinuxStat::fill_dir(1); }
+            0
+        }
+        Resolved::Dev { name } => {
+            if device(name).is_none() { return -2; }
+            unsafe { *out = LinuxStat::fill_chardev(path_id(name.as_bytes(), false)); }
             0
         }
         Resolved::Fat16 { fat_path } => {
@@ -465,8 +472,10 @@ pub unsafe fn vfs_stat_linux(path: &str, out: *mut LinuxStat) -> i64 {
 pub unsafe fn vfs_stat(path: &str, out: *mut FileStat) -> i64 {
     unsafe {
         match resolve(path) {
-            Resolved::Dev { .. } => {
-                (*out) = FileStat { size: 0, kind: StatKind::Device as u32, _pad: 0 };
+            Resolved::Dev { name } => {
+                if !name.is_empty() && device(name).is_none() { return -7; }
+                let kind = if name.is_empty() { StatKind::Directory } else { StatKind::Device };
+                (*out) = FileStat { size: 0, kind: kind as u32, _pad: 0 };
                 0
             }
             Resolved::Fat16 { fat_path } => {

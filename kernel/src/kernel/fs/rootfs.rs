@@ -31,6 +31,63 @@ fn under(path: &str, dir: &str) -> bool {
 
 fn use_ext2(path: &str) -> bool { on_ext2(path) && !is_other_mount(path) }
 
+const ELOOP: i64 = -40;
+
+/// Turn the absolute `path` into one without `.`, `..`, repeated slashes and
+/// symbolic links, except that a link at its very end stays with `last` unset
+/// (to delete or rename the link itself, say). It need not exist.
+pub fn follow(path: &str, last: bool) -> Result<String, i64> {
+    let plain = plain(path);
+    if !ext2::is_ready() { return Ok(plain); }
+    let last = last || path.ends_with('/');
+    // `..` after a link means the parent of where the link leads.
+    let up = path.split('/').any(|p| p == "..");
+    if !up && !(on_ext2(&plain) && unsafe { ext2::has_link(plain.as_bytes(), last) }) { return Ok(plain); }
+
+    let mut done = String::new(); // free of links; empty is the root
+    let mut rest: Vec<String> = path.rsplit('/').map(String::from).collect();
+    let mut links = 0;
+    while let Some(part) = rest.pop() {
+        match &part[..] {
+            "" | "." => continue,
+            ".." => { done.truncate(done.rfind('/').unwrap_or(0)); continue; }
+            _ => {}
+        }
+        let parent = done.len();
+        done.push('/');
+        done.push_str(&part);
+        let at_end = rest.iter().all(|p| p.is_empty() || p == ".");
+        if (at_end && !last) || !on_ext2(&done) { continue; }
+        let Some(target) = (unsafe { ext2::readlink(done.as_bytes()) }) else { continue };
+        links += 1;
+        if links > 40 { return Err(ELOOP); }
+        let target = String::from_utf8(target).map_err(|_| ENOENT)?;
+        done.truncate(if target.starts_with('/') { 0 } else { parent });
+        rest.extend(target.rsplit('/').map(String::from));
+    }
+    if done.is_empty() { done.push('/'); }
+    Ok(done)
+}
+
+fn plain(path: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for p in path.split('/') {
+        match p {
+            "" | "." => {}
+            ".."     => { out.pop(); }
+            p        => out.push(p),
+        }
+    }
+    let mut abs = String::from("/");
+    abs.push_str(&out.join("/"));
+    abs
+}
+
+/// Where `path` leads; if that fails, itself, which then won't be found.
+fn target(path: &str) -> String { follow(path, true).unwrap_or_else(|_| path.into()) }
+/// The same, but a link at the end is meant itself.
+fn itself(path: &str) -> String { follow(path, false).unwrap_or_else(|_| path.into()) }
+
 /// Find an ext2 root and mount it: a whole disk (the secondary slave first,
 /// where the Makefile attaches it), else a Linux partition on the first disk.
 /// Call after `RAMFS`, the disks and `mbr` are initialised.
@@ -67,38 +124,42 @@ fn populate() {
 }
 
 pub fn is_dir(path: &str) -> bool {
+    let path = &target(path)[..];
     if use_ext2(path) { return unsafe { ext2::is_dir(path.as_bytes()) }; }
     unsafe { RAMFS.get() }.is_some_and(|fs| fs.is_dir(path))
 }
 
 /// List a directory as `(name, is_dir)`, or `None` if it isn't one.
 pub fn list(path: &str) -> Option<Vec<(String, bool)>> {
+    let path = &target(path)[..];
     if !use_ext2(path) {
         let entries = unsafe { RAMFS.get() }?.list_dir(path)?;
         return Some(entries.into_iter().map(|(n, k)| (n, k == NodeKind::Directory)).collect());
     }
-    let mut buf = vec![0u8; 16 * 1024];
-    let n = unsafe { ext2::list_dir_raw(path.as_bytes(), &mut buf) };
-    if n < 0 { return None; }
-    Some(buf[..n as usize]
-        .split(|&b| b == b'\n')
-        .filter(|l| !l.is_empty())
-        .map(|l| {
-            let name = l.strip_suffix(b"/").unwrap_or(l);
-            (String::from_utf8_lossy(name).into_owned(), name.len() != l.len())
-        })
-        .collect())
+    let mut found = Vec::new();
+    let r = unsafe {
+        ext2::list_dir(path.as_bytes(), |name, _, kind| found.push((String::from_utf8_lossy(name).into_owned(), kind)))
+    };
+    if r < 0 { return None; }
+    const DT_DIR: u8 = 4;
+    const DT_LNK: u8 = 10;
+    Some(found.into_iter().map(|(name, kind)| {
+        let dir = kind == DT_DIR || kind == DT_LNK && is_dir(&alloc::format!("{path}/{name}"));
+        (name, dir)
+    }).collect())
 }
 
 /// Read a whole file.
 pub fn read(path: &str) -> Option<Vec<u8>> {
+    let path = &target(path)[..];
     if !use_ext2(path) {
         return unsafe { RAMFS.get() }?.read_file(path).map(|d| d.to_vec());
     }
     let fd = unsafe { ext2::open(path.as_bytes(), 0) };
     if fd < 0 { return None; }
-    let mut data  = Vec::new();
-    let mut chunk = vec![0u8; 4096];
+    let size = unsafe { ext2::fstat(fd as i32) }.map_or(0, |s| s.size as usize);
+    let mut data  = Vec::with_capacity(size);
+    let mut chunk = vec![0u8; 64 * 1024];
     let ok = loop {
         let n = unsafe { ext2::read_fd(fd as i32, &mut chunk) };
         if n <= 0 { break n == 0; }
@@ -110,6 +171,7 @@ pub fn read(path: &str) -> Option<Vec<u8>> {
 
 /// Create or replace a file.
 pub fn write(path: &str, data: &[u8]) -> Result<(), i64> {
+    let path = &target(path)[..];
     if !use_ext2(path) {
         return unsafe { RAMFS.get() }.ok_or(ENOENT)?.write_file(path, data);
     }
@@ -122,6 +184,7 @@ pub fn write(path: &str, data: &[u8]) -> Result<(), i64> {
 
 /// Create an empty file if there is none; an existing one keeps its contents.
 pub fn touch(path: &str) -> Result<(), i64> {
+    let path = &target(path)[..];
     if !use_ext2(path) {
         let fs = unsafe { RAMFS.get() }.ok_or(ENOENT)?;
         return if fs.exists(path) { Ok(()) } else { fs.create_file(path).map(|_| ()) };
@@ -133,6 +196,7 @@ pub fn touch(path: &str) -> Result<(), i64> {
 }
 
 pub fn mkdir(path: &str) -> Result<(), i64> {
+    let path = &itself(path)[..];
     if !use_ext2(path) {
         return unsafe { RAMFS.get() }.ok_or(ENOENT)?.create_dir(path).map(|_| ());
     }
@@ -141,27 +205,36 @@ pub fn mkdir(path: &str) -> Result<(), i64> {
 
 /// Remove a file.
 pub fn remove(path: &str) -> Result<(), i64> {
-    if is_dir(path) { return Err(crate::kernel::fs::EISDIR); }
+    let path = &itself(path)[..];
     if !use_ext2(path) {
+        if is_dir(path) { return Err(crate::kernel::fs::EISDIR); }
         let idx = unsafe { RAMFS.get() }.ok_or(ENOENT)?.remove_file(path)?;
         crate::kernel::scheduler::on_ramfs_inode_removed(idx);
         return Ok(());
     }
+    if unsafe { ext2::is_dir(path.as_bytes()) } { return Err(crate::kernel::fs::EISDIR); }
     match unsafe { ext2::unlink(path.as_bytes()) } { 0 => Ok(()), e => Err(e) }
 }
 
 /// Remove an empty directory.
 pub fn remove_dir(path: &str) -> Result<(), i64> {
+    let path = &itself(path)[..];
     if !use_ext2(path) {
         let idx = unsafe { RAMFS.get() }.ok_or(ENOENT)?.remove_dir(path)?;
         crate::kernel::scheduler::on_ramfs_inode_removed(idx);
         return Ok(());
+    }
+    match unsafe { ext2::stat(path.as_bytes()) } {
+        None => return Err(ENOENT),
+        Some(s) if s.mode & 0xF000 != 0x4000 => return Err(crate::kernel::fs::ENOTDIR),
+        _ => {}
     }
     match unsafe { ext2::unlink(path.as_bytes()) } { 0 => Ok(()), e => Err(e) }
 }
 
 /// `(is_dir, size, mtime)`. RamFS keeps no times, so its `mtime` is 0.
 pub fn stat(path: &str) -> Option<(bool, u64, u32)> {
+    let path = &target(path)[..];
     if use_ext2(path) {
         let st = unsafe { ext2::stat(path.as_bytes()) }?;
         return Some((st.mode & 0xF000 == 0x4000, st.size as u64, st.mtime));
@@ -174,6 +247,7 @@ pub fn stat(path: &str) -> Option<(bool, u64, u32)> {
 /// Rename within one filesystem. `None` means it can't be done in place (the
 /// paths are on different filesystems, or it is a RamFS directory).
 pub fn rename(from: &str, to: &str) -> Option<Result<(), i64>> {
+    let (from, to) = (&itself(from)[..], &itself(to)[..]);
     match (use_ext2(from), use_ext2(to)) {
         (true, true) => Some(match unsafe { ext2::rename(from.as_bytes(), to.as_bytes()) } {
             0 => Ok(()),

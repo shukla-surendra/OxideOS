@@ -34,7 +34,7 @@ RUST_BINS := $(BINDIR)/hello_rust.elf
 
 all: $(BINDIR) $(BINS) c-programs musl-programs rust-programs
 
-doc: browser/certs/ca-roots.der
+doc: oxide-net/certs/ca-roots.der
 	$(CARGO) doc --no-deps --workspace
 
 $(BINDIR):
@@ -55,6 +55,7 @@ musl-programs: $(BINDIR)
 	$(MUSL_GCC) -static -O2 -o $(BINDIR)/musl_test.elf  hello_musl/musl_test.c
 	$(MUSL_GCC) -static -O2 -o $(BINDIR)/threadtest.elf hello_musl/threadtest.c
 	$(MUSL_GCC) -static -O2 -Wall -o $(BINDIR)/ipctest.elf hello_musl/ipctest.c
+	$(MUSL_GCC) -static -O2 -Wall -o $(BINDIR)/disktest.elf hello_musl/disktest.c
 	$(MAKE) -C sharedtest CC=$(MUSL_GCC) OUT=$(abspath $(BINDIR))
 	cp $(or $(MUSL_LIBC),$(error musl's libc.so not found next to $(MUSL_GCC))) $(BINDIR)/musl-libc.so
 	chmod 644 $(BINDIR)/musl-libc.so
@@ -122,13 +123,13 @@ python3-rebuild:
 	cd /tmp/Python-3.12.9 && make LDFLAGS="-static -Wl,--allow-multiple-definition" -j$(shell nproc) python
 
 # ── Rust programs ─────────────────────────────────────────────────────────────
-# The root certificates the browser trusts, from this machine's own list.
-CA_ROOTS := browser/certs/ca-roots.der
-$(CA_ROOTS): browser/certs/update-roots.py
+# The root certificates programs trust for https, from this machine's own list.
+CA_ROOTS := oxide-net/certs/ca-roots.der
+$(CA_ROOTS): oxide-net/certs/update-roots.py
 	python3 $<
 
 rust-programs: $(BINDIR) $(CA_ROOTS)
-	$(CARGO) +nightly build --release -p hello-rust -p sh -p terminal -p coreutils -p wget -p edit -p nc -p filemanager -p install -p sysmon -p ping -p browser -p calculator 2>&1
+	$(CARGO) +nightly build --release -p hello-rust -p sh -p terminal -p coreutils -p wget -p edit -p nc -p filemanager -p install -p sysmon -p ping -p browser -p calculator -p pkg 2>&1
 	cp target/x86_64-unknown-none/release/hello_rust   $(BINDIR)/hello_rust.elf
 	cp target/x86_64-unknown-none/release/sh           $(BINDIR)/sh.elf
 	cp target/x86_64-unknown-none/release/terminal     $(BINDIR)/terminal.elf
@@ -161,6 +162,7 @@ rust-programs: $(BINDIR) $(CA_ROOTS)
 	cp target/x86_64-unknown-none/release/ping         $(BINDIR)/ping.elf
 	cp target/x86_64-unknown-none/release/browser      $(BINDIR)/browser.elf
 	cp target/x86_64-unknown-none/release/calculator   $(BINDIR)/calculator.elf
+	cp target/x86_64-unknown-none/release/pkg          $(BINDIR)/pkg.elf
 
 clean:
 	rm -rf $(BINDIR)

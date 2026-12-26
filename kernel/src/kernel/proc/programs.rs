@@ -176,6 +176,14 @@ pub static THREADTEST: &[u8] =
 pub static IPCTEST: &[u8] =
     include_bytes!("../../../../userspace/bin/ipctest.elf");
 
+/// disktest — tests the disk's file system: links, directories, big files.
+pub static DISKTEST: &[u8] =
+    include_bytes!("../../../../userspace/bin/disktest.elf");
+
+/// pkg — installs programs from Alpine package repositories.
+pub static PKG: &[u8] =
+    include_bytes!("../../../../userspace/bin/pkg.elf");
+
 /// sharedtest — exercises shared libraries: dynamic linking and dlopen.
 pub static SHAREDTEST: &[u8] =
     include_bytes!("../../../../userspace/bin/sharedtest.elf");
@@ -264,6 +272,8 @@ pub fn find(name: &str) -> Option<&'static [u8]> {
         "threadtest" => Some(THREADTEST),
         "sharedtest" => Some(SHAREDTEST),
         "ipctest"    => Some(IPCTEST),
+        "disktest"   => Some(DISKTEST),
+        "pkg"        => Some(PKG),
         #[cfg(has_lua)]
         "lua"        => Some(LUA),
         #[cfg(has_busybox)]
@@ -297,6 +307,8 @@ pub const NAMES: &[&str] = &[
     "threadtest",
     "sharedtest",
     "ipctest",
+    "disktest",
+    "pkg",
     "lua",
     "busybox",
     "bash",

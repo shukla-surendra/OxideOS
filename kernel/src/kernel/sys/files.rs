@@ -1,0 +1,388 @@
+//! The file calls of Linux programs: by path, by path from an open directory,
+//! and the ones about links, times and space. Native programs make fewer calls
+//! with other arguments; `syscall.rs` has those.
+
+extern crate alloc;
+use alloc::string::String;
+
+use super::linux::{bytes, entry, put};
+use super::syscall::{user_string, KernelRuntime};
+use super::syscall_core::SyscallRuntime;
+use crate::kernel::ext2;
+use crate::kernel::fs::{rootfs, EACCES, EEXIST, EINVAL, EISDIR, ENOENT, ENOTDIR, O_CREAT, O_RDWR, O_WRONLY};
+use crate::kernel::fs::ramfs::{FdBackend, FdEntry};
+use crate::kernel::kobj;
+use crate::kernel::user_mode::TaskContext;
+use crate::kernel::vfs::{self, LinuxStat, Resolved, S_IFDIR, S_IFREG};
+
+const EPERM:      i64 = -1;
+const EFAULT:     i64 = -14;
+const EXDEV:      i64 = -18;
+const ELOOP:      i64 = -40;
+const EOPNOTSUPP: i64 = -95;
+
+const S_IFMT:  u32 = 0o170000;
+const S_IFLNK: u32 = 0o120000;
+
+const O_EXCL:      u32 = 0x80;
+const O_DIRECTORY: u32 = 0x1_0000;
+const O_NOFOLLOW:  u32 = 0x2_0000;
+const O_TMPFILE:   u32 = 0x40_0000;
+
+const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+const AT_REMOVEDIR:        u64 = 0x200;
+const AT_SYMLINK_FOLLOW:   u64 = 0x400;
+const AT_EMPTY_PATH:       u64 = 0x1000;
+
+/// The process has no umask of its own: nobody but the owner may write.
+const UMASK: u32 = 0o022;
+
+/// The directory a relative path starts from; `None` is the working directory.
+type Dir = Option<i32>;
+
+fn dir(fd: u64) -> Dir { if fd as i32 == -100 { None } else { Some(fd as i32) } }
+
+/// Make the call `c` asks for. `None`: it is not one of these.
+///
+/// Must run in the calling program's address space.
+pub unsafe fn call(c: &TaskContext) -> Option<i64> {
+    let (a, b, d, e, f) = (c.rdi, c.rsi, c.rdx, c.r10, c.r8);
+    let path = |ptr: u64| unsafe { user_string(ptr) };
+    let nofollow = |flags: u64| flags & AT_SYMLINK_NOFOLLOW == 0;
+    macro_rules! with { ($ptr:expr, |$p:ident| $body:expr) => {
+        match path($ptr) { Some($p) => $body, None => EFAULT }
+    } }
+    let result = match c.rax {
+        2   => with!(a, |p| open_at(None, p, b as u32, d as u32)),
+        257 => with!(b, |p| open_at(dir(a), p, d as u32, e as u32)),
+        4   => with!(a, |p| stat_at(None, p, b, true)),
+        6   => with!(a, |p| stat_at(None, p, b, false)),
+        262 => with!(b, |p| if p.is_empty() && e & AT_EMPTY_PATH != 0 {
+            match dir(a) { Some(fd) => KernelRuntime.fstat_impl(fd, d), None => stat_at(None, b".", d, true) }
+        } else { stat_at(dir(a), p, d, nofollow(e)) }),
+        21  => with!(a, |p| access_at(None, p, b, true)),
+        269 => with!(b, |p| access_at(dir(a), p, d, true)),
+        439 => with!(b, |p| access_at(dir(a), p, d, nofollow(e))),
+        76  => with!(a, |p| truncate(p, b)),
+        83  => with!(a, |p| make_dir(None, p, b as u32)),
+        258 => with!(b, |p| make_dir(dir(a), p, d as u32)),
+        84  => with!(a, |p| remove(None, p, true)),
+        87  => with!(a, |p| remove(None, p, false)),
+        263 => with!(b, |p| remove(dir(a), p, d & AT_REMOVEDIR != 0)),
+        82  => with!(a, |p| with!(b, |q| rename(None, p, None, q, 0))),
+        264 => with!(b, |p| with!(e, |q| rename(dir(a), p, dir(d), q, 0))),
+        316 => with!(b, |p| with!(e, |q| rename(dir(a), p, dir(d), q, f))),
+        86  => with!(a, |p| with!(b, |q| link(None, p, None, q, false))),
+        265 => with!(b, |p| with!(e, |q| link(dir(a), p, dir(d), q, f & AT_SYMLINK_FOLLOW != 0))),
+        88  => with!(a, |p| with!(b, |q| symlink(p, None, q))),
+        266 => with!(a, |p| with!(d, |q| symlink(p, dir(b), q))),
+        89  => with!(a, |p| read_link(None, p, b, d)),
+        267 => with!(b, |p| read_link(dir(a), p, d, e)),
+        90  => with!(a, |p| set_mode(None, p, b as u32)),
+        268 | 452 => with!(b, |p| set_mode(dir(a), p, d as u32)),
+        91  => on_file(a as i32, |raw| unsafe { ext2::fchmod(raw, b as u16) }),
+        92  => with!(a, |p| set_owner(None, p, b as u32, d as u32, true)),
+        94  => with!(a, |p| set_owner(None, p, b as u32, d as u32, false)),
+        260 => with!(b, |p| if p.is_empty() && f & AT_EMPTY_PATH != 0 {
+            on_file(a as i32, |raw| unsafe { ext2::fchown(raw, d as u32, e as u32) })
+        } else { set_owner(dir(a), p, d as u32, e as u32, nofollow(f)) }),
+        93  => on_file(a as i32, |raw| unsafe { ext2::fchown(raw, b as u32, d as u32) }),
+        280 => unsafe { set_times(dir(a), b, d, nofollow(e)) },
+        137 => with!(a, |p| match locate(None, p, true) { Ok(p) => space(&p, b), Err(e) => e }),
+        138 => match entry(a as i32) {
+            Ok(e) if e.backend == FdBackend::Ext2 => space("/", b),
+            Ok(e) => space(if e.backend == FdBackend::Dir { e.dir_path() } else { "/tmp" }, b),
+            Err(e) => e,
+        },
+        306 => KernelRuntime.sync_impl(),
+        _ => return None,
+    };
+    Some(result)
+}
+
+// ── Paths ───────────────────────────────────────────────────────────────────
+
+/// The path of the open directory `fd`.
+pub fn directory(fd: i32) -> Result<String, i64> {
+    let e = entry(fd)?;
+    if e.backend != FdBackend::Dir { return Err(ENOTDIR); }
+    Ok(e.dir_path().into())
+}
+
+fn locate(from: Dir, path: &[u8], last: bool) -> Result<String, i64> {
+    let path = core::str::from_utf8(path).map_err(|_| ENOENT)?;
+    if path.is_empty() { return Err(ENOENT); }
+    match from {
+        Some(fd) if !path.starts_with('/') => vfs::locate_from(&directory(fd)?, path, last),
+        _ => vfs::locate(path, last),
+    }
+}
+
+/// The older parts of the kernel have another number for ENOENT.
+fn number(result: i64) -> i64 { if result == -7 { ENOENT } else { result } }
+
+fn stat(path: &str) -> Result<LinuxStat, i64> {
+    let mut st = LinuxStat::zeroed();
+    match number(unsafe { vfs::vfs_stat_linux(path, &mut st) }) {
+        0 => {}
+        e => return Err(e),
+    }
+    if kobj::is_bound(path.as_bytes()) { st.st_mode = kobj::S_IFSOCK | st.st_mode & 0o7777; }
+    Ok(st)
+}
+
+fn is_dir(st: &LinuxStat) -> bool { st.st_mode & S_IFMT == S_IFDIR }
+fn on_ext2(path: &str) -> bool { matches!(vfs::resolve(path), Resolved::Ext2 { .. }) }
+
+// ── The calls ───────────────────────────────────────────────────────────────
+
+fn open_at(from: Dir, path: &[u8], flags: u32, mode: u32) -> i64 {
+    const O_CLOEXEC: u32 = 0x8_0000;
+    if flags & O_TMPFILE != 0 { return EOPNOTSUPP; }
+    let excl = flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
+    let path = match locate(from, path, !excl && flags & O_NOFOLLOW == 0) { Ok(p) => p, Err(e) => return e };
+    let found = stat(&path).ok();
+    match &found {
+        Some(_) if excl => return EEXIST,
+        Some(st) if st.st_mode & S_IFMT == S_IFLNK => return ELOOP,
+        Some(st) if is_dir(st) && flags & (O_WRONLY | O_RDWR | O_CREAT) != 0 => return EISDIR,
+        Some(st) if !is_dir(st) && flags & O_DIRECTORY != 0 => return ENOTDIR,
+        None if flags & O_CREAT == 0 => return ENOENT,
+        _ => {}
+    }
+    let fd = number(unsafe { vfs::vfs_open(&path, flags) });
+    if fd < 0 { return fd; }
+    if found.is_none() && on_ext2(&path) {
+        unsafe { ext2::chmod(path.as_bytes(), (mode & !UMASK & 0o7777) as u16); }
+    }
+    super::linux::set_cloexec(fd as i32, flags & O_CLOEXEC != 0);
+    fd
+}
+
+pub fn stat_at(from: Dir, path: &[u8], out: u64, follow: bool) -> i64 {
+    match locate(from, path, follow).and_then(|p| stat(&p)) {
+        Ok(st) => unsafe { put(out, st) }.err().unwrap_or(0),
+        Err(e) => e,
+    }
+}
+
+fn access_at(from: Dir, path: &[u8], mode: u64, follow: bool) -> i64 {
+    const X_OK: u64 = 1;
+    match locate(from, path, follow).and_then(|p| stat(&p)) {
+        // Everybody is the superuser, who can execute what somebody can.
+        Ok(st) if mode & X_OK != 0 && st.st_dev == 2 && st.st_mode & S_IFMT == S_IFREG && st.st_mode & 0o111 == 0 => EACCES,
+        Ok(_)  => 0,
+        Err(e) => e,
+    }
+}
+
+fn truncate(path: &[u8], len: u64) -> i64 {
+    let fd = open_at(None, path, O_WRONLY, 0);
+    if fd < 0 { return fd; }
+    let r = KernelRuntime.truncate_impl(fd as i32, len);
+    KernelRuntime.fs_close(fd as i32);
+    r
+}
+
+fn make_dir(from: Dir, path: &[u8], mode: u32) -> i64 {
+    let path = match locate(from, path, false) { Ok(p) => p, Err(e) => return e };
+    if stat(&path).is_ok() { return EEXIST; }
+    let r = number(unsafe { vfs::vfs_mkdir(&path) });
+    if r == 0 && on_ext2(&path) { unsafe { ext2::chmod(path.as_bytes(), (mode & !UMASK & 0o7777) as u16); } }
+    r
+}
+
+fn remove(from: Dir, path: &[u8], directory: bool) -> i64 {
+    let path = match locate(from, path, false) { Ok(p) => p, Err(e) => return e };
+    let st = match stat(&path) { Ok(st) => st, Err(e) => return e };
+    match (directory, is_dir(&st)) {
+        (true, false) => return ENOTDIR,
+        (false, true) => return EISDIR,
+        _ => {}
+    }
+    if directory && matches!(vfs::resolve(&path), Resolved::RamFS { .. }) {
+        return match rootfs::remove_dir(&path) { Ok(()) => 0, Err(e) => e };
+    }
+    let r = number(KernelRuntime::unlink_file(&path));
+    if r == 0 { kobj::on_unlink(&path); }
+    r
+}
+
+fn rename(from: Dir, old: &[u8], to: Dir, new: &[u8], flags: u64) -> i64 {
+    const RENAME_NOREPLACE: u64 = 1;
+    let (old, new) = match (locate(from, old, false), locate(to, new, false)) {
+        (Ok(o), Ok(n)) => (o, n),
+        (Err(e), _) | (_, Err(e)) => return e,
+    };
+    if flags & !RENAME_NOREPLACE != 0 { return EINVAL; }
+    if flags != 0 && stat(&new).is_ok() { return EEXIST; }
+    number(KernelRuntime.rename_impl(old.as_bytes(), new.as_bytes()))
+}
+
+fn link(from: Dir, old: &[u8], to: Dir, new: &[u8], follow: bool) -> i64 {
+    let (old, new) = match (locate(from, old, follow), locate(to, new, false)) {
+        (Ok(o), Ok(n)) => (o, n),
+        (Err(e), _) | (_, Err(e)) => return e,
+    };
+    match (on_ext2(&old), on_ext2(&new)) {
+        (true, true)   => unsafe { ext2::link(old.as_bytes(), new.as_bytes()) },
+        (false, false) => EPERM, // files in memory have one name
+        _              => EXDEV,
+    }
+}
+
+fn symlink(target: &[u8], to: Dir, path: &[u8]) -> i64 {
+    let path = match locate(to, path, false) { Ok(p) => p, Err(e) => return e };
+    if stat(&path).is_ok() { return EEXIST; }
+    if !on_ext2(&path) { return EPERM; }
+    unsafe { ext2::symlink(target, path.as_bytes()) }
+}
+
+pub fn read_link(from: Dir, path: &[u8], out: u64, size: u64) -> i64 {
+    use crate::kernel::scheduler::{CURRENT_PROC_IDX, SCHED};
+    let target = if path == b"/proc/self/exe" {
+        // Tells a program where it is. The dynamic linker needs that to find
+        // libraries in the same directory.
+        unsafe { (*(&raw const SCHED)).tasks[CURRENT_PROC_IDX].exe() }.to_vec()
+    } else {
+        let path = match locate(from, path, false) { Ok(p) => p, Err(e) => return e };
+        let found = if on_ext2(&path) { unsafe { ext2::readlink(path.as_bytes()) } } else { None };
+        match found {
+            Some(t) => t,
+            None    => return match stat(&path) { Ok(_) => EINVAL, Err(e) => e },
+        }
+    };
+    let n = target.len().min(size as usize);
+    if n == 0 { return EINVAL; }
+    match unsafe { bytes(out, n as u64) } {
+        Ok(to) => { to.copy_from_slice(&target[..n]); n as i64 }
+        Err(e) => e,
+    }
+}
+
+fn set_mode(from: Dir, path: &[u8], mode: u32) -> i64 {
+    match locate(from, path, true) {
+        Ok(p) => number(KernelRuntime.chmod_impl(p.as_bytes(), (mode & 0o7777) as u16)),
+        Err(e) => e,
+    }
+}
+
+fn set_owner(from: Dir, path: &[u8], uid: u32, gid: u32, follow: bool) -> i64 {
+    let path = match locate(from, path, follow) { Ok(p) => p, Err(e) => return e };
+    if on_ext2(&path) { return unsafe { ext2::chown(path.as_bytes(), uid, gid) }; }
+    number(KernelRuntime.chown_impl(path.as_bytes(), uid, gid))
+}
+
+/// Do something to an open file. Only those on the disk keep such things.
+fn on_file(fd: i32, f: impl FnOnce(i32) -> i64) -> i64 {
+    match entry(fd) {
+        Ok(e) if e.backend == FdBackend::Ext2 => f(e.raw_fd),
+        Ok(_)  => 0,
+        Err(e) => e,
+    }
+}
+
+/// `utimensat`. A null `path` means the file `from` itself.
+unsafe fn set_times(from: Dir, path: u64, times: u64, follow: bool) -> i64 {
+    const UTIME_NOW:  u64 = 0x3FFF_FFFF;
+    const UTIME_OMIT: u64 = 0x3FFF_FFFE;
+    let now = Some(ext2::current_time());
+    let (mut atime, mut mtime) = (now, now);
+    if times != 0 {
+        let raw = match unsafe { bytes(times, 32) } { Ok(b) => b, Err(e) => return e };
+        let word = |i: usize| u64::from_ne_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap());
+        for (i, time) in [&mut atime, &mut mtime].into_iter().enumerate() {
+            match word(i * 2 + 1) {
+                UTIME_NOW  => {}
+                UTIME_OMIT => *time = None,
+                0..1_000_000_000 => *time = Some(word(i * 2) as u32),
+                _ => return EINVAL,
+            }
+        }
+    }
+    if path == 0 {
+        let Some(fd) = from else { return EFAULT };
+        return on_file(fd, |raw| unsafe { ext2::fset_times(raw, atime, mtime) });
+    }
+    let Some(path) = (unsafe { user_string(path) }) else { return EFAULT };
+    let path = match locate(from, path, follow) { Ok(p) => p, Err(e) => return e };
+    if let Err(e) = stat(&path) { return e; }
+    if !on_ext2(&path) { return 0; }
+    unsafe { ext2::set_times(path.as_bytes(), atime, mtime) }
+}
+
+/// `statfs`: how much room there is.
+fn space(path: &str, out: u64) -> i64 {
+    if let Err(e) = stat(path) { return e; }
+    let mut info = [0u64; 15];
+    match ext2::usage().filter(|_| on_ext2(path)) {
+        Some((size, blocks, free, inodes, free_inodes)) => {
+            info[..7].copy_from_slice(&[0xEF53, size as u64, blocks as u64, free as u64, free as u64, inodes as u64, free_inodes as u64]);
+        }
+        None => {
+            let (used, total) = crate::kernel::paging_allocator::frame_stats();
+            let free = total.saturating_sub(used) as u64;
+            info[..5].copy_from_slice(&[0x0102_1994, 4096, total as u64, free, free]); // tmpfs
+        }
+    }
+    info[8] = 255;     // longest name
+    info[9] = info[1]; // fragment size
+    unsafe { put(out, info) }.err().unwrap_or(0)
+}
+
+// ── Reading directories ─────────────────────────────────────────────────────
+//
+// What a directory holds is noted when a program begins to read it. So the
+// program may delete the files while it goes through the list.
+//
+// Each record: total length (2 bytes), type as in `d_type`, inode (4), name.
+
+const RECORD: usize = 7;
+
+/// The next entry of the open directory `e`, and the position after it.
+pub fn next_entry(e: &FdEntry) -> Option<(usize, &'static [u8], u32, u8)> {
+    let list = e.listing()?;
+    let at = e.offset();
+    if at == 0 {
+        list.clear();
+        let mut add = |name: &[u8], inode: u32, kind: u8| {
+            list.extend_from_slice(&((RECORD + name.len()) as u16).to_le_bytes());
+            list.push(kind);
+            list.extend_from_slice(&inode.to_le_bytes());
+            list.extend_from_slice(name);
+        };
+        fill(e.dir_path(), &mut add);
+    }
+    let rest = list.get(at..).filter(|r| r.len() > RECORD)?;
+    let len = u16::from_le_bytes([rest[0], rest[1]]) as usize;
+    let inode = u32::from_le_bytes(rest[3..7].try_into().unwrap());
+    Some((at + len, &rest[RECORD..len], inode, rest[2]))
+}
+
+fn fill(path: &str, add: &mut impl FnMut(&[u8], u32, u8)) {
+    const DT_DIR: u8 = 4;
+    const DT_REG: u8 = 8;
+    if on_ext2(path) {
+        unsafe { ext2::list_dir(path.as_bytes(), &mut *add); }
+        // The one file in / that isn't on the disk.
+        if path == "/" { add(b"diskinfo", 1, DT_REG); }
+        return;
+    }
+    let mut names = alloc::vec![0u8; 64 * 1024];
+    let n = vfs::vfs_readdir(path, &mut names).max(0) as usize;
+    for (i, line) in names[..n].split(|&b| b == b'\n').filter(|l| !l.is_empty()).enumerate() {
+        let name = line.strip_suffix(b"/").unwrap_or(line);
+        add(name, 1000 + i as u32, if name.len() < line.len() { DT_DIR } else { DT_REG });
+    }
+}
+
+/// `lseek` on a directory: to a position that reading it gave, or the start.
+pub fn seek_dir(e: &FdEntry, offset: i64, whence: u32) -> i64 {
+    let end = e.listing().map_or(0, |l| l.len());
+    match whence {
+        1 if offset == 0 => {}
+        0 if (0..=end as i64).contains(&offset) => e.set_offset(offset as usize),
+        _ => return EINVAL,
+    }
+    e.offset() as i64
+}
