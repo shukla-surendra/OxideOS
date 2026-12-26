@@ -191,6 +191,12 @@ pub static SYSMON: &[u8] =
 pub static BROWSER: &[u8] =
     include_bytes!("../../../../userspace/bin/browser.elf");
 
+/// netsurf — the NetSurf web browser: CSS, pictures, basic JavaScript
+/// (optional; built by userspace/netsurf/build.sh).
+#[cfg(has_netsurf)]
+pub static NETSURF: &[u8] =
+    include_bytes!("../../../../userspace/bin/netsurf.elf");
+
 /// calculator — four-function desktop calculator (GUI).
 pub static CALCULATOR: &[u8] =
     include_bytes!("../../../../userspace/bin/calculator.elf");
@@ -245,7 +251,11 @@ pub fn find(name: &str) -> Option<&'static [u8]> {
         #[cfg(has_bash)]
         "bash"       => Some(BASH),
         "sysmon"     => Some(SYSMON),
+        #[cfg(has_netsurf)]
+        "browser" | "netsurf" => Some(NETSURF),
+        #[cfg(not(has_netsurf))]
         "browser"    => Some(BROWSER),
+        "textbrowser" => Some(BROWSER),
         "calculator" => Some(CALCULATOR),
         _            => None,
     }
@@ -269,5 +279,6 @@ pub const NAMES: &[&str] = &[
     "bash",
     "sysmon",
     "browser",
+    "textbrowser",
     "calculator",
 ];

@@ -310,6 +310,10 @@ impl FileManager {
         self.menu_at = (mx, my);
     }
 
+    pub fn scroll_rows(&mut self, notches: i32) {
+        self.view.scroll(if self.view.grid { notches } else { notches * 3 });
+    }
+
     pub fn mouse_move(&mut self, mx: u64, my: u64, held: bool, wm: &WindowManager) -> bool {
         // Hover only where nothing covers this window.
         let over = wm.window_at(mx, my) == Some(self.window_id);

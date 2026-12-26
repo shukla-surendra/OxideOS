@@ -689,6 +689,11 @@ impl DirView {
     /// Select what is under the pointer without treating it as a double click.
     pub fn select_at(&mut self, mx: u64, my: u64) { self.selected = self.item_at(mx, my); }
 
+    /// Mouse wheel: down for positive `rows`.
+    pub fn scroll(&mut self, rows: i32) {
+        self.top = self.top.saturating_add_signed(rows as isize).min(self.max_top());
+    }
+
     pub fn mouse_move(&mut self, mx: u64, my: u64, held: bool) -> bool {
         if !held { self.drag = None; }
         if let (Some(grab), Some((track, thumb))) = (self.drag, self.scrollbar()) {

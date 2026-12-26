@@ -23,6 +23,7 @@
 use core::arch::asm;
 use core::arch::naked_asm;
 use crate::kernel::serial::SERIAL_PORT;
+use crate::kernel::user_mode::{TaskContext, CURRENT_SYSCALL_CTX};
 use super::syscall::handle_syscall;
 
 const IA32_STAR:  u32 = 0xC000_0081;
@@ -31,9 +32,17 @@ const IA32_FMASK: u32 = 0xC000_0084;
 const IA32_EFER:  u32 = 0xC000_0080;
 const EFER_SCE:   u64 = 1 << 0;
 
-// Dedicated kernel stack for syscall entry (16 KB).
+// Dedicated kernel stack for syscall entry.
 // Must be a real static — the old hardcoded 0xFFFF800007E1F000 was unmapped.
-static mut SYSCALL_STACK: [u8; 16 * 1024] = [0u8; 16 * 1024];
+// The network code runs on it and needs far more than 16 KB in a debug build.
+const SYSCALL_STACK_SIZE: usize = 128 * 1024;
+static mut SYSCALL_STACK: SyscallStack = SyscallStack([0u8; SYSCALL_STACK_SIZE]);
+
+#[repr(align(16))]
+struct SyscallStack([u8; SYSCALL_STACK_SIZE]);
+
+/// Kept at the low end of the stack; gone means that the stack overflowed.
+const STACK_GUARD: u64 = 0x5AFE_57AC_5AFE_57AC;
 
 // Top-of-stack pointer, set at init() time.
 static mut SYSCALL_STACK_TOP_ADDR: u64 = 0;
@@ -44,7 +53,8 @@ static mut USER_RSP_SAVE: u64 = 0;
 pub unsafe fn init() {
     // Compute and store the real stack top address.
     SYSCALL_STACK_TOP_ADDR =
-        core::ptr::addr_of!(SYSCALL_STACK) as u64 + (16 * 1024) as u64;
+        core::ptr::addr_of!(SYSCALL_STACK) as u64 + SYSCALL_STACK_SIZE as u64;
+    (&raw mut SYSCALL_STACK as *mut u64).write_volatile(STACK_GUARD);
 
     // Enable SYSCALL/SYSRET in EFER.
     let mut efer = rdmsr(IA32_EFER);
@@ -85,77 +95,63 @@ unsafe fn wrmsr(msr: u32, value: u64) {
 
 // ── syscall entry trampoline ───────────────────────────────────────────────
 //
-// On entry (from `syscall` instruction):
+// On entry (from the `syscall` instruction):
 //   rax = syscall number
 //   rdi, rsi, rdx, r10, r8, r9 = args 1-6
 //   rcx = user return RIP  (saved by syscall)
 //   r11 = user RFLAGS     (saved by syscall)
 //   rsp = still user RSP  (NOT switched by hardware)
 //
-// We must:
-//   1. Save user RSP.
-//   2. Switch to kernel stack.
-//   3. Build a minimal stack frame, call handler.
-//   4. Restore state, sysretq.
-//
-// sysretq uses rcx (return RIP) and r11 (RFLAGS) — we must preserve them.
-
-// Stack layout after the 9 pushes below (rsp = lowest address):
-//   [rsp + 0 ] = rax  (syscall number)
-//   [rsp + 8 ] = rdi  (arg1)
-//   [rsp + 16] = rsi  (arg2)
-//   [rsp + 24] = rdx  (arg3)
-//   [rsp + 32] = r8   (arg5, Linux syscall ABI)
-//   [rsp + 40] = r9   (arg6, Linux syscall ABI)
-//   [rsp + 48] = r10  (arg4, Linux uses r10 not rcx)
-//   [rsp + 56] = rcx  (user RIP,    saved by syscall instruction)
-//   [rsp + 64] = r11  (user RFLAGS, saved by syscall instruction)
+// The registers are pushed as a `TaskContext`, the same record `int 0x80`
+// produces, so a call that has to wait can park the task and fork can copy it.
 #[unsafe(naked)]
 unsafe extern "C" fn syscall_entry() {
     naked_asm!(
         // Save user RSP; switch to mapped kernel stack.
         "mov [rip + {user_rsp}], rsp",
         "mov rsp, [rip + {stk_top}]",
-        "and rsp, -16",
 
-        // Push all registers we need to survive the call.
-        "push r11",  // [rsp+64] user RFLAGS
-        "push rcx",  // [rsp+56] user RIP
-        "push r10",  // [rsp+48] arg4
-        "push r9",   // [rsp+40] arg6
-        "push r8",   // [rsp+32] arg5
-        "push rdx",  // [rsp+24] arg3
-        "push rsi",  // [rsp+16] arg2
-        "push rdi",  // [rsp+ 8] arg1
-        "push rax",  // [rsp+ 0] syscall number
+        "push 0x1b",                       // ss
+        "push qword ptr [rip + {user_rsp}]", // rsp
+        "push r11",                        // rflags
+        "push 0x23",                       // cs
+        "push rcx",                        // rip
+        "push rax",
+        "push rbx",
+        "push rcx",
+        "push rdx",
+        "push rbp",
+        "push rsi",
+        "push rdi",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
 
-        // Load args for handle_syscall(num, a1, a2, a3, a4, a5) [SysV AMD64].
-        "mov rdi, [rsp]",       // num
-        "mov rsi, [rsp +  8]",  // a1  = rdi
-        "mov rdx, [rsp + 16]",  // a2  = rsi
-        "mov rcx, [rsp + 24]",  // a3  = rdx
-        "mov r8,  [rsp + 48]",  // a4  = r10
-        "mov r9,  [rsp + 32]",  // a5  = r8
-
+        // 20 pushes from a 16-byte aligned top: the stack is aligned here.
+        "mov rdi, rsp",
         "call {handler}",       // result in rax
 
-        // Restore registers that the Linux syscall ABI requires to be preserved.
-        // The Rust handler (SysV ABI) may clobber rdi, rsi, rdx, rcx, r8, r9, r10.
-        // Per Linux x86-64 syscall ABI: rdi, rsi, rdx, r8, r9, r10 are preserved;
-        // only rax (return value), rcx (user RIP), r11 (user RFLAGS) are changed.
-        "mov r10, [rsp + 48]",  // restore r10 (arg4)
-        "mov r9,  [rsp + 40]",  // restore r9  (arg6)
-        "mov r8,  [rsp + 32]",  // restore r8  (arg5) ← critical: __sigsetjmp_tail uses r8
-        "mov rdx, [rsp + 24]",  // restore rdx (arg3)
-        "mov rsi, [rsp + 16]",  // restore rsi (arg2)
-        "mov rdi, [rsp +  8]",  // restore rdi (arg1)
-
-        // Restore sysretq-required registers from saved slots.
-        "mov rcx, [rsp + 56]",  // user RIP   → rcx
-        "mov r11, [rsp + 64]",  // user RFLAGS → r11
-
-        // Restore user stack, return to ring 3.
-        "mov rsp, [rip + {user_rsp}]",
+        // Linux syscall ABI: everything but rax, rcx and r11 is preserved.
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdi",
+        "pop rsi",
+        "pop rbp",
+        "pop rdx",
+        "pop rcx",              // user RIP
+        "pop rbx",
+        "mov rsp, [rsp + 32]",  // user RSP (above rax, rip, cs, rflags)
         "sysretq",
 
         user_rsp = sym USER_RSP_SAVE,
@@ -164,115 +160,30 @@ unsafe extern "C" fn syscall_entry() {
     );
 }
 
-#[unsafe(no_mangle)]
-unsafe extern "C" fn syscall_handler_wrapper(
-    syscall_num: u64,
-    arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64,
-) -> i64 {
-    // Log arguments for key early-startup syscalls to help debug bash crash.
-    match syscall_num {
-        9 => {  // mmap
-            SERIAL_PORT.write_str("  mmap(addr=");
-            SERIAL_PORT.write_hex64(arg1 as u64);
-            SERIAL_PORT.write_str(", len=");
-            SERIAL_PORT.write_hex(arg2 as u32);
-            SERIAL_PORT.write_str(", prot=");
-            SERIAL_PORT.write_decimal(arg3 as u32);
-            SERIAL_PORT.write_str(", flags=");
-            SERIAL_PORT.write_decimal(arg4 as u32);
-            SERIAL_PORT.write_str(")\n");
+unsafe extern "C" fn syscall_handler_wrapper(ctx: *const TaskContext) -> i64 {
+    unsafe {
+        // Not every call returns here (sleep, exit), so check on the way in.
+        if (&raw const SYSCALL_STACK as *const u64).read_volatile() != STACK_GUARD {
+            panic!("system call stack overflow");
         }
-        10 => { // mprotect
-            SERIAL_PORT.write_str("  mprotect(addr=");
-            SERIAL_PORT.write_hex64(arg1 as u64);
-            SERIAL_PORT.write_str(", len=");
-            SERIAL_PORT.write_hex(arg2 as u32);
-            SERIAL_PORT.write_str(", prot=");
-            SERIAL_PORT.write_decimal(arg3 as u32);
-            SERIAL_PORT.write_str(")\n");
+        let c = *ctx;
+        CURRENT_SYSCALL_CTX = Some(c);
+        // Linux's sleep calls take a timespec; see `Syscall::Nanosleep`.
+        const NANOSLEEP: u64 = 440;
+        // Files cannot be mapped, and a program must be told: it would read
+        // zeros otherwise. (ENODEV makes most fall back to reading.)
+        const MAP_ANONYMOUS: u64 = 0x20;
+        if c.rax == 9 && c.r10 & MAP_ANONYMOUS == 0 {
+            CURRENT_SYSCALL_CTX = None;
+            return -19;
         }
-        158 => { // arch_prctl
-            SERIAL_PORT.write_str("  arch_prctl(code=");
-            SERIAL_PORT.write_decimal(arg1 as u32);
-            SERIAL_PORT.write_str(", addr=");
-            SERIAL_PORT.write_hex64(arg2 as u64);
-            SERIAL_PORT.write_str(")\n");
-        }
-        14 => { // rt_sigprocmask
-            SERIAL_PORT.write_str("  rt_sigprocmask(how=");
-            SERIAL_PORT.write_decimal(arg1 as u32);
-            SERIAL_PORT.write_str(", newset=");
-            SERIAL_PORT.write_hex64(arg2 as u64);
-            SERIAL_PORT.write_str(", oldset=");
-            SERIAL_PORT.write_hex64(arg3 as u64);
-            SERIAL_PORT.write_str(")\n");
-        }
-        257 => { // openat
-            SERIAL_PORT.write_str("  openat(dirfd=");
-            SERIAL_PORT.write_decimal(arg1 as u32);
-            SERIAL_PORT.write_str(", path=");
-            SERIAL_PORT.write_hex64(arg2 as u64);
-            SERIAL_PORT.write_str(", flags=");
-            SERIAL_PORT.write_hex(arg3 as u32);
-            if arg2 >= 0x1000 && arg2 < 0x0000_8000_0000_0000 {
-                SERIAL_PORT.write_str(", \"");
-                let p = arg2 as *const u8;
-                for i in 0..64usize {
-                    let b = unsafe { core::ptr::read_unaligned(p.add(i)) };
-                    if b == 0 { break; }
-                    SERIAL_PORT.write_byte(b);
-                }
-                SERIAL_PORT.write_str("\"");
-            }
-            SERIAL_PORT.write_str(")\n");
-        }
-        2 => { // open
-            SERIAL_PORT.write_str("  open(path=");
-            SERIAL_PORT.write_hex64(arg1 as u64);
-            SERIAL_PORT.write_str(", flags=");
-            SERIAL_PORT.write_hex(arg2 as u32);
-            // Print path string if it looks like a valid user pointer
-            if arg1 >= 0x1000 && arg1 < 0x0000_8000_0000_0000 {
-                SERIAL_PORT.write_str(", \"");
-                let p = arg1 as *const u8;
-                for i in 0..64usize {
-                    let b = unsafe { core::ptr::read_unaligned(p.add(i)) };
-                    if b == 0 { break; }
-                    SERIAL_PORT.write_byte(b);
-                }
-                SERIAL_PORT.write_str("\"");
-            }
-            SERIAL_PORT.write_str(")\n");
-        }
-        59 => { // execve
-            SERIAL_PORT.write_str("  execve(path=");
-            SERIAL_PORT.write_hex64(arg1 as u64);
-            if arg1 >= 0x1000 && arg1 < 0x0000_8000_0000_0000 {
-                SERIAL_PORT.write_str(", \"");
-                let p = arg1 as *const u8;
-                for i in 0..64usize {
-                    let b = unsafe { core::ptr::read_unaligned(p.add(i)) };
-                    if b == 0 { break; }
-                    SERIAL_PORT.write_byte(b);
-                }
-                SERIAL_PORT.write_str("\"");
-            }
-            SERIAL_PORT.write_str(")\n");
-        }
-        _ => {}
+        let result = match c.rax {
+            35 => handle_syscall(NANOSLEEP, c.rdi, 0, 0, 0, 0),
+            // clock_nanosleep(clock, flags, request, _), relative times only
+            230 if c.rsi == 0 => handle_syscall(NANOSLEEP, c.rdx, 0, 0, 0, 0),
+            _ => handle_syscall(c.rax, c.rdi, c.rsi, c.rdx, c.r10, c.r8),
+        };
+        CURRENT_SYSCALL_CTX = None;
+        result.value
     }
-
-    let result = handle_syscall(syscall_num, arg1, arg2, arg3, arg4, arg5);
-
-    // Log return value for the same key syscalls.
-    match syscall_num {
-        9 | 10 | 158 | 14 | 2 | 59 | 257 => {
-            SERIAL_PORT.write_str("    -> ");
-            SERIAL_PORT.write_hex64(result.value as u64);
-            SERIAL_PORT.write_str("\n");
-        }
-        _ => {}
-    }
-
-    result.value
 }

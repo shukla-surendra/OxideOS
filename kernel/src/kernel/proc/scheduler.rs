@@ -14,6 +14,8 @@ use crate::kernel::paging_allocator;
 use crate::kernel::serial::SERIAL_PORT;
 use crate::kernel::user_mode::TaskContext;
 use crate::kernel::fs::ramfs::FdTable;
+use super::fpu::FpuState;
+use super::mmap::MmapTable;
 
 pub const MAX_TASKS:       usize = 8;
 const  PAGE_SIZE:          usize = 4096;
@@ -50,20 +52,6 @@ impl TaskState {
 }
 
 pub const CWD_MAX: usize = 128;
-
-/// Maximum number of tracked anonymous mmap regions per process.
-pub const MAX_MMAP_REGIONS: usize = 32;
-
-/// A tracked anonymous mmap allocation (virtual_base, page_count).
-#[derive(Clone, Copy)]
-pub struct MmapRegion {
-    pub virt:  u64,
-    pub pages: u32,
-    pub _pad:  u32,
-}
-impl MmapRegion {
-    pub const fn empty() -> Self { Self { virt: 0, pages: 0, _pad: 0 } }
-}
 
 /// Number of signal slots (POSIX requires at least 32).
 pub const NSIG: usize = 32;
@@ -143,8 +131,6 @@ pub struct Task {
     pub fs_base:    u64,
     /// Current userspace heap break (virtual address).  0 = unset (use USER_HEAP_BASE).
     pub heap_end:   u64,
-    /// Top of the anonymous-mmap area.  0 = unset (use USER_MMAP_BASE).
-    pub mmap_end:   u64,
     pub output:     [u8; TASK_OUTPUT_CAP],
     pub output_len: usize,
     /// Per-process open file-descriptor table.
@@ -171,9 +157,10 @@ pub struct Task {
     /// Initial RSP for the first-run launch — points to the argc value on the
     /// user stack (System V AMD64 ABI). Set by spawn() / exec_binary().
     pub initial_rsp: u64,
-    /// Tracked anonymous mmap allocations (for munmap).
-    pub mmap_regions:  [MmapRegion; MAX_MMAP_REGIONS],
-    pub mmap_nregions: usize,
+    /// Address space handed out by anonymous mmap.
+    pub mmap:       MmapTable,
+    /// x87/SSE registers while the task is not running.
+    pub fpu:        FpuState,
 }
 
 impl Task {
@@ -193,7 +180,6 @@ impl Task {
             pgid:       0,
             fs_base:    0,
             heap_end:   0,
-            mmap_end:   0,
             output:     [0u8; TASK_OUTPUT_CAP],
             output_len: 0,
             fd_table:   FdTable::new(),
@@ -207,8 +193,8 @@ impl Task {
             signal_handlers: [0u64; NSIG],
             shm_attaches: [const { crate::kernel::shm::ShmAttach::empty() }; crate::kernel::shm::MAX_ATTACH],
             initial_rsp: USER_STACK_TOP - 16,
-            mmap_regions:  [const { MmapRegion::empty() }; MAX_MMAP_REGIONS],
-            mmap_nregions: 0,
+            mmap:       MmapTable::new(),
+            fpu:        FpuState::new(),
         }
     }
 
@@ -388,7 +374,7 @@ pub unsafe fn spawn(code: &[u8], name: &str) -> Result<u8, &'static str> {
 
     // Find a free slot.
     let slot = (0..MAX_TASKS).find(|&i| {
-        matches!((*sched).tasks[i].state, TaskState::Empty | TaskState::Dead(_))
+        slot_is_free(&(*sched).tasks[i])
     }).ok_or("max tasks reached (8)")?;
 
     // Create per-process page table (copies kernel higher-half entries).
@@ -429,7 +415,6 @@ pub unsafe fn spawn(code: &[u8], name: &str) -> Result<u8, &'static str> {
     (*task).parent_pid      = 0;
     (*task).fs_base         = 0;
     (*task).heap_end        = 0;
-    (*task).mmap_end        = 0;
     (*task).output_len          = 0;
     (*task).fd_table            = FdTable::new();
     (*task).cwd                 = [0u8; CWD_MAX];
@@ -442,8 +427,8 @@ pub unsafe fn spawn(code: &[u8], name: &str) -> Result<u8, &'static str> {
     (*task).alarm_deadline      = 0;
     (*task).signal_handlers     = [0u64; NSIG];
     (*task).shm_attaches    = [const { crate::kernel::shm::ShmAttach::empty() }; crate::kernel::shm::MAX_ATTACH];
-    (*task).mmap_regions    = [const { MmapRegion::empty() }; MAX_MMAP_REGIONS];
-    (*task).mmap_nregions   = 0;
+    (*task).mmap            = MmapTable::new();
+    (*task).fpu             = FpuState::new();
 
     // Map the signal-return trampoline page as writable so copy_to_region_in
     // can write to it in supervisor mode (CR0.WP faults on non-writable pages
@@ -477,6 +462,50 @@ pub unsafe fn spawn(code: &[u8], name: &str) -> Result<u8, &'static str> {
     Ok(pid)
 }
 
+/// True if a new task may take the slot: nothing of the old one is left, not
+/// even memory that `reap_killed` has yet to free.
+fn slot_is_free(task: &Task) -> bool {
+    match task.state {
+        TaskState::Empty => true,
+        TaskState::Dead(_) => task.cr3 == 0,
+        _ => false,
+    }
+}
+
+/// Finish one task that SIGKILL ended from outside: free its memory, tell its
+/// parent, and return its pid and exit code.
+unsafe fn reap_killed() -> Option<(u8, i64)> {
+    let sched = &raw mut SCHED;
+    for i in 0..MAX_TASKS {
+        let task = &raw mut (*sched).tasks[i];
+        let TaskState::Dead(code) = (*task).state else { continue };
+        if (*task).cr3 == 0 { continue; }
+        paging_allocator::free_user_page_table((*task).cr3);
+        (*task).cr3 = 0;
+        if (*task).parent_pid != 0 { send_signal((*task).parent_pid, SIGCHLD); }
+        return Some(((*task).pid, code));
+    }
+    None
+}
+
+static mut USED_WHOLE_SLICE: bool = false;
+
+/// The task that just ran was still computing when its time was up, so the
+/// main loop should come straight back instead of idling until the next
+/// interrupt. False for a task that only waits and yields.
+pub fn has_more_to_run() -> bool { unsafe { USED_WHOLE_SLICE } }
+
+/// Close the files and sockets of the task in slot `idx`, which has ended.
+unsafe fn close_files(idx: usize) {
+    let sched = &raw mut SCHED;
+    (*sched).tasks[idx].fd_table.close_from(0);
+    let pid = (*sched).tasks[idx].pid;
+    let heir = (0..MAX_TASKS).find(|&i| (*sched).tasks[i].parent_pid == pid
+        && !matches!((*sched).tasks[i].state, TaskState::Empty | TaskState::Dead(_)))
+        .map(|i| (*sched).tasks[i].pid);
+    crate::kernel::net::socket::on_process_exit(pid, heir);
+}
+
 /// Advance the scheduler by one GUI frame (round-robin).
 ///
 /// Wakes sleeping tasks, picks the next Ready task, runs it for one slice.
@@ -484,6 +513,10 @@ pub unsafe fn spawn(code: &[u8], name: &str) -> Result<u8, &'static str> {
 pub unsafe fn tick() -> Option<(u8, i64)> {
     let sched = &raw mut SCHED;
     let now   = crate::kernel::timer::get_ticks();
+    USED_WHOLE_SLICE = false;
+
+    let killed = reap_killed();
+    if killed.is_some() { return killed; }
 
     // Wake sleeping tasks.
     for i in 0..MAX_TASKS {
@@ -554,7 +587,7 @@ pub unsafe fn tick() -> Option<(u8, i64)> {
     if (*sched).tasks[idx].pending_signals != 0 {
         if unsafe { deliver_pending_signals(idx) } {
             // Task was killed by default action — reap it.
-            (*sched).tasks[idx].fd_table.close_from(0);
+            close_files(idx);
             let pid = (*sched).tasks[idx].pid;
             let cr3 = (*sched).tasks[idx].cr3;
             if cr3 != 0 {
@@ -585,6 +618,9 @@ pub unsafe fn tick() -> Option<(u8, i64)> {
         options(nostack, nomem)
     );
 
+    let fpu = &raw mut (*sched).tasks[idx].fpu;
+    FpuState::load(fpu);
+
     let exit_code = if first {
         (*sched).tasks[idx].first_run = false;
         crate::kernel::user_mode::launch_at(entry, initial_rsp, cr3)
@@ -593,9 +629,16 @@ pub unsafe fn tick() -> Option<(u8, i64)> {
         crate::kernel::user_mode::resume_user_context(&*ctx_ptr, cr3)
     };
 
+    // A task that exec'd starts over with the clean state exec gave it.
+    if !(*sched).tasks[idx].first_run { FpuState::save(fpu); }
+
     match exit_code {
         EXIT_PREEMPTED => {
-            (*sched).tasks[idx].state = TaskState::Ready;
+            // Unless it was killed meanwhile.
+            if (*sched).tasks[idx].state == TaskState::Running {
+                (*sched).tasks[idx].state = TaskState::Ready;
+            }
+            USED_WHOLE_SLICE = (*sched).slice_remaining == 0;
             None
         }
         EXIT_SLEEPING => None,
@@ -603,7 +646,7 @@ pub unsafe fn tick() -> Option<(u8, i64)> {
             let pid        = (*sched).tasks[idx].pid;
             let parent_pid = (*sched).tasks[idx].parent_pid;
             (*sched).tasks[idx].state = TaskState::Dead(code);
-            (*sched).tasks[idx].fd_table.close_from(0);
+            close_files(idx);
 
             // Free user-space physical frames immediately — waitpid only needs the
             // exit code which is stored in the Dead variant.
@@ -686,7 +729,7 @@ pub unsafe fn send_signal(pid: u8, signum: u8) -> bool {
         if signum == SIGKILL {
             // SIGKILL cannot be caught or ignored — kill immediately.
             (*task).state = TaskState::Dead(128 + signum as i64);
-            (*task).fd_table.close_from(0);
+            close_files(i);
             return true;
         }
 
@@ -826,7 +869,7 @@ pub unsafe fn fork_task(
     // Find a free slot (any slot other than the parent's).
     let child_slot = (0..MAX_TASKS)
         .find(|&i| i != parent_idx
-            && matches!((*sched).tasks[i].state, TaskState::Empty | TaskState::Dead(_)))
+            && slot_is_free(&(*sched).tasks[i]))
         .ok_or("max tasks reached")?;
 
     let parent_cr3 = (*sched).tasks[parent_idx].cr3;
@@ -856,9 +899,8 @@ pub unsafe fn fork_task(
     // Copy all task fields from parent; override the child-specific ones.
     let parent_fd       = (*sched).tasks[parent_idx].fd_table;
     let parent_heap     = (*sched).tasks[parent_idx].heap_end;
-    let parent_mmap     = (*sched).tasks[parent_idx].mmap_end;
-    let parent_mregions = (*sched).tasks[parent_idx].mmap_regions;
-    let parent_nregions = (*sched).tasks[parent_idx].mmap_nregions;
+    let parent_mmap     = (*sched).tasks[parent_idx].mmap;
+    let parent_fsbase   = (*sched).tasks[parent_idx].fs_base;
     let parent_entry   = (*sched).tasks[parent_idx].entry;
     let parent_name    = (*sched).tasks[parent_idx].name;
     let parent_nlen    = (*sched).tasks[parent_idx].name_len;
@@ -876,7 +918,10 @@ pub unsafe fn fork_task(
     (*child).parent_pid = parent_pid;
     (*child).pgid       = (*sched).tasks[parent_idx].pgid; // inherit parent's pgid
     (*child).heap_end   = parent_heap;
-    (*child).mmap_end   = parent_mmap;
+    (*child).mmap       = parent_mmap;
+    (*child).fs_base    = parent_fsbase; // same TLS block, at the same address
+    // The parent is the running task, so its registers are still in the CPU.
+    FpuState::save(&raw mut (*child).fpu);
     (*child).output_len = 0;
     (*child).fd_table   = parent_fd;
     (*child).cwd             = parent_cwd;
@@ -889,8 +934,6 @@ pub unsafe fn fork_task(
     (*child).alarm_deadline    = 0;
     (*child).signal_handlers   = parent_sighand;
     (*child).shm_attaches    = [const { crate::kernel::shm::ShmAttach::empty() }; crate::kernel::shm::MAX_ATTACH];
-    (*child).mmap_regions    = parent_mregions;
-    (*child).mmap_nregions   = parent_nregions;
     // The child holds every file and pipe end it inherited.
     for e in (*child).fd_table.entries.iter().flatten() { e.addref(); }
     (*child).name       = parent_name;

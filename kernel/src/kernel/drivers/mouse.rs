@@ -46,6 +46,17 @@ pub fn take_left_press() -> bool {
     pressed
 }
 
+/// Wheel movement since the last call, in notches; positive = scroll down.
+pub fn take_wheel() -> i32 {
+    let was_enabled = crate::kernel::cpu::irq_save();
+    let notches = unsafe {
+        (*core::ptr::addr_of_mut!(MOUSE_CONTROLLER)).as_mut()
+            .map_or(0, |mouse| core::mem::take(&mut mouse.wheel))
+    };
+    crate::kernel::cpu::irq_restore(was_enabled);
+    notches
+}
+
 /// Check if mouse button is pressed - FIXED VERSION
 pub fn is_mouse_button_pressed(button: MouseButton) -> bool {
     unsafe {
@@ -105,8 +116,14 @@ impl MouseCursor {
 }
 
 pub struct PS2Mouse {
-    packet_buffer: [u8; 3],
+    packet_buffer: [u8; 4],
     packet_index: usize,
+    /// 4 when the mouse has a wheel (it then adds a byte), else 3.
+    packet_len: usize,
+    /// Tick at which the last byte came.
+    last_byte: u64,
+    /// Notches turned since `take_wheel`.
+    pub wheel: i32,
     pub left_button: bool,
     pub right_button: bool,
     pub middle_button: bool,
@@ -117,8 +134,11 @@ pub struct PS2Mouse {
 impl PS2Mouse {
     pub fn new() -> Self {
         Self {
-            packet_buffer: [0; 3],
+            packet_buffer: [0; 4],
             packet_index: 0,
+            packet_len: 3,
+            last_byte: 0,
+            wheel: 0,
             left_button: false,
             right_button: false,
             middle_button: false,
@@ -237,6 +257,17 @@ impl PS2Mouse {
 
         // Now send other commands
         self.send_mouse_command(0xF6); // Set defaults
+        // A mouse with a wheel says so (ID 3) after this series of sample
+        // rates, and sends the wheel's movement from then on.
+        for rate in [200, 100, 80] {
+            self.send_mouse_command(0xF3);
+            self.send_mouse_command(rate);
+        }
+        self.send_mouse_command(0xF2); // Get device ID
+        self.wait_data_ready();
+        let id: u8;
+        core::arch::asm!("in al, 0x60", out("al") id);
+        self.packet_len = if id == 3 { 4 } else { 3 };
         self.send_mouse_command(0xF3); // Set sample rate
         self.send_mouse_command(200);  // 200 samples/second (doubles default 100 Hz)
         self.send_mouse_command(0xF4); // Enable reporting
@@ -301,6 +332,12 @@ impl PS2Mouse {
         let data: u8;
         core::arch::asm!("in al, 0x60", out("al") data);
 
+        // The bytes of a packet come together. After a pause this one starts a
+        // new packet, whatever was lost of the last.
+        let now = crate::kernel::timer::get_ticks();
+        if now.saturating_sub(self.last_byte) > 5 { self.packet_index = 0; }
+        self.last_byte = now;
+
         // Validate first byte of packet (should have bit 3 set)
         if self.packet_index == 0 && (data & 0x08) == 0 {
             if MOUSE_PACKET_DEBUG_LOGGING {
@@ -314,7 +351,7 @@ impl PS2Mouse {
         self.packet_buffer[self.packet_index] = data;
         self.packet_index += 1;
 
-        if self.packet_index >= 3 {
+        if self.packet_index >= self.packet_len {
             self.process_packet(cursor, screen_width, screen_height);
             self.packet_index = 0;
         }
@@ -324,6 +361,13 @@ impl PS2Mouse {
         let flags  = self.packet_buffer[0];
         let dx_raw = self.packet_buffer[1];
         let dy_raw = self.packet_buffer[2];
+
+        if self.packet_len == 4 {
+            // A wheel moves a few notches at most between packets. Anything
+            // else is movement read as wheel, after a byte got lost.
+            if !(-8..8).contains(&(self.packet_buffer[3] as i8)) { return; }
+            self.wheel = (self.wheel + self.packet_buffer[3] as i8 as i32).clamp(-20, 20);
+        }
 
         // Bits 6-7 are overflow flags — the delta wrapped around and is meaningless.
         if (flags & 0xC0) != 0 { return; }
