@@ -1,43 +1,47 @@
 //! Read/write ext2 filesystem driver for OxideOS.
 //!
-//! Reads and writes the secondary IDE slave disk (`ata::read_sector_sec`/
-//! `write_sector_sec`) — the slave position, not master, since QEMU's
-//! `-cdrom` boot path auto-attaches at secondary master. The partition
-//! offset (LBA of first block) is set
-//! during `init()` either from the MBR partition table or by treating the
-//! whole disk as ext2 (LBA 0). Block and inode allocation is bitmap-based
-//! (one bitmap block per group); every alloc/free writes its bitmap, BGDT
-//! entry, and superblock free-counts through immediately (no buffered dirty
-//! state), so `sync`/`fsync` are correct no-ops.
+//! `init()` is told which ATA disk and partition offset to use. Block and
+//! inode allocation is bitmap-based (one bitmap block per group). Every write
+//! goes straight to disk; the block cache only saves reads, so there is no
+//! dirty state for `sync`/`fsync` to flush.
 //!
 //! # Limitations
 //! - 1024 / 2048 / 4096 byte blocks supported
-//! - Inode direct blocks only (12 × block_size ≤ 48 KB per file) — no
-//!   indirect, double-indirect, or triple-indirect blocks; writes/creates
-//!   that would need a 13th block fail with `EFBIG`
+//! - Direct, single- and double-indirect blocks (64 MB per file with 1 KB
+//!   blocks, 4 GB with 4 KB); no triple-indirect
 //! - No symbolic links, hard links, or file locking
-//! - Up to 8 block groups, each bitmap must fit in a single block
-//! - Up to 16 simultaneously open files
+//! - Up to 32 block groups, each bitmap must fit in a single block
+//! - Up to 32 simultaneously open files
+//! - No journal: run `e2fsck` on the image if the machine lost power mid-write
 //!
 //! # Mount point
-//! The VFS layer mounts this driver at `/ext2/`.
-
-extern crate alloc;
-use alloc::{string::String, vec::Vec};
+//! When a disk is present this is the root filesystem (see `fs::rootfs`); the
+//! same tree is also visible at `/ext2/`.
 
 use crate::kernel::ata;
 use crate::kernel::serial::SERIAL_PORT;
 use crate::kernel::fs::{ENOENT, EEXIST, ENOSPC, EACCES, ENOTEMPTY, ENOTDIR, EFBIG,
+                         EBADF, EINVAL, EISDIR, EMFILE, EIO,
                          O_CREAT, O_TRUNC, O_APPEND, O_WRONLY, O_RDWR};
 
 // ── Constant limits ─────────────────────────────────────────────────────────
 pub const EXT2_FD_BASE:  i32   = 80;
-const     EXT2_FD_COUNT: usize = 16;
-const     MAX_GROUPS:    usize = 8;
+const     EXT2_FD_COUNT: usize = 32;
+pub const     MAX_GROUPS:    usize = 32; // one 1 KB block of descriptors
 const     MAX_BLOCK:     usize = 4096; // max supported block size in bytes
 
 // ── ext2 on-disk magic ──────────────────────────────────────────────────────
 const EXT2_MAGIC: u16 = 0xEF53;
+
+const ROOT_INO: u32 = 2;
+
+// Superblock feature flags this driver understands
+const INCOMPAT_FILETYPE:      u32 = 0x2;
+const RO_COMPAT_SPARSE_SUPER: u32 = 0x1;
+const RO_COMPAT_LARGE_FILE:   u32 = 0x2;
+
+/// i_flags: directory has a hash index
+const INDEX_FL: u32 = 0x1000;
 
 // Inode type bits in i_mode
 const S_IFREG: u16 = 0x8000;
@@ -99,35 +103,38 @@ impl Inode {
         }
     }
 
+    /// A new, empty inode owned by the default user.
+    fn new(mode: u16, links_count: u16) -> Self {
+        let t = now();
+        Self { mode, links_count, uid: 1000, gid: 1000, atime: t, ctime: t, mtime: t, ..Self::zero() }
+    }
+
     fn is_dir(&self)  -> bool { self.mode & 0xF000 == S_IFDIR }
     fn is_file(&self) -> bool { self.mode & 0xF000 == S_IFREG }
-    fn size(&self)    -> u64  { self.size_lo as u64 | ((self.size_hi as u64) << 32) }
 }
 
-// ── Open file descriptor ────────────────────────────────────────────────────
+// ── Open file ───────────────────────────────────────────────────────────────
+/// An open file. Size and block pointers are deliberately not cached here:
+/// the inode is read on every operation, so two opens of one file agree.
 #[derive(Clone, Copy)]
 struct Ext2Fd {
-    active:      bool,
-    inode_no:    u32,
-    file_size:   u32,
-    file_offset: u32,
-    direct_blocks: [u32; 12],
-    writable:    bool,
-    append:      bool,
+    refs:     u32, // fd-table entries sharing this file; 0 = free slot
+    inode_no: u32,
+    offset:   u32,
+    writable: bool,
+    append:   bool,
 }
 
 impl Ext2Fd {
     const fn empty() -> Self {
-        Self {
-            active: false, inode_no: 0, file_size: 0, file_offset: 0,
-            direct_blocks: [0u32; 12], writable: false, append: false,
-        }
+        Self { refs: 0, inode_no: 0, offset: 0, writable: false, append: false }
     }
 }
 
 // ── Global driver state ─────────────────────────────────────────────────────
 struct Ext2State {
     ready:             bool,
+    disk:              usize, // ATA disk index
     lba_offset:        u32,   // partition start in 512-byte sectors
     block_size:        u32,   // bytes per block (1024, 2048, or 4096)
     sects_per_block:   u32,   // block_size / 512
@@ -147,6 +154,7 @@ impl Ext2State {
     const fn new() -> Self {
         Self {
             ready: false,
+            disk: 0,
             lba_offset: 0,
             block_size: 1024,
             sects_per_block: 2,
@@ -164,54 +172,64 @@ impl Ext2State {
     }
 }
 
-pub static mut EXT2: Ext2State = Ext2State::new();
+static mut EXT2: Ext2State = Ext2State::new();
 
 // ── Scratch buffer (avoids large stack allocations) ────────────────────────
 static mut SCRATCH: [u8; MAX_BLOCK] = [0u8; MAX_BLOCK];
 
+// ── Block cache ─────────────────────────────────────────────────────────────
+//
+// Direct-mapped and write-through. Resolving a path re-reads the same few
+// inode-table and directory blocks over and over, and PIO reads are slow.
+
+const CACHE_SLOTS: usize = 64;
+const NO_BLOCK:    u32   = u32::MAX;
+
+static mut CACHE_TAGS: [u32; CACHE_SLOTS] = [NO_BLOCK; CACHE_SLOTS];
+static mut CACHE_DATA: [[u8; MAX_BLOCK]; CACHE_SLOTS] = [[0; MAX_BLOCK]; CACHE_SLOTS];
+
+/// Copy SCRATCH into the cache as the contents of `block_no`.
+unsafe fn cache_store(state: &Ext2State, block_no: u32) {
+    let slot = block_no as usize % CACHE_SLOTS;
+    let n = state.block_size as usize;
+    unsafe {
+        (&mut *(&raw mut CACHE_DATA))[slot][..n].copy_from_slice(&(&*(&raw const SCRATCH))[..n]);
+        (*(&raw mut CACHE_TAGS))[slot] = block_no;
+    }
+}
+
 // ── Low-level block I/O ─────────────────────────────────────────────────────
 
 /// Read one block (block_size bytes) into the static SCRATCH buffer.
-/// Returns a pointer to `SCRATCH` on success, or a null-terminated error.
+/// Returns false on I/O error.
 unsafe fn read_block_into_scratch(state: &Ext2State, block_no: u32) -> bool {
-    let lba = state.lba_offset + block_no * state.sects_per_block;
-    let scratch = &raw mut SCRATCH;
-    let mut ok = true;
-    for s in 0..state.sects_per_block {
-        let sector_buf = unsafe {
-            core::slice::from_raw_parts_mut(
-                (scratch as *mut u8).add((s * 512) as usize),
-                512,
-            )
-        };
-        let mut buf512 = [0u8; 512];
-        if !unsafe { ata::read_sector_sec(lba + s, &mut buf512) } {
-            ok = false;
-            break;
-        }
-        sector_buf.copy_from_slice(&buf512);
+    let n = state.block_size as usize;
+    let slot = block_no as usize % CACHE_SLOTS;
+    let scratch = unsafe { &mut *(&raw mut SCRATCH) };
+    if unsafe { (*(&raw const CACHE_TAGS))[slot] } == block_no {
+        scratch[..n].copy_from_slice(unsafe { &(&*(&raw const CACHE_DATA))[slot][..n] });
+        return true;
     }
-    ok
+    let lba = state.lba_offset + block_no * state.sects_per_block;
+    if !unsafe { ata::read_sectors(state.disk, lba, state.sects_per_block, &mut scratch[..n]) } {
+        return false;
+    }
+    unsafe { cache_store(state, block_no); }
+    true
 }
 
 /// Write `SCRATCH` back to block `block_no` (block_size bytes).
 /// Returns false on I/O error.
 unsafe fn write_block_from_scratch(state: &Ext2State, block_no: u32) -> bool {
+    let n = state.block_size as usize;
     let lba = state.lba_offset + block_no * state.sects_per_block;
-    let scratch = &raw const SCRATCH;
-    for s in 0..state.sects_per_block {
-        let sector_buf = unsafe {
-            core::slice::from_raw_parts(
-                (scratch as *const u8).add((s * 512) as usize),
-                512,
-            )
-        };
-        let mut buf512 = [0u8; 512];
-        buf512.copy_from_slice(sector_buf);
-        if !unsafe { ata::write_sector_sec(lba + s, &buf512) } {
-            return false;
-        }
+    let scratch = unsafe { &*(&raw const SCRATCH) };
+    if !unsafe { ata::write_sectors(state.disk, lba, state.sects_per_block, &scratch[..n]) } {
+        // The disk may hold part of the new data; don't trust the old copy.
+        unsafe { (*(&raw mut CACHE_TAGS))[block_no as usize % CACHE_SLOTS] = NO_BLOCK; }
+        return false;
     }
+    unsafe { cache_store(state, block_no); }
     true
 }
 
@@ -279,16 +297,15 @@ unsafe fn write_bgdt_entry(state: &Ext2State, group: usize) -> bool {
 unsafe fn write_superblock_free_counts(state: &Ext2State) -> bool {
     let sb_lba = state.lba_offset + 2;
     let mut sb0 = [0u8; 512];
-    if !unsafe { ata::read_sector_sec(sb_lba, &mut sb0) } { return false; }
+    if !unsafe { ata::read_sector(state.disk, sb_lba, &mut sb0) } { return false; }
     sb0[12..16].copy_from_slice(&state.sb_free_blocks.to_le_bytes());
     sb0[16..20].copy_from_slice(&state.sb_free_inodes.to_le_bytes());
-    unsafe { ata::write_sector_sec(sb_lba, &sb0) }
+    unsafe { ata::write_sector(state.disk, sb_lba, &sb0) }
 }
 
 /// Allocate one free block, preferring `pref_group` for locality and falling
-/// back to any group with free space. The returned block is zeroed before
-/// being handed back (callers — file data and directory blocks — both
-/// expect zeroed storage). Returns 0 on ENOSPC.
+/// back to any group with free space. The block still holds whatever was there
+/// before, so the caller must write all of it. Returns 0 on ENOSPC.
 unsafe fn ext2_alloc_block(state: &mut Ext2State, pref_group: usize) -> u32 {
     let groups = state.groups_count as usize;
     let order = core::iter::once(pref_group).chain(0..groups);
@@ -320,13 +337,18 @@ unsafe fn ext2_alloc_block(state: &mut Ext2State, pref_group: usize) -> u32 {
         if !unsafe { write_bgdt_entry(state, g) } { return 0; }
         if !unsafe { write_superblock_free_counts(state) } { return 0; }
 
-        let block_no = group_bit_to_block(state, g, bit);
-        let scratch = &raw mut SCRATCH;
-        unsafe { (&mut *scratch).fill(0); }
-        if !unsafe { write_block_from_scratch(state, block_no) } { return 0; }
-        return block_no;
+        return group_bit_to_block(state, g, bit);
     }
     0 // ENOSPC
+}
+
+/// Allocate a block and fill it with zeros on disk. Returns 0 on failure.
+unsafe fn alloc_zeroed_block(state: &mut Ext2State, pref_group: usize) -> u32 {
+    let block_no = unsafe { ext2_alloc_block(state, pref_group) };
+    if block_no == 0 { return 0; }
+    unsafe { (&mut *(&raw mut SCRATCH)).fill(0); }
+    if !unsafe { write_block_from_scratch(state, block_no) } { return 0; }
+    block_no
 }
 
 /// Free a previously allocated block (clear its bitmap bit, bump free counts).
@@ -392,9 +414,8 @@ unsafe fn ext2_alloc_inode(state: &mut Ext2State, pref_group: usize, is_dir: boo
     0 // ENOSPC
 }
 
-/// Free a previously allocated inode: clear its bitmap bit, zero its on-disk
-/// mode/links_count (enough for `Inode::is_file`/`is_dir` to treat it as
-/// gone), and bump free counts.
+/// Free a previously allocated inode: clear its bitmap bit and bump the free
+/// counts. The on-disk record is the caller's business.
 unsafe fn ext2_free_inode(state: &mut Ext2State, ino: u32, is_dir: bool) -> bool {
     if ino == 0 { return true; }
     let (g, bit) = inode_to_group_bit(state, ino);
@@ -407,23 +428,6 @@ unsafe fn ext2_free_inode(state: &mut Ext2State, ino: u32, is_dir: bool) -> bool
     unsafe { (&mut *scratch)[byte_idx] &= !(1u8 << (bit % 8)); }
     if !unsafe { write_block_from_scratch(state, bitmap_block) } { return false; }
 
-    // Zero the inode's on-disk mode + links_count so it reads back as dead.
-    let idx = ino - 1;
-    let inode_table_block = state.bgdt[g].inode_table;
-    let byte_offset = idx % state.inodes_per_group * state.inode_size;
-    let block_offset_in_table = byte_offset / state.block_size;
-    let byte_in_block = (byte_offset % state.block_size) as usize;
-    let block_no = inode_table_block + block_offset_in_table;
-    if unsafe { read_block_into_scratch(state, block_no) } {
-        let scratch = &raw mut SCRATCH;
-        unsafe {
-            (&mut *scratch)[byte_in_block..byte_in_block+2].fill(0);   // mode
-            (&mut *scratch)[byte_in_block+4..byte_in_block+8].fill(0); // size_lo
-            (&mut *scratch)[byte_in_block+26..byte_in_block+28].fill(0); // links_count
-        }
-        let _ = unsafe { write_block_from_scratch(state, block_no) };
-    }
-
     state.bgdt[g].free_inodes_count += 1;
     state.sb_free_inodes += 1;
     if is_dir { state.bgdt[g].used_dirs_count = state.bgdt[g].used_dirs_count.saturating_sub(1); }
@@ -432,245 +436,404 @@ unsafe fn ext2_free_inode(state: &mut Ext2State, ino: u32, is_dir: bool) -> bool
     bgdt_ok && sb_ok
 }
 
-// ── Inode reading ───────────────────────────────────────────────────────────
-
-/// Read inode `ino` (1-based) into `out`.  Returns false on I/O error.
-unsafe fn read_inode(state: &Ext2State, ino: u32, out: &mut Inode) -> bool {
-    if ino == 0 { return false; }
-    let idx           = ino - 1;
-    let group         = (idx / state.inodes_per_group) as usize;
-    let local_idx     = idx % state.inodes_per_group;
-    if group >= state.groups_count as usize { return false; }
-
-    let inode_table_block = state.bgdt[group].inode_table;
-    let byte_offset = local_idx * state.inode_size;
-    let block_offset_in_table = byte_offset / state.block_size;
-    let byte_in_block         = (byte_offset % state.block_size) as usize;
-
-    if !unsafe { read_block_into_scratch(state, inode_table_block + block_offset_in_table) } {
-        return false;
-    }
-
-    let s = &raw const SCRATCH;
-    let base = byte_in_block;
-
-    out.mode        = u16::from_le_bytes([(*s)[base],   (*s)[base+1]]);
-    out.uid         = u16::from_le_bytes([(*s)[base+2], (*s)[base+3]]);
-    out.size_lo     = u32::from_le_bytes([(*s)[base+4], (*s)[base+5], (*s)[base+6], (*s)[base+7]]);
-    // skip timestamps (bytes 8–27)
-    out.links_count = u16::from_le_bytes([(*s)[base+26], (*s)[base+27]]);
-    out.blocks_512  = u32::from_le_bytes([(*s)[base+28], (*s)[base+29], (*s)[base+30], (*s)[base+31]]);
-    // skip flags, osd1 (bytes 32–39)
-    // direct blocks at bytes 40–87 (12 × 4 bytes)
-    for i in 0..15usize {
-        let o = base + 40 + i * 4;
-        out.block[i] = u32::from_le_bytes([(*s)[o], (*s)[o+1], (*s)[o+2], (*s)[o+3]]);
-    }
-    out.size_hi = u32::from_le_bytes([(*s)[base+108], (*s)[base+109], (*s)[base+110], (*s)[base+111]]);
-    true
-}
-
-/// Patch the on-disk `size_lo` field of inode `ino` in place.
-/// Returns false on I/O error.
-unsafe fn update_inode_size(state: &Ext2State, ino: u32, new_size: u32) -> bool {
-    if ino == 0 { return false; }
-    let idx       = ino - 1;
-    let group     = (idx / state.inodes_per_group) as usize;
-    let local_idx = idx % state.inodes_per_group;
-    if group >= state.groups_count as usize { return false; }
-
-    let inode_table_block    = state.bgdt[group].inode_table;
-    let byte_offset          = local_idx * state.inode_size;
-    let block_offset_in_table = byte_offset / state.block_size;
-    let byte_in_block        = (byte_offset % state.block_size) as usize;
-    let block_no = inode_table_block + block_offset_in_table;
-
-    if !unsafe { read_block_into_scratch(state, block_no) } { return false; }
-
-    let scratch = &raw mut SCRATCH;
-    let base = byte_in_block;
-    let bytes = new_size.to_le_bytes();
-    unsafe { (&mut *scratch)[base+4..base+8].copy_from_slice(&bytes); }
-
-    unsafe { write_block_from_scratch(state, block_no) }
-}
+// ── Inodes ──────────────────────────────────────────────────────────────────
 
 /// Compute (block_no, byte_in_block) for inode `ino`'s on-disk record.
 fn inode_location(state: &Ext2State, ino: u32) -> Option<(u32, usize)> {
     if ino == 0 { return None; }
-    let idx       = ino - 1;
-    let group     = (idx / state.inodes_per_group) as usize;
-    let local_idx = idx % state.inodes_per_group;
+    let (group, local_idx) = inode_to_group_bit(state, ino);
     if group >= state.groups_count as usize { return None; }
-    let inode_table_block     = state.bgdt[group].inode_table;
-    let byte_offset           = local_idx * state.inode_size;
-    let block_offset_in_table = byte_offset / state.block_size;
-    let byte_in_block         = (byte_offset % state.block_size) as usize;
-    Some((inode_table_block + block_offset_in_table, byte_in_block))
+    let byte_offset = local_idx * state.inode_size;
+    Some((
+        state.bgdt[group].inode_table + byte_offset / state.block_size,
+        (byte_offset % state.block_size) as usize,
+    ))
 }
 
-/// Patch one direct block pointer (`block[idx]`, idx < 12) of inode `ino`.
-unsafe fn update_inode_block_ptr(state: &Ext2State, ino: u32, idx: usize, block_no: u32) -> bool {
+/// Read inode `ino` (1-based) into `out`.  Returns false on I/O error.
+unsafe fn read_inode(state: &Ext2State, ino: u32, out: &mut Inode) -> bool {
     let Some((blk, base)) = inode_location(state, ino) else { return false };
     if !unsafe { read_block_into_scratch(state, blk) } { return false; }
-    let off = base + 40 + idx * 4;
-    let scratch = &raw mut SCRATCH;
-    unsafe { (&mut *scratch)[off..off+4].copy_from_slice(&block_no.to_le_bytes()); }
+    unsafe {
+        out.mode        = scratch_u16(base);
+        out.uid         = scratch_u16(base + 2);
+        out.size_lo     = scratch_u32(base + 4);
+        out.atime       = scratch_u32(base + 8);
+        out.ctime       = scratch_u32(base + 12);
+        out.mtime       = scratch_u32(base + 16);
+        out.dtime       = scratch_u32(base + 20);
+        out.gid         = scratch_u16(base + 24);
+        out.links_count = scratch_u16(base + 26);
+        out.blocks_512  = scratch_u32(base + 28);
+        out.flags       = scratch_u32(base + 32);
+        for i in 0..15 { out.block[i] = scratch_u32(base + 40 + i * 4); }
+        out.size_hi     = scratch_u32(base + 108);
+    }
+    true
+}
+
+/// Write the fields `read_inode` loads back to disk, leaving the rest of the
+/// record (generation, ACL, …) untouched.
+unsafe fn write_inode(state: &Ext2State, ino: u32, inode: &Inode) -> bool {
+    let Some((blk, base)) = inode_location(state, ino) else { return false };
+    if !unsafe { read_block_into_scratch(state, blk) } { return false; }
+    {
+        let s = unsafe { &mut *(&raw mut SCRATCH) };
+        let mut put = |off: usize, bytes: &[u8]| {
+            s[base + off..base + off + bytes.len()].copy_from_slice(bytes);
+        };
+        put(0,   &inode.mode.to_le_bytes());
+        put(2,   &inode.uid.to_le_bytes());
+        put(4,   &inode.size_lo.to_le_bytes());
+        put(8,   &inode.atime.to_le_bytes());
+        put(12,  &inode.ctime.to_le_bytes());
+        put(16,  &inode.mtime.to_le_bytes());
+        put(20,  &inode.dtime.to_le_bytes());
+        put(24,  &inode.gid.to_le_bytes());
+        put(26,  &inode.links_count.to_le_bytes());
+        put(28,  &inode.blocks_512.to_le_bytes());
+        put(32,  &inode.flags.to_le_bytes());
+        for i in 0..15 { put(40 + i * 4, &inode.block[i].to_le_bytes()); }
+        put(108, &inode.size_hi.to_le_bytes());
+    }
     unsafe { write_block_from_scratch(state, blk) }
 }
 
-/// Shrink or grow a file's logical size to `new_len` (must be <= 12 *
-/// block_size — no indirect-block support). Shrinking frees any direct
-/// blocks now fully beyond `new_len` (clearing both `direct_blocks[..]` and
-/// the on-disk pointer); growing only patches the size field (sparse-hole
-/// semantics — `read_fd` zero-fills the gap). Shared by O_TRUNC-on-open and
-/// the `truncate`/`ftruncate` syscalls.
-unsafe fn resize_blocks(state: &mut Ext2State, ino: u32, direct_blocks: &mut [u32], cur_size: &mut u32, new_len: u32) -> bool {
-    let block_size = state.block_size;
-    if new_len > 12 * block_size { return false; } // EFBIG
-    if new_len < *cur_size {
-        let keep = new_len.div_ceil(block_size) as usize;
-        for bi in keep..12 {
-            if direct_blocks[bi] != 0 {
-                unsafe { ext2_free_block(state, direct_blocks[bi]); }
-                direct_blocks[bi] = 0;
-                if !unsafe { update_inode_block_ptr(state, ino, bi, 0) } { return false; }
-            }
+/// Zero a freshly allocated inode's whole record, then store `inode` in it.
+/// Stale bytes from a previous owner must not leak into the new file.
+unsafe fn init_inode(state: &Ext2State, ino: u32, inode: &Inode) -> bool {
+    let Some((blk, base)) = inode_location(state, ino) else { return false };
+    if !unsafe { read_block_into_scratch(state, blk) } { return false; }
+    unsafe { (&mut *(&raw mut SCRATCH))[base..base + state.inode_size as usize].fill(0); }
+    if !unsafe { write_block_from_scratch(state, blk) } { return false; }
+    unsafe { write_inode(state, ino, inode) }
+}
+
+/// Unix time in seconds. The RTC is read once; after that the timer advances
+/// it, because CMOS reads are far too slow to do on every write.
+fn now() -> u32 {
+    static mut BOOT_TIME: u32 = 0;
+    let up = (unsafe { crate::kernel::timer::get_ticks() } / 100) as u32;
+    unsafe {
+        if BOOT_TIME == 0 {
+            BOOT_TIME = (crate::kernel::rtc::unix_time() as u32).saturating_sub(up).max(1);
+        }
+        BOOT_TIME + up
+    }
+}
+
+// ── Block mapping ───────────────────────────────────────────────────────────
+//
+// inode.block[0..12] point at data; block[12] is a block of pointers, and
+// block[13] a block of pointers to blocks of pointers. Triple-indirect
+// (block[14]) is not supported: without it a file tops out at 64 MB with
+// 1 KB blocks and 4 GB with 4 KB blocks.
+
+/// Find the disk block holding file block `idx`.
+///
+/// Returns `(block, fresh)`; block 0 means a hole. With `alloc`, holes are
+/// filled and `fresh` is true when the *data* block was just allocated — its
+/// old contents are garbage and the caller must write all of it.
+///
+/// On success or failure `inode` may have new pointers in it, so a caller
+/// passing `alloc` must always write the inode back.
+unsafe fn bmap(
+    state: &mut Ext2State, group: usize, inode: &mut Inode, idx: u32, alloc: bool,
+) -> Result<(u32, bool), i64> {
+    let ptrs = state.block_size / 4;
+    let spb  = state.sects_per_block;
+
+    if idx < 12 {
+        let blk = inode.block[idx as usize];
+        if blk != 0 || !alloc { return Ok((blk, false)); }
+        let blk = unsafe { ext2_alloc_block(state, group) };
+        if blk == 0 { return Err(ENOSPC); }
+        inode.block[idx as usize] = blk;
+        inode.blocks_512 += spb;
+        return Ok((blk, true));
+    }
+
+    let rel = idx - 12;
+    let (root, path, depth) = if rel < ptrs {
+        (12, [rel, 0], 1)
+    } else if ((rel - ptrs) as u64) < ptrs as u64 * ptrs as u64 {
+        (13, [(rel - ptrs) / ptrs, (rel - ptrs) % ptrs], 2)
+    } else {
+        return Err(EFBIG);
+    };
+
+    let mut blk = inode.block[root];
+    if blk == 0 {
+        if !alloc { return Ok((0, false)); }
+        blk = unsafe { alloc_zeroed_block(state, group) };
+        if blk == 0 { return Err(ENOSPC); }
+        inode.block[root] = blk;
+        inode.blocks_512 += spb;
+    }
+
+    let mut fresh = false;
+    for level in 0..depth {
+        let off = path[level] as usize * 4;
+        if !unsafe { read_block_into_scratch(state, blk) } { return Err(EIO); }
+        let mut next = unsafe { scratch_u32(off) };
+        if next == 0 {
+            if !alloc { return Ok((0, false)); }
+            let is_data = level + 1 == depth;
+            next = unsafe {
+                if is_data { ext2_alloc_block(state, group) } else { alloc_zeroed_block(state, group) }
+            };
+            if next == 0 { return Err(ENOSPC); }
+            // The allocator used SCRATCH, so load the pointer block again.
+            if !unsafe { read_block_into_scratch(state, blk) } { return Err(EIO); }
+            unsafe { (&mut *(&raw mut SCRATCH))[off..off + 4].copy_from_slice(&next.to_le_bytes()); }
+            if !unsafe { write_block_from_scratch(state, blk) } { return Err(EIO); }
+            inode.blocks_512 += spb;
+            fresh = is_data;
+        }
+        blk = next;
+    }
+    Ok((blk, fresh))
+}
+
+/// Free the part of a pointer tree that maps file blocks `>= keep`.
+///
+/// `blk` is a pointer block `depth` levels above the data, whose first entry
+/// maps file block `base`. Returns true if `blk` itself was freed. `freed`
+/// counts every block released.
+unsafe fn free_tree(
+    state: &mut Ext2State, blk: u32, depth: u32, base: u64, keep: u64, freed: &mut u32,
+) -> bool {
+    let ptrs = (state.block_size / 4) as u64;
+    let span = if depth == 1 { 1 } else { ptrs };
+    let whole = base >= keep;
+
+    for i in 0..ptrs {
+        let child_base = base + i * span;
+        if child_base + span <= keep { continue; }
+        // Freeing the previous child used SCRATCH; the block cache makes
+        // reading this one back cheap.
+        if !unsafe { read_block_into_scratch(state, blk) } { return false; }
+        let child = unsafe { scratch_u32(i as usize * 4) };
+        if child == 0 { continue; }
+
+        let gone = if depth == 1 {
+            unsafe { ext2_free_block(state, child); }
+            *freed += 1;
+            true
+        } else {
+            unsafe { free_tree(state, child, depth - 1, child_base, keep, freed) }
+        };
+        // Only a surviving pointer block needs its entries cleared.
+        if gone && !whole && unsafe { read_block_into_scratch(state, blk) } {
+            unsafe { (&mut *(&raw mut SCRATCH))[i as usize * 4..i as usize * 4 + 4].fill(0); }
+            unsafe { write_block_from_scratch(state, blk); }
         }
     }
-    *cur_size = new_len;
-    unsafe { update_inode_size(state, ino, new_len) }
-}
 
-/// Patch atime/ctime/mtime (offsets 8/12/16) of inode `ino`. Real wall-clock
-/// timestamps aren't wired up (no unix-epoch source in the kernel yet); this
-/// is a placeholder that writes 0, matching the scope cutoff for this round.
-unsafe fn update_inode_times(state: &Ext2State, ino: u32) -> bool {
-    let Some((blk, base)) = inode_location(state, ino) else { return false };
-    if !unsafe { read_block_into_scratch(state, blk) } { return false; }
-    let scratch = &raw mut SCRATCH;
-    unsafe { (&mut *scratch)[base+8..base+20].fill(0); } // atime, ctime, mtime
-    unsafe { write_block_from_scratch(state, blk) }
-}
-
-/// Patch links_count (offset 26) of inode `ino`.
-unsafe fn update_inode_links(state: &Ext2State, ino: u32, links_count: u16) -> bool {
-    let Some((blk, base)) = inode_location(state, ino) else { return false };
-    if !unsafe { read_block_into_scratch(state, blk) } { return false; }
-    let scratch = &raw mut SCRATCH;
-    unsafe { (&mut *scratch)[base+26..base+28].copy_from_slice(&links_count.to_le_bytes()); }
-    unsafe { write_block_from_scratch(state, blk) }
-}
-
-/// Read links_count (offset 26) of inode `ino`. Returns 0 on I/O error.
-unsafe fn read_inode_links(state: &Ext2State, ino: u32) -> u16 {
-    let Some((blk, base)) = inode_location(state, ino) else { return 0 };
-    if !unsafe { read_block_into_scratch(state, blk) } { return 0; }
-    let s = &raw const SCRATCH;
-    u16::from_le_bytes([unsafe { (*s)[base+26] }, unsafe { (*s)[base+27] }])
-}
-
-/// Zero out and initialize a freshly allocated inode's on-disk record:
-/// mode, links_count, size, and all 15 block pointers. Used by `create()`
-/// and `mkdir()` right after `ext2_alloc_inode`.
-unsafe fn write_new_inode_record(state: &Ext2State, ino: u32, mode: u16, links_count: u16) -> bool {
-    let Some((blk, base)) = inode_location(state, ino) else { return false };
-    if !unsafe { read_block_into_scratch(state, blk) } { return false; }
-    let scratch = &raw mut SCRATCH;
-    unsafe {
-        let s = &mut *scratch;
-        s[base..base+128].fill(0);
-        s[base..base+2].copy_from_slice(&mode.to_le_bytes());
-        s[base+26..base+28].copy_from_slice(&links_count.to_le_bytes());
+    if whole {
+        unsafe { ext2_free_block(state, blk); }
+        *freed += 1;
     }
-    unsafe { write_block_from_scratch(state, blk) }
+    whole
 }
 
-// ── Directory walking ───────────────────────────────────────────────────────
+/// Free all blocks of `inode` that map file blocks `>= keep`, updating its
+/// pointers and block count in memory. The caller writes the inode back.
+unsafe fn free_blocks_from(state: &mut Ext2State, inode: &mut Inode, keep: u32) {
+    let ptrs = state.block_size / 4;
+    let mut freed = 0u32;
+    for bi in keep.min(12) as usize..12 {
+        if inode.block[bi] != 0 {
+            unsafe { ext2_free_block(state, inode.block[bi]); }
+            inode.block[bi] = 0;
+            freed += 1;
+        }
+    }
+    for (slot, depth, base) in [(12usize, 1u32, 12u64), (13, 2, 12 + ptrs as u64)] {
+        if inode.block[slot] != 0
+            && unsafe { free_tree(state, inode.block[slot], depth, base, keep as u64, &mut freed) }
+        {
+            inode.block[slot] = 0;
+        }
+    }
+    inode.blocks_512 = inode.blocks_512.saturating_sub(freed * state.sects_per_block);
+}
 
-/// Search directory inode `dir_ino` for an entry named `name`.
-/// Returns the inode number of the match, or 0 if not found.
-unsafe fn dir_lookup(state: &Ext2State, dir_ino: u32, name: &[u8]) -> u32 {
-    let mut dir_inode = Inode::zero();
-    if !unsafe { read_inode(state, dir_ino, &mut dir_inode) } { return 0; }
-    if !dir_inode.is_dir() { return 0; }
+/// Set a file's length. Shrinking frees blocks past the end; growing leaves a
+/// hole, which reads back as zeros.
+unsafe fn resize_inode(state: &mut Ext2State, ino: u32, inode: &mut Inode, new_len: u32) -> i64 {
+    let block_size = state.block_size;
+    let shrinking  = new_len < inode.size_lo;
+    let mut old    = *inode;
 
-    let dir_size = dir_inode.size_lo as usize;
-    let block_size = state.block_size as usize;
-    let mut bytes_seen = 0usize;
-
-    // Walk only direct blocks (12 × block_size max = 48 KB for 4096-byte blocks)
-    'outer: for bi in 0..12usize {
-        let blk = dir_inode.block[bi];
-        if blk == 0 || bytes_seen >= dir_size { break; }
-
-        if !unsafe { read_block_into_scratch(state, blk) } { break; }
-
-        let s = &raw const SCRATCH;
-        let mut pos = 0usize;
-        while pos < block_size && bytes_seen + pos < dir_size {
-            let ino   = u32::from_le_bytes([(*s)[pos], (*s)[pos+1], (*s)[pos+2], (*s)[pos+3]]);
-            let reclen= u16::from_le_bytes([(*s)[pos+4], (*s)[pos+5]]) as usize;
-            let namlen= (*s)[pos+6] as usize;
-            if reclen == 0 { break; } // corrupt
-
-            if ino != 0 && namlen == name.len() {
-                let s_ref: &[u8] = &*s;
-                let entry_name = &s_ref[pos+8..pos+8+namlen];
-                if entry_name == name {
-                    return ino;
+    if shrinking && new_len % block_size != 0 {
+        // Clear the tail of the last kept block, so growing the file again
+        // cannot bring the cut-off data back.
+        let group = inode_to_group_bit(state, ino).0;
+        match unsafe { bmap(state, group, inode, new_len / block_size, false) } {
+            Ok((blk, _)) if blk != 0 => {
+                if !unsafe { read_block_into_scratch(state, blk) } { return EIO; }
+                unsafe {
+                    (&mut *(&raw mut SCRATCH))[(new_len % block_size) as usize..block_size as usize].fill(0);
+                    if !write_block_from_scratch(state, blk) { return EIO; }
                 }
             }
-            pos += reclen;
+            Ok(_)  => {}
+            Err(e) => return e,
         }
-        bytes_seen += block_size;
     }
-    0
+
+    inode.size_lo = new_len;
+    inode.mtime   = now();
+    inode.ctime   = inode.mtime;
+
+    if shrinking && new_len == 0 {
+        // Detach the blocks on disk before freeing them: if power fails in
+        // between, blocks leak instead of being shared by two files.
+        inode.block      = [0; 15];
+        inode.blocks_512 = 0;
+        if !unsafe { write_inode(state, ino, inode) } { return EIO; }
+        unsafe { free_blocks_from(state, &mut old, 0); }
+        return 0;
+    }
+    if shrinking {
+        unsafe { free_blocks_from(state, inode, new_len.div_ceil(block_size)); }
+    }
+    if unsafe { write_inode(state, ino, inode) } { 0 } else { EIO }
 }
 
-/// Resolve an absolute path (e.g. `/etc/passwd`) to an inode number.
-/// Returns 0 if any component is not found.
-unsafe fn lookup_path(state: &Ext2State, path: &[u8]) -> u32 {
-    // Start at root inode (2)
-    let mut cur_ino: u32 = 2;
+/// Release an inode with no links left: its blocks, then the inode itself.
+unsafe fn destroy_inode(state: &mut Ext2State, ino: u32, inode: &mut Inode) {
+    let is_dir = inode.is_dir();
+    // A short symlink keeps its target text in block[], not block numbers.
+    if inode.is_file() || is_dir || inode.blocks_512 != 0 {
+        unsafe { free_blocks_from(state, inode, 0); }
+    }
+    let mut dead = Inode::zero();
+    dead.dtime = now();
+    unsafe { init_inode(state, ino, &dead); }
+    unsafe { ext2_free_inode(state, ino, is_dir); }
+}
 
-    // Skip leading slashes
-    let path = {
-        let mut p = path;
-        while !p.is_empty() && p[0] == b'/' { p = &p[1..]; }
-        p
+fn is_open(state: &Ext2State, ino: u32) -> bool {
+    state.fds.iter().any(|f| f.refs > 0 && f.inode_no == ino)
+}
+
+/// Drop one link to a file. The storage goes away with the last link, or when
+/// the last fd closes if the file is still open.
+unsafe fn drop_link(state: &mut Ext2State, ino: u32, inode: &mut Inode) {
+    inode.links_count = inode.links_count.saturating_sub(1);
+    inode.ctime = now();
+    if inode.links_count == 0 && !is_open(state, ino) {
+        unsafe { destroy_inode(state, ino, inode); }
+    } else {
+        unsafe { write_inode(state, ino, inode); }
+    }
+}
+
+// ── Directories ─────────────────────────────────────────────────────────────
+
+/// One directory entry as found in SCRATCH.
+#[derive(Clone, Copy)]
+struct DirEnt { pos: usize, ino: u32, reclen: usize, namlen: usize, ftype: u8 }
+
+impl DirEnt {
+    /// The entry's name, borrowed from SCRATCH: use it before the next block
+    /// read or write.
+    unsafe fn name(&self) -> &'static [u8] {
+        unsafe { &(&*(&raw const SCRATCH))[self.pos + 8..self.pos + 8 + self.namlen] }
+    }
+}
+
+/// Decode the entry at `pos` in SCRATCH, or `None` at the end of the block or
+/// if the entry is corrupt.
+unsafe fn dirent_at(state: &Ext2State, pos: usize) -> Option<DirEnt> {
+    let block_size = state.block_size as usize;
+    if pos + 8 > block_size { return None; }
+    let e = unsafe {
+        DirEnt {
+            pos,
+            ino:    scratch_u32(pos),
+            reclen: scratch_u16(pos + 4) as usize,
+            namlen: scratch_u8(pos + 6) as usize,
+            ftype:  scratch_u8(pos + 7),
+        }
     };
+    if e.reclen < 8 || pos + e.reclen > block_size || 8 + e.namlen > e.reclen { return None; }
+    Some(e)
+}
 
-    if path.is_empty() { return cur_ino; } // "/" → root
+/// Load block `bi` of a directory into SCRATCH and return its block number.
+/// `Ok(0)` is a hole.
+unsafe fn load_dir_block(state: &mut Ext2State, dir: &mut Inode, bi: u32) -> Result<u32, i64> {
+    let (blk, _) = unsafe { bmap(state, 0, dir, bi, false) }?;
+    if blk != 0 && !unsafe { read_block_into_scratch(state, blk) } { return Err(EIO); }
+    Ok(blk)
+}
 
+/// Call `f` for every live entry of directory `dir_ino`, with the number of
+/// the block it is in, until `f` returns `Some`.
+unsafe fn dir_find<T>(
+    state: &mut Ext2State, dir_ino: u32, mut f: impl FnMut(u32, DirEnt) -> Option<T>,
+) -> Result<Option<T>, i64> {
+    let mut dir = Inode::zero();
+    if !unsafe { read_inode(state, dir_ino, &mut dir) } { return Err(EIO); }
+    if !dir.is_dir() { return Err(ENOTDIR); }
+    for bi in 0..dir.size_lo / state.block_size {
+        let blk = unsafe { load_dir_block(state, &mut dir, bi) }?;
+        if blk == 0 { continue; }
+        let mut pos = 0;
+        while let Some(e) = unsafe { dirent_at(state, pos) } {
+            if e.ino != 0 {
+                if let Some(r) = f(blk, e) { return Ok(Some(r)); }
+            }
+            pos += e.reclen;
+        }
+    }
+    Ok(None)
+}
+
+/// Search directory `dir_ino` for `name`. Returns its inode number, 0 if absent.
+unsafe fn dir_lookup(state: &mut Ext2State, dir_ino: u32, name: &[u8]) -> u32 {
+    unsafe { dir_find(state, dir_ino, |_, e| (e.name() == name).then_some(e.ino)) }
+        .ok().flatten().unwrap_or(0)
+}
+
+/// True if directory `dir_ino` has no entries besides `.` and `..`.
+unsafe fn dir_is_empty(state: &mut Ext2State, dir_ino: u32) -> bool {
+    matches!(
+        unsafe {
+            dir_find(state, dir_ino, |_, e| {
+                (e.name() != b"." && e.name() != b"..").then_some(())
+            })
+        },
+        Ok(None)
+    )
+}
+
+/// Resolve a path to an inode number. Returns 0 if any component is missing.
+unsafe fn lookup_path(state: &mut Ext2State, path: &[u8]) -> u32 {
+    let mut cur = ROOT_INO;
     for component in path.split(|&b| b == b'/') {
-        if component.is_empty() { continue; } // trailing slash
-        let next = unsafe { dir_lookup(state, cur_ino, component) };
-        if next == 0 { return 0; }
-        cur_ino = next;
+        if component.is_empty() { continue; }
+        cur = unsafe { dir_lookup(state, cur, component) };
+        if cur == 0 { return 0; }
     }
-    cur_ino
+    cur
 }
 
-/// Resolve the parent directory inode and final path component of `path`
-/// (already stripped of the `/ext2` prefix). Returns `None` if any
-/// component before the last doesn't exist, or `path` is empty/root.
-unsafe fn resolve_parent<'a>(state: &Ext2State, path: &'a [u8]) -> Option<(u32, &'a [u8])> {
-    let path = {
-        let mut p = path;
-        while !p.is_empty() && p[0] == b'/' { p = &p[1..]; }
-        p
-    };
-    if path.is_empty() { return None; } // root has no parent/name
-
-    let last_slash = path.iter().rposition(|&b| b == b'/');
-    let (parent_part, name) = match last_slash {
-        Some(i) => (&path[..i], &path[i+1..]),
+/// Resolve the parent directory inode and final component of `path` (already
+/// stripped of the `/ext2` prefix). `None` if the parent doesn't exist, or
+/// the last component is not a name that can be created or removed.
+unsafe fn resolve_parent<'a>(state: &mut Ext2State, path: &'a [u8]) -> Option<(u32, &'a [u8])> {
+    let end  = path.iter().rposition(|&b| b != b'/')? + 1; // None: root
+    let path = &path[..end];
+    let (parent, name) = match path.iter().rposition(|&b| b == b'/') {
+        Some(i) => (&path[..i], &path[i + 1..]),
         None    => (&path[..0], path),
     };
-    if name.is_empty() || name.len() > 255 { return None; }
-
-    let parent_ino = if parent_part.is_empty() { 2 } else { unsafe { lookup_path(state, parent_part) } };
+    if name.len() > 255 || name == b"." || name == b".." { return None; }
+    let parent_ino = unsafe { lookup_path(state, parent) };
     if parent_ino == 0 { return None; }
     Some((parent_ino, name))
 }
@@ -681,739 +844,621 @@ fn dirent_align4(n: usize) -> usize { (n + 3) & !3 }
 /// Write a directory entry header+name at byte `pos` of the (already
 /// loaded) SCRATCH buffer.
 unsafe fn write_dir_entry_at(pos: usize, ino: u32, rec_len: u16, name: &[u8], file_type: u8) {
-    let scratch = &raw mut SCRATCH;
-    unsafe {
-        let s = &mut *scratch;
-        s[pos..pos+4].copy_from_slice(&ino.to_le_bytes());
-        s[pos+4..pos+6].copy_from_slice(&rec_len.to_le_bytes());
-        s[pos+6] = name.len() as u8;
-        s[pos+7] = file_type;
-        s[pos+8..pos+8+name.len()].copy_from_slice(name);
-    }
+    let s = unsafe { &mut *(&raw mut SCRATCH) };
+    s[pos..pos+4].copy_from_slice(&ino.to_le_bytes());
+    s[pos+4..pos+6].copy_from_slice(&rec_len.to_le_bytes());
+    s[pos+6] = name.len() as u8;
+    s[pos+7] = file_type;
+    s[pos+8..pos+8+name.len()].copy_from_slice(name);
 }
 
-/// Insert a new `(name -> new_ino)` entry into directory `dir_ino`'s data.
-/// Reuses a zero-`ino` tombstone slot if one is big enough, else splits an
-/// oversized live entry's `rec_len`, else extends the directory with a new
-/// allocated+zeroed block (fails with `false` if all 12 direct slots are
-/// already used — no indirect-block support).
-unsafe fn dir_insert_entry(state: &mut Ext2State, dir_ino: u32, name: &[u8], new_ino: u32, file_type: u8) -> bool {
-    if name.is_empty() || name.len() > 255 { return false; }
+/// Insert `(name -> new_ino)` into directory `dir_ino`: reuse a deleted slot,
+/// split an entry with slack, or grow the directory by a block.
+unsafe fn dir_insert_entry(
+    state: &mut Ext2State, dir_ino: u32, name: &[u8], new_ino: u32, file_type: u8,
+) -> i64 {
     let needed = dirent_align4(8 + name.len());
-
-    let mut dir_inode = Inode::zero();
-    if !unsafe { read_inode(state, dir_ino, &mut dir_inode) } { return false; }
-    if !dir_inode.is_dir() { return false; }
-
-    let dir_size = dir_inode.size_lo as usize;
     let block_size = state.block_size as usize;
-    let mut bytes_seen = 0usize;
 
-    for bi in 0..12usize {
-        let blk = dir_inode.block[bi];
-        if blk == 0 || bytes_seen >= dir_size { break; }
-        if !unsafe { read_block_into_scratch(state, blk) } { return false; }
+    let mut dir = Inode::zero();
+    if !unsafe { read_inode(state, dir_ino, &mut dir) } { return EIO; }
+    if !dir.is_dir() { return ENOTDIR; }
 
-        let mut pos = 0usize;
-        let mut done = false;
-        while pos < block_size {
-            let s = &raw const SCRATCH;
-            let ino    = unsafe { u32::from_le_bytes([(*s)[pos], (*s)[pos+1], (*s)[pos+2], (*s)[pos+3]]) };
-            let reclen = unsafe { u16::from_le_bytes([(*s)[pos+4], (*s)[pos+5]]) } as usize;
-            let namlen = unsafe { (*s)[pos+6] } as usize;
-            if reclen == 0 || pos + reclen > block_size { break; }
-
-            if ino == 0 && reclen >= needed {
-                unsafe { write_dir_entry_at(pos, new_ino, reclen as u16, name, file_type); }
-                done = true;
-                break;
-            }
-            let ideal = dirent_align4(8 + namlen);
-            if ino != 0 && reclen >= ideal + needed {
-                let slack = reclen - ideal;
-                let s = &raw mut SCRATCH;
-                unsafe { (&mut *s)[pos+4..pos+6].copy_from_slice(&(ideal as u16).to_le_bytes()); }
-                unsafe { write_dir_entry_at(pos + ideal, new_ino, slack as u16, name, file_type); }
-                done = true;
-                break;
-            }
-            pos += reclen;
-        }
-
-        if done {
-            return unsafe { write_block_from_scratch(state, blk) };
-        }
-        bytes_seen += block_size;
+    // Linux may have given a large directory a hash index. We don't maintain
+    // it, so drop the flag: readers then fall back to a linear scan.
+    if dir.flags & INDEX_FL != 0 {
+        dir.flags &= !INDEX_FL;
+        if !unsafe { write_inode(state, dir_ino, &dir) } { return EIO; }
     }
 
-    // No room in any existing block — extend with a new one.
-    let free_slot = (0..12usize).find(|&bi| dir_inode.block[bi] == 0);
-    let Some(bi) = free_slot else { return false }; // EFBIG: all direct blocks used
-
-    let pref_group = ((dir_ino - 1) / state.inodes_per_group) as usize;
-    let new_block = unsafe { ext2_alloc_block(state, pref_group) };
-    if new_block == 0 { return false; } // ENOSPC
-
-    if !unsafe { read_block_into_scratch(state, new_block) } { return false; }
-    unsafe { write_dir_entry_at(0, new_ino, block_size as u16, name, file_type); }
-    if !unsafe { write_block_from_scratch(state, new_block) } { return false; }
-
-    if !unsafe { update_inode_block_ptr(state, dir_ino, bi, new_block) } { return false; }
-    unsafe { update_inode_size(state, dir_ino, dir_size as u32 + block_size as u32) }
-}
-
-/// Mark the entry named `name` in `dir_ino`'s data as deleted (zero its
-/// `ino` field — `dir_lookup`/`list_dir_raw` already skip `ino == 0`
-/// entries). Leaves a tombstone slot that `dir_insert_entry` can reuse.
-unsafe fn dir_delete_entry(state: &Ext2State, dir_ino: u32, name: &[u8]) -> bool {
-    let mut dir_inode = Inode::zero();
-    if !unsafe { read_inode(state, dir_ino, &mut dir_inode) } { return false; }
-    if !dir_inode.is_dir() { return false; }
-
-    let dir_size = dir_inode.size_lo as usize;
-    let block_size = state.block_size as usize;
-    let mut bytes_seen = 0usize;
-
-    for bi in 0..12usize {
-        let blk = dir_inode.block[bi];
-        if blk == 0 || bytes_seen >= dir_size { break; }
-        if !unsafe { read_block_into_scratch(state, blk) } { return false; }
-
-        let mut pos = 0usize;
-        while pos < block_size && bytes_seen + pos < dir_size {
-            let s = &raw const SCRATCH;
-            let ino    = unsafe { u32::from_le_bytes([(*s)[pos], (*s)[pos+1], (*s)[pos+2], (*s)[pos+3]]) };
-            let reclen = unsafe { u16::from_le_bytes([(*s)[pos+4], (*s)[pos+5]]) } as usize;
-            let namlen = unsafe { (*s)[pos+6] } as usize;
-            if reclen == 0 { break; }
-
-            if ino != 0 && namlen == name.len() {
-                let s_ref: &[u8] = unsafe { &*s };
-                let matches = &s_ref[pos+8..pos+8+namlen] == name;
-                if matches {
-                    let s_mut = &raw mut SCRATCH;
-                    unsafe { (&mut *s_mut)[pos..pos+4].fill(0); }
-                    return unsafe { write_block_from_scratch(state, blk) };
+    let blocks = dir.size_lo / state.block_size;
+    for bi in 0..blocks {
+        let blk = match unsafe { load_dir_block(state, &mut dir, bi) } {
+            Ok(0)  => continue,
+            Ok(b)  => b,
+            Err(e) => return e,
+        };
+        let mut pos = 0;
+        while let Some(e) = unsafe { dirent_at(state, pos) } {
+            let used = if e.ino == 0 { 0 } else { dirent_align4(8 + e.namlen) };
+            if e.reclen >= used + needed {
+                if used != 0 {
+                    unsafe {
+                        (&mut *(&raw mut SCRATCH))[pos + 4..pos + 6]
+                            .copy_from_slice(&(used as u16).to_le_bytes());
+                    }
                 }
+                unsafe {
+                    write_dir_entry_at(pos + used, new_ino, (e.reclen - used) as u16, name, file_type);
+                }
+                return if unsafe { write_block_from_scratch(state, blk) } { 0 } else { EIO };
             }
-            pos += reclen;
+            pos += e.reclen;
         }
-        bytes_seen += block_size;
     }
-    false
+
+    let group = inode_to_group_bit(state, dir_ino).0;
+    let mapped = unsafe { bmap(state, group, &mut dir, blocks, true) };
+    let result = match mapped {
+        Err(e) => e,
+        Ok((blk, _)) => {
+            unsafe { (&mut *(&raw mut SCRATCH)).fill(0); }
+            unsafe { write_dir_entry_at(0, new_ino, block_size as u16, name, file_type); }
+            if unsafe { write_block_from_scratch(state, blk) } {
+                dir.size_lo += block_size as u32;
+                0
+            } else { EIO }
+        }
+    };
+    if !unsafe { write_inode(state, dir_ino, &dir) } { return EIO; }
+    result
 }
 
-// ── Public API ──────────────────────────────────────────────────────────────
-
-/// Initialise the ext2 driver.
-///
-/// Uses the secondary IDE slave; if it is absent or the superblock is invalid,
-/// the driver stays in `!ready` state (all operations return errors).
-///
-/// `partition_lba`: LBA of the partition start (0 = whole-disk ext2).
-pub unsafe fn init(partition_lba: u32) {
-    if !ata::is_present_sec() {
-        unsafe { SERIAL_PORT.write_str("ext2: no secondary disk\n"); }
-        return;
-    }
-
-    let state = &raw mut EXT2;
-
-    // Superblock is at byte offset 1024 from partition start.
-    // For 512-byte sectors: LBA 2 relative to partition start.
-    let sb_lba = partition_lba + 2;
-    let mut sb0 = [0u8; 512];
-    let mut sb1 = [0u8; 512];
-    if !unsafe { ata::read_sector_sec(sb_lba,     &mut sb0) } { return; }
-    if !unsafe { ata::read_sector_sec(sb_lba + 1, &mut sb1) } { return; }
-
-    // Combine two sectors → 1024-byte superblock in SCRATCH.
-    let scratch = &raw mut SCRATCH;
-    unsafe {
-        let scratch_ref: &mut [u8] = &mut *scratch;
-        scratch_ref[..512].copy_from_slice(&sb0);
-        scratch_ref[512..1024].copy_from_slice(&sb1);
-    }
-
-    // Validate magic at offset 56 (within the 1024-byte superblock).
-    let magic = u16::from_le_bytes([unsafe { (*scratch)[56] }, unsafe { (*scratch)[57] }]);
-    if magic != EXT2_MAGIC {
-        unsafe {
-            SERIAL_PORT.write_str("ext2: bad magic ");
-            SERIAL_PORT.write_hex(magic as u32);
-            SERIAL_PORT.write_str("\n");
-        }
-        return;
-    }
-
-    let s = &raw const SCRATCH;
-    let inodes_count   = u32::from_le_bytes([(*s)[0],  (*s)[1],  (*s)[2],  (*s)[3]]);
-    let blocks_count   = u32::from_le_bytes([(*s)[4],  (*s)[5],  (*s)[6],  (*s)[7]]);
-    let free_blocks    = u32::from_le_bytes([(*s)[12], (*s)[13], (*s)[14], (*s)[15]]);
-    let free_inodes    = u32::from_le_bytes([(*s)[16], (*s)[17], (*s)[18], (*s)[19]]);
-    let first_data_blk = u32::from_le_bytes([(*s)[20], (*s)[21], (*s)[22], (*s)[23]]);
-    let log_block_size = u32::from_le_bytes([(*s)[24], (*s)[25], (*s)[26], (*s)[27]]);
-    let blocks_per_grp = u32::from_le_bytes([(*s)[32], (*s)[33], (*s)[34], (*s)[35]]);
-    let inodes_per_grp = u32::from_le_bytes([(*s)[40], (*s)[41], (*s)[42], (*s)[43]]);
-    let rev_level      = u32::from_le_bytes([(*s)[76], (*s)[77], (*s)[78], (*s)[79]]);
-    let inode_size = if rev_level >= 1 {
-        u16::from_le_bytes([(*s)[88], (*s)[89]]) as u32
-    } else {
-        128
+/// Point the entry `name` in `dir_ino` at `ino`. With `ino == 0` this deletes
+/// the entry, leaving a slot `dir_insert_entry` can reuse.
+unsafe fn dir_set_entry(
+    state: &mut Ext2State, dir_ino: u32, name: &[u8], ino: u32, file_type: u8,
+) -> bool {
+    // The matching block is still in SCRATCH when dir_find returns.
+    let found = unsafe {
+        dir_find(state, dir_ino, |blk, e| (e.name() == name).then_some((blk, e.pos)))
     };
+    let Ok(Some((blk, pos))) = found else { return false };
+    let s = unsafe { &mut *(&raw mut SCRATCH) };
+    s[pos..pos + 4].copy_from_slice(&ino.to_le_bytes());
+    if ino != 0 { s[pos + 7] = file_type; }
+    unsafe { write_block_from_scratch(state, blk) }
+}
 
+/// Add `delta` to the link count of directory `ino`.
+unsafe fn adjust_links(state: &Ext2State, ino: u32, delta: i32) {
+    let mut inode = Inode::zero();
+    if unsafe { read_inode(state, ino, &mut inode) } {
+        inode.links_count = (inode.links_count as i32 + delta).max(0) as u16;
+        unsafe { write_inode(state, ino, &inode); }
+    }
+}
+
+// ── Mounting ────────────────────────────────────────────────────────────────
+
+/// Try to mount the ext2 filesystem on ATA disk `disk`, starting at sector
+/// `partition_lba` (0 = whole disk). Returns false, leaving the driver
+/// unmounted, if there is no usable ext2 there.
+pub unsafe fn init(disk: usize, partition_lba: u32) -> bool {
+    let fail = |msg: &str| {
+        unsafe { SERIAL_PORT.write_str("ext2: "); SERIAL_PORT.write_str(msg); SERIAL_PORT.write_str("\n"); }
+        false
+    };
+    if !ata::is_present_at(disk) { return fail("no disk"); }
+
+    // The superblock is 1024 bytes at byte offset 1024 from partition start.
+    let mut sb = [0u8; 1024];
+    for i in 0..2usize {
+        let half: &mut [u8; 512] = (&mut sb[i * 512..(i + 1) * 512]).try_into().unwrap();
+        if !unsafe { ata::read_sector(disk, partition_lba + 2 + i as u32, half) } {
+            return fail("superblock read failed");
+        }
+    }
+    let r16 = |o: usize| u16::from_le_bytes([sb[o], sb[o + 1]]);
+    let r32 = |o: usize| u32::from_le_bytes([sb[o], sb[o + 1], sb[o + 2], sb[o + 3]]);
+
+    if r16(56) != EXT2_MAGIC { return fail("no ext2 superblock"); }
+
+    let blocks_count     = r32(4);
+    let first_data_block = r32(20);
+    let log_block_size   = r32(24);
+    let blocks_per_group = r32(32);
+    let inodes_per_group = r32(40);
+    let rev_level        = r32(76);
+    let (inode_size, incompat, ro_compat) =
+        if rev_level >= 1 { (r16(88) as u32, r32(96), r32(100)) } else { (128, 0, 0) };
+
+    // Refuse anything we would corrupt by writing to it, such as an ext4
+    // filesystem's extents or a dirty ext3 journal.
+    if incompat & !INCOMPAT_FILETYPE != 0
+        || ro_compat & !(RO_COMPAT_SPARSE_SUPER | RO_COMPAT_LARGE_FILE) != 0
+    {
+        return fail("unsupported features (ext3/ext4?), not mounting");
+    }
+    if log_block_size > 2 { return fail("block size too large"); }
     let block_size = 1024u32 << log_block_size;
-    let sects_per_block = block_size / 512;
 
-    if block_size > MAX_BLOCK as u32 {
-        unsafe { SERIAL_PORT.write_str("ext2: block size too large\n"); }
-        return;
+    // Each bitmap must fit in one block, and the group table in one block.
+    if blocks_per_group == 0 || inodes_per_group == 0
+        || blocks_per_group > block_size * 8 || inodes_per_group > block_size * 8
+        || inode_size < 128 || inode_size > block_size
+    {
+        return fail("unsupported geometry");
     }
+    let groups_count = (blocks_count - first_data_block).div_ceil(blocks_per_group);
+    if groups_count as usize > MAX_GROUPS { return fail("filesystem too large"); }
 
-    // The allocator only reads a single bitmap block per group; bail out
-    // (mount read-only-equivalent, no writes possible) rather than risk
-    // mis-addressing a bitmap that spans multiple blocks.
-    if blocks_per_grp > block_size * 8 || inodes_per_grp > block_size * 8 {
-        unsafe { SERIAL_PORT.write_str("ext2: bitmap spans multiple blocks, unsupported\n"); }
-        return;
+    let state = unsafe { &mut *(&raw mut EXT2) };
+    unsafe { *(&raw mut CACHE_TAGS) = [NO_BLOCK; CACHE_SLOTS]; }
+    state.disk             = disk;
+    state.lba_offset       = partition_lba;
+    state.block_size       = block_size;
+    state.sects_per_block  = block_size / 512;
+    state.inodes_per_group = inodes_per_group;
+    state.blocks_per_group = blocks_per_group;
+    state.inode_size       = inode_size;
+    state.first_data_block = first_data_block;
+    state.groups_count     = groups_count;
+    state.sb_free_blocks   = r32(12);
+    state.sb_free_inodes   = r32(16);
+    state.bgdt_block       = first_data_block + 1; // right after the superblock's block
+
+    if !unsafe { read_block_into_scratch(state, state.bgdt_block) } {
+        return fail("failed to read group table");
     }
-
-    let groups_count = blocks_count.div_ceil(blocks_per_grp).min(MAX_GROUPS as u32);
-
-    unsafe {
-        (*state).lba_offset       = partition_lba;
-        (*state).block_size       = block_size;
-        (*state).sects_per_block  = sects_per_block;
-        (*state).inodes_per_group = inodes_per_grp;
-        (*state).blocks_per_group = blocks_per_grp;
-        (*state).inode_size       = inode_size;
-        (*state).first_data_block = first_data_blk;
-        (*state).groups_count     = groups_count;
-        (*state).sb_free_blocks   = free_blocks;
-        (*state).sb_free_inodes   = free_inodes;
-    }
-
-    // Block group descriptor table (BGDT) starts immediately after the superblock block.
-    // For 1024-byte blocks: superblock is in block 1, BGDT starts at block 2.
-    // For larger blocks: superblock is in block 0 (with the boot record), BGDT at block 1.
-    let bgdt_block = first_data_blk + 1;
-    // Each BGDT entry is 32 bytes; read the first block of the BGDT.
-    if !unsafe { read_block_into_scratch(&*state, bgdt_block) } {
-        unsafe { SERIAL_PORT.write_str("ext2: failed to read BGDT\n"); }
-        return;
-    }
-    unsafe { (*state).bgdt_block = bgdt_block; }
-
-    let s = &raw const SCRATCH;
     for g in 0..groups_count as usize {
         let base = g * 32;
-        unsafe {
-            (*state).bgdt[g] = BlockGroupDesc {
-                block_bitmap: u32::from_le_bytes([(*s)[base],   (*s)[base+1], (*s)[base+2], (*s)[base+3]]),
-                inode_bitmap: u32::from_le_bytes([(*s)[base+4], (*s)[base+5], (*s)[base+6], (*s)[base+7]]),
-                inode_table:  u32::from_le_bytes([(*s)[base+8], (*s)[base+9], (*s)[base+10],(*s)[base+11]]),
-                free_blocks_count: u16::from_le_bytes([(*s)[base+12], (*s)[base+13]]),
-                free_inodes_count: u16::from_le_bytes([(*s)[base+14], (*s)[base+15]]),
-                used_dirs_count:   u16::from_le_bytes([(*s)[base+16], (*s)[base+17]]),
-            };
-        }
+        state.bgdt[g] = unsafe {
+            BlockGroupDesc {
+                block_bitmap:      scratch_u32(base),
+                inode_bitmap:      scratch_u32(base + 4),
+                inode_table:       scratch_u32(base + 8),
+                free_blocks_count: scratch_u16(base + 12),
+                free_inodes_count: scratch_u16(base + 14),
+                used_dirs_count:   scratch_u16(base + 16),
+            }
+        };
     }
-
-    unsafe { (*state).ready = true; }
+    state.ready = true;
 
     unsafe {
-        SERIAL_PORT.write_str("ext2: mounted, block_size=");
+        SERIAL_PORT.write_str("ext2: mounted disk");
+        SERIAL_PORT.write_decimal(disk as u32);
+        SERIAL_PORT.write_str(" block_size=");
         SERIAL_PORT.write_decimal(block_size);
         SERIAL_PORT.write_str(" groups=");
         SERIAL_PORT.write_decimal(groups_count);
-        SERIAL_PORT.write_str(" inodes=");
-        SERIAL_PORT.write_decimal(inodes_count);
         SERIAL_PORT.write_str(" free_blocks=");
-        SERIAL_PORT.write_decimal(free_blocks);
+        SERIAL_PORT.write_decimal(state.sb_free_blocks);
         SERIAL_PORT.write_str(" free_inodes=");
-        SERIAL_PORT.write_decimal(free_inodes);
+        SERIAL_PORT.write_decimal(state.sb_free_inodes);
         SERIAL_PORT.write_str(" (rw)\n");
-    }
-}
-
-pub fn is_ready() -> bool { unsafe { EXT2.ready } }
-
-/// Returns `true` if `fd` is in the ext2 raw FD range.
-pub fn is_ext2_fd(fd: i32) -> bool {
-    fd >= EXT2_FD_BASE && fd < EXT2_FD_BASE + EXT2_FD_COUNT as i32
-}
-
-/// Create a new regular file at `path` (already stripped of the `/ext2`
-/// prefix — callers pass a root-relative path). Returns the new inode
-/// number (> 0) on success, or a negative error.
-unsafe fn create(path: &[u8]) -> i64 {
-    let state = &raw mut EXT2;
-    if !(*state).ready { return ENOENT; }
-
-    let Some((parent_ino, name)) = (unsafe { resolve_parent(&*state, path) }) else { return ENOENT; };
-    if unsafe { dir_lookup(&*state, parent_ino, name) } != 0 { return EEXIST; }
-
-    let pref_group = ((parent_ino - 1) / (*state).inodes_per_group) as usize;
-    let ino = unsafe { ext2_alloc_inode(&mut *state, pref_group, false) };
-    if ino == 0 { return ENOSPC; }
-
-    if !unsafe { write_new_inode_record(&*state, ino, S_IFREG | 0o644, 1) } {
-        unsafe { ext2_free_inode(&mut *state, ino, false); }
-        return -5; // EIO
-    }
-
-    if !unsafe { dir_insert_entry(&mut *state, parent_ino, name, ino, FT_REG) } {
-        unsafe { ext2_free_inode(&mut *state, ino, false); }
-        return ENOSPC;
-    }
-
-    ino as i64
-}
-
-/// Open a file at `path` (absolute, e.g. `/etc/passwd`).
-/// Returns a raw ext2 FD (≥80) on success, or a negative error.
-///
-/// Supports `O_CREAT` (create if missing), `O_TRUNC` (truncate an existing
-/// file to 0 on open), and `O_APPEND` (seed the file offset at EOF).
-pub unsafe fn open(path: &[u8], flags: u32) -> i64 {
-    let state = &raw mut EXT2;
-    if !(*state).ready { return ENOENT; }
-
-    // Strip optional `/ext2` prefix from path (VFS passes the full path).
-    let path = strip_ext2_prefix(path);
-
-    let mut ino = unsafe { lookup_path(&*state, path) };
-    if ino == 0 {
-        if flags & O_CREAT == 0 { return ENOENT; }
-        let created = unsafe { create(path) };
-        if created <= 0 { return created.min(-1); }
-        ino = created as u32;
-    }
-
-    let mut inode = Inode::zero();
-    if !unsafe { read_inode(&*state, ino, &mut inode) } { return -1; }
-    if !inode.is_file() { return -21; } // EISDIR or not-a-file
-
-    if flags & O_TRUNC != 0 {
-        let mut size = inode.size_lo;
-        if !unsafe { resize_blocks(&mut *state, ino, &mut inode.block[..12], &mut size, 0) } {
-            return -5; // EIO
-        }
-        inode.size_lo = size;
-        inode.block[..12].fill(0);
-    }
-
-    let writable = (flags & O_WRONLY != 0) || (flags & O_RDWR != 0);
-
-    // Allocate FD slot.
-    let fds = &raw mut (*state).fds;
-    for i in 0..EXT2_FD_COUNT {
-        let slot = &raw mut (*fds)[i];
-        if !(*slot).active {
-            (*slot).active      = true;
-            (*slot).inode_no    = ino;
-            (*slot).file_size   = inode.size_lo;
-            (*slot).file_offset = if flags & O_APPEND != 0 { inode.size_lo } else { 0 };
-            (*slot).direct_blocks.copy_from_slice(&inode.block[..12]);
-            (*slot).writable    = writable;
-            (*slot).append      = flags & O_APPEND != 0;
-            return (EXT2_FD_BASE + i as i32) as i64;
-        }
-    }
-    -24 // EMFILE
-}
-
-/// Read up to `buf.len()` bytes from an open ext2 FD.  Returns bytes read.
-pub unsafe fn read_fd(fd: i32, buf: &mut [u8]) -> i64 {
-    let state = &raw mut EXT2;
-    if !(*state).ready || !is_ext2_fd(fd) { return -5; }
-    let idx = (fd - EXT2_FD_BASE) as usize;
-    let fds = &raw mut (*state).fds;
-    let slot = &raw mut (*fds)[idx];
-    if !(*slot).active { return -5; }
-
-    let remaining = (*slot).file_size.saturating_sub((*slot).file_offset) as usize;
-    if remaining == 0 { return 0; }
-
-    let to_read = buf.len().min(remaining);
-    let block_size = (*state).block_size as usize;
-    let mut done = 0usize;
-
-    while done < to_read {
-        let file_offset = (*slot).file_offset as usize + done;
-        let block_idx   = file_offset / block_size;
-        let byte_in_blk = file_offset % block_size;
-
-        if block_idx >= 12 { break; } // no indirect block support yet
-        let blk = (*slot).direct_blocks[block_idx];
-        if blk == 0 {
-            // Sparse hole (e.g. left by a truncate-grow): zero-fill rather
-            // than stopping, since file_offset is still < file_size here.
-            let avail = (block_size - byte_in_blk).min(to_read - done);
-            buf[done..done + avail].fill(0);
-            done += avail;
-            continue;
-        }
-
-        if !unsafe { read_block_into_scratch(&*state, blk) } { break; }
-
-        let avail = (block_size - byte_in_blk).min(to_read - done);
-        let s = &raw const SCRATCH;
-        for i in 0..avail {
-            buf[done + i] = (*s)[byte_in_blk + i];
-        }
-        done += avail;
-    }
-
-    (*slot).file_offset += done as u32;
-    done as i64
-}
-
-/// Write up to `buf.len()` bytes to an open ext2 FD at the current file offset.
-///
-/// Allocates new direct blocks on demand as the write grows past the
-/// current allocation. Once `block_idx` would reach 12 (no indirect-block
-/// support), the write stops there; if nothing could be written at all in
-/// that case, returns `EFBIG` (a capability cap, not disk-full).
-pub unsafe fn write_fd(fd: i32, buf: &[u8]) -> i64 {
-    let state = &raw mut EXT2;
-    if !(*state).ready || !is_ext2_fd(fd) { return -5; }
-    let idx = (fd - EXT2_FD_BASE) as usize;
-    let fds = &raw mut (*state).fds;
-    let slot = &raw mut (*fds)[idx];
-    if !(*slot).active { return -5; }
-    if !(*slot).writable { return EACCES; }
-
-    let block_size = (*state).block_size as usize;
-    let pref_group = (((*slot).inode_no - 1) / (*state).inodes_per_group) as usize;
-    let mut done = 0usize;
-    let mut hit_efbig = false;
-
-    while done < buf.len() {
-        let file_offset = (*slot).file_offset as usize + done;
-        let block_idx   = file_offset / block_size;
-        let byte_in_blk = file_offset % block_size;
-
-        if block_idx >= 12 { hit_efbig = true; break; } // no indirect block support
-
-        let mut blk = (*slot).direct_blocks[block_idx];
-        if blk == 0 {
-            blk = unsafe { ext2_alloc_block(&mut *state, pref_group) };
-            if blk == 0 { break; } // ENOSPC
-            if !unsafe { update_inode_block_ptr(&*state, (*slot).inode_no, block_idx, blk) } { break; }
-            (*slot).direct_blocks[block_idx] = blk;
-        }
-
-        if !unsafe { read_block_into_scratch(&*state, blk) } { break; }
-
-        let avail = (block_size - byte_in_blk).min(buf.len() - done);
-        let scratch = &raw mut SCRATCH;
-        unsafe {
-            (&mut *scratch)[byte_in_blk..byte_in_blk + avail]
-                .copy_from_slice(&buf[done..done + avail]);
-        }
-
-        if !unsafe { write_block_from_scratch(&*state, blk) } { break; }
-
-        done += avail;
-    }
-
-    if done == 0 {
-        if buf.is_empty() { return 0; }
-        return if hit_efbig { EFBIG } else { ENOSPC };
-    }
-
-    (*slot).file_offset += done as u32;
-    if (*slot).file_offset > (*slot).file_size {
-        (*slot).file_size = (*slot).file_offset;
-        unsafe { update_inode_size(&*state, (*slot).inode_no, (*slot).file_size); }
-    }
-    unsafe { update_inode_times(&*state, (*slot).inode_no); }
-
-    done as i64
-}
-
-/// Close an open ext2 FD.
-pub unsafe fn close(fd: i32) -> i64 {
-    let state = &raw mut EXT2;
-    if !is_ext2_fd(fd) { return -5; }
-    let idx = (fd - EXT2_FD_BASE) as usize;
-    unsafe { (*state).fds[idx].active = false; }
-    0
-}
-
-/// List directory entries at `path` into `out` as `<name>\n` lines.
-/// Directories are suffixed with `/`.  Returns bytes written.
-pub unsafe fn list_dir_raw(path: &[u8], out: &mut [u8]) -> i64 {
-    let state = &raw const EXT2;
-    if !(*state).ready { return -2; }
-
-    let path = strip_ext2_prefix(path);
-    let dir_ino = unsafe { lookup_path(&*state, path) };
-    if dir_ino == 0 { return -7; }
-
-    let mut dir_inode = Inode::zero();
-    if !unsafe { read_inode(&*state, dir_ino, &mut dir_inode) } { return -1; }
-    if !dir_inode.is_dir() { return -20; } // ENOTDIR
-
-    let dir_size = dir_inode.size_lo as usize;
-    let block_size = (*state).block_size as usize;
-    let mut written = 0usize;
-    let mut bytes_seen = 0usize;
-
-    'outer: for bi in 0..12usize {
-        let blk = dir_inode.block[bi];
-        if blk == 0 || bytes_seen >= dir_size { break; }
-
-        if !unsafe { read_block_into_scratch(&*state, blk) } { break; }
-
-        let s = &raw const SCRATCH;
-        let mut pos = 0usize;
-        while pos < block_size && bytes_seen + pos < dir_size {
-            let ino    = u32::from_le_bytes([(*s)[pos], (*s)[pos+1], (*s)[pos+2], (*s)[pos+3]]);
-            let reclen = u16::from_le_bytes([(*s)[pos+4], (*s)[pos+5]]) as usize;
-            let namlen = (*s)[pos+6] as usize;
-            let ftype  = (*s)[pos+7];
-            if reclen == 0 { break; }
-
-            if ino != 0 {
-                let s_ref: &[u8] = unsafe { &*s };
-                let name = &s_ref[pos+8..pos+8+namlen];
-                // Skip . and ..
-                if name != b"." && name != b".." {
-                    let n = namlen.min(out.len().saturating_sub(written + 2));
-                    if n == 0 { break 'outer; }
-                    out[written..written+n].copy_from_slice(&name[..n]);
-                    written += n;
-                    if ftype == FT_DIR && written < out.len() {
-                        out[written] = b'/';
-                        written += 1;
-                    }
-                    if written < out.len() {
-                        out[written] = b'\n';
-                        written += 1;
-                    }
-                }
-            }
-            pos += reclen;
-        }
-        bytes_seen += block_size;
-    }
-    written as i64
-}
-
-/// Check whether `path` is a directory (for chdir validation).
-pub unsafe fn is_dir(path: &[u8]) -> bool {
-    let state = &raw const EXT2;
-    if !(*state).ready { return false; }
-    let path = strip_ext2_prefix(path);
-    let ino = unsafe { lookup_path(&*state, path) };
-    if ino == 0 { return false; }
-    let mut inode = Inode::zero();
-    if !unsafe { read_inode(&*state, ino, &mut inode) } { return false; }
-    inode.is_dir()
-}
-
-/// Create a directory at `path`. Returns 0 on success, or a negative error.
-pub unsafe fn mkdir(path: &[u8]) -> i64 {
-    let state = &raw mut EXT2;
-    if !(*state).ready { return ENOENT; }
-    let path = strip_ext2_prefix(path);
-
-    let Some((parent_ino, name)) = (unsafe { resolve_parent(&*state, path) }) else { return ENOENT; };
-    if unsafe { dir_lookup(&*state, parent_ino, name) } != 0 { return EEXIST; }
-
-    let pref_group = ((parent_ino - 1) / (*state).inodes_per_group) as usize;
-    let new_ino = unsafe { ext2_alloc_inode(&mut *state, pref_group, true) };
-    if new_ino == 0 { return ENOSPC; }
-
-    let new_block = unsafe { ext2_alloc_block(&mut *state, pref_group) };
-    if new_block == 0 {
-        unsafe { ext2_free_inode(&mut *state, new_ino, true); }
-        return ENOSPC;
-    }
-
-    // Write `.` (rec_len=12) and `..` (spans to end of block, splittable
-    // later when files are added to this new directory).
-    let block_size = (*state).block_size as usize;
-    if !unsafe { read_block_into_scratch(&*state, new_block) } { return -5; }
-    unsafe { write_dir_entry_at(0, new_ino, 12, b".", FT_DIR); }
-    unsafe { write_dir_entry_at(12, parent_ino, (block_size - 12) as u16, b"..", FT_DIR); }
-    if !unsafe { write_block_from_scratch(&*state, new_block) } { return -5; }
-
-    if !unsafe { write_new_inode_record(&*state, new_ino, S_IFDIR | 0o755, 2) } { return -5; }
-    if !unsafe { update_inode_block_ptr(&*state, new_ino, 0, new_block) } { return -5; }
-    if !unsafe { update_inode_size(&*state, new_ino, block_size as u32) } { return -5; }
-
-    if !unsafe { dir_insert_entry(&mut *state, parent_ino, name, new_ino, FT_DIR) } {
-        unsafe { ext2_free_block(&mut *state, new_block); }
-        unsafe { ext2_free_inode(&mut *state, new_ino, true); }
-        return ENOSPC;
-    }
-
-    // Each subdirectory's `..` points back at the parent, so the parent's
-    // link count goes up by one too.
-    let parent_links = unsafe { read_inode_links(&*state, parent_ino) };
-    unsafe { update_inode_links(&*state, parent_ino, parent_links + 1); }
-
-    0
-}
-
-/// True if directory `dir_ino` has no live entries besides `.`/`..`.
-unsafe fn dir_is_empty(state: &Ext2State, dir_ino: u32) -> bool {
-    let mut dir_inode = Inode::zero();
-    if !unsafe { read_inode(state, dir_ino, &mut dir_inode) } { return false; }
-    if !dir_inode.is_dir() { return false; }
-
-    let dir_size = dir_inode.size_lo as usize;
-    let block_size = state.block_size as usize;
-    let mut bytes_seen = 0usize;
-
-    for bi in 0..12usize {
-        let blk = dir_inode.block[bi];
-        if blk == 0 || bytes_seen >= dir_size { break; }
-        if !unsafe { read_block_into_scratch(state, blk) } { return false; }
-
-        let s = &raw const SCRATCH;
-        let mut pos = 0usize;
-        while pos < block_size && bytes_seen + pos < dir_size {
-            let ino    = unsafe { u32::from_le_bytes([(*s)[pos], (*s)[pos+1], (*s)[pos+2], (*s)[pos+3]]) };
-            let reclen = unsafe { u16::from_le_bytes([(*s)[pos+4], (*s)[pos+5]]) } as usize;
-            let namlen = unsafe { (*s)[pos+6] } as usize;
-            if reclen == 0 { break; }
-            if ino != 0 {
-                let s_ref: &[u8] = unsafe { &*s };
-                let name = &s_ref[pos+8..pos+8+namlen];
-                if name != b"." && name != b".." { return false; }
-            }
-            pos += reclen;
-        }
-        bytes_seen += block_size;
     }
     true
 }
 
-/// Remove a file, or an empty directory, at `path`. Serves both `unlink`
-/// and the rmdir-on-empty-dir case (mirrors `fat::unlink`'s dual role).
-pub unsafe fn unlink(path: &[u8]) -> i64 {
-    let state = &raw mut EXT2;
-    if !(*state).ready { return ENOENT; }
+pub fn is_ready() -> bool { unsafe { EXT2.ready } }
+
+/// The disk holding the mounted filesystem, if any.
+pub fn mounted_disk() -> Option<usize> {
+    unsafe { if EXT2.ready { Some(EXT2.disk) } else { None } }
+}
+
+/// The driver state, or `None` when nothing is mounted. Single core, and
+/// neither syscalls nor the GUI loop are preempted by a task, so there is
+/// never a second user.
+unsafe fn mounted() -> Option<&'static mut Ext2State> {
+    let state = unsafe { &mut *(&raw mut EXT2) };
+    state.ready.then_some(state)
+}
+
+// ── Open files ──────────────────────────────────────────────────────────────
+
+/// Index into `fds` for an open raw fd.
+fn slot_of(state: &Ext2State, fd: i32) -> Option<usize> {
+    let idx = fd.checked_sub(EXT2_FD_BASE).filter(|&i| i >= 0)? as usize;
+    (idx < EXT2_FD_COUNT && state.fds[idx].refs > 0).then_some(idx)
+}
+
+/// Create a new regular file at `path`. Returns its inode number (> 0) or a
+/// negative error.
+unsafe fn create(state: &mut Ext2State, path: &[u8]) -> i64 {
+    let Some((parent, name)) = (unsafe { resolve_parent(state, path) }) else { return ENOENT };
+    let group = inode_to_group_bit(state, parent).0;
+    let ino = unsafe { ext2_alloc_inode(state, group, false) };
+    if ino == 0 { return ENOSPC; }
+
+    let mut inode = Inode::new(S_IFREG | 0o644, 1);
+    let mut r = if unsafe { init_inode(state, ino, &inode) } { 0 } else { EIO };
+    if r == 0 { r = unsafe { dir_insert_entry(state, parent, name, ino, FT_REG) }; }
+    if r < 0 {
+        unsafe { destroy_inode(state, ino, &mut inode); }
+        return r;
+    }
+    ino as i64
+}
+
+/// Open the file at `path`. Returns a raw ext2 FD (≥80), or a negative error.
+/// Supports `O_CREAT`, `O_TRUNC` and `O_APPEND`.
+pub unsafe fn open(path: &[u8], flags: u32) -> i64 {
+    let Some(state) = (unsafe { mounted() }) else { return ENOENT };
     let path = strip_ext2_prefix(path);
 
-    let Some((parent_ino, name)) = (unsafe { resolve_parent(&*state, path) }) else { return ENOENT; };
-    let target_ino = unsafe { dir_lookup(&*state, parent_ino, name) };
-    if target_ino == 0 { return ENOENT; }
+    // Find a slot first, so a full table cannot create or truncate a file.
+    let Some(slot) = state.fds.iter().position(|f| f.refs == 0) else { return EMFILE };
+
+    let mut ino = unsafe { lookup_path(state, path) };
+    if ino == 0 {
+        if flags & O_CREAT == 0 { return ENOENT; }
+        let created = unsafe { create(state, path) };
+        if created < 0 { return created; }
+        ino = created as u32;
+    }
 
     let mut inode = Inode::zero();
-    if !unsafe { read_inode(&*state, target_ino, &mut inode) } { return -5; }
+    if !unsafe { read_inode(state, ino, &mut inode) } { return EIO; }
+    if !inode.is_file() { return EISDIR; }
 
-    if inode.is_dir() {
-        if !unsafe { dir_is_empty(&*state, target_ino) } { return ENOTEMPTY; }
-        for bi in 0..12usize {
-            if inode.block[bi] != 0 { unsafe { ext2_free_block(&mut *state, inode.block[bi]); } }
+    if flags & O_TRUNC != 0 && inode.size_lo != 0 {
+        let r = unsafe { resize_inode(state, ino, &mut inode, 0) };
+        if r < 0 { return r; }
+    }
+
+    state.fds[slot] = Ext2Fd {
+        refs:     1,
+        inode_no: ino,
+        offset:   0,
+        writable: flags & (O_WRONLY | O_RDWR) != 0,
+        append:   flags & O_APPEND != 0,
+    };
+    (EXT2_FD_BASE + slot as i32) as i64
+}
+
+/// Count another reference to an open fd, for `dup` and `fork`. The copies
+/// share one file offset, as POSIX requires.
+pub unsafe fn addref(fd: i32) {
+    let state = unsafe { &mut *(&raw mut EXT2) };
+    if let Some(idx) = slot_of(state, fd) { state.fds[idx].refs += 1; }
+}
+
+/// Drop a reference to an open fd, closing it when the last one goes.
+pub unsafe fn close(fd: i32) -> i64 {
+    let state = unsafe { &mut *(&raw mut EXT2) };
+    let Some(idx) = slot_of(state, fd) else { return EBADF };
+    state.fds[idx].refs -= 1;
+    let ino = state.fds[idx].inode_no;
+    if !is_open(state, ino) {
+        // Deleted while open: this was the last user, so free it now.
+        let mut inode = Inode::zero();
+        if unsafe { read_inode(state, ino, &mut inode) } && inode.links_count == 0 {
+            unsafe { destroy_inode(state, ino, &mut inode); }
         }
-        unsafe { ext2_free_inode(&mut *state, target_ino, true); }
-        unsafe { dir_delete_entry(&*state, parent_ino, name); }
-        let parent_links = unsafe { read_inode_links(&*state, parent_ino) };
-        unsafe { update_inode_links(&*state, parent_ino, parent_links.saturating_sub(1)); }
-    } else {
-        let links = unsafe { read_inode_links(&*state, target_ino) };
-        let new_links = links.saturating_sub(1);
-        if new_links == 0 {
-            for bi in 0..12usize {
-                if inode.block[bi] != 0 { unsafe { ext2_free_block(&mut *state, inode.block[bi]); } }
-            }
-            unsafe { ext2_free_inode(&mut *state, target_ino, false); }
-        } else {
-            unsafe { update_inode_links(&*state, target_ino, new_links); }
-        }
-        unsafe { dir_delete_entry(&*state, parent_ino, name); }
     }
     0
 }
 
-/// Remove an empty directory at `path`. Thin wrapper over `unlink` that
-/// adds an `ENOTDIR` guard so misuse (rmdir on a file) fails correctly.
-pub unsafe fn rmdir(path: &[u8]) -> i64 {
-    let state = &raw const EXT2;
-    if !(*state).ready { return ENOENT; }
-    let stripped = strip_ext2_prefix(path);
-    let ino = unsafe { lookup_path(&*state, stripped) };
+/// Read up to `buf.len()` bytes from an open ext2 FD.  Returns bytes read.
+pub unsafe fn read_fd(fd: i32, buf: &mut [u8]) -> i64 {
+    let state = unsafe { &mut *(&raw mut EXT2) };
+    let Some(idx) = slot_of(state, fd) else { return EBADF };
+    let Ext2Fd { inode_no, offset, .. } = state.fds[idx];
+    let mut inode = Inode::zero();
+    if !unsafe { read_inode(state, inode_no, &mut inode) } { return EIO; }
+
+    let to_read    = buf.len().min(inode.size_lo.saturating_sub(offset) as usize);
+    let block_size = state.block_size as usize;
+    let mut done   = 0usize;
+    while done < to_read {
+        let pos = offset as usize + done;
+        let at  = pos % block_size;
+        let n   = (block_size - at).min(to_read - done);
+        let blk = match unsafe { bmap(state, 0, &mut inode, (pos / block_size) as u32, false) } {
+            Ok((b, _)) => b,
+            Err(e)     => return if done > 0 { break } else { e },
+        };
+        if blk == 0 {
+            buf[done..done + n].fill(0); // hole
+        } else {
+            if !unsafe { read_block_into_scratch(state, blk) } {
+                if done == 0 { return EIO; }
+                break;
+            }
+            buf[done..done + n].copy_from_slice(unsafe { &(&*(&raw const SCRATCH))[at..at + n] });
+        }
+        done += n;
+    }
+    state.fds[idx].offset += done as u32;
+    done as i64
+}
+
+/// Write `buf` to an open ext2 FD at its offset (or at the end, with
+/// `O_APPEND`). Returns bytes written; short only if the disk fills up.
+pub unsafe fn write_fd(fd: i32, buf: &[u8]) -> i64 {
+    let state = unsafe { &mut *(&raw mut EXT2) };
+    let Some(idx) = slot_of(state, fd) else { return EBADF };
+    let Ext2Fd { inode_no, mut offset, writable, append, .. } = state.fds[idx];
+    if !writable { return EACCES; }
+    if buf.is_empty() { return 0; }
+
+    let mut inode = Inode::zero();
+    if !unsafe { read_inode(state, inode_no, &mut inode) } { return EIO; }
+    if append { offset = inode.size_lo; }
+    if offset as u64 + buf.len() as u64 > u32::MAX as u64 { return EFBIG; }
+
+    let group      = inode_to_group_bit(state, inode_no).0;
+    let block_size = state.block_size as usize;
+    let mut done   = 0usize;
+    let mut err    = 0i64;
+    while done < buf.len() {
+        let pos = offset as usize + done;
+        let at  = pos % block_size;
+        let n   = (block_size - at).min(buf.len() - done);
+        let (blk, fresh) = match unsafe { bmap(state, group, &mut inode, (pos / block_size) as u32, true) } {
+            Ok(b)  => b,
+            Err(e) => { err = e; break; }
+        };
+        if fresh {
+            unsafe { (&mut *(&raw mut SCRATCH)).fill(0); }
+        } else if n < block_size && !unsafe { read_block_into_scratch(state, blk) } {
+            err = EIO;
+            break;
+        }
+        unsafe { (&mut *(&raw mut SCRATCH))[at..at + n].copy_from_slice(&buf[done..done + n]); }
+        if !unsafe { write_block_from_scratch(state, blk) } { err = EIO; break; }
+        done += n;
+    }
+
+    let end = offset + done as u32;
+    inode.size_lo = inode.size_lo.max(end);
+    if done > 0 {
+        inode.mtime = now();
+        inode.ctime = inode.mtime;
+    }
+    // Even a failed write may have attached blocks, so always store the inode.
+    if !unsafe { write_inode(state, inode_no, &inode) } { return EIO; }
+    state.fds[idx].offset = end;
+    if done == 0 { err } else { done as i64 }
+}
+
+/// Move an open fd's offset. `whence`: 0 = SET, 1 = CUR, 2 = END.
+pub unsafe fn seek(fd: i32, delta: i64, whence: u32) -> i64 {
+    let state = unsafe { &mut *(&raw mut EXT2) };
+    let Some(idx) = slot_of(state, fd) else { return EBADF };
+    let base = match whence {
+        0 => 0,
+        1 => state.fds[idx].offset as i64,
+        2 => {
+            let mut inode = Inode::zero();
+            if !unsafe { read_inode(state, state.fds[idx].inode_no, &mut inode) } { return EIO; }
+            inode.size_lo as i64
+        }
+        _ => return EINVAL,
+    };
+    match base.checked_add(delta) {
+        Some(pos) if (0..=u32::MAX as i64).contains(&pos) => {
+            state.fds[idx].offset = pos as u32;
+            pos
+        }
+        _ => EINVAL,
+    }
+}
+
+/// Set the length of an open ext2 file.
+pub unsafe fn truncate(fd: i32, length: u64) -> i64 {
+    let state = unsafe { &mut *(&raw mut EXT2) };
+    let Some(idx) = slot_of(state, fd) else { return EBADF };
+    if !state.fds[idx].writable { return EACCES; }
+    if length > u32::MAX as u64 { return EFBIG; }
+    let ino = state.fds[idx].inode_no;
+    let mut inode = Inode::zero();
+    if !unsafe { read_inode(state, ino, &mut inode) } { return EIO; }
+    unsafe { resize_inode(state, ino, &mut inode, length as u32) }
+}
+
+// ── Metadata ────────────────────────────────────────────────────────────────
+
+/// What `stat` needs to know about a file.
+pub struct Stat {
+    pub ino:    u32,
+    pub mode:   u16,
+    pub uid:    u16,
+    pub gid:    u16,
+    pub links:  u16,
+    pub size:   u32,
+    pub blocks: u32, // 512-byte units
+    pub atime:  u32,
+    pub mtime:  u32,
+    pub ctime:  u32,
+}
+
+unsafe fn stat_inode(state: &Ext2State, ino: u32) -> Option<Stat> {
+    let mut i = Inode::zero();
+    if !unsafe { read_inode(state, ino, &mut i) } { return None; }
+    Some(Stat {
+        ino, mode: i.mode, uid: i.uid, gid: i.gid, links: i.links_count,
+        size: i.size_lo, blocks: i.blocks_512, atime: i.atime, mtime: i.mtime, ctime: i.ctime,
+    })
+}
+
+pub unsafe fn stat(path: &[u8]) -> Option<Stat> {
+    let state = unsafe { mounted() }?;
+    let ino = unsafe { lookup_path(state, strip_ext2_prefix(path)) };
+    unsafe { stat_inode(state, ino) }
+}
+
+pub unsafe fn fstat(fd: i32) -> Option<Stat> {
+    let state = unsafe { mounted() }?;
+    let idx = slot_of(state, fd)?;
+    unsafe { stat_inode(state, state.fds[idx].inode_no) }
+}
+
+/// Check whether `path` is a directory.
+pub unsafe fn is_dir(path: &[u8]) -> bool {
+    unsafe { stat(path) }.is_some_and(|s| s.mode & 0xF000 == S_IFDIR)
+}
+
+/// Apply `f` to the inode at `path` and write it back.
+unsafe fn edit_inode(path: &[u8], f: impl FnOnce(&mut Inode)) -> i64 {
+    let Some(state) = (unsafe { mounted() }) else { return ENOENT };
+    let ino = unsafe { lookup_path(state, strip_ext2_prefix(path)) };
     if ino == 0 { return ENOENT; }
     let mut inode = Inode::zero();
-    if !unsafe { read_inode(&*state, ino, &mut inode) } { return -5; }
-    if !inode.is_dir() { return ENOTDIR; }
-    unsafe { unlink(path) }
+    if !unsafe { read_inode(state, ino, &mut inode) } { return EIO; }
+    f(&mut inode);
+    inode.ctime = now();
+    if unsafe { write_inode(state, ino, &inode) } { 0 } else { EIO }
 }
 
-/// Truncate/extend an open ext2 fd to `length` bytes. Shrinking frees
-/// direct blocks beyond the new length; growing only patches the size
-/// field (sparse-hole semantics — `read_fd` zero-fills the gap).
-pub unsafe fn truncate(fd: i32, length: u32) -> i64 {
-    let state = &raw mut EXT2;
-    if !(*state).ready || !is_ext2_fd(fd) { return -5; }
-    let idx = (fd - EXT2_FD_BASE) as usize;
-    let fds = &raw mut (*state).fds;
-    let slot = &raw mut (*fds)[idx];
-    if !(*slot).active { return -5; }
-    if !(*slot).writable { return EACCES; }
+/// Change permission bits, keeping the file type.
+pub unsafe fn chmod(path: &[u8], mode: u16) -> i64 {
+    unsafe { edit_inode(path, |i| i.mode = (i.mode & 0xF000) | (mode & 0o7777)) }
+}
 
-    if length > 12 * (*state).block_size { return EFBIG; }
+pub unsafe fn chown(path: &[u8], uid: u32, gid: u32) -> i64 {
+    unsafe { edit_inode(path, |i| { i.uid = uid as u16; i.gid = gid as u16; }) }
+}
 
-    let mut size = (*slot).file_size;
-    let mut blocks = (*slot).direct_blocks;
-    if !unsafe { resize_blocks(&mut *state, (*slot).inode_no, &mut blocks, &mut size, length) } {
-        return -5;
+// ── Directory operations ────────────────────────────────────────────────────
+
+/// List directory entries at `path` into `out` as `<name>\n` lines.
+/// Directories are suffixed with `/`. Entries that don't fit are left out.
+/// Returns bytes written.
+pub unsafe fn list_dir_raw(path: &[u8], out: &mut [u8]) -> i64 {
+    let Some(state) = (unsafe { mounted() }) else { return ENOENT };
+    let ino = unsafe { lookup_path(state, strip_ext2_prefix(path)) };
+    if ino == 0 { return ENOENT; }
+
+    let mut written = 0usize;
+    let r = unsafe {
+        dir_find(state, ino, |_, e| {
+            let name = e.name();
+            if name == b"." || name == b".." { return None; }
+            let slash = (e.ftype == FT_DIR) as usize;
+            let end = written + name.len() + slash + 1;
+            if end > out.len() { return Some(()); }
+            out[written..written + name.len()].copy_from_slice(name);
+            if slash == 1 { out[end - 2] = b'/'; }
+            out[end - 1] = b'\n';
+            written = end;
+            None
+        })
+    };
+    match r { Ok(_) => written as i64, Err(e) => e }
+}
+
+/// Create a directory at `path`. Returns 0 on success, or a negative error.
+pub unsafe fn mkdir(path: &[u8]) -> i64 {
+    let Some(state) = (unsafe { mounted() }) else { return ENOENT };
+    let path = strip_ext2_prefix(path);
+    let Some((parent, name)) = (unsafe { resolve_parent(state, path) }) else { return ENOENT };
+    if unsafe { dir_lookup(state, parent, name) } != 0 { return EEXIST; }
+
+    let group = inode_to_group_bit(state, parent).0;
+    let ino = unsafe { ext2_alloc_inode(state, group, true) };
+    if ino == 0 { return ENOSPC; }
+    let blk = unsafe { ext2_alloc_block(state, group) };
+    if blk == 0 {
+        unsafe { ext2_free_inode(state, ino, true); }
+        return ENOSPC;
     }
-    (*slot).direct_blocks = blocks;
-    (*slot).file_size = size;
+
+    // `..` spans the rest of the block; the first insert splits it.
+    unsafe {
+        (&mut *(&raw mut SCRATCH)).fill(0);
+        write_dir_entry_at(0, ino, 12, b".", FT_DIR);
+        write_dir_entry_at(12, parent, (state.block_size - 12) as u16, b"..", FT_DIR);
+    }
+    let mut inode = Inode::new(S_IFDIR | 0o755, 2);
+    inode.size_lo    = state.block_size;
+    inode.blocks_512 = state.sects_per_block;
+    inode.block[0]   = blk;
+    let stored = unsafe { write_block_from_scratch(state, blk) && init_inode(state, ino, &inode) };
+    let mut r = if stored { 0 } else { EIO };
+    if r == 0 { r = unsafe { dir_insert_entry(state, parent, name, ino, FT_DIR) }; }
+    if r < 0 {
+        unsafe { destroy_inode(state, ino, &mut inode); }
+        return r;
+    }
+    unsafe { adjust_links(state, parent, 1); } // the new directory's `..`
     0
 }
 
-/// Move/rename `old_path` to `new_path` (same or cross directory). Always
-/// inserts the new entry then deletes the old one (ext2's length-prefixed
-/// directory entries make FAT's in-place name-byte-rewrite trick unsafe for
-/// differently-sized names). Fixes up the moved entry's `..` and both
-/// parents' link counts when moving a directory across parents.
+/// Remove a file, or an empty directory, at `path`. Serves both `unlink`
+/// and `rmdir` (mirrors `fat::unlink`'s dual role).
+pub unsafe fn unlink(path: &[u8]) -> i64 {
+    let Some(state) = (unsafe { mounted() }) else { return ENOENT };
+    let path = strip_ext2_prefix(path);
+    let Some((parent, name)) = (unsafe { resolve_parent(state, path) }) else { return ENOENT };
+    let ino = unsafe { dir_lookup(state, parent, name) };
+    if ino == 0 { return ENOENT; }
+    let mut inode = Inode::zero();
+    if !unsafe { read_inode(state, ino, &mut inode) } { return EIO; }
+    if inode.is_dir() && !unsafe { dir_is_empty(state, ino) } { return ENOTEMPTY; }
+
+    // Remove the name first: after a crash an unreachable inode is harmless,
+    // a name pointing at a reused one is not.
+    if !unsafe { dir_set_entry(state, parent, name, 0, 0) } { return EIO; }
+    if inode.is_dir() {
+        unsafe { destroy_inode(state, ino, &mut inode); }
+        unsafe { adjust_links(state, parent, -1); }
+    } else {
+        unsafe { drop_link(state, ino, &mut inode); }
+    }
+    0
+}
+
+/// Move `old_path` to `new_path`, replacing an existing file there.
 pub unsafe fn rename(old_path: &[u8], new_path: &[u8]) -> i64 {
-    let state = &raw mut EXT2;
-    if !(*state).ready { return ENOENT; }
+    let Some(state) = (unsafe { mounted() }) else { return ENOENT };
     let old = strip_ext2_prefix(old_path);
     let new = strip_ext2_prefix(new_path);
 
-    let Some((old_parent, old_name)) = (unsafe { resolve_parent(&*state, old) }) else { return ENOENT; };
-    let target_ino = unsafe { dir_lookup(&*state, old_parent, old_name) };
-    if target_ino == 0 { return ENOENT; }
-
-    let Some((new_parent, new_name)) = (unsafe { resolve_parent(&*state, new) }) else { return ENOENT; };
-    if old_parent == new_parent && old_name == new_name { return 0; } // no-op
-
-    if unsafe { dir_lookup(&*state, new_parent, new_name) } != 0 { return EEXIST; }
+    let Some((old_parent, old_name)) = (unsafe { resolve_parent(state, old) }) else { return ENOENT };
+    let ino = unsafe { dir_lookup(state, old_parent, old_name) };
+    if ino == 0 { return ENOENT; }
+    let Some((new_parent, new_name)) = (unsafe { resolve_parent(state, new) }) else { return ENOENT };
 
     let mut inode = Inode::zero();
-    if !unsafe { read_inode(&*state, target_ino, &mut inode) } { return -5; }
+    if !unsafe { read_inode(state, ino, &mut inode) } { return EIO; }
     let file_type = if inode.is_dir() { FT_DIR } else { FT_REG };
 
-    if !unsafe { dir_insert_entry(&mut *state, new_parent, new_name, target_ino, file_type) } {
-        return ENOSPC;
+    if inode.is_dir() {
+        // Moving a directory below itself would cut it off from the tree.
+        let mut up = new_parent;
+        while up != ROOT_INO {
+            if up == ino { return EINVAL; }
+            up = unsafe { dir_lookup(state, up, b"..") };
+            if up == 0 { return EIO; }
+        }
     }
-    unsafe { dir_delete_entry(&*state, old_parent, old_name); }
+
+    let target = unsafe { dir_lookup(state, new_parent, new_name) };
+    if target == ino { return 0; }
+    if target != 0 {
+        let mut victim = Inode::zero();
+        if !unsafe { read_inode(state, target, &mut victim) } { return EIO; }
+        if victim.is_dir() || inode.is_dir() { return EEXIST; }
+        // Repoint the existing entry, so the name always exists.
+        if !unsafe { dir_set_entry(state, new_parent, new_name, ino, file_type) } { return EIO; }
+        if !unsafe { dir_set_entry(state, old_parent, old_name, 0, 0) } { return EIO; }
+        unsafe { drop_link(state, target, &mut victim); }
+        return 0;
+    }
+
+    let r = unsafe { dir_insert_entry(state, new_parent, new_name, ino, file_type) };
+    if r < 0 { return r; }
+    if !unsafe { dir_set_entry(state, old_parent, old_name, 0, 0) } { return EIO; }
 
     if inode.is_dir() && old_parent != new_parent {
-        // Patch the moved directory's `..` entry (always at byte offset 12
-        // of its first data block, per `mkdir`'s fixed layout).
-        let blk = inode.block[0];
-        if blk != 0 && unsafe { read_block_into_scratch(&*state, blk) } {
-            let scratch = &raw mut SCRATCH;
-            unsafe { (&mut *scratch)[12..16].copy_from_slice(&new_parent.to_le_bytes()); }
-            let _ = unsafe { write_block_from_scratch(&*state, blk) };
-        }
-        let old_links = unsafe { read_inode_links(&*state, old_parent) };
-        unsafe { update_inode_links(&*state, old_parent, old_links.saturating_sub(1)); }
-        let new_links = unsafe { read_inode_links(&*state, new_parent) };
-        unsafe { update_inode_links(&*state, new_parent, new_links + 1); }
+        unsafe { dir_set_entry(state, ino, b"..", new_parent, FT_DIR); }
+        unsafe { adjust_links(state, old_parent, -1); }
+        unsafe { adjust_links(state, new_parent, 1); }
     }
-
     0
 }
 

@@ -114,7 +114,7 @@ kernel/src/kernel/fs/
   vfs.rs              — Virtual FS: mount point table, routes open() calls to the right FS
   ramfs.rs            — In-memory FS: the main writable FS; files live in RAM
   fat.rs              — Read/write FAT16 on the ATA disk
-  ext2.rs             — Read-only ext2 on a second disk
+  ext2.rs             — ext2 root filesystem on a second disk
   mbr.rs              — Reads the MBR partition table to find partitions
   procfs.rs           — /proc: virtual files exposing kernel state (uptime, memory, tasks)
 ```

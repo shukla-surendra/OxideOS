@@ -1,86 +1,51 @@
-//! cp — copy a file
-//! Prompts for src and dst paths (until argv is wired up).
+//! cp — copy a file: `cp SOURCE DEST`. DEST may be a directory.
+//! Without arguments it prompts for both paths.
 #![no_std]
 #![no_main]
 
-use oxide_rt::{exit, open, close, read, write, getchar, sleep_ms};
+#[path = "paths.rs"]
+mod paths;
 
-const O_RDONLY: u32 = 0;
+use oxide_rt::{exit, open, close, read, write, unlink};
+use paths::{same_file, source_and_dest};
+
 const O_WRONLY: u32 = 1;
 const O_CREAT:  u32 = 0x40;
 const O_TRUNC:  u32 = 0x200;
-const STDOUT: i32 = 1;
 
-fn getchar_block() -> u8 {
-    loop {
-        if let Some(c) = getchar() { return c; }
-        sleep_ms(5);
-    }
-}
-
-fn readline(buf: &mut [u8]) -> usize {
-    let mut len = 0;
-    loop {
-        let c = getchar_block();
-        if len < buf.len() { buf[len] = c; len += 1; }
-        if c == b'\n' { break; }
-    }
-    if len > 0 && buf[len - 1] == b'\n' { len - 1 } else { len }
+fn fail(msg: &str) -> ! {
+    write(2, b"cp: ");
+    write(2, msg.as_bytes());
+    write(2, b"\n");
+    exit(1);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn oxide_main() {
-    write(STDOUT, b"cp: source: ");
-    let mut src_buf = [0u8; 128];
-    let src_len = readline(&mut src_buf);
-
-    write(STDOUT, b"cp: destination: ");
-    let mut dst_buf = [0u8; 128];
-    let dst_len = readline(&mut dst_buf);
-
-    if src_len == 0 || dst_len == 0 {
-        write(STDOUT, b"cp: missing path\n");
-        exit(1);
-    }
-
-    let src = unsafe { core::str::from_utf8_unchecked(&src_buf[..src_len]) };
-    let dst = unsafe { core::str::from_utf8_unchecked(&dst_buf[..dst_len]) };
-
-    let src_fd = open(src, O_RDONLY);
-    if src_fd < 0 {
-        write(STDOUT, b"cp: cannot open source\n");
-        exit(1);
-    }
-
-    let dst_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC);
-    if dst_fd < 0 {
-        close(src_fd);
-        write(STDOUT, b"cp: cannot open destination\n");
-        exit(1);
-    }
-
     let mut buf = [0u8; 512];
-    let mut total = 0u64;
-    loop {
-        let n = read(src_fd, &mut buf);
-        if n <= 0 { break; }
-        write(dst_fd, &buf[..n as usize]);
-        total += n as u64;
+    let (src, dst) = source_and_dest("cp", &mut buf);
+    // Opening the destination empties it, so this would lose the file.
+    if same_file(src, dst) { fail("source and destination are the same file"); }
+
+    let from = open(src, 0);
+    if from < 0 { fail("cannot open source"); }
+    let mut chunk = [0u8; 4096];
+    // Read before creating the destination: a directory opens but can't be read.
+    let mut n = read(from, &mut chunk);
+    if n < 0 { fail("cannot read source (is it a directory?)"); }
+
+    let to = open(dst, O_WRONLY | O_CREAT | O_TRUNC);
+    if to < 0 { fail("cannot create destination"); }
+    while n > 0 {
+        if write(to, &chunk[..n as usize]) != n {
+            close(to);
+            unlink(dst);
+            fail("write failed (disk full?)");
+        }
+        n = read(from, &mut chunk);
     }
-
-    close(src_fd);
-    close(dst_fd);
-
-    write(STDOUT, b"cp: copied ");
-    print_u64(total);
-    write(STDOUT, b" bytes\n");
+    if n < 0 { close(to); unlink(dst); fail("read failed"); }
+    close(from);
+    close(to);
     exit(0);
-}
-
-fn print_u64(mut n: u64) {
-    if n == 0 { write(1, b"0"); return; }
-    let mut buf = [0u8; 20];
-    let mut i = 20usize;
-    while n > 0 { i -= 1; buf[i] = b'0' + (n % 10) as u8; n /= 10; }
-    write(1, &buf[i..]);
 }

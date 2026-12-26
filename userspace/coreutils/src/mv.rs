@@ -1,52 +1,50 @@
-//! mv — rename/move a file.
-//! Prompts for source and destination (until argv is wired up).
+//! mv — rename or move a file: `mv SOURCE DEST`. DEST may be a directory.
+//! Without arguments it prompts for both paths.
 #![no_std]
 #![no_main]
 
-use oxide_rt::{exit, write, rename, getchar, sleep_ms};
+#[path = "paths.rs"]
+mod paths;
 
-fn getchar_block() -> u8 {
-    loop { if let Some(c) = getchar() { return c; } sleep_ms(5); }
-}
+use oxide_rt::{exit, open, read, write, close, rename, unlink};
+use paths::source_and_dest;
 
-fn readline(buf: &mut [u8]) -> usize {
-    let mut len = 0;
-    loop {
-        let c = getchar_block();
-        if c == b'\n' || c == b'\r' { break; }
-        if (c == 8 || c == 127) && len > 0 { len -= 1; } else if len < buf.len() { buf[len] = c; len += 1; }
-    }
-    len
+const O_WRONLY: u32 = 1;
+const O_CREAT:  u32 = 0x40;
+const O_TRUNC:  u32 = 0x200;
+const EXDEV:    i64 = -18;
+
+/// Move across filesystems: copy, then delete the source once the copy is
+/// complete. Returns 0 on success.
+fn copy_and_delete(src: &str, dst: &str) -> i64 {
+    let from = open(src, 0);
+    if from < 0 { return from as i64; }
+    let mut buf = [0u8; 4096];
+    // Read before creating the destination: a directory opens but can't be read.
+    let mut n = read(from, &mut buf);
+    if n < 0 { close(from); return n; }
+    let to = open(dst, O_WRONLY | O_CREAT | O_TRUNC);
+    if to < 0 { close(from); return to as i64; }
+    let r = loop {
+        if n <= 0 { break n; }
+        if write(to, &buf[..n as usize]) != n { break -5; }
+        n = read(from, &mut buf);
+    };
+    close(from);
+    close(to);
+    if r < 0 { unlink(dst); return r; }
+    unlink(src)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn oxide_main() {
-    write(1, b"mv: source: ");
-    let mut src = [0u8; 256];
-    let sn = readline(&mut src);
-    if sn == 0 { write(1, b"mv: no source\n"); exit(1); }
-
-    write(1, b"mv: destination: ");
-    let mut dst = [0u8; 256];
-    let dn = readline(&mut dst);
-    if dn == 0 { write(1, b"mv: no destination\n"); exit(1); }
-
-    let s = unsafe { core::str::from_utf8_unchecked(&src[..sn]) };
-    let d = unsafe { core::str::from_utf8_unchecked(&dst[..dn]) };
-
-    let r = rename(s, d);
+    let mut buf = [0u8; 512];
+    let (src, dst) = source_and_dest("mv", &mut buf);
+    let mut r = rename(src, dst);
+    if r == EXDEV { r = copy_and_delete(src, dst); }
     if r < 0 {
-        write(1, b"mv: cannot rename '");
-        write(1, s.as_bytes());
-        write(1, b"' to '");
-        write(1, d.as_bytes());
-        write(1, b"'\n");
+        for s in ["mv: cannot move '", src, "' to '", dst, "'\n"] { write(2, s.as_bytes()); }
         exit(1);
     }
-    write(1, b"mv: '");
-    write(1, s.as_bytes());
-    write(1, b"' -> '");
-    write(1, d.as_bytes());
-    write(1, b"'\n");
     exit(0);
 }

@@ -432,6 +432,9 @@ pub unsafe fn spawn(code: &[u8], name: &str) -> Result<u8, &'static str> {
     (*task).mmap_end        = 0;
     (*task).output_len          = 0;
     (*task).fd_table            = FdTable::new();
+    (*task).cwd                 = [0u8; CWD_MAX];
+    (*task).cwd[0]              = b'/';
+    (*task).cwd_len             = 1;
     (*task).pending_signals     = 0;
     (*task).signal_mask         = 0;
     (*task).saved_signal_mask   = 0;
@@ -551,6 +554,7 @@ pub unsafe fn tick() -> Option<(u8, i64)> {
     if (*sched).tasks[idx].pending_signals != 0 {
         if unsafe { deliver_pending_signals(idx) } {
             // Task was killed by default action — reap it.
+            (*sched).tasks[idx].fd_table.close_from(0);
             let pid = (*sched).tasks[idx].pid;
             let cr3 = (*sched).tasks[idx].cr3;
             if cr3 != 0 {
@@ -599,6 +603,7 @@ pub unsafe fn tick() -> Option<(u8, i64)> {
             let pid        = (*sched).tasks[idx].pid;
             let parent_pid = (*sched).tasks[idx].parent_pid;
             (*sched).tasks[idx].state = TaskState::Dead(code);
+            (*sched).tasks[idx].fd_table.close_from(0);
 
             // Free user-space physical frames immediately — waitpid only needs the
             // exit code which is stored in the Dead variant.
@@ -667,6 +672,7 @@ pub unsafe fn send_signal(pid: u8, signum: u8) -> bool {
         if signum == SIGKILL {
             // SIGKILL cannot be caught or ignored — kill immediately.
             (*task).state = TaskState::Dead(128 + signum as i64);
+            (*task).fd_table.close_from(0);
             return true;
         }
 
@@ -679,6 +685,13 @@ pub unsafe fn send_signal(pid: u8, signum: u8) -> bool {
         return true;
     }
     false
+}
+
+/// Fix up every task's open files after `RamFs::remove_file` removed `idx`.
+pub fn on_ramfs_inode_removed(idx: usize) {
+    for task in unsafe { (*(&raw mut SCHED)).tasks.iter_mut() } {
+        task.fd_table.on_inode_removed(idx);
+    }
 }
 
 /// Forcibly terminate the task with the given pid (sends SIGKILL).
@@ -864,14 +877,8 @@ pub unsafe fn fork_task(
     (*child).shm_attaches    = [const { crate::kernel::shm::ShmAttach::empty() }; crate::kernel::shm::MAX_ATTACH];
     (*child).mmap_regions    = parent_mregions;
     (*child).mmap_nregions   = parent_nregions;
-    // Addref every pipe end the child inherited so reference counts stay correct.
-    for slot in &(*child).fd_table.entries {
-        if let Some(e) = slot {
-            if e.backend == crate::kernel::fs::ramfs::FdBackend::Pipe {
-                crate::kernel::pipe::addref(e.raw_fd);
-            }
-        }
-    }
+    // The child holds every file and pipe end it inherited.
+    for e in (*child).fd_table.entries.iter().flatten() { e.addref(); }
     (*child).name       = parent_name;
     (*child).name_len   = parent_nlen;
 

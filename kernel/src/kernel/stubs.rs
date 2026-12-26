@@ -35,6 +35,7 @@ pub mod scheduler {
         pub state: TaskState,
     }
 
+    pub fn on_ramfs_inode_removed(_idx: usize) {}
     pub fn task_infos() -> [TaskInfo; MAX_TASKS] {
         [TaskInfo { pid: 0, name: [0u8; 16], name_len: 0, state: TaskState::Empty }; MAX_TASKS]
     }
@@ -89,6 +90,7 @@ pub mod stdin {
     /// No producer/consumer yet — user processes arrive with the EL0 port step.
     pub fn push(_ch: u8) {}
     pub fn pop() -> Option<u8> { None }
+    pub fn clear() {}
 }
 
 // ── ata + disk_store + diskfs: REAL storage stack over virtio-blk ────────────
@@ -114,9 +116,17 @@ pub mod pipe {
     pub unsafe fn close(_fd: i32) -> i64 { 0 }
 }
 
+/// ext2 is never mounted here, so `/` stays on RamFS (see fs/rootfs.rs).
 pub mod ext2 {
+    pub fn is_ready() -> bool { false }
+    pub unsafe fn is_dir(_path: &[u8]) -> bool { false }
+    pub unsafe fn open(_path: &[u8], _flags: u32) -> i64 { -1 }
+    pub unsafe fn mkdir(_path: &[u8]) -> i64 { -1 }
+    pub unsafe fn unlink(_path: &[u8]) -> i64 { -1 }
+    pub unsafe fn list_dir_raw(_path: &[u8], _out: &mut [u8]) -> i64 { -1 }
     pub unsafe fn read_fd(_fd: i32, _buf: &mut [u8]) -> i64 { -1 }
     pub unsafe fn write_fd(_fd: i32, _buf: &[u8]) -> i64 { -1 }
+    pub unsafe fn addref(_fd: i32) {}
     pub unsafe fn close(_fd: i32) -> i64 { 0 }
 }
 
@@ -135,6 +145,9 @@ pub mod fat;
 #[path = "fs/ramfs.rs"]
 pub mod ramfs_impl;
 
+#[path = "fs/rootfs.rs"]
+pub mod rootfs;
+
 // Open-flag + errno constants (mirror fs/mod.rs — ramfs imports them via super).
 pub const O_RDONLY: u32 = 0;
 pub const O_WRONLY: u32 = 1;
@@ -144,6 +157,7 @@ pub const O_TRUNC:  u32 = 0x200;
 pub const O_APPEND: u32 = 0x400;
 
 pub const ENOENT:  i64 = -2;
+pub const EIO:     i64 = -5;
 pub const EEXIST:  i64 = -17;
 pub const EISDIR:  i64 = -21;
 pub const ENOTDIR: i64 = -20;
@@ -157,10 +171,11 @@ pub const EFBIG:    i64 = -27;
 
 pub mod fs {
     pub use super::{
-        EACCES, EBADF, EEXIST, EFBIG, EINVAL, EISDIR, EMFILE, ENOENT, ENOSPC,
+        EACCES, EBADF, EEXIST, EFBIG, EINVAL, EIO, EISDIR, EMFILE, ENOENT, ENOSPC,
         ENOTDIR, ENOTEMPTY, O_APPEND, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
     };
 
+    pub use super::rootfs;
     pub use super::ramfs_impl as ramfs;
     pub use ramfs::RAMFS;
 }

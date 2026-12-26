@@ -462,11 +462,13 @@ pub extern "C" fn oxide_main() {
                 }
             }
 
-            "cat" => do_cat(args),
+            // The built-ins below print to the console. With a redirect, run
+            // the external program instead: it writes to stdout.
+            "cat" if redir_fd < 0 => do_cat(args),
 
-            "ls" => do_ls(args),
+            "ls" if redir_fd < 0 => do_ls(args),
 
-            "pwd" => { print_str(cwd); print_str("\n"); }
+            "pwd" if redir_fd < 0 => { print_str(cwd); print_str("\n"); }
 
             "clear" => { for _ in 0..50usize { print_str("\n"); } }
 

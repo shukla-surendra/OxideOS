@@ -921,9 +921,9 @@ pub trait SyscallRuntime {
                          _sx: u32, _sy: u32, _sw: u32, _sh: u32,
                          _dx: u32, _dy: u32) -> i64 { ENOSYS }
     /// Return secondary disk sector count (positive), or -1 if no disk.
-    fn install_query_impl(&mut self) -> i64 { -1 }
+    fn install_query_impl(&mut self, _what: u64) -> i64 { -1 }
     /// Run the full installer to the secondary disk. Blocks until done.
-    fn install_begin_impl(&mut self) -> i64 { ENOSYS }
+    fn install_begin_impl(&mut self, _keep_files: bool) -> i64 { ENOSYS }
     /// DNS A-record lookup. Returns packed IPv4 (ip[0] | ip[1]<<8 | ...) or negative.
     fn dns_resolve_impl(&mut self, _hostname: &[u8]) -> i64 { ENOSYS }
     /// Replace the system clipboard with `data`.
@@ -1186,11 +1186,11 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
             if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
         }
         Syscall::InstallQuery => {
-            let r = runtime.install_query_impl();
+            let r = runtime.install_query_impl(request.arg1);
             if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
         }
         Syscall::InstallBegin => {
-            let r = runtime.install_begin_impl();
+            let r = runtime.install_begin_impl(request.arg1 == 1);
             if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
         }
         Syscall::Mprotect => {
