@@ -168,19 +168,19 @@ pub unsafe fn init() -> bool {
     // 5. Build ring buffers.
     // Rings, buffers and the init block are all read by the card via DMA, so
     // they must live in physically contiguous HHDM memory (see dma_zeroed).
-    let rx: &'static mut [RxDesc; RX_N] = super::dma_zeroed();
-    let rx_bufs: &'static mut [[u8; BUF_SZ]; RX_N] = super::dma_zeroed();
+    let rx: &'static mut [RxDesc; RX_N] = super::card::dma_zeroed();
+    let rx_bufs: &'static mut [[u8; BUF_SZ]; RX_N] = super::card::dma_zeroed();
     for i in 0..RX_N {
         rx[i].addr   = virt_to_phys(rx_bufs[i].as_ptr());
         rx[i].blen   = -(BUF_SZ as i16);
         rx[i].status = OWN; // give to card
     }
 
-    let tx: &'static mut [TxDesc; TX_N] = super::dma_zeroed();
-    let tx_bufs: &'static mut [[u8; BUF_SZ]; TX_N] = super::dma_zeroed();
+    let tx: &'static mut [TxDesc; TX_N] = super::card::dma_zeroed();
+    let tx_bufs: &'static mut [[u8; BUF_SZ]; TX_N] = super::card::dma_zeroed();
 
     // 6. Build init block.
-    let init: &'static mut InitBlock = super::dma_zeroed();
+    let init: &'static mut InitBlock = super::card::dma_zeroed();
     *init = InitBlock {
         mode:    0x0000,
         rlen:    RX_LOG2 << 4,

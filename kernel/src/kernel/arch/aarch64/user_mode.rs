@@ -11,6 +11,10 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use super::exceptions::Frame;
 use super::page_table;
 use super::serial::SERIAL_PORT;
+use super::signal_frame;
+use crate::kernel::proc::{container, signals::{self, Fault}};
+use crate::kernel::scheduler::{CURRENT_PROC_IDX, SCHED};
+use crate::kernel::syscall::handle_syscall;
 
 /// The registers of a program that is not running. The entry code knows this
 /// layout; it is also how a [`Frame`] begins.
@@ -29,7 +33,6 @@ const _: () = assert!(size_of::<TaskContext>() == 272 && core::mem::offset_of!(F
 /// else is 0, which means: a 64-bit program, with interrupts on.
 const FLAGS: u64 = 0xF << 28;
 
-#[allow(dead_code)] // the scheduler will use them, as on x86
 impl TaskContext {
     pub const fn zeroed() -> Self { Self { x: [0; 31], sp: 0, pc: 0, pstate: 0 } }
 
@@ -111,43 +114,39 @@ aarch64_leave_program:
         ldp     x29, x30, [sp], #112
         ret
 
-    // Nothing of the program before may be left for a new one to see.
-    .arch_extension fp
-    .arch_extension simd
-aarch64_clear_vectors:
-    .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
-        movi    v\n\().2d, #0
-    .endr
-        msr     fpcr, xzr
-        msr     fpsr, xzr
-        msr     tpidr_el0, xzr
-        ret
-    .arch_extension nosimd
-    .arch_extension nofp
     "#
 );
 
 unsafe extern "C" {
     fn aarch64_enter_program(ctx: *const TaskContext) -> i64;
     fn aarch64_leave_program(code: i64) -> !;
-    fn aarch64_clear_vectors();
+}
+
+/// Load the thread pointer of a task. There is only one here; x86 has two.
+pub unsafe fn set_segment_bases(tls: u64, _: u64) {
+    unsafe { asm!("msr tpidr_el0, {}", in(reg) tls, options(nomem, nostack, preserves_flags)); }
+}
+
+/// The thread pointer of the running task. It can change it without telling us, so
+/// this is what counts, not what is noted for it.
+pub fn thread_base(_known: u64) -> u64 {
+    let tls: u64;
+    unsafe { asm!("mrs {}, tpidr_el0", out(reg) tls, options(nomem, nostack, preserves_flags)); }
+    tls
 }
 
 /// Is a program running?
-#[allow(dead_code)]
 pub fn is_active() -> bool { ACTIVE.load(Ordering::Relaxed) }
 
-/// Start a program at `entry`, with the page table `root`. All registers are 0.
-#[allow(dead_code)] // for the scheduler; so far only the test programs
+/// Start a program at `entry`, with the page table `root`. All registers are 0 but
+/// for those that the scheduler loads.
 pub unsafe fn launch_at(entry: u64, stack_top: u64, root: u64) -> i64 {
     unsafe {
-        aarch64_clear_vectors();
         resume_user_context(&TaskContext { pc: entry, sp: stack_top, ..TaskContext::zeroed() }, root)
     }
 }
 
 /// Let a program go on. Returns what `exit_to_kernel` is given.
-#[allow(dead_code)]
 pub unsafe fn resume_user_context(ctx: &TaskContext, root: u64) -> i64 {
     // It may come from the program, by way of a signal handler, say.
     let ctx = TaskContext { pstate: ctx.pstate & FLAGS, ..*ctx };
@@ -168,8 +167,9 @@ pub unsafe fn exit_to_kernel(code: i64) -> ! {
     }
 }
 
-/// A program made a system call or did something that the CPU refused. When this
-/// returns, it goes on with what is in `frame`.
+/// A program made a system call or did something that the CPU refused, or the
+/// kernel did for it (vector 4). When this returns, it goes on with what is in
+/// `frame`.
 pub unsafe fn on_program_exception(frame: &mut Frame, vector: u64) {
     const SYNCHRONOUS: u64 = 8;
     const SVC: u64 = 0x15;
@@ -185,39 +185,34 @@ pub unsafe fn on_program_exception(frame: &mut Frame, vector: u64) {
             return;
         }
     }
-    let signal = if vector == SYNCHRONOUS { signal_for(frame.esr) } else { 7 };
+    let fault = if vector == SYNCHRONOUS || vector == 4 { signal_frame::fault(frame.esr, frame.far) } else {
+        Fault { signum: 7, code: 0, address: 0, trap: vector, error: frame.esr }
+    };
     unsafe {
+        if vector >= SYNCHRONOUS { signals::on_fault(frame.context(), fault); } // unless it handles that itself
         SERIAL_PORT.write_fmt(format_args!(
-            "[program] ended by signal {signal}: vector {vector}, class {:#x}, at {:#x}, address {:#x}\n",
-            frame.esr >> 26, frame.elr, frame.far));
-        exit_to_kernel(-signal)
+            "[program] ended by signal {}: vector {vector}, class {:#x}, at {:#x}, address {:#x}\n",
+            fault.signum, frame.esr >> 26, frame.elr, frame.far));
+        (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX].killed_by = fault.signum;
+        exit_to_kernel(-(fault.signum as i64))
     }
 }
 
 unsafe fn own_call(ctx: TaskContext) -> i64 {
-    use crate::kernel::syscall::handle_syscall;
+    // These calls know nothing of containers.
+    if container::confined() { return -38; } // ENOSYS
     unsafe {
         CURRENT_SYSCALL_CTX = Some(ctx);
         let r = handle_syscall(ctx.call_number(), ctx.arg(0), ctx.arg(1), ctx.arg(2), ctx.arg(3), ctx.arg(4));
         CURRENT_SYSCALL_CTX = None;
+        signals::after_call(&ctx, r.value);
         r.value
     }
 }
 
-/// The signal of Linux for an error, from the exception's reason.
-fn signal_for(esr: u64) -> i64 {
-    const ALIGNMENT: u64 = 0x21;
-    match esr >> 26 {
-        0x20 | 0x24 if esr & 0x3F == ALIGNMENT => 7, // SIGBUS
-        0x20 | 0x24 => 11,                           // SIGSEGV, code or data
-        0x22 | 0x26 => 7,                            // SIGBUS: pc or sp is not aligned
-        0x2C        => 8,                            // SIGFPE
-        0x30..=0x3C => 5,                            // SIGTRAP
-        _           => 4,                            // SIGILL
-    }
-}
-
-/// What programs write to the terminal.
+/// What programs write to the terminal, whichever descriptor they use: to the
+/// serial port, and while a program is running also to the desktop's terminal.
 pub fn console_write(bytes: &[u8]) {
     for &byte in bytes { unsafe { SERIAL_PORT.write_byte(byte); } }
+    if is_active() { crate::kernel::scheduler::output_push(bytes); }
 }

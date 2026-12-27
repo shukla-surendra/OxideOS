@@ -147,6 +147,9 @@ pub unsafe fn init_user_root(table: &mut [Entry; 512], kernel: &[Entry; 512]) {
 #[inline]
 pub fn installed() { core::sync::atomic::compiler_fence(Ordering::SeqCst); }
 
+/// Instructions were written to memory. The CPU notices by itself; ARM does not.
+pub fn code_written(_at: u64, _len: u64) {}
+
 /// Forget what the CPU knows about a page. Harmless if it knows nothing.
 #[inline]
 pub fn flush(virt: u64) {

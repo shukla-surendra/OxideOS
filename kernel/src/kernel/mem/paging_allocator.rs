@@ -735,6 +735,7 @@ pub unsafe fn copy_to_region_in(cr3_phys: u64, dest: u64, bytes: &[u8]) {
     unsafe {
         with_page_table(cr3_phys, || {
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), dest as *mut u8, bytes.len());
+            page_table::code_written(dest, bytes.len() as u64);
         });
     }
 }

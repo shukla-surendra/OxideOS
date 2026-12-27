@@ -20,12 +20,12 @@ mapping, HHDM, memory map, framebuffer).
 | 3 | Interrupt controller + timer + power | ✅ PIC + PIT + ACPI ports | ✅ GICv2/v3 + generic timer IRQ (100 Hz) + PSCI | [05-gic-timer-psci.md](05-gic-timer-psci.md) |
 | 4 | Memory: frame allocator, heap, paging | ✅ 4-level x86 paging | ✅ shared with x86; TTBR0/1, 4 KB pages | [06, part 2](06-first-program-plan.md) |
 | 5 | Framebuffer GUI desktop | ✅ | ✅ ramfb — compositor/window manager run unchanged | — |
-| 6 | Scheduler context switch | ✅ | ⏳ planned | — |
-| 7 | User mode (EL0) + syscalls (SVC, Linux aarch64 ABI) | ✅ SYSCALL/SYSRET | 🔜 test programs run; no Linux calls yet | [06, part 3](06-first-program-plan.md) |
+| 6 | Scheduler context switch | ✅ | ✅ shared with x86; preemption by the timer | [06, part 4](06-first-program-plan.md) |
+| 7 | User mode (EL0) + syscalls (SVC, Linux aarch64 ABI) | ✅ SYSCALL/SYSRET | 🔜 programs run with OxideOS's own calls; no Linux calls, no memory on demand yet | [06, parts 3 and 4](06-first-program-plan.md) |
 | 8 | Disk: block driver + FAT/ext2 | ✅ ATA PIO | ✅ virtio-blk, SATA/AHCI (polled) + ext2 root, FAT16, MBR, diskfs | [04-virtio-blk.md](04-virtio-blk.md) |
 | 9 | Input: keyboard + mouse | ✅ PS/2 | ✅ virtio-input (polled virtio-mmio) | 03-virtio-input.md |
 | 10 | Networking | ✅ RTL8139/e1000/PCnet | ⏳ planned (virtio-net) | — |
-| 11 | Userspace programs (aarch64 builds) | ✅ | ⏳ planned | — |
+| 11 | Userspace programs (aarch64 builds) | ✅ | ⏳ planned; programs from files run with `run /path` | — |
 
 ✅ done · 🔜 next up · ⏳ planned
 

@@ -104,6 +104,19 @@ pub fn spin_hint() {
     }
 }
 
+/// A counter that runs all the time, at a constant speed.
+#[inline(always)]
+pub fn cycles() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    return unsafe { core::arch::x86_64::_rdtsc() };
+    #[cfg(target_arch = "aarch64")]
+    {
+        let count: u64;
+        unsafe { asm!("mrs {}, cntvct_el0", out(reg) count, options(nostack, nomem, preserves_flags)); }
+        count
+    }
+}
+
 /// Mask interrupts and halt forever.  Terminal state for panics and
 /// unrecoverable errors.
 pub fn halt_forever() -> ! {

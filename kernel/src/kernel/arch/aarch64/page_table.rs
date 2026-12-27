@@ -222,7 +222,6 @@ pub fn flush(virt: u64) {
 
 /// Instructions were written to memory, here at any address that maps it. The CPU
 /// reads them through another cache, which must not have older ones.
-#[allow(dead_code)] // so far only for the test programs
 pub fn code_written(at: u64, len: u64) {
     let line = 4u64 << ((read!("ctr_el0") >> 16) & 0xF);
     let mut a = at & !(line - 1);

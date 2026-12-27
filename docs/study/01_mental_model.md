@@ -89,7 +89,7 @@ kernel/src/kernel/drivers/
   serial.rs           — UART COM1 at 0x3F8; used for debug logging
   rtc.rs              — CMOS real-time clock: current date/time
   ata.rs              — ATA/IDE disk I/O in PIO mode (programmed I/O, no DMA)
-  shutdown.rs         — ACPI shutdown via port I/O
+  shutdown.rs         — asks programs to end, then arch/<cpu>/ switches off
 
   net/
     pci.rs            — Enumerate PCI bus to find the NIC
@@ -205,7 +205,7 @@ the next port targets. Full status table:
 | `keyboard.rs` (PS/2, interrupt-driven) | `arch/aarch64/virtio_input.rs` (virtio-mmio, **polled** each GUI frame, not interrupt-driven) | ✅ works today, different mechanism |
 | `ata.rs` (ATA PIO) | `arch/aarch64/virtio_blk.rs` (virtio-mmio, polled) | ✅ works today |
 | `timer.rs` (8253 PIT) | `arch/aarch64/timer.rs` (ARM generic timer, `CNTP_*` registers) | ✅ ticks, but nothing consumes it yet (no scheduler) |
-| `shutdown.rs` (ACPI ports) | `arch/aarch64/psci.rs` (SMC/HVC calls) | ✅ done |
+| `arch/x86_64/power.rs` (ACPI ports) | `arch/aarch64/psci.rs` (SMC/HVC calls) | ✅ done |
 | `scheduler.rs`, `user_mode.rs`, `elf_loader.rs`, `sys/` | — | ⏳ planned |
 
 The **why**: x86 has decades of legacy port-I/O devices (PIC, PIT, PS/2,

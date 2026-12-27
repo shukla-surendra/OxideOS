@@ -41,10 +41,10 @@ const CLOEXEC:  u64 = 0x8_0000;
 pub unsafe fn call(c: &TaskContext) -> Option<i64> {
     unsafe {
         RESUME = (*(&raw mut SCHED)).tasks[CURRENT_TASK_IDX].resume.take();
-        let (a, b, d, e, f) = (c.rdi, c.rsi, c.rdx, c.r10, c.r8);
+        let (a, b, d, e, f) = (c.arg(0), c.arg(1), c.arg(2), c.arg(3), c.arg(4));
         let fd = a as i32;
-        let forward = || handle_syscall(c.rax, a, b, d, e, f).value;
-        Some(match c.rax {
+        let forward = || handle_syscall(c.call_number(), a, b, d, e, f).value;
+        Some(match c.call_number() {
             // read, write, readv, writev
             0  => receive_into(fd, One(b, d), 0, 0, 0).unwrap_or_else(|| or_wait_for_key(fd, pipe_error(fd, forward()))),
             1  => send_from(fd, One(b, d), 0, 0, 0).unwrap_or_else(|| pipe_error(fd, forward())),
@@ -61,8 +61,8 @@ pub unsafe fn call(c: &TaskContext) -> Option<i64> {
             41 => socket(a, b, d),
             42 => connect(fd, b, d),
             43 => accept(fd, b, d, 0),
-            44 => send_from(fd, One(b, d), e, f, c.r9).unwrap_or(ENOTSOCK),
-            45 => receive_into(fd, One(b, d), e, f, c.r9).unwrap_or(ENOTSOCK),
+            44 => send_from(fd, One(b, d), e, f, c.arg(5)).unwrap_or(ENOTSOCK),
+            45 => receive_into(fd, One(b, d), e, f, c.arg(5)).unwrap_or(ENOTSOCK),
             46 => send_message(fd, b, d),
             47 => receive_message(fd, b, d),
             48 => match unix(fd) {
@@ -73,7 +73,7 @@ pub unsafe fn call(c: &TaskContext) -> Option<i64> {
             },
             49 if internet_socket(fd).is_none() => bind(fd, b, d),
             50 if internet_socket(fd).is_none() => unix(fd).map_or_else(|e| e, |id| kobj::listen(id, (b as i32).clamp(0, 4096) as usize)),
-            51 | 52 => name_of(fd, c.rax == 52, b, d),
+            51 | 52 => name_of(fd, c.call_number() == 52, b, d),
             53 => socket_pair(a, b, d, e),
             54 => set_option(fd, b, d, e, f),
             55 => get_option(fd, b, d, e, f),
@@ -85,9 +85,9 @@ pub unsafe fn call(c: &TaskContext) -> Option<i64> {
             232 | 281 => epoll_wait(fd, b, d as i32, ms(e as i32)),
             233 => epoll_control(fd, b, d as i32, e),
             270 | 271 => {
-                let limit = if c.rax == 270 { f } else { d };
+                let limit = if c.call_number() == 270 { f } else { d };
                 let limit = match limit { 0 => None, _ => match timeout(limit, 1) { Ok(t) => Some(t), Err(e) => return Some(e) } };
-                if c.rax == 270 { select(a, b, d, e, limit) } else { poll(a, b, limit) }
+                if c.call_number() == 270 { select(a, b, d, e, limit) } else { poll(a, b, limit) }
             }
             283 if !matches!(a, 0 | 1 | 7 | 8 | 9) => EINVAL,
             283 => install(kobj::timer(a == 0 || a == 8), b),
@@ -117,7 +117,7 @@ static mut RESUME: Option<Resume> = None;
 fn resumed() -> Option<Resume> {
     unsafe {
         let c = (*(&raw const CURRENT_SYSCALL_CTX)).as_ref()?;
-        (*(&raw const RESUME)).filter(|r| r.rip == c.rip && r.rsp == c.rsp)
+        (*(&raw const RESUME)).filter(|r| r.rip == c.pc() && r.rsp == c.stack())
     }
 }
 

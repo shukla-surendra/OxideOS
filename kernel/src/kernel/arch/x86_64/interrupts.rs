@@ -1,5 +1,6 @@
 // src/kernel/interrupts.rs - Complete 64-bit interrupt handling with mouse support
 use core::arch::asm;
+use super::signal_frame;
 use crate::kernel::cpu;
 use crate::kernel::serial::SERIAL_PORT;
 use crate::kernel::pic;
@@ -122,9 +123,8 @@ pub extern "C" fn isr_common_handler(frame: *mut InterruptFrame) {
             },
             32 => {
                 // Timer interrupt (IRQ0)
-                // Note: handle_timer_interrupt may call scheduler::preempt()
-                // which is noreturn and sends EOI itself. If it returns normally,
-                // we send EOI here.
+                // If the task's time is up, this tells the PIC itself and does not
+                // return.
                 handle_timer_interrupt(frame);
                 pic::send_eoi(0);
             },
@@ -193,7 +193,7 @@ unsafe fn end_if_told(frame: *const InterruptFrame) {
 ///
 /// If a user task is currently running (cs & 3 == 3) and the time slice
 /// has expired, saves context and calls scheduler::preempt() which never
-/// returns.  PIC EOI is sent inside preempt() so it is not skipped.
+/// returns, so the PIC is told before.
 unsafe fn handle_timer_interrupt(frame: *mut InterruptFrame) {
     TIMER_TICKS += 1;
 
@@ -206,16 +206,9 @@ unsafe fn handle_timer_interrupt(frame: *mut InterruptFrame) {
 
     // Preempt user-mode task when the slice runs out.
     if ((*frame).cs & 3) == 3 {
-        let sched = &raw mut crate::kernel::scheduler::SCHED;
-        if (*sched).slice_remaining > 0 {
-            (*sched).slice_remaining -= 1;
-        }
-        let cur = (*sched).current;
-        if (*sched).slice_remaining == 0
-            && (*sched).tasks[cur].state == crate::kernel::scheduler::TaskState::Running
-        {
-            let ctx = frame_to_ctx(&*frame);
-            crate::kernel::scheduler::preempt(ctx);
+        if crate::kernel::scheduler::slice_is_over() {
+            pic::send_eoi(0);
+            crate::kernel::scheduler::preempt(frame_to_ctx(&*frame));
             // ^^^ noreturn — jumps back to scheduler::tick() via RETURN_CONTEXT
         }
     }
@@ -425,7 +418,7 @@ fn handle_cpu_exception_64(int_no: u64, err_code: u64, frame: *mut InterruptFram
             } else { 0 };
 
             // Unless it handles that itself.
-            crate::kernel::proc::signals::on_fault(frame_to_ctx(&*frame), int_no, err_code, fault_addr);
+            crate::kernel::proc::signals::on_fault(frame_to_ctx(&*frame), signal_frame::fault(int_no, err_code, fault_addr));
 
             let sched = &raw mut SCHED;
             let idx   = CURRENT_TASK_IDX;

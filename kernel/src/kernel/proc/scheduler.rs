@@ -20,9 +20,9 @@
 
 use crate::kernel::paging_allocator;
 use crate::kernel::serial::SERIAL_PORT;
-use crate::kernel::user_mode::TaskContext;
+use crate::kernel::user_mode::{TaskContext, set_segment_bases, thread_base};
 use crate::kernel::fs::ramfs::FdTable;
-use super::fpu::FpuState;
+use crate::kernel::arch::{cpu, fpu::FpuState};
 use super::mmap::MmapTable;
 
 pub const MAX_TASKS: usize = 1000;
@@ -106,14 +106,6 @@ pub const SIGTSTP: u8 = 20;
 /// Virtual address of the signal-return trampoline page mapped into every process.
 /// Sits between the code and the heap base (0x0100_0000).
 pub const USER_SIGTRAMP: u64 = 0x0090_0000;
-
-/// Trampoline machine code. When a signal handler of a program that brings none
-/// of its own returns, it `ret`s here, which calls rt_sigreturn.
-pub const SIGTRAMP_BYTES: &[u8] = &[
-    0xb8, 15, 0, 0, 0,  // mov eax, 15
-    0x0f, 0x05,         // syscall
-    0x0f, 0x0b,         // ud2 (should not reach here)
-];
 
 pub struct Task {
     pub state:      TaskState,
@@ -512,14 +504,6 @@ pub fn has_more_to_run() -> bool {
     unsafe { slots().any(|i| (*(&raw const SCHED)).tasks[i].state == TaskState::Ready) }
 }
 
-/// Load the bases of FS (the thread-local storage) and GS of a task.
-pub unsafe fn set_segment_bases(fs: u64, gs: u64) {
-    for (msr, base) in [(0xC000_0100u32, fs), (0xC000_0101, gs)] {
-        core::arch::asm!("wrmsr", in("ecx") msr, in("eax") base as u32, in("edx") (base >> 32) as u32,
-            options(nostack, nomem));
-    }
-}
-
 /// Close the files of the task in slot `idx`, which has ended.
 unsafe fn close_files(idx: usize) {
     let sched = &raw mut SCHED;
@@ -561,8 +545,14 @@ unsafe fn look_at(i: usize, now: u64) -> Option<(Pid, i64)> {
             LOOK_AT_ALL = true; // next time too
             let mut msg = crate::kernel::ipc::Message::empty();
             if crate::kernel::ipc::msgrcv(queue_id, &mut msg) == 0 {
-                core::ptr::write_unaligned(msg_ptr as *mut crate::kernel::ipc::Message, msg);
-                (*task).ctx.set_result(0);
+                // The address is one of that program, and none is running now.
+                let cr3 = (*sched).tasks[(*task).leader].cr3;
+                let taken = paging_allocator::with_page_table(cr3, || {
+                    let ok = paging_allocator::user_can_access(msg_ptr, size_of_val(&msg) as u64);
+                    if ok { core::ptr::write_unaligned(msg_ptr as *mut crate::kernel::ipc::Message, msg); }
+                    ok
+                });
+                (*task).ctx.set_result(if taken { 0 } else { -14 }); // EFAULT
                 (*task).state   = TaskState::Ready;
             }
         }
@@ -622,9 +612,6 @@ unsafe fn run_next() -> (bool, Option<(Pid, i64)>) {
     (true, run(idx))
 }
 
-/// Cycles of the processor since it was started.
-fn cpu_time() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
-
 /// Run the task in slot `idx` until it waits or its time is up. Returns the
 /// process if it ended.
 unsafe fn run(idx: usize) -> Option<(Pid, i64)> {
@@ -657,7 +644,7 @@ unsafe fn run(idx: usize) -> Option<(Pid, i64)> {
     let fpu = &raw mut (*sched).tasks[idx].fpu;
     FpuState::load(fpu);
 
-    let (begun, container) = (cpu_time(), (*sched).tasks[proc].container);
+    let (begun, container) = (cpu::cycles(), (*sched).tasks[proc].container);
     let exit_code = if first {
         (*sched).tasks[idx].first_run = false;
         crate::kernel::user_mode::launch_at(entry, initial_rsp, cr3)
@@ -666,12 +653,15 @@ unsafe fn run(idx: usize) -> Option<(Pid, i64)> {
         crate::kernel::user_mode::resume_user_context(&*ctx_ptr, cr3)
     };
 
-    super::container::ran(container, cpu_time() - begun);
+    super::container::ran(container, cpu::cycles() - begun);
 
     // A thread that exec'd has taken over the slot of the first one.
     let idx = CURRENT_TASK_IDX;
     // A task that exec'd starts over with the clean state exec gave it.
-    if !(*sched).tasks[idx].first_run { FpuState::save(&raw mut (*sched).tasks[idx].fpu); }
+    if !(*sched).tasks[idx].first_run {
+        FpuState::save(&raw mut (*sched).tasks[idx].fpu);
+        (*sched).tasks[idx].fs_base = thread_base((*sched).tasks[idx].fs_base);
+    }
 
     match exit_code {
         EXIT_PREEMPTED => {
@@ -705,12 +695,19 @@ unsafe fn run(idx: usize) -> Option<(Pid, i64)> {
     }
 }
 
-/// Called from the timer ISR when the running task's slice expires.
+/// A tick has passed while a program was running. Is its time up?
+pub unsafe fn slice_is_over() -> bool {
+    let sched = &raw mut SCHED;
+    (*sched).slice_remaining = (*sched).slice_remaining.saturating_sub(1);
+    (*sched).slice_remaining == 0 && (*sched).tasks[(*sched).current].state == TaskState::Running
+}
+
+/// Let the next program run, after `slice_is_over`. The interrupt controller must
+/// have been told that the interrupt is dealt with: this does not return.
 pub unsafe fn preempt(ctx: TaskContext) -> ! {
     let sched = &raw mut SCHED;
     let cur   = (*sched).current;
     (*sched).tasks[cur].ctx = ctx;
-    crate::kernel::pic::send_eoi(0);
     crate::kernel::user_mode::exit_to_kernel(EXIT_PREEMPTED)
 }
 
@@ -954,7 +951,7 @@ pub unsafe fn fork_task(
     let sched = &raw mut SCHED;
 
     let child_slot    = free_slot().ok_or("max tasks reached")?;
-    let parent_fsbase = (*sched).tasks[parent_idx].fs_base;
+    let parent_fsbase = thread_base((*sched).tasks[parent_idx].fs_base);
     let (mask, alt_stack) = ((*sched).tasks[parent_idx].signal_mask, (*sched).tasks[parent_idx].alt_stack);
     let parent_idx    = (*sched).tasks[parent_idx].leader; // the rest is shared
 

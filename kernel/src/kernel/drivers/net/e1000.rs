@@ -232,11 +232,11 @@ pub unsafe fn init() -> bool {
     let mut nic = E1000 {
         regs,
         mac:     [0; 6],
-        rx_ring: super::dma_zeroed(),
-        rx_bufs: super::dma_zeroed(),
+        rx_ring: super::card::dma_zeroed(),
+        rx_bufs: super::card::dma_zeroed(),
         rx_tail: 0,
-        tx_ring: super::dma_zeroed(),
-        tx_bufs: super::dma_zeroed(),
+        tx_ring: super::card::dma_zeroed(),
+        tx_bufs: super::card::dma_zeroed(),
         tx_tail: 0,
     };
 

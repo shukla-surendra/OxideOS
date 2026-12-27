@@ -5,6 +5,7 @@
 
 extern crate alloc;
 
+use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -1051,7 +1052,7 @@ impl TerminalApp {
             "run" => {
                 let name = parts.next().unwrap_or("");
                 if name.is_empty() {
-                    self.push_line("usage: run <program> [&]");
+                    self.push_line("usage: run <program or /path> [&]");
                     self.push_line("programs:");
                     for n in crate::kernel::programs::NAMES {
                         self.push_line(&format!("  {}", n));
@@ -1060,10 +1061,12 @@ impl TerminalApp {
                 }
                 // Check for background `&` token
                 let background = parts.next().map(|t| t.trim()) == Some("&");
-                match crate::kernel::programs::find(name) {
+                // One of the kernel's, or a file.
+                let file = || name.contains('/').then(|| crate::kernel::fs::rootfs::read(name)).flatten().map(Cow::from);
+                match crate::kernel::programs::find(name).map(Cow::from).or_else(file) {
                     None => self.push_line(&format!("run: unknown program '{}'", name)),
                     Some(code) => {
-                        match unsafe { crate::kernel::scheduler::spawn(code, name) } {
+                        match unsafe { crate::kernel::scheduler::spawn(&code, name) } {
                             Ok(pid) => {
                                 if background {
                                     self.push_line(&format!("spawned '{}' (pid {}) [background]", name, pid));
@@ -1114,7 +1117,6 @@ impl TerminalApp {
                         TaskState::Waiting(_)         => "waiting",
                         TaskState::WaitingForMsg(_,_) => "ipc-wait",
                         TaskState::Dead(_)            => "dead",
-                        #[cfg(target_arch = "x86_64")]
                         TaskState::Futex(..) | TaskState::Event(_) | TaskState::ThreadDone(_) => "waiting",
                     };
                     self.push_line(&format!("  [{}] {} ({})", info.pid, name, state_str));

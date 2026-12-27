@@ -236,7 +236,7 @@ path still checks AUXB because it runs outside the IRQ context.
 ## Reboot via 8042
 
 The 8042 has a special ability: it can pulse the CPU's RESET line.
-`shutdown.rs reboot()` uses this:
+`power.rs reboot()` uses this:
 
 ```rust
 // Wait for input buffer empty

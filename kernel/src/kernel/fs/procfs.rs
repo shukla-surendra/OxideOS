@@ -37,8 +37,12 @@ pub fn populate() {
     // /proc/cpuinfo — static (single CPU)
     let _ = fs.write_file(
         "/proc/cpuinfo",
-        b"processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\n\
-model name\t: OxideOS Virtual CPU @ 100Hz\narch\t\t: x86_64\n",
+        if cfg!(target_arch = "aarch64") {
+            &b"processor\t: 0\nmodel name\t: OxideOS Virtual CPU @ 100Hz\narch\t\t: aarch64\n"[..]
+        } else {
+            b"processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\n\
+model name\t: OxideOS Virtual CPU @ 100Hz\narch\t\t: x86_64\n"
+        },
     );
 
     // /proc/mounts — static snapshot of the mount table

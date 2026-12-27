@@ -17,6 +17,7 @@ use super::gic;
 use super::serial::SERIAL_PORT;
 use super::user_mode::{self, TaskContext};
 use crate::kernel::arch::cpu;
+use crate::kernel::scheduler;
 
 /// The registers at an exception. The entry code knows this layout.
 #[repr(C)]
@@ -218,8 +219,13 @@ static UNHANDLED_COUNT: AtomicU64 = AtomicU64::new(0);
 extern "C" fn aarch64_exception(frame: &mut Frame, vector: u64) {
     const IRQ: u64 = 1;
     const CLASS_BRK: u64 = 0x3C;
-    if vector & 3 == IRQ { return irq(); }
+    const CLASS_DATA: u64 = 0x25;
+    if vector & 3 == IRQ { return irq(frame, vector >= 8); }
     if vector >= 8 { return unsafe { user_mode::on_program_exception(frame, vector) }; }
+    // The kernel copied to or from memory of a program that it can't use that way.
+    if vector == 4 && frame.esr >> 26 == CLASS_DATA && frame.far >> 47 == 0 && user_mode::is_active() {
+        return unsafe { user_mode::on_program_exception(frame, vector) };
+    }
     if vector == 4 && frame.esr >> 26 == CLASS_BRK {
         match frame.esr as u16 {
             CHECK_OUTER => {
@@ -247,8 +253,8 @@ pub fn self_test() -> bool {
 
 /// Claim, handle, report as done: the order that the interrupt controller wants.
 /// Without the last there is never another one: "the first tick works and then
-/// everything stops".
-fn irq() {
+/// everything stops". Only then may the next program get its turn.
+fn irq(frame: &Frame, in_program: bool) {
     unsafe {
         let iar = gic::acknowledge();
         let intid = gic::intid_of(iar);
@@ -268,6 +274,10 @@ fn irq() {
         }
 
         gic::end_of_interrupt(iar);
+
+        if in_program && intid == gic::INTID_TIMER && scheduler::slice_is_over() {
+            scheduler::preempt(frame.context());
+        }
     }
 }
 

@@ -5,6 +5,8 @@
 
 extern crate alloc;
 use crate::kernel::serial::SERIAL_PORT;
+use crate::kernel::arch::cpu;
+#[cfg(feature = "user_syscalls")]
 use core::arch::asm;
 
 pub use super::syscall_core::{Syscall, SyscallRequest, SyscallResult, SystemInfo};
@@ -62,7 +64,7 @@ impl SyscallRuntime for KernelRuntime {
             }
             // Fallback: busy-wait (used during boot before scheduler is live).
             while crate::kernel::timer::get_ticks() < target_tick {
-                asm!("hlt");
+                cpu::wait_for_interrupt();
             }
         }
     }
@@ -89,7 +91,7 @@ impl SyscallRuntime for KernelRuntime {
             SERIAL_PORT.write_decimal(code as u32);
             SERIAL_PORT.write_str("\n");
         }
-        loop { unsafe { asm!("hlt"); } }
+        loop { cpu::wait_for_interrupt(); }
     }
 
     fn exit_group(&mut self, code: i32) -> ! {
@@ -125,6 +127,7 @@ impl SyscallRuntime for KernelRuntime {
     fn clone_impl(&mut self, flags: u64, stack: u64, parent_tid: u64, child_tid: u64, tls: u64) -> i64 {
         use crate::kernel::scheduler::{self, SCHED, CURRENT_TASK_IDX};
         use crate::kernel::paging_allocator as pa;
+        use crate::kernel::user_mode::thread_base;
         const VM:             u64 = 0x100;
         const FS:             u64 = 0x200;
         const FILES:          u64 = 0x400;
@@ -151,7 +154,7 @@ impl SyscallRuntime for KernelRuntime {
             let sched = &raw mut SCHED;
             let clear = if flags & CHILD_CLEARTID != 0 { child_tid } else { 0 };
             let tid = if thread {
-                let fs = if flags & SETTLS != 0 { tls } else { (*sched).tasks[CURRENT_TASK_IDX].fs_base };
+                let fs = if flags & SETTLS != 0 { tls } else { thread_base((*sched).tasks[CURRENT_TASK_IDX].fs_base) };
                 let Some(tid) = scheduler::spawn_thread(ctx, fs, clear) else { return -11 }; // EAGAIN
                 if flags & CHILD_SETTID != 0 { pa::put_user_u32(child_tid, tid as u32); }
                 tid
@@ -181,7 +184,7 @@ impl SyscallRuntime for KernelRuntime {
         if addr % 4 != 0 { return -22; }
         unsafe {
             let ctx  = crate::kernel::user_mode::CURRENT_SYSCALL_CTX;
-            let val3 = ctx.map_or(0, |c| c.r9 as u32); // the sixth argument
+            let val3 = ctx.map_or(0, |c| c.arg(5) as u32); // the sixth argument
             let Some(now_val) = get_user_u32(addr) else { return -14 }; // EFAULT
             let key = sched::futex_key(addr);
             match op & !(REALTIME | PRIVATE) {
@@ -431,7 +434,8 @@ impl SyscallRuntime for KernelRuntime {
     }
 
     fn arch_prctl_impl(&mut self, code: u64, addr: u64) -> i64 {
-        use crate::kernel::scheduler::{set_segment_bases, CURRENT_TASK_IDX, SCHED};
+        use crate::kernel::scheduler::{CURRENT_TASK_IDX, SCHED};
+        use crate::kernel::user_mode::set_segment_bases;
         unsafe {
             let task = &raw mut (*(&raw mut SCHED)).tasks[CURRENT_TASK_IDX];
             let slot = match code {
@@ -471,7 +475,7 @@ impl SyscallRuntime for KernelRuntime {
             write_field(field,     node.as_bytes());
             write_field(field * 2, release.as_bytes());
             write_field(field * 3, b"#1 SMP");
-            write_field(field * 4, b"x86_64");
+            write_field(field * 4, crate::version::ARCH.as_bytes());
             write_field(field * 5, b"(none)");
         }
         0
@@ -1418,60 +1422,60 @@ impl SyscallRuntime for KernelRuntime {
     }
 
     // ── GUI process syscalls ───────────────────────────────────────────────
-    // Headless builds leave these out, so the `ENOSYS` defaults in
+    // Headless builds and ARM leave these out, so the `ENOSYS` defaults in
     // syscall_core apply.
 
-    #[cfg(feature = "gui")]
+    #[cfg(all(feature = "gui", target_arch = "x86_64"))]
     unsafe fn gui_create_impl(&mut self, pid: u64, title: &[u8], w: u32, h: u32) -> i64 {
         unsafe { crate::kernel::gui_proc::create_window(pid as u32, title, w, h) }
     }
 
-    #[cfg(feature = "gui")]
+    #[cfg(all(feature = "gui", target_arch = "x86_64"))]
     fn gui_destroy_impl(&mut self, pid: u64, win_id: u32) -> i64 {
         unsafe { crate::kernel::gui_proc::destroy_window(pid as u32, win_id) }
     }
 
-    #[cfg(feature = "gui")]
+    #[cfg(all(feature = "gui", target_arch = "x86_64"))]
     fn gui_fill_rect_impl(&mut self, pid: u64, win_id: u32,
                           x: u32, y: u32, w: u32, h: u32, color: u32) -> i64 {
         unsafe { crate::kernel::gui_proc::fill_rect(pid as u32, win_id, x, y, w, h, color) }
     }
 
-    #[cfg(feature = "gui")]
+    #[cfg(all(feature = "gui", target_arch = "x86_64"))]
     unsafe fn gui_draw_text_impl(&mut self, pid: u64, win_id: u32,
                                  x: u32, y: u32, color: u32, text: &[u8]) -> i64 {
         unsafe { crate::kernel::gui_proc::draw_text(pid as u32, win_id, x, y, color, text) }
     }
 
-    #[cfg(feature = "gui")]
+    #[cfg(all(feature = "gui", target_arch = "x86_64"))]
     fn gui_present_impl(&mut self, pid: u64, win_id: u32) -> i64 {
         unsafe { crate::kernel::gui_proc::present(pid as u32, win_id) }
     }
 
-    #[cfg(feature = "gui")]
+    #[cfg(all(feature = "gui", target_arch = "x86_64"))]
     fn gui_poll_event_impl(&mut self, pid: u64, win_id: u32, event_ptr: u64) -> i64 {
         unsafe { crate::kernel::gui_proc::poll_event(pid as u32, win_id, event_ptr) }
     }
 
-    #[cfg(feature = "gui")]
+    #[cfg(all(feature = "gui", target_arch = "x86_64"))]
     fn gui_get_size_impl(&mut self, pid: u64, win_id: u32, w_ptr: u64, h_ptr: u64) -> i64 {
         unsafe { crate::kernel::gui_proc::get_size(pid as u32, win_id, w_ptr, h_ptr) }
     }
 
-    #[cfg(feature = "gui")]
+    #[cfg(all(feature = "gui", target_arch = "x86_64"))]
     fn gui_blit_shm_impl(&mut self, pid: u64, win_id: u32, shm_id: u32,
                          sx: u32, sy: u32, sw: u32, sh: u32, dx: u32, dy: u32) -> i64 {
         unsafe { crate::kernel::gui_proc::blit_shm(pid as u32, win_id, shm_id,
                                                     sx, sy, sw, sh, dx, dy) }
     }
 
-    #[cfg(feature = "gui")]
+    #[cfg(all(feature = "gui", target_arch = "x86_64"))]
     fn gui_blit_impl(&mut self, pid: u64, win_id: u32, pixels: &[u32], stride: u32,
                      x: u32, y: u32, w: u32, h: u32) -> i64 {
         unsafe { crate::kernel::gui_proc::blit(pid as u32, win_id, pixels, stride, x, y, w, h) }
     }
 
-    #[cfg(feature = "gui")]
+    #[cfg(all(feature = "gui", target_arch = "x86_64"))]
     fn gui_control_impl(&mut self, pid: u64, win_id: u32, what: u32, a: u64, b: u64, title: &[u8]) -> i64 {
         use crate::kernel::gui_proc;
         if what == gui_proc::CONTROL_TITLE { return unsafe { gui_proc::set_title(pid as u32, win_id, title) }; }
@@ -1490,6 +1494,7 @@ impl SyscallRuntime for KernelRuntime {
         crate::gui::clipboard::read_into(out) as i64
     }
 
+    #[cfg(target_arch = "x86_64")]
     /// `what` 0: target disk size in sectors. 1: whether it can be updated.
     fn install_query_impl(&mut self, what: u64) -> i64 {
         use crate::kernel::installer;
@@ -1499,6 +1504,7 @@ impl SyscallRuntime for KernelRuntime {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     fn install_begin_impl(&mut self, keep_files: bool) -> i64 {
         unsafe { crate::kernel::installer::do_install(keep_files) }
     }
@@ -1939,7 +1945,7 @@ impl KernelRuntime {
             (*task).heap_end    = 0;
             (*task).fs_base     = 0;
             (*task).gs_base     = 0;
-            (*task).fpu         = crate::kernel::proc::fpu::FpuState::new();
+            (*task).fpu         = crate::kernel::arch::fpu::FpuState::new();
             for a in &mut (*task).signal_actions { *a = a.after_exec(); }
             (*task).alt_stack   = crate::kernel::proc::signals::AltStack::NONE;
             (*task).fault       = None;

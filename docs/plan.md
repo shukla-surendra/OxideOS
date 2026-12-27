@@ -278,8 +278,8 @@ Ordered feature queue (picks up where the status table above leaves off):
 | B1 | ✅ GICv2 + timer IRQ | Done. Unblocked B4/B5 — preemption needs a timer interrupt. `wfe`+event-stream stopgap retired; polled drivers can now move to IRQs incrementally | [05-gic-timer-psci.md](arm/05-gic-timer-psci.md) |
 | B2 | ✅ Memory: frame allocator, TTBR0/1 paging | Done. `mem/paging_allocator.rs` is shared; what an entry looks like is in `arch/<cpu>/page_table.rs` | [06, part 2](arm/06-first-program-plan.md) |
 | B3 | ✅ Framebuffer GUI desktop | Done ahead of B1–B2: ramfb, and the compositor turned out to be portable Limine-fb code needing no changes | — |
-| B4 | Scheduler context switch | x0–x30/SP/ELR/SPSR save-restore | — |
-| B5 | EL0 user mode + SVC syscalls | 🔜 Test programs run (`make KARCH=aarch64 PROGRAM_TESTS=1`). Missing: the real system calls; those of Linux have **aarch64** numbers (differ from x86-64!) | [06, part 3](arm/06-first-program-plan.md) |
+| B4 | ✅ Scheduler context switch | Done: scheduler, files, IPC and system calls are shared with x86 | [06, part 4](arm/06-first-program-plan.md) |
+| B5 | EL0 user mode + SVC syscalls | 🔜 Programs run with OxideOS's own calls (tests: `make KARCH=aarch64 PROGRAM_TESTS=1`). Missing: memory on demand, signal handlers, and the calls of Linux, which have **aarch64** numbers (differ from x86-64!) | [06, parts 3 and 4](arm/06-first-program-plan.md) |
 | B6 | ✅ virtio-blk + FAT16 (ext2 pending) | Done ahead of B1–B5: polled virtio-mmio, real FAT/MBR/diskfs stack reused | [04-virtio-blk.md](arm/04-virtio-blk.md) |
 | B7 | virtio-net + smoltcp | smoltcp is arch-independent | — |
 | B8 | aarch64 userspace builds | oxide-rt SVC stubs; rebuild coreutils/sh; musl aarch64 | — |
