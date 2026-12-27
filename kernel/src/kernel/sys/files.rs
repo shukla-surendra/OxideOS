@@ -12,6 +12,7 @@ use crate::kernel::ext2;
 use crate::kernel::fs::{rootfs, EACCES, EEXIST, EINVAL, EISDIR, ENOENT, ENOTDIR, O_CREAT, O_RDWR, O_TRUNC, O_WRONLY};
 use crate::kernel::fs::ramfs::{FdBackend, FdEntry};
 use crate::kernel::kobj;
+use crate::kernel::proc::container;
 use crate::kernel::user_mode::TaskContext;
 use crate::kernel::vfs::{self, LinuxStat, Resolved, S_IFDIR, S_IFREG};
 
@@ -135,8 +136,22 @@ fn locate(from: Dir, path: &[u8], last: bool) -> Result<String, i64> {
 /// The older parts of the kernel have another number for ENOENT.
 fn number(result: i64) -> i64 { if result == -7 { ENOENT } else { result } }
 
+/// The descriptor that `/dev/stdout` or `/dev/fd/N` stands for. Servers in
+/// containers often write their log to such a file.
+fn descriptor(path: &str) -> Option<i32> {
+    match path {
+        "/dev/stdin"  => Some(0),
+        "/dev/stdout" => Some(1),
+        "/dev/stderr" => Some(2),
+        _ => path.strip_prefix("/dev/fd/").or(path.strip_prefix("/proc/self/fd/"))?.parse().ok(),
+    }
+}
+
 fn stat(path: &str) -> Result<LinuxStat, i64> {
     let mut st = LinuxStat::zeroed();
+    if let Some(fd) = descriptor(path) {
+        return match KernelRuntime.fstat_impl(fd, &raw mut st as u64) { 0.. => Ok(st), e => Err(e) };
+    }
     match number(unsafe { vfs::vfs_stat_linux(path, &mut st) }) {
         0 => {}
         e => return Err(e),
@@ -150,11 +165,62 @@ fn on_ext2(path: &str) -> bool { matches!(vfs::resolve(path), Resolved::Ext2 { .
 
 // ── The calls ───────────────────────────────────────────────────────────────
 
+/// Something new at `path` gets the permissions `mode` and its owner.
+fn made(path: &str, mode: u32) {
+    if !on_ext2(path) { return; }
+    unsafe { ext2::chmod(path.as_bytes(), masked(mode)); }
+    if container::current().is_some() {
+        let (uid, gid) = container::ids();
+        if (uid, gid) != (0, 0) { unsafe { ext2::chown(path.as_bytes(), uid, gid); } }
+    }
+}
+
+/// Before the file at `path` is changed: if several containers share it, put a
+/// copy in its place, or with `contents` unset an empty file like it.
+fn own(path: &str, contents: bool) -> i64 {
+    if !on_ext2(path) || !unsafe { ext2::is_shared(path.as_bytes()) } { return 0; }
+    let new = alloc::format!("{path}.oci-copy");
+    let copy = || -> Result<(), i64> {
+        let old = unsafe { ext2::stat(path.as_bytes()) }.ok_or(ENOENT)?;
+        let ok = |r: i64| if r < 0 { Err(r) } else { Ok(r) };
+        let from = ok(unsafe { ext2::open(path.as_bytes(), 0) })? as i32;
+        let to = ok(unsafe { ext2::open(new.as_bytes(), O_WRONLY | O_CREAT | O_TRUNC) }).inspect_err(|_| unsafe { ext2::close(from); })? as i32;
+        let mut chunk = alloc::vec![0u8; 64 * 1024];
+        let copied = loop {
+            if !contents { break Ok(()); }
+            match unsafe { ext2::read_fd(from, &mut chunk) } {
+                0 => break Ok(()),
+                n if n < 0 => break Err(n),
+                n => match unsafe { ext2::write_fd(to, &chunk[..n as usize]) } {
+                    w if w == n => {}
+                    w if w < 0 => break Err(w),
+                    _ => break Err(-28), // ENOSPC
+                },
+            }
+        };
+        unsafe {
+            ext2::fchmod(to, old.mode & 0o7777);
+            ext2::fchown(to, old.uid as u32, old.gid as u32);
+            ext2::fset_times(to, Some(old.atime), Some(old.mtime));
+            ext2::close(from);
+            ext2::close(to);
+        }
+        copied?;
+        ok(unsafe { ext2::rename(new.as_bytes(), path.as_bytes()) }).map(|_| ())
+    };
+    copy().err().inspect(|_| unsafe { ext2::unlink(new.as_bytes()); }).unwrap_or(0)
+}
+
 fn open_at(from: Dir, path: &[u8], flags: u32, mode: u32) -> i64 {
     const O_CLOEXEC: u32 = 0x8_0000;
     if flags & O_TMPFILE != 0 { return EOPNOTSUPP; }
     let excl = flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
     let path = match locate(from, path, !excl && flags & O_NOFOLLOW == 0) { Ok(p) => p, Err(e) => return e };
+    if let Some(fd) = descriptor(&path) {
+        let new = KernelRuntime.dup_impl(fd);
+        if new >= 0 { super::linux::set_cloexec(new as i32, flags & O_CLOEXEC != 0); }
+        return new;
+    }
     let found = stat(&path).ok();
     match &found {
         Some(_) if excl => return EEXIST,
@@ -164,11 +230,13 @@ fn open_at(from: Dir, path: &[u8], flags: u32, mode: u32) -> i64 {
         None if flags & O_CREAT == 0 => return ENOENT,
         _ => {}
     }
+    if found.is_some() && flags & (O_WRONLY | O_RDWR | O_TRUNC) != 0 {
+        let r = own(&path, flags & O_TRUNC == 0);
+        if r < 0 { return r; }
+    }
     let fd = number(unsafe { vfs::vfs_open(&path, flags) });
     if fd < 0 { return fd; }
-    if found.is_none() && on_ext2(&path) {
-        unsafe { ext2::chmod(path.as_bytes(), masked(mode)); }
-    }
+    if found.is_none() { made(&path, mode); }
     super::linux::set_cloexec(fd as i32, flags & O_CLOEXEC != 0);
     fd
 }
@@ -236,7 +304,7 @@ fn make_dir(from: Dir, path: &[u8], mode: u32) -> i64 {
     let path = match locate(from, path, false) { Ok(p) => p, Err(e) => return e };
     if stat(&path).is_ok() { return EEXIST; }
     let r = number(unsafe { vfs::vfs_mkdir(&path) });
-    if r == 0 && on_ext2(&path) { unsafe { ext2::chmod(path.as_bytes(), masked(mode)); } }
+    if r == 0 { made(&path, mode); }
     r
 }
 
@@ -264,7 +332,7 @@ fn rename(from: Dir, old: &[u8], to: Dir, new: &[u8], flags: u64) -> i64 {
     };
     if flags & !RENAME_NOREPLACE != 0 { return EINVAL; }
     if flags != 0 && stat(&new).is_ok() { return EEXIST; }
-    number(KernelRuntime.rename_impl(old.as_bytes(), new.as_bytes()))
+    number(KernelRuntime::rename_at(&old, &new))
 }
 
 fn link(from: Dir, old: &[u8], to: Dir, new: &[u8], follow: bool) -> i64 {
@@ -299,7 +367,7 @@ pub fn read_link(from: Dir, path: &[u8], out: u64, size: u64) -> i64 {
     let target = if path == b"/proc/self/exe" {
         // Tells a program where it is. The dynamic linker needs that to find
         // libraries in the same directory.
-        unsafe { (*(&raw const SCHED)).tasks[CURRENT_PROC_IDX].exe() }.to_vec()
+        crate::kernel::proc::container::seen(unsafe { (*(&raw const SCHED)).tasks[CURRENT_PROC_IDX].exe() })
     } else if let Some((n, master)) = open_terminal(path) {
         // This is how `ttyname` finds the name.
         if master { b"/dev/ptmx".to_vec() } else { alloc::format!("/dev/pts/{n}").into_bytes() }
@@ -322,16 +390,18 @@ pub fn read_link(from: Dir, path: &[u8], out: u64, size: u64) -> i64 {
 fn set_mode(from: Dir, path: &[u8], mode: u32) -> i64 {
     match locate(from, path, true) {
         Ok(p) if let Some(n) = vfs::terminal_at(&p) => { crate::kernel::pty::set_mode(n, mode & 0o7777); 0 }
-        Ok(p) => number(KernelRuntime.chmod_impl(p.as_bytes(), (mode & 0o7777) as u16)),
+        Ok(p) if let e @ ..0 = own(&p, true) => e,
+        Ok(p) => number(KernelRuntime::chmod_at(&p, (mode & 0o7777) as u16)),
         Err(e) => e,
     }
 }
 
 fn set_owner(from: Dir, path: &[u8], uid: u32, gid: u32, follow: bool) -> i64 {
     let path = match locate(from, path, follow) { Ok(p) => p, Err(e) => return e };
+    if let e @ ..0 = own(&path, true) { return e; }
     if on_ext2(&path) { return unsafe { ext2::chown(path.as_bytes(), uid, gid) }; }
     if let Some(n) = vfs::terminal_at(&path) { crate::kernel::pty::set_owner(n, uid, gid); return 0; }
-    number(KernelRuntime.chown_impl(path.as_bytes(), uid, gid))
+    number(KernelRuntime::chown_at(&path, uid, gid))
 }
 
 /// Do something to an open file. Only those on the disk keep such things.
@@ -369,6 +439,7 @@ unsafe fn set_times(from: Dir, path: u64, times: u64, follow: bool) -> i64 {
     let path = match locate(from, path, follow) { Ok(p) => p, Err(e) => return e };
     if let Err(e) = stat(&path) { return e; }
     if !on_ext2(&path) { return 0; }
+    if let e @ ..0 = own(&path, true) { return e; }
     unsafe { ext2::set_times(path.as_bytes(), atime, mtime) }
 }
 

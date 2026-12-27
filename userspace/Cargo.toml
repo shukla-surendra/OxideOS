@@ -3,6 +3,7 @@ members = [
     "oxide-rt",
     "oxide-widgets",
     "oxide-net",
+    "oxide-archive",
     "hello_rust",
     "sh",
     "terminal",
@@ -17,6 +18,7 @@ members = [
     "browser",
     "calculator",
     "pkg",
+    "oci",
     "wayland",
 ]
 resolver = "2"

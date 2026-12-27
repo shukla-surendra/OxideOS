@@ -184,6 +184,10 @@ pub static DISKTEST: &[u8] =
 pub static SIGNALTEST: &[u8] =
     include_bytes!("../../../../userspace/bin/signaltest.elf");
 
+/// nettest — tests the network inside this machine.
+pub static NETTEST: &[u8] =
+    include_bytes!("../../../../userspace/bin/nettest.elf");
+
 /// ptytest — tests pseudo-terminals, and the shell in one.
 pub static PTYTEST: &[u8] =
     include_bytes!("../../../../userspace/bin/ptytest.elf");
@@ -195,6 +199,10 @@ pub static VMTEST: &[u8] =
 /// pkg — installs programs from Alpine package repositories.
 pub static PKG: &[u8] =
     include_bytes!("../../../../userspace/bin/pkg.elf");
+
+/// oci — gets container images and runs them.
+pub static OCI: &[u8] =
+    include_bytes!("../../../../userspace/bin/oci.elf");
 
 /// wayland — shows the windows of graphical Linux programs.
 pub static WAYLAND: &[u8] =
@@ -294,9 +302,11 @@ pub fn find(name: &str) -> Option<&'static [u8]> {
         "ipctest"    => Some(IPCTEST),
         "disktest"   => Some(DISKTEST),
         "signaltest" => Some(SIGNALTEST),
+        "nettest" => Some(NETTEST),
         "ptytest" => Some(PTYTEST),
         "vmtest"     => Some(VMTEST),
         "pkg"        => Some(PKG),
+        "oci"        => Some(OCI),
         "wayland"    => Some(WAYLAND),
         "waylandtest" => Some(WAYLANDTEST),
         #[cfg(has_lua)]
@@ -334,9 +344,11 @@ pub const NAMES: &[&str] = &[
     "ipctest",
     "disktest",
     "signaltest",
+    "nettest",
     "ptytest",
     "vmtest",
     "pkg",
+    "oci",
     "wayland",
     "waylandtest",
     "lua",

@@ -1,0 +1,13 @@
+[package]
+name = "oxide-archive"
+version = "0.1.0"
+edition = "2024"
+description = "Reads tar.gz archives and writes files, for pkg and oci"
+
+[lib]
+test = false
+
+[dependencies]
+oxide-rt    = { path = "../oxide-rt" }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+sha2        = { version = "0.10", default-features = false, features = ["oid"] }

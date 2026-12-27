@@ -203,6 +203,11 @@ def run(args):
         s.expect(b"signaltest: ALL OK", 60, "signaltest to pass")
         s.expect(PROMPT, 10, "prompt after signaltest")
 
+        step("network inside this machine: nettest passes")
+        s.send(b"nettest\r")
+        s.expect(b"nettest: ALL OK", 60, "nettest to pass")
+        s.expect(PROMPT, 10, "prompt after nettest")
+
         step("pseudo-terminals, sh -c, sh in a terminal: ptytest passes")
         s.send(b"ptytest\r")
         s.expect(b"ptytest: ALL OK", 60, "ptytest to pass")

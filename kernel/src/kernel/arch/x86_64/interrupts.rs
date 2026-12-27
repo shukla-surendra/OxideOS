@@ -101,7 +101,7 @@ pub extern "C" fn isr_common_handler(frame: *mut InterruptFrame) {
                 if int_no == 14 && err_code & 1 == 0 {
                     let cr2: u64;
                     asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
-                    if crate::kernel::proc::vm::fault_in(cr2) { return; }
+                    if crate::kernel::proc::vm::fault_in(cr2) { end_if_told(frame); return; }
                 }
                 // Page fault (#PF) on a write to a present page may be a
                 // copy-on-write fault from fork(). Resolve it and retry the
@@ -113,6 +113,7 @@ pub extern "C" fn isr_common_handler(frame: *mut InterruptFrame) {
                     asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
                     const USER_SPACE_END: u64 = 0x0000_8000_0000_0000;
                     if cr2 < USER_SPACE_END && paging_allocator::try_resolve_cow_fault(cr2) {
+                        end_if_told(frame);
                         return; // retry the faulting instruction
                     }
                 }
@@ -177,6 +178,16 @@ pub extern "C" fn isr_common_handler(frame: *mut InterruptFrame) {
 // ============================================================================
 // SPECIFIC INTERRUPT HANDLERS
 // ============================================================================
+
+/// There was no memory for the page that a program touched, and it is this one
+/// that has to go.
+unsafe fn end_if_told(frame: *const InterruptFrame) {
+    use crate::kernel::scheduler::{CURRENT_PROC_IDX, SCHED, SIGKILL};
+    if (*frame).cs & 3 != 3 || !crate::kernel::proc::limits::ending() { return; }
+    (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX].killed_by = SIGKILL;
+    crate::kernel::user_mode::CURRENT_SYSCALL_CTX = None;
+    crate::kernel::user_mode::exit_to_kernel(128 + SIGKILL as i64);
+}
 
 /// Handle timer interrupt (IRQ0).
 ///
@@ -340,6 +351,12 @@ unsafe fn handle_system_call(frame: *mut InterruptFrame) {
     // Make the caller's full register state available to syscalls that need
     // to yield (e.g. sleep). Cleared by exit_to_kernel or after dispatch.
     crate::kernel::user_mode::CURRENT_SYSCALL_CTX = Some(frame_to_ctx(&*frame));
+
+    // The calls of native programs know nothing of containers.
+    if crate::kernel::proc::container::confined() {
+        (*frame).rax = -38i64 as u64; // ENOSYS
+        return;
+    }
 
     let result = syscall::handle_syscall(
         (*frame).rax,

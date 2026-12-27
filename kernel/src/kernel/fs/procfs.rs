@@ -49,10 +49,17 @@ model name\t: OxideOS Virtual CPU @ 100Hz\narch\t\t: x86_64\n",
 
     let _ = fs.create_dir("/proc/net");
     let _ = fs.write_file("/proc/net/pnp", b"\n");
+    let _ = fs.write_file("/proc/net/hosts", b"\n");
 
     // placeholder content for the dynamic files (will be refreshed on open)
     let _ = fs.write_file("/proc/uptime",  b"0.00 0.00\n");
     let _ = fs.write_file("/proc/meminfo", b"MemTotal: 0 kB\n");
+    // Who files of unknown users belong to. bwrap reads these before it finds out
+    // that there are no namespaces.
+    let _ = fs.create_dir("/proc/sys");
+    let _ = fs.create_dir("/proc/sys/kernel");
+    let _ = fs.write_file("/proc/sys/kernel/overflowuid", b"65534\n");
+    let _ = fs.write_file("/proc/sys/kernel/overflowgid", b"65534\n");
 }
 
 // ── refresh (called on every vfs_open for /proc/* dynamic files) ─────────────
@@ -62,6 +69,7 @@ pub fn refresh(path: &str) {
         "/proc/uptime"  => refresh_uptime(),
         "/proc/meminfo" => refresh_meminfo(),
         "/proc/net/pnp" => refresh_name_server(),
+        "/proc/net/hosts" => write_proc_file(path, crate::kernel::proc::container::hosts().as_bytes()),
         _ => {}
     }
 }
@@ -88,12 +96,9 @@ fn refresh_uptime() {
 }
 
 fn refresh_meminfo() {
-    let (alloc_frames, total_frames) =
-        crate::kernel::paging_allocator::frame_stats();
-
-    let total_kb = (total_frames * 4096 / 1024) as u64;
-    let used_kb  = (alloc_frames * 4096 / 1024) as u64;
-    let free_kb  = total_kb.saturating_sub(used_kb);
+    let (total, free) = crate::kernel::proc::limits::seen();
+    let (total_kb, free_kb) = (total / 1024, free / 1024);
+    let used_kb = total_kb - free_kb;
 
     let mut buf: Vec<u8> = Vec::new();
     push_str(&mut buf, "MemTotal:     "); push_u64(&mut buf, total_kb); push_str(&mut buf, " kB\n");

@@ -4,11 +4,12 @@ The Firefox that Alpine Linux ships runs on OxideOS as it is (tested:
 `firefox-esr` 153.9.0, x86-64 only). From a terminal window:
 
 ```
-sh
-pkg update
-pkg install firefox-esr adwaita-icon-theme font-cantarell
-firefox-esr https://en.wikipedia.org
+pkg install firefox
+firefox https://en.wikipedia.org
 ```
+
+`firefox` stands for the packages `firefox-esr`, `adwaita-icon-theme` and
+`font-cantarell`; `pkg remove firefox` removes them again.
 
 It is a download of about 160 MB. The default machine (2 GB of memory, 2 GB root
 disk) is enough. Packages with fonts for other scripts are separate: without them

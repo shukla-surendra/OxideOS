@@ -17,6 +17,7 @@ use crate::kernel::kobj::{self, Change, Credentials, Id, SocketType, Source};
 use crate::kernel::kobj::{EAGAIN, EBADF, EINVAL, ENOENT, ENOTCONN, ENOTSOCK, EPERM};
 use crate::kernel::net::socket as internet;
 use crate::kernel::paging_allocator as pa;
+use crate::kernel::proc::container;
 use crate::kernel::scheduler::{self, Resume, CURRENT_PROC_IDX, CURRENT_TASK_IDX, SCHED};
 use crate::kernel::timer::get_ticks;
 use crate::kernel::user_mode::{TaskContext, CURRENT_SYSCALL_CTX};
@@ -56,6 +57,7 @@ pub unsafe fn call(c: &TaskContext) -> Option<i64> {
             33 => dup_to(fd, b as i32, false),
             292 if a as i32 == b as i32 || d & !CLOEXEC != 0 => EINVAL,
             292 => dup_to(fd, b as i32, d & CLOEXEC != 0),
+            40 => send_file(fd, b as i32, d, e),
             41 => socket(a, b, d),
             42 => connect(fd, b, d),
             43 => accept(fd, b, d, 0),
@@ -385,7 +387,12 @@ unsafe fn kill(pid: i32, signum: u64) -> i64 {
     let signum = signum as u8;
     let number = |n: i32| scheduler::Pid::try_from(n).unwrap_or(0);
     let found = unsafe { match pid {
-        -1 => return EPERM, // everybody
+        // everybody
+        -1 if container::current().is_some() => return container::signal_others(signum),
+        -1 => return EPERM,
+        0 if !container::sees_group(scheduler::current_ids().1) => return EPERM,
+        1.. if !container::sees(number(pid)) => return ESRCH,
+        ..0 if !container::sees_group(number(pid.wrapping_neg())) => return ESRCH,
         0 => scheduler::signal_group(scheduler::current_ids().1, signum),
         ..0 => scheduler::signal_group(number(pid.wrapping_neg()), signum),
         _ if signum == 0 => scheduler::find_live(number(pid)).is_some(),
@@ -393,6 +400,28 @@ unsafe fn kill(pid: i32, signum: u64) -> i64 {
     } };
     unsafe { super::syscall::stop_if_killed(); }
     if found { 0 } else { ESRCH }
+}
+
+/// `sendfile`, for what web servers do with it: from a file on the disk to a
+/// connection that does not wait. Programs do the others themselves if this
+/// refuses them.
+unsafe fn send_file(to: i32, from: i32, offset: u64, count: u64) -> i64 {
+    use crate::kernel::ext2;
+    let (to, from) = match (entry(to), entry(from)) { (Ok(t), Ok(f)) => (t, f), (Err(e), _) | (_, Err(e)) => return e };
+    let socket = to.raw_fd as i64;
+    if from.backend != FdBackend::Ext2 || to.backend != FdBackend::Internet || !internet::is_nonblock(socket) { return EINVAL; }
+    let start = if offset == 0 { unsafe { ext2::seek(from.raw_fd, 0, 1) } } else {
+        match unsafe { get::<i64>(offset) } { Ok(o) => o, Err(e) => return e }
+    };
+    if start < 0 { return if offset == 0 { start } else { EINVAL }; }
+    let mut chunk = alloc::vec![0u8; count.min(64 * 1024) as usize];
+    let read = unsafe { ext2::read_at(from.raw_fd, start as u64, &mut chunk) };
+    if read <= 0 { return read; }
+    let sent = unsafe { internet::sys_send(socket, chunk.as_ptr(), read as usize, 0) };
+    if sent <= 0 { return sent; }
+    if offset == 0 { unsafe { ext2::seek(from.raw_fd, sent, 1); } }
+    else if let Err(e) = unsafe { put(offset, start + sent) } { return e; }
+    sent
 }
 
 /// `None`: the terminal answers.
@@ -412,6 +441,15 @@ pub(super) unsafe fn ioctl(fd: i32, request: u32, arg: u64) -> Option<i64> {
         },
         (FIONREAD, FdBackend::Object) if kobj::is_socket(e.raw_fd) =>
             written(unsafe { put(arg, kobj::available(e.raw_fd) as i32) }),
+        // FIOASYNC: SIGIO when something arrives. Nobody gets it, but nginx,
+        // which sets this for its workers, goes without.
+        (0x5452, FdBackend::Pipe | FdBackend::Object | FdBackend::Internet) => Some(0),
+        // FS_IOC_SETFLAGS; the one flag there is says that the file is shared
+        (0x4008_6602, FdBackend::Ext2) => match unsafe { get::<u32>(arg) } {
+            Ok(2)  => Some(unsafe { crate::kernel::ext2::share(e.raw_fd) }),
+            Ok(_)  => Some(EOPNOTSUPP),
+            Err(e) => Some(e),
+        },
         (FIONREAD, FdBackend::Pipe) => written(unsafe { put(arg, crate::kernel::pipe::available(e.raw_fd) as i32) }),
         (_, FdBackend::Object) if let Some((n, master)) = kobj::pty(e.raw_fd) =>
             Some(unsafe { crate::kernel::pty::ioctl(n, master, request, arg) }),

@@ -176,7 +176,7 @@ def main():
 
             step = lambda t: print("pkg: " + t, flush=True)
             step("lists and searching")
-            run("pkg install greet", "run: pkg update")
+            run("pkg search greet", "run: pkg update")
             run("pkg update", "9 packages, signature verified")
             run("pkg search greet", "greet 1.0-r0 - Test package greet", "libgreet")
             run("pkg search nothing-like-it", "nothing found")

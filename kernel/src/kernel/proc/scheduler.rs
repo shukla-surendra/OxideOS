@@ -80,9 +80,11 @@ impl TaskState {
     }
 }
 
-pub const CWD_MAX: usize = 128;
+pub const CWD_MAX: usize = 256;
 /// Nobody but the owner may write.
 const DEFAULT_UMASK: u32 = 0o022;
+/// The user and group of everything outside of containers.
+pub const USER: u32 = 1000;
 
 /// Number of signal slots: 1 to 64, as on Linux; 0 is none.
 pub const NSIG: usize = 65;
@@ -155,6 +157,16 @@ pub struct Task {
     pub cwd_len:    usize,
     /// Permissions that files made by the process don't get (`umask`).
     pub umask:      u32,
+    /// Which container the process is in; 0 is none. See `container`.
+    pub container:  u16,
+    /// It is to end, as there is no memory for it. See `limits`.
+    pub out_of_memory: bool,
+    /// It is `oci` itself, which has gone in and not yet become a program of the
+    /// container: it may still make the calls of native programs.
+    pub guest:      bool,
+    /// The user and group it runs as.
+    pub uid:        u32,
+    pub gid:        u32,
     /// Path of the program being run, cut short if it is very long.
     exe:            [u8; CWD_MAX],
     exe_len:        usize,
@@ -218,6 +230,11 @@ impl Task {
             cwd,
             cwd_len:    1, // "/"
             umask:      DEFAULT_UMASK,
+            container:  0,
+            out_of_memory: false,
+            guest:      false,
+            uid:        USER,
+            gid:        USER,
             exe:        [0u8; CWD_MAX],
             exe_len:    0,
             pending_signals: 0,
@@ -332,13 +349,17 @@ pub fn task_infos() -> alloc::vec::Vec<TaskInfo> {
 ///
 /// Finds a free slot, creates a per-process page table, maps code + stack,
 /// and marks the task Ready.  Returns the 1-based PID on success.
-pub unsafe fn spawn(code: &[u8], name: &str) -> Result<Pid, &'static str> {
+pub unsafe fn spawn(code: &[u8], name: &str) -> Result<Pid, &'static str> { unsafe { spawn_with(code, name, &[]) } }
+
+/// The same with arguments behind the name.
+pub unsafe fn spawn_with(code: &[u8], name: &str, args: &[&[u8]]) -> Result<Pid, &'static str> {
     let sched = &raw mut SCHED;
 
     // Find a free slot.
     let slot = free_slot().ok_or("too many programs and threads are running")?;
 
-    let image = unsafe { super::image::build_native(code, &[name.as_bytes()]) }.map_err(|e| e.message())?;
+    let argv: alloc::vec::Vec<&[u8]> = core::iter::once(name.as_bytes()).chain(args.iter().copied()).collect();
+    let image = unsafe { super::image::build_native(code, &argv) }.map_err(|e| e.message())?;
 
     // Initialise the task slot.
     let pid  = (slot + 1) as Pid;
@@ -366,6 +387,10 @@ pub unsafe fn spawn(code: &[u8], name: &str) -> Result<Pid, &'static str> {
     (*task).cwd[0]              = b'/';
     (*task).cwd_len             = 1;
     (*task).umask               = DEFAULT_UMASK;
+    (*task).container           = 0;
+    (*task).out_of_memory       = false;
+    (*task).guest               = false;
+    ((*task).uid, (*task).gid)  = (USER, USER);
     (*task).set_exe(name.as_bytes());
     (*task).pending_signals     = 0;
     (*task).signal_mask         = 0;
@@ -412,8 +437,8 @@ fn slot_is_free(task: &Task) -> bool {
     }
 }
 
-/// A slot for a new task. One that still holds an exit code nobody has asked
-/// for is only taken when there is no other.
+/// A slot for a new task. One that still holds an exit code its parent has not
+/// asked for is only taken when there is no other.
 unsafe fn free_slot() -> Option<usize> {
     let sched = &raw const SCHED;
     // The pid comes with the slot. It must not be that of a group or session
@@ -423,7 +448,7 @@ unsafe fn free_slot() -> Option<usize> {
         t.state != TaskState::Empty && j != i && (t.pgid as usize == i + 1 || t.sid as usize == i + 1)
     });
     let slot = slots().find(|&i| (*sched).tasks[i].state == TaskState::Empty && unused(i))
-        .or_else(|| slots().find(|&i| slot_is_free(&(*sched).tasks[i]) && unused(i)))
+        .or_else(|| slots().find(|&i| slot_is_free(&(*sched).tasks[i]) && (*sched).tasks[i].parent_pid == 0 && unused(i)))
         .or_else(|| (USED < MAX_TASKS).then_some(USED))
         .or_else(|| slots().find(|&i| slot_is_free(&(*sched).tasks[i])))?;
     USED = USED.max(slot + 1);
@@ -470,6 +495,11 @@ unsafe fn end_process(proc: usize, code: i64) -> (Pid, i64) {
     if (*task).cr3 != 0 {
         super::vm::free((*task).cr3, core::mem::replace(&mut (*task).mmap, MmapTable::new()));
         (*task).cr3 = 0;
+    }
+    super::container::process_ended(proc);
+    // Nobody will ask for its children, and who gets this pid next is not their parent.
+    for i in slots() {
+        if (*sched).tasks[i].parent_pid == (*task).pid { (*sched).tasks[i].parent_pid = 0; }
     }
     // So that bash and other shells notice.
     if (*task).parent_pid != 0 { send_signal((*task).parent_pid, SIGCHLD); }
@@ -592,6 +622,9 @@ unsafe fn run_next() -> (bool, Option<(Pid, i64)>) {
     (true, run(idx))
 }
 
+/// Cycles of the processor since it was started.
+fn cpu_time() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
+
 /// Run the task in slot `idx` until it waits or its time is up. Returns the
 /// process if it ended.
 unsafe fn run(idx: usize) -> Option<(Pid, i64)> {
@@ -624,6 +657,7 @@ unsafe fn run(idx: usize) -> Option<(Pid, i64)> {
     let fpu = &raw mut (*sched).tasks[idx].fpu;
     FpuState::load(fpu);
 
+    let (begun, container) = (cpu_time(), (*sched).tasks[proc].container);
     let exit_code = if first {
         (*sched).tasks[idx].first_run = false;
         crate::kernel::user_mode::launch_at(entry, initial_rsp, cr3)
@@ -631,6 +665,8 @@ unsafe fn run(idx: usize) -> Option<(Pid, i64)> {
         let ctx_ptr = &raw const (*sched).tasks[idx].ctx;
         crate::kernel::user_mode::resume_user_context(&*ctx_ptr, cr3)
     };
+
+    super::container::ran(container, cpu_time() - begun);
 
     // A thread that exec'd has taken over the slot of the first one.
     let idx = CURRENT_TASK_IDX;
@@ -728,6 +764,15 @@ pub unsafe fn send_signal(pid: Pid, signum: u8) -> bool {
     let open = live_threads(proc).find(|&t| (*sched).tasks[t].signal_mask & bit(signum) == 0);
     if let Some(t) = open.or_else(|| live_threads(proc).next()) { queue_signal(t, signum); }
     true
+}
+
+/// End the process in slot `proc` the next time it is its turn, as the kernel may
+/// be at work for it now.
+pub unsafe fn end_soon(proc: usize) {
+    if let Some(t) = live_threads(proc).next() {
+        (*(&raw mut SCHED)).tasks[t].signal_mask &= !bit(SIGKILL);
+        queue_signal(t, SIGKILL);
+    }
 }
 
 /// Send `signum` to one thread. The default action still ends the whole process.
@@ -865,6 +910,30 @@ pub unsafe fn wait_for_event(until: u64, deadline: u64, done: usize, mut ctx: Ta
     crate::kernel::user_mode::exit_to_kernel(EXIT_SLEEPING)
 }
 
+/// The session of a process; 0 is that of the console.
+#[allow(dead_code)] // the desktop has no console
+pub fn session(pid: Pid) -> Pid { slots().map(|i| unsafe { &(*(&raw const SCHED)).tasks[i] }).find(|t| t.pid == pid).map_or(0, |t| t.sid) }
+
+/// Ask every process outside of containers to end, as if its terminal were gone:
+/// shells don't heed SIGTERM. Returns whether there was one.
+pub fn ask_all_to_end() -> bool {
+    let mut any = false;
+    for i in slots() {
+        let t = unsafe { &(*(&raw const SCHED)).tasks[i] };
+        if t.leader != i || t.container != 0 || matches!(t.state, TaskState::Empty | TaskState::Dead(_)) { continue; }
+        any = true;
+        for signum in [SIGTERM, SIGHUP] { unsafe { send_signal(t.pid, signum); } }
+    }
+    any
+}
+
+pub fn is_alive(pid: Pid) -> bool { unsafe { find_live(pid) }.is_some() }
+
+/// Whether any process is left.
+pub fn any_left() -> bool {
+    slots().any(|i| !matches!(unsafe { &(*(&raw const SCHED)).tasks[i] }.state, TaskState::Empty | TaskState::Dead(_)))
+}
+
 /// Something that a task may be waiting for has happened. They all look again:
 /// there are few, and it saves keeping track of who waits for what.
 pub fn wake_event_waiters() {
@@ -946,6 +1015,11 @@ pub unsafe fn fork_task(
     (*child).cwd             = parent_cwd;
     (*child).cwd_len         = parent_cwdl;
     (*child).umask           = (*sched).tasks[parent_idx].umask;
+    (*child).container       = (*sched).tasks[parent_idx].container;
+    (*child).out_of_memory   = false;
+    (*child).guest           = (*sched).tasks[parent_idx].guest;
+    (*child).uid             = (*sched).tasks[parent_idx].uid;
+    (*child).gid             = (*sched).tasks[parent_idx].gid;
     (*child).exe             = (*sched).tasks[parent_idx].exe;
     (*child).exe_len         = (*sched).tasks[parent_idx].exe_len;
     // Children inherit handlers and blocked signals, but not pending ones, alarm and shm.
@@ -993,6 +1067,7 @@ pub unsafe fn spawn_thread(ctx: TaskContext, fs_base: u64, clear_tid: u64) -> Op
     (*thread).leader            = CURRENT_PROC_IDX;
     (*thread).killed_by         = 0;
     (*thread).clear_tid         = clear_tid;
+    (*thread).container         = 0; // the leader's counts
     (*thread).parent_pid        = 0;
     (*thread).pgid              = 0; // the leader's count
     (*thread).sid               = 0;

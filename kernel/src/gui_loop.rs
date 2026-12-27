@@ -106,6 +106,8 @@ impl Desktop<'_> {
         let mut wayland: Option<scheduler::Pid> = None;
         let mut wayland_start = unsafe { timer::get_ticks() };
         let mut pointer = gui_proc::Pointer::new();
+        #[cfg(target_arch = "x86_64")]
+        crate::kernel::proc::container::start_at_boot();
 
         let mut cursor_drawn: Option<(i64, i64)> = None;
         let mut under_cursor = [[0u32; 11]; 19];
@@ -113,11 +115,12 @@ impl Desktop<'_> {
         let (mut left_before, mut right_before, mut pressed_again) = (false, false, false);
         let mut focus_before: Option<usize> = None;
         let mut last_second = u64::MAX;
+        let mut said_ending = false;
 
         loop {
             // Again if it ends, but not all the time if it can't even start.
             let now = unsafe { timer::get_ticks() };
-            if wayland.is_none() && now >= wayland_start {
+            if wayland.is_none() && now >= wayland_start && !said_ending {
                 wayland = programs::find("wayland").and_then(|code| unsafe { scheduler::spawn(code, "wayland") }.ok());
                 wayland_start = now + 500;
             }
@@ -185,6 +188,12 @@ impl Desktop<'_> {
             }
 
             // ── What happened meanwhile ──────────────────────────────────────
+            if crate::kernel::shutdown::is_ending() && !said_ending {
+                said_ending = true;
+                self.toasts.push("Switching off", "Programs are saving their work", false);
+                self.redraw = true;
+            }
+            crate::kernel::shutdown::poll();
             self.closing();
             if let Some(path) = open_file { self.open_file(&path); }
             if !left { prefs::save(); }

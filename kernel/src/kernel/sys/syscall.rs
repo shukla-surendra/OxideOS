@@ -234,6 +234,7 @@ impl SyscallRuntime for KernelRuntime {
             let Some(slot) = slot else { return -3 }; // ESRCH
             let tasks = &raw const (*(&raw const sched::SCHED)).tasks;
             if pid.is_some_and(|p| (*tasks)[(*tasks)[slot].leader].pid as u64 != p) { return -3; }
+            if !crate::kernel::proc::container::sees(tid as sched::Pid) { return -3; }
             if signum == 0 { return 0; } // only asks whether it is there
             let sent = sched::send_signal_to_thread(tid as crate::kernel::scheduler::Pid, signum as u8);
             stop_if_killed();
@@ -354,6 +355,7 @@ impl SyscallRuntime for KernelRuntime {
             let last_page  = (new_end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
             if last_page > first_page {
                 let npages = ((last_page - first_page) / PAGE_SIZE) as usize;
+                if !crate::kernel::proc::limits::may_take(idx, npages) { return cur_end as i64; }
                 if pa::map_user_region_in(cr3, first_page, npages, true, false).is_err() {
                     return -4; // ENOMEM
                 }
@@ -460,9 +462,14 @@ impl SyscallRuntime for KernelRuntime {
                 let n = s.len().min(field - 1);
                 core::ptr::copy_nonoverlapping(s.as_ptr(), dst, n);
             };
-            write_field(0,         b"OxideOS");
-            write_field(field,     b"oxideos");
-            write_field(field * 2, b"0.1.0");
+            // glibc refuses to run on what it takes for an ancient Linux.
+            let (system, node, release) = match crate::kernel::proc::container::current() {
+                Some(c) => ("Linux", c.host_name(), "6.1.0"),
+                None    => ("OxideOS", "oxideos", "0.1.0"),
+            };
+            write_field(0,         system.as_bytes());
+            write_field(field,     node.as_bytes());
+            write_field(field * 2, release.as_bytes());
             write_field(field * 3, b"#1 SMP");
             write_field(field * 4, b"x86_64");
             write_field(field * 5, b"(none)");
@@ -534,7 +541,10 @@ impl SyscallRuntime for KernelRuntime {
     }
 
     unsafe fn bind_impl(&mut self, sfd: u64, addr_ptr: u64, addr_len: usize) -> i64 {
-        unsafe { crate::kernel::net::socket::sys_bind(raw_socket(sfd), addr_ptr as *const u8, addr_len) }
+        let mut addr = [0u8; 16];
+        if addr_len < 8 || !crate::kernel::paging_allocator::user_can_access(addr_ptr, 8) { return -22; }
+        unsafe { core::ptr::copy_nonoverlapping(addr_ptr as *const u8, addr.as_mut_ptr(), 8); }
+        unsafe { crate::kernel::net::socket::sys_bind(raw_socket(sfd), addr.as_ptr(), addr.len()) }
     }
 
     unsafe fn connect_impl(&mut self, sfd: u64, addr_ptr: u64, addr_len: usize) -> i64 {
@@ -652,9 +662,10 @@ impl SyscallRuntime for KernelRuntime {
             let idx   = crate::kernel::scheduler::CURRENT_PROC_IDX;
             let task  = &(*sched).tasks[idx];
             // As on Linux: NUL-terminated, and the length counts the NUL.
-            let len   = task.cwd_len;
+            let cwd   = crate::kernel::proc::container::seen(&task.cwd[..task.cwd_len]);
+            let len   = cwd.len();
             if len + 1 > buf.len() { return -34; } // ERANGE
-            buf[..len].copy_from_slice(&task.cwd[..len]);
+            buf[..len].copy_from_slice(&cwd);
             buf[len] = 0;
             (len + 1) as i64
         }
@@ -685,6 +696,7 @@ impl SyscallRuntime for KernelRuntime {
             let sched = &raw mut SCHED;
             let idx   = CURRENT_PROC_IDX;
             let entry = match (&(*sched).tasks[idx].fd_table.entries)[fd as usize] {
+                None if fd < 3 => return -29, // the terminal: ESPIPE
                 None    => return -9, // EBADF
                 Some(e) => e,
             };
@@ -776,6 +788,7 @@ impl SyscallRuntime for KernelRuntime {
             let sched = &raw mut SCHED;
             let idx = CURRENT_PROC_IDX;
             let entry = match (&(*sched).tasks[idx].fd_table.entries)[fd as usize] {
+                None if fd < 3 => FdEntry::new(crate::kernel::fs::ramfs::FdBackend::DevTty, 0, true),
                 None => return -9,
                 Some(e) => e,
             };
@@ -864,13 +877,14 @@ impl SyscallRuntime for KernelRuntime {
         // struct sysinfo (Linux) = 112 bytes
         if buf_ptr == 0 { return -22; }
         unsafe {
+            let (total, free) = crate::kernel::proc::limits::seen();
             core::ptr::write_bytes(buf_ptr as *mut u8, 0, 112);
             // uptime at offset 0 (i64), totalram at 8 (u64)
             let ticks = crate::kernel::timer::get_ticks();
             core::ptr::write_unaligned(buf_ptr as *mut i64, (ticks / 100) as i64);
-            core::ptr::write_unaligned((buf_ptr + 8) as *mut u64, 128 * 1024 * 1024); // 128MB total
-            core::ptr::write_unaligned((buf_ptr + 16) as *mut u64, 64 * 1024 * 1024); // 64MB free
-            core::ptr::write_unaligned((buf_ptr + 104) as *mut u32, 4096); // mem_unit
+            core::ptr::write_unaligned((buf_ptr + 8) as *mut u64, total);
+            core::ptr::write_unaligned((buf_ptr + 16) as *mut u64, free);
+            core::ptr::write_unaligned((buf_ptr + 104) as *mut u32, 1); // mem_unit
         }
         0
     }
@@ -908,6 +922,7 @@ impl SyscallRuntime for KernelRuntime {
             let sched = &raw const SCHED;
             let idx   = CURRENT_PROC_IDX;
             let entry = match (&(*sched).tasks[idx].fd_table.entries)[fd as usize] {
+                None if fd < 3 => crate::kernel::fs::ramfs::FdEntry::new(FdBackend::DevTty, 0, true),
                 None    => return -9,
                 Some(e) => e,
             };
@@ -1145,25 +1160,7 @@ impl SyscallRuntime for KernelRuntime {
             Ok(s)  => s,
             Err(_) => return -22,
         };
-        let path_str = &match crate::kernel::vfs::locate(path_str, true) { Ok(p) => p, Err(e) => return e };
-        if let crate::kernel::vfs::Resolved::Ext2 { .. } = crate::kernel::vfs::resolve(path_str) {
-            return unsafe { crate::kernel::ext2::chmod(path_str.as_bytes(), mode) };
-        }
-        match unsafe { crate::kernel::fs::ramfs::RAMFS.get() } {
-            None     => -2,
-            Some(fs) => {
-                match fs.resolve(path_str) {
-                    None      => -7, // ENOENT
-                    Some(idx) => {
-                        let fs_mut = unsafe {
-                            &mut *(fs as *const _ as *mut crate::kernel::fs::ramfs::RamFs)
-                        };
-                        fs_mut.inodes[idx].mode = mode;
-                        0
-                    }
-                }
-            }
-        }
+        match crate::kernel::vfs::locate(path_str, true) { Ok(p) => Self::chmod_at(&p, mode), Err(e) => e }
     }
 
     fn chown_impl(&mut self, path: &[u8], uid: u32, gid: u32) -> i64 {
@@ -1171,34 +1168,7 @@ impl SyscallRuntime for KernelRuntime {
             Ok(s)  => s,
             Err(_) => return -22,
         };
-        let path_str = &match crate::kernel::vfs::locate(path_str, true) { Ok(p) => p, Err(e) => return e };
-        if let crate::kernel::vfs::Resolved::Ext2 { .. } = crate::kernel::vfs::resolve(path_str) {
-            return unsafe { crate::kernel::ext2::chown(path_str.as_bytes(), uid, gid) };
-        }
-        match unsafe { crate::kernel::fs::ramfs::RAMFS.get() } {
-            None     => -2,
-            Some(fs) => {
-                match fs.resolve(path_str) {
-                    None      => -7,
-                    Some(idx) => {
-                        let fs_mut = unsafe {
-                            &mut *(fs as *const _ as *mut crate::kernel::fs::ramfs::RamFs)
-                        };
-                        fs_mut.inodes[idx].uid = uid;
-                        fs_mut.inodes[idx].gid = gid;
-                        0
-                    }
-                }
-            }
-        }
-    }
-
-    fn unlink_impl(&mut self, path: &[u8]) -> i64 {
-        let path_str = match core::str::from_utf8(path) { Ok(s) => s, Err(_) => return -22 };
-        let path_str = &match crate::kernel::vfs::locate(path_str, false) { Ok(p) => p, Err(e) => return e };
-        let r = Self::unlink_file(path_str);
-        if r == 0 { crate::kernel::kobj::on_unlink(path_str); }
-        r
+        match crate::kernel::vfs::locate(path_str, true) { Ok(p) => Self::chown_at(&p, uid, gid), Err(e) => e }
     }
 
     fn rename_impl(&mut self, old_path: &[u8], new_path: &[u8]) -> i64 {
@@ -1206,28 +1176,14 @@ impl SyscallRuntime for KernelRuntime {
         let new = match core::str::from_utf8(new_path) { Ok(s) => s, Err(_) => return -22 };
         let old = &match crate::kernel::vfs::locate(old, false) { Ok(p) => p, Err(e) => return e };
         let new = &match crate::kernel::vfs::locate(new, false) { Ok(p) => p, Err(e) => return e };
-
-        let old_fat = matches!(crate::kernel::vfs::resolve(old), crate::kernel::vfs::Resolved::Fat16 { .. });
-        let new_fat = matches!(crate::kernel::vfs::resolve(new), crate::kernel::vfs::Resolved::Fat16 { .. });
-
-        if old_fat && new_fat {
-            if !crate::kernel::ata::is_present() { return -19; } // ENODEV
-            return unsafe { crate::kernel::fat::rename(old.as_bytes(), new.as_bytes()) };
-        }
-
-        let old_ext2 = matches!(crate::kernel::vfs::resolve(old), crate::kernel::vfs::Resolved::Ext2 { .. });
-        let new_ext2 = matches!(crate::kernel::vfs::resolve(new), crate::kernel::vfs::Resolved::Ext2 { .. });
-        if old_ext2 && new_ext2 {
-            if !crate::kernel::ext2::is_ready() { return -19; } // ENODEV
-            return unsafe { crate::kernel::ext2::rename(old.as_bytes(), new.as_bytes()) };
-        }
-
-        if old_fat != new_fat || old_ext2 != new_ext2 { return -18; } // EXDEV: can't move across filesystems
-
-        match unsafe { crate::kernel::fs::ramfs::RAMFS.get() } {
-            None => -2,
-            Some(fs) => match fs.rename(old, new) { Ok(()) => 0, Err(e) => e },
-        }
+        Self::rename_at(old, new)
+    }
+    fn unlink_impl(&mut self, path: &[u8]) -> i64 {
+        let path_str = match core::str::from_utf8(path) { Ok(s) => s, Err(_) => return -22 };
+        let path_str = &match crate::kernel::vfs::locate(path_str, false) { Ok(p) => p, Err(e) => return e };
+        let r = Self::unlink_file(path_str);
+        if r == 0 { crate::kernel::kobj::on_unlink(path_str); }
+        r
     }
 
     fn truncate_impl(&mut self, fd: i32, length: u64) -> i64 {
@@ -1680,6 +1636,75 @@ unsafe fn wait_for_change_and_restart_syscall() {
 // ── exec helpers (not part of the trait; called via exec_program) ─────────
 
 impl KernelRuntime {
+    // The next three take paths that `vfs::locate` gave.
+
+    pub(super) fn chmod_at(path_str: &str, mode: u16) -> i64 {
+        if let crate::kernel::vfs::Resolved::Ext2 { .. } = crate::kernel::vfs::resolve(path_str) {
+            return unsafe { crate::kernel::ext2::chmod(path_str.as_bytes(), mode) };
+        }
+        match unsafe { crate::kernel::fs::ramfs::RAMFS.get() } {
+            None     => -2,
+            Some(fs) => {
+                match fs.resolve(path_str) {
+                    None      => -7, // ENOENT
+                    Some(idx) => {
+                        let fs_mut = unsafe {
+                            &mut *(fs as *const _ as *mut crate::kernel::fs::ramfs::RamFs)
+                        };
+                        fs_mut.inodes[idx].mode = mode;
+                        0
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn chown_at(path_str: &str, uid: u32, gid: u32) -> i64 {
+        if let crate::kernel::vfs::Resolved::Ext2 { .. } = crate::kernel::vfs::resolve(path_str) {
+            return unsafe { crate::kernel::ext2::chown(path_str.as_bytes(), uid, gid) };
+        }
+        match unsafe { crate::kernel::fs::ramfs::RAMFS.get() } {
+            None     => -2,
+            Some(fs) => {
+                match fs.resolve(path_str) {
+                    None      => -7,
+                    Some(idx) => {
+                        let fs_mut = unsafe {
+                            &mut *(fs as *const _ as *mut crate::kernel::fs::ramfs::RamFs)
+                        };
+                        fs_mut.inodes[idx].uid = uid;
+                        fs_mut.inodes[idx].gid = gid;
+                        0
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn rename_at(old: &str, new: &str) -> i64 {
+        let old_fat = matches!(crate::kernel::vfs::resolve(old), crate::kernel::vfs::Resolved::Fat16 { .. });
+        let new_fat = matches!(crate::kernel::vfs::resolve(new), crate::kernel::vfs::Resolved::Fat16 { .. });
+
+        if old_fat && new_fat {
+            if !crate::kernel::ata::is_present() { return -19; } // ENODEV
+            return unsafe { crate::kernel::fat::rename(old.as_bytes(), new.as_bytes()) };
+        }
+
+        let old_ext2 = matches!(crate::kernel::vfs::resolve(old), crate::kernel::vfs::Resolved::Ext2 { .. });
+        let new_ext2 = matches!(crate::kernel::vfs::resolve(new), crate::kernel::vfs::Resolved::Ext2 { .. });
+        if old_ext2 && new_ext2 {
+            if !crate::kernel::ext2::is_ready() { return -19; } // ENODEV
+            return unsafe { crate::kernel::ext2::rename(old.as_bytes(), new.as_bytes()) };
+        }
+
+        if old_fat != new_fat || old_ext2 != new_ext2 { return -18; } // EXDEV: can't move across filesystems
+
+        match unsafe { crate::kernel::fs::ramfs::RAMFS.get() } {
+            None => -2,
+            Some(fs) => match fs.rename(old, new) { Ok(()) => 0, Err(e) => e },
+        }
+    }
+
     /// Remove the file at an absolute path.
     pub(super) fn unlink_file(path_str: &str) -> i64 {
         if let crate::kernel::vfs::Resolved::Shm { name } = crate::kernel::vfs::resolve(path_str) {
@@ -1774,6 +1799,7 @@ impl KernelRuntime {
         const ELOOP: i64 = -40;
         let mut path: Vec<u8> = path.into();
         let mut argv: Vec<Vec<u8>> = argv.iter().map(|a| a.to_vec()).collect();
+        let contained = crate::kernel::proc::container::current().is_some();
         for _ in 0..5 {
             let binary = Self::find_program(&path).ok_or(crate::kernel::fs::ENOENT)?;
             let Some(line) = binary.strip_prefix(b"#!") else {
@@ -1781,7 +1807,7 @@ impl KernelRuntime {
                 return Ok((binary, argv));
             };
             // The interpreter does not search for the script.
-            if !path.contains(&b'/') {
+            if !path.contains(&b'/') && !contained {
                 for dir in PROGRAM_DIRS {
                     let full = alloc::format!("{dir}/{}", core::str::from_utf8(&path).unwrap_or("")).into_bytes();
                     if crate::kernel::fs::rootfs::read(core::str::from_utf8(&full).unwrap_or("")).is_some() { path = full; break; }
@@ -1811,6 +1837,10 @@ impl KernelRuntime {
         use crate::kernel::programs::find as built_in;
         let path = core::str::from_utf8(path).ok()?.trim_end_matches('\0');
         let installed = |path: &str| rootfs::read(path).filter(|d| !d.is_empty()).map(Into::into);
+        // In a container there is only what its files have.
+        if crate::kernel::proc::container::current().is_some() {
+            return installed(&crate::kernel::vfs::locate(path, true).ok()?);
+        }
 
         // 1. The built-in programs and the root filesystem.
         let abs = if path.contains('/') { crate::kernel::vfs::locate(path, true).ok()? } else { format!("/bin/{path}") };
@@ -1882,7 +1912,7 @@ impl KernelRuntime {
         let mut exe = [0u8; crate::kernel::scheduler::CWD_MAX];
         let exe = {
             let path = core::str::from_utf8(path).unwrap_or("").trim_end_matches('\0');
-            let abs = if path.contains('/') { crate::kernel::vfs::locate(path, true).unwrap_or_default() } else { path.into() };
+            let abs = if path.contains('/') || crate::kernel::proc::container::current().is_some() { crate::kernel::vfs::locate(path, true).unwrap_or_default() } else { path.into() };
             let len = abs.len().min(exe.len());
             exe[..len].copy_from_slice(&abs.as_bytes()[..len]);
             &exe[..len]
@@ -1900,6 +1930,7 @@ impl KernelRuntime {
             (*task).entry       = image.entry;
             (*task).set_exe(exe);
             (*task).set_name(exe.rsplit(|&b| b == b'/').next().unwrap_or(exe));
+            (*task).guest       = false;
             (*task).first_run   = true;
             (*task).initial_rsp = image.rsp;
             (*task).fd_table.close_on_exec();
@@ -1956,7 +1987,7 @@ pub unsafe fn linux_execve(path: u64, argv: u64, envp: u64) -> i64 {
     // The program that is running, under the name that Linux has for it.
     let path = if path == b"/proc/self/exe" {
         use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
-        unsafe { (*(&raw const SCHED)).tasks[CURRENT_PROC_IDX].exe() }
+        &crate::kernel::proc::container::seen(unsafe { (*(&raw const SCHED)).tasks[CURRENT_PROC_IDX].exe() })[..]
     } else { path };
 
     let mut exe = ProgramName::new();

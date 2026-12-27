@@ -10,6 +10,7 @@
 //! at `msync` and when the program ends.
 
 use super::mmap::{Access, Backing, MmapTable, Region, BASE, LIMIT};
+use super::limits;
 use super::scheduler::{CURRENT_PROC_IDX, SCHED, slots, Task};
 use crate::kernel::{ext2, kobj, page_cache};
 use crate::kernel::fs::{EACCES, EBADF, EEXIST, EINVAL, EIO, ramfs::{FdBackend, FdEntry}};
@@ -33,23 +34,24 @@ fn access(prot: u64) -> Access {
     Access { any: prot & 7 != 0, write: prot & PROT_WRITE != 0, execute: prot & PROT_EXEC != 0 }
 }
 
-/// A zeroed page. Keeps some memory back for the kernel by dropping file pages
-/// that no program uses.
-fn new_frame() -> Option<u64> {
-    let (used, total) = pa::frame_stats();
-    if total - used < 4096 { page_cache::reclaim(8192); }
+/// A zeroed page for the program in `slot`.
+fn new_frame(slot: usize) -> Option<u64> {
+    limits::take_page(slot);
     pa::alloc_frame()
 }
 
+/// The running program is about to get its own copy of a page.
+pub fn before_copy() { unsafe { limits::take_page(CURRENT_PROC_IDX) } }
+
 /// The process whose memory is active now. Not always the running one: `clone`
 /// and signals write to others.
-unsafe fn active() -> Option<*mut Task> {
+unsafe fn active() -> Option<(usize, *mut Task)> {
     let cr3 = pa::current_page_table();
     unsafe {
         let tasks = &raw mut (*(&raw mut SCHED)).tasks;
         let owns = |i: usize| (*tasks)[i].cr3 == cr3;
         let slot = if owns(CURRENT_PROC_IDX) { CURRENT_PROC_IDX } else { slots().find(|&i| owns(i))? };
-        Some(&raw mut (*tasks)[slot])
+        Some((slot, &raw mut (*tasks)[slot]))
     }
 }
 
@@ -60,7 +62,7 @@ unsafe fn current() -> *mut Task { unsafe { &raw mut (*(&raw mut SCHED)).tasks[C
 pub unsafe fn fault_in(addr: u64) -> bool {
     if !(BASE..LIMIT).contains(&addr) { return false; }
     unsafe {
-        let Some(task) = active() else { return false };
+        let Some((slot, task)) = active() else { return false };
         let Some(region) = (*task).mmap.find(addr).filter(|r| r.access.any) else { return false };
         let page = addr & !(PAGE - 1);
         let kind = |shared| match (shared, region.access.write) {
@@ -72,11 +74,12 @@ pub unsafe fn fault_in(addr: u64) -> bool {
 
         match region.backing_at(page) {
             Backing::Anonymous => {
-                let Some(frame) = new_frame() else { return false };
+                let Some(frame) = new_frame(slot) else { return false };
                 if !map(page, frame, PageKind::Private) { pa::release_frame(frame); return false; }
                 true
             }
             Backing::Memory { id, page: index, shared } => {
+                limits::take_page(slot);
                 let Ok(Some(frame)) = kobj::page_frame(id, index) else { return false };
                 pa::hold_frame(frame);
                 if !map(page, frame, kind(shared)) { pa::release_frame(frame); return false; }
@@ -111,7 +114,8 @@ unsafe fn load(file: i32, inode: u32, index: u64) -> bool {
         let first = index - index % READ_AHEAD;
         for page in index..(first + READ_AHEAD).min(pages) {
             if page_cache::get(inode, page).is_some() { continue; }
-            let Some(frame) = new_frame() else { break };
+            limits::make_room();
+            let Some(frame) = pa::alloc_frame() else { break };
             if ext2::read_at(file, page * PAGE, pa::frame_bytes(frame)) < 0 {
                 pa::release_frame(frame);
                 break;

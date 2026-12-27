@@ -481,8 +481,8 @@ impl Settings {
             Cmd::Launch(i)      => return Action::Launch(i),
             Cmd::End(pid)       => { unsafe { scheduler::kill(pid); } }
             Cmd::TestNetwork    => self.probe.start(),
-            Cmd::Restart        => { prefs::save(); shutdown::reboot() }
-            Cmd::Off            => { prefs::save(); shutdown::poweroff() }
+            Cmd::Restart        => { prefs::save(); shutdown::request(true) }
+            Cmd::Off            => { prefs::save(); shutdown::request(false) }
         }
         Action::Redraw
     }

@@ -6,6 +6,7 @@
 *.log
 *.vdi
 *.vmwarevm/
+oxide_os-*-vmware.zip
 .idea/
 .vscode/settings.json
 userspace/bin/

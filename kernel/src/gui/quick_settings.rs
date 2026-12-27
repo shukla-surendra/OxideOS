@@ -73,8 +73,8 @@ impl QuickSettings {
             Part::Toggle(key) => prefs::set(key, !prefs::on(key) as i32),
             Part::Slider      => { self.sliding = true; self.slide(r, mx); }
             Part::Restart | Part::Off if sure != Some(part) => self.sure = Some(part),
-            Part::Restart     => { prefs::save(); shutdown::reboot() }
-            Part::Off         => { prefs::save(); shutdown::poweroff() }
+            Part::Restart     => { prefs::save(); shutdown::request(true) }
+            Part::Off         => { prefs::save(); shutdown::request(false) }
         }
         Outcome::Redraw
     }

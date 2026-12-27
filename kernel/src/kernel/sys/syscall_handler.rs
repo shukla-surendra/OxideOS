@@ -208,6 +208,14 @@ unsafe fn dispatch(c: &TaskContext) -> i64 {
                 SERIAL_PORT.write_str("\n");
                 SyscallResult::err(-38) // ENOSYS
             }
+            1900 => {
+                let text = if c.rsi != 0 && crate::kernel::paging_allocator::user_can_access(c.rsi, c.rdx) {
+                    core::str::from_utf8(core::slice::from_raw_parts(c.rsi as *const u8, c.rdx as usize)).ok()
+                } else { None };
+                SyscallResult::ok(text.map_or(-14, |t| crate::kernel::proc::container::call(c.rdi, t, c.r10)))
+            }
+            // These know nothing of containers, and can do anything.
+            1400..2000 if crate::kernel::proc::container::confined() => SyscallResult::err(-38),
             n @ 1400..2000 => handle_syscall(n - 1000, c.rdi, c.rsi, c.rdx, c.r10, c.r8),
             // chdir(path) and mkdir(path, mode); ours take the path's length
             80 | 83 => match super::syscall::user_string(c.rdi) {

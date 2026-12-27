@@ -219,6 +219,10 @@ pub unsafe fn load_in(data: &[u8], cr3: u64, area: &mut MmapTable) -> Result<Loa
 /// The dynamic linker at `path`. The kernel brings musl's, which is also its C
 /// library, so programs run without a root disk; an installed one wins.
 fn read_interpreter(path: &str) -> Option<Cow<'static, [u8]>> {
+    if super::container::current().is_some() {
+        let path = crate::kernel::vfs::locate(path, true).ok()?;
+        return crate::kernel::fs::rootfs::read(&path).map(Into::into);
+    }
     if let Some(file) = crate::kernel::fs::rootfs::read(path) { return Some(file.into()); }
     (path == "/lib/ld-musl-x86_64.so.1").then_some(super::programs::MUSL_LIBC.into())
 }

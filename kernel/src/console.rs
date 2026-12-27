@@ -24,6 +24,7 @@ pub unsafe fn run() -> ! {
     }
 
     let mut shell_pid = unsafe { spawn_shell() };
+    crate::kernel::proc::container::start_at_boot();
 
     loop {
         unsafe { keyboard::poll(); }
@@ -43,13 +44,14 @@ pub unsafe fn run() -> ! {
         }
 
         if let Some((pid, _exit_code)) = unsafe { scheduler::tick() } {
-            if Some(pid) == shell_pid {
+            if Some(pid) == shell_pid && !crate::kernel::shutdown::is_ending() {
                 unsafe { SERIAL_PORT.write_str("\n[console] shell exited — restarting\n"); }
                 shell_pid = unsafe { spawn_shell() };
             }
         }
 
         scheduler::output_drain(|_| {});
+        crate::kernel::shutdown::poll();
 
         unsafe { net::poll(); }
         if !scheduler::has_more_to_run() { cpu::wait_for_interrupt(); }
@@ -74,12 +76,12 @@ unsafe fn spawn_shell() -> Option<Pid> {
     }
 }
 
-/// With a single console every live non-shell task is effectively in the
-/// foreground, so Ctrl+C interrupts all of them and leaves the shell alone.
+/// Ctrl+C interrupts what was started here, but not the shell, nor what has a
+/// session of its own: containers in the background, logins over the network.
 unsafe fn interrupt_foreground(shell_pid: Option<Pid>) {
     for task in scheduler::task_infos().iter() {
         let alive = !matches!(task.state, TaskState::Empty | TaskState::Dead(_));
-        if alive && task.pid != 0 && Some(task.pid) != shell_pid {
+        if alive && task.pid != 0 && Some(task.pid) != shell_pid && scheduler::session(task.pid) == 0 {
             unsafe { scheduler::send_signal(task.pid, scheduler::SIGINT); }
         }
     }

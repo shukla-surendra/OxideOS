@@ -8,9 +8,7 @@
 
 extern crate alloc;
 
-mod archive;
 mod disk;
-mod files;
 mod index;
 mod trust;
 mod version;
@@ -21,8 +19,8 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use oxide_rt::{self as rt, print, println};
 
-use archive::{Tar, Unpack};
-use files::{CREATE, File};
+use oxide_archive::archive::{self, Tar, Unpack};
+use oxide_archive::files::{self, CREATE, File};
 use index::{Need, Package, Solver};
 
 const USAGE: &str = "\
@@ -37,7 +35,31 @@ pkg - install Linux programs from Alpine's repositories
   pkg info <name>        describe a package
   pkg files <name>       list the files of an installed package
 
+  pkg install firefox    the Firefox browser, with fonts and icons
+  pkg install netsurf    the NetSurf browser, small and quick
+
 The repositories are in /etc/apk/repositories.";
+
+/// Programs that need more than their package says. The short name stands for
+/// all of it; `firefox=161.0.1-r0` still means the package of that name.
+struct Bundle {
+    name: &'static str,
+    /// The program's own package first.
+    packages: &'static [&'static str],
+    /// A short name for the command: where the link is, and what it leads to.
+    link: Option<(&'static str, &'static str)>,
+    /// The command that starts it.
+    start: &'static str,
+}
+
+const BUNDLES: &[Bundle] = &[
+    // The long-term release is the one that was tested here.
+    Bundle { name: "firefox", packages: &["firefox-esr", "adwaita-icon-theme", "font-cantarell"], link: Some(("/usr/bin/firefox", "firefox-esr")), start: "firefox" },
+    // `netsurf` is the one built into the kernel, where there is one.
+    Bundle { name: "netsurf", packages: &["netsurf", "adwaita-icon-theme", "font-cantarell"], link: None, start: "netsurf-gtk3" },
+];
+
+fn bundle(name: &str) -> Option<&'static Bundle> { BUNDLES.iter().find(|b| b.name == name) }
 
 const REPOSITORIES: &str = "/etc/apk/repositories";
 const MIRROR: &str = "dl-cdn.alpinelinux.org/alpine";
@@ -182,6 +204,20 @@ fn records(installed: &[Package]) -> BTreeMap<String, String> {
 }
 
 fn install(names: &[&str], upgrade: bool) -> Result<(), String> {
+    // The first time there are no lists yet.
+    if load_lists().is_err() { update()?; }
+    let bundles: Vec<&Bundle> = names.iter().filter_map(|n| bundle(n)).collect();
+    for b in &bundles { println!("{} is these packages: {}", b.name, b.packages.join(" ")); }
+    let all: Vec<&str> = names.iter().flat_map(|n| match bundle(n) { Some(b) => b.packages.to_vec(), None => alloc::vec![*n] }).collect();
+    install_packages(&all, upgrade)?;
+    for (link, target) in bundles.iter().filter_map(|b| b.link) {
+        if !files::exists(link) { files::symlink(target, link)?; }
+    }
+    for b in bundles { println!("Start it from a window of the desktop: {}", b.start); }
+    Ok(())
+}
+
+fn install_packages(names: &[&str], upgrade: bool) -> Result<(), String> {
     let (lists, installed) = (load_lists()?, files::read_text(disk::INSTALLED)?);
     let all = parse_lists(&lists, &installed);
     let mut wanted = world()?;
@@ -218,9 +254,35 @@ fn install(names: &[&str], upgrade: bool) -> Result<(), String> {
     for path in downloaded { rt::unlink(&path); }
     result?;
     if !upgrade { save_world(wanted)?; }
+    make_caches(&changes);
     rt::sync();
     println!("Done.");
     Ok(())
+}
+
+/// Setup scripts are not run, but graphical programs need these files, which are
+/// made of what several packages have: kinds of files, picture formats, settings.
+const CACHES: [(&str, &str, &[&str]); 3] = [
+    ("/usr/share/mime/packages", "/usr/bin/update-mime-database", &["/usr/share/mime"]),
+    ("/usr/lib/gdk-pixbuf-2.0", "/usr/bin/gdk-pixbuf-query-loaders", &["--update-cache"]),
+    ("/usr/share/glib-2.0/schemas", "/usr/bin/glib-compile-schemas", &["/usr/share/glib-2.0/schemas"]),
+];
+
+/// Make those anew that a changed package has something for.
+fn make_caches(changes: &[Change]) {
+    let Ok(text) = files::read_text(disk::INSTALLED) else { return };
+    let installed = parse_lists(&[], &text);
+    let new: Vec<_> = installed.iter().filter(|p| changes.iter().any(|(c, _)| c.name == p.name)).flat_map(|p| disk::listing(p.record)).collect();
+    for (dir, program, args) in CACHES {
+        if !files::exists(program) || !new.iter().any(|f| f.path.starts_with(dir) || f.path == program) { continue; }
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let status = match rt::fork() {
+            0 => { rt::exec_argv(program, &args); rt::exit(127) }
+            pid if pid > 0 => rt::waitpid(pid as u32),
+            _ => -1,
+        };
+        if status != 0 { println!("  {program} failed; some programs may lack pictures or settings"); }
+    }
 }
 
 type Change<'a, 'b> = (&'b Package<'a>, Option<&'b Package<'a>>);
@@ -252,8 +314,17 @@ fn put_on_disk(changes: &[Change], ready: &[(String, Vec<String>, u64)], all: &[
 fn remove(names: &[&str]) -> Result<(), String> {
     let text = files::read_text(disk::INSTALLED)?;
     let installed = parse_lists(&[], &text);
-    if let Some(n) = names.iter().find(|n| !installed.iter().any(|p| p.name == **n)) { return Err(format!("{n} is not installed")); }
     let mut wanted = world()?;
+    let bundles: Vec<&Bundle> = names.iter().filter_map(|n| bundle(n)).filter(|b| installed.iter().any(|p| p.name == b.packages[0])).collect();
+    // Fonts and icons stay while another of these programs uses them.
+    let shared = |name: &str| BUNDLES.iter().any(|b| !names.contains(&b.name) && !names.contains(&b.packages[0])
+        && b.packages[1..].contains(&name) && wanted.iter().any(|w| w == b.packages[0]));
+    let all: Vec<&str> = names.iter().flat_map(|n| match bundles.iter().find(|b| b.name == *n) {
+        Some(b) => b.packages.iter().copied().filter(|p| installed.iter().any(|i| i.name == *p) && !shared(p)).collect(),
+        None => alloc::vec![*n],
+    }).collect();
+    let names = &all[..];
+    if let Some(n) = names.iter().find(|n| !installed.iter().any(|p| p.name == **n)) { return Err(format!("{n} is not installed")); }
     wanted.retain(|w| !names.contains(&Need::parse(w).name));
     let roots: Vec<&str> = wanted.iter().map(|w| w.as_str()).collect();
     let gone = index::unneeded(&installed, &roots);
@@ -265,6 +336,7 @@ fn remove(names: &[&str]) -> Result<(), String> {
         for m in disk::remove(p, &|path| owners.get(path).is_some_and(|o| *o != p.name)) { println!("  {m}"); }
         disk::save(&mut saved, p.name, None)?;
     }
+    for (link, _) in bundles.iter().filter(|b| gone.iter().any(|p| p.name == b.packages[0])).filter_map(|b| b.link) { rt::unlink(link); }
     for n in names.iter().filter(|n| !gone.iter().any(|p| p.name == **n)) {
         println!("{n} stays: other packages need it");
     }

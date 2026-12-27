@@ -1,0 +1,17 @@
+[package]
+name = "oci"
+version = "0.1.0"
+edition = "2024"
+description = "Gets container images from registries and runs them"
+
+[[bin]]
+name = "oci"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+oxide-rt      = { path = "../oxide-rt" }
+oxide-net     = { path = "../oxide-net" }
+oxide-archive = { path = "../oxide-archive" }
+serde_json    = { version = "1", default-features = false, features = ["alloc"] }
+sha2          = { version = "0.10", default-features = false, features = ["oid"] }

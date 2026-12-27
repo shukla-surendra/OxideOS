@@ -71,13 +71,18 @@ unsafe fn fill(cr3: u64, code: &[u8], args: &[&[u8]], env: &[&[u8]]) -> Result<I
     const AT_EUID:   u64 = 12;
     const AT_GID:    u64 = 13;
     const AT_EGID:   u64 = 14;
-    const USER:      u64 = 1000; // what getuid and getgid say
+    let (uid, gid) = super::container::ids();
+    let (uid, gid) = (uid as u64, gid as u64);
     program.aux.extend([
-        (AT_PAGESZ, PAGE_SIZE as u64), (AT_UID, USER), (AT_EUID, USER), (AT_GID, USER), (AT_EGID, USER),
+        (AT_PAGESZ, PAGE_SIZE as u64), (AT_UID, uid), (AT_EUID, uid), (AT_GID, gid), (AT_EGID, gid),
     ]);
     let mut random = [0u8; 16];
     let random = crate::kernel::random::fill(&mut random).then_some(random);
-    let (rsp, stack) = initial_stack(args, env, program.aux, random).ok_or(LoadError::TooManyArguments)?;
+    // glibc's dynamic linker needs the stack that the ABI promises: a multiple
+    // of 16. Our own older programs start as if they had been called.
+    const AT_BASE: u64 = 7;
+    let called = !program.aux.iter().any(|a| a.0 == AT_BASE) && super::container::current().is_none();
+    let (rsp, stack) = initial_stack(args, env, program.aux, random, called).ok_or(LoadError::TooManyArguments)?;
     unsafe { pa::copy_to_region_in(cr3, rsp, &stack); }
     Ok(Image { cr3, entry: program.start, rsp, mmap })
 }
@@ -89,7 +94,7 @@ unsafe fn fill(cr3: u64, code: &[u8], args: &[&[u8]], env: &[&[u8]]) -> Result<I
 ///   auxiliary vector: (type, value) pairs, ended by (0, 0)
 ///   16 random bytes, if there are any, then the NUL-terminated strings
 fn initial_stack(
-    args: &[&[u8]], env: &[&[u8]], mut aux: Vec<(u64, u64)>, random: Option<[u8; 16]>,
+    args: &[&[u8]], env: &[&[u8]], mut aux: Vec<(u64, u64)>, random: Option<[u8; 16]>, called: bool,
 ) -> Option<(u64, Vec<u8>)> {
     const AT_RANDOM: u64 = 25;
     if random.is_some() { aux.push((AT_RANDOM, 0)); } // its address follows
@@ -99,8 +104,7 @@ fn initial_stack(
     let strings = args.iter().chain(env).map(|s| s.len() + 1).sum::<usize>();
     let used    = words * 8 + random.len() + strings;
     if used > MAX_STRINGS { return None; }
-    // Programs start as if they had been called: 8 below a multiple of 16.
-    let total = used.next_multiple_of(16) + 8;
+    let total = used.next_multiple_of(16) + if called { 8 } else { 0 };
     let rsp   = USER_STACK_TOP - total as u64;
 
     if let Some(last) = aux.last_mut().filter(|a| a.0 == AT_RANDOM) { last.1 = rsp + words as u64 * 8; }

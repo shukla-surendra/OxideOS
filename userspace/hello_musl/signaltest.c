@@ -285,6 +285,28 @@ static void direction(void)
     } while (!failures && now.tv_sec - start.tv_sec < 2);
 }
 
+/* Several processes that all start others and wait for them: none may lose one. */
+static void many_children(void)
+{
+    pid_t by[60]; /* more than ran before: it went wrong when the table of processes grew */
+    int status;
+    signal(SIGCHLD, SIG_DFL);
+    for (int i = 0; i < 60; i++) if (!(by[i] = fork())) {
+        int bad = 0;
+        for (int round = 0; round < 8; round++) {
+            pid_t a = fork();
+            if (!a) _exit(3);
+            pid_t b = fork();
+            if (!b) _exit(4);
+            usleep(1000 * ((round + i) % 4)); /* they have ended, and wait to be asked */
+            bad += waitpid(b, &status, 0) != b || WEXITSTATUS(status) != 4;
+            bad += waitpid(a, &status, 0) != a || WEXITSTATUS(status) != 3;
+        }
+        _exit(bad);
+    }
+    for (int i = 0; i < 60; i++) CHECK(waitpid(by[i], &status, 0) == by[i] && status == 0);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1) return child();
@@ -297,6 +319,7 @@ int main(int argc, char **argv)
     RUN(through_exec("/bin/signaltest"));
     RUN(threads());
     RUN(direction());
+    RUN(many_children());
     puts(failures ? "signaltest: FAILED" : "signaltest: ALL OK");
     return failures != 0;
 }

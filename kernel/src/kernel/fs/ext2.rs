@@ -53,6 +53,9 @@ const RO_COMPAT_LARGE_FILE:   u32 = 0x2;
 
 /// i_flags: directory has a hash index
 const INDEX_FL: u32 = 0x1000;
+/// i_flags: several places share the file, and whoever wants to change it gets
+/// a copy (see `files::own`). Linux gives this flag no meaning.
+const SHARED_FL: u32 = 0x2;
 
 // Inode type bits in i_mode
 const S_IFREG: u16 = 0x8000;
@@ -1562,6 +1565,18 @@ pub unsafe fn fchmod(fd: i32, mode: u16) -> i64 {
 
 pub unsafe fn fchown(fd: i32, uid: u32, gid: u32) -> i64 {
     unsafe { edit_open(fd, |i| i.set_owner(uid, gid)) }
+}
+
+/// Mark an open file as shared.
+pub unsafe fn share(fd: i32) -> i64 {
+    unsafe { edit_open(fd, |i| i.flags |= SHARED_FL) }
+}
+
+pub unsafe fn is_shared(path: &[u8]) -> bool {
+    let Some(state) = (unsafe { mounted() }) else { return false };
+    let ino = unsafe { lookup_path(state, strip_ext2_prefix(path)) };
+    let mut inode = Inode::zero();
+    ino != 0 && unsafe { read_inode(state, ino, &mut inode) } && inode.is_file() && inode.flags & SHARED_FL != 0
 }
 
 pub unsafe fn fset_times(fd: i32, atime: Option<u32>, mtime: Option<u32>) -> i64 {
