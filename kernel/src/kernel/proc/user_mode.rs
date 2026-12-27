@@ -37,7 +37,39 @@ impl TaskContext {
             rip:0, cs:0, rflags:0, rsp:0, ss:0,
         }
     }
+
+    // For code that is the same on all processors; ARM has these functions too.
+
+    /// Where the program goes on, and its stack.
+    pub fn pc(&self) -> u64 { self.rip }
+    pub fn stack(&self) -> u64 { self.rsp }
+    pub fn set_stack(&mut self, sp: u64) { self.rsp = sp; }
+    /// The number of the system call it makes. Gone once the result is set.
+    pub fn call_number(&self) -> u64 { self.rax }
+    /// Is it poll, select, epoll_wait or a relative of them?
+    pub fn waits_for_many(&self) -> bool { matches!(self.rax, 7 | 23 | 232 | 270 | 271 | 281) }
+    /// What it passes, counted from 0.
+    pub fn arg(&self, n: usize) -> u64 { [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9][n] }
+    pub fn set_result(&mut self, value: i64) { self.rax = value as u64; }
+    /// Go back to the instruction that made the call: `syscall` and `int 0x80`
+    /// have 2 bytes. And past it again.
+    pub fn repeat_call(&mut self) { self.rip -= 2; }
+    pub fn skip_call(&mut self) { self.rip += 2; }
 }
+
+/// Load the bases of FS (the thread-local storage) and GS of a task.
+pub unsafe fn set_segment_bases(fs: u64, gs: u64) {
+    for (msr, base) in [(0xC000_0100u32, fs), (0xC000_0101, gs)] {
+        unsafe {
+            asm!("wrmsr", in("ecx") msr, in("eax") base as u32, in("edx") (base >> 32) as u32,
+                options(nostack, nomem));
+        }
+    }
+}
+
+/// The base of the running task's thread-local storage; `known` is what it last
+/// told us. Here it can only change it by a system call; on ARM by itself.
+pub fn thread_base(known: u64) -> u64 { known }
 
 /// Saved syscall-entry context for the currently executing syscall.
 /// Set by handle_system_call() before dispatching; used by sleep to yield.

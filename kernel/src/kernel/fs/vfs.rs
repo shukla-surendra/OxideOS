@@ -391,12 +391,36 @@ pub enum StatKind { File = 0, Directory = 1, Device = 2 }
 #[repr(C)]
 pub struct FileStat { pub size: u64, pub kind: u32, pub _pad: u32 }
 
+/// `struct stat`, which is another one on each processor. Our own programs use it, too.
+#[cfg(target_arch = "aarch64")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct LinuxStat {
-    pub st_dev: u64, pub st_ino: u64, pub st_nlink: u64,
+    pub st_dev: u64, pub st_ino: u64,
+    pub st_mode: u32, pub st_nlink: Links, pub st_uid: u32, pub st_gid: u32,
+    pub st_rdev: u64, pub __pad1: u64, pub st_size: i64, pub st_blksize: BlockSize, pub __pad2: i32, pub st_blocks: i64,
+    pub st_atime: i64, pub st_atime_ns: i64,
+    pub st_mtime: i64, pub st_mtime_ns: i64,
+    pub st_ctime: i64, pub st_ctime_ns: i64,
+    pub __unused: [u32; 2],
+}
+#[cfg(target_arch = "aarch64")]
+type Links = u32;
+#[cfg(target_arch = "aarch64")]
+type BlockSize = i32;
+#[cfg(target_arch = "x86_64")]
+type Links = u64;
+#[cfg(target_arch = "x86_64")]
+type BlockSize = i64;
+const _: () = assert!(size_of::<LinuxStat>() == if cfg!(target_arch = "aarch64") { 128 } else { 144 });
+
+#[cfg(target_arch = "x86_64")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LinuxStat {
+    pub st_dev: u64, pub st_ino: u64, pub st_nlink: Links,
     pub st_mode: u32, pub st_uid: u32, pub st_gid: u32, pub __pad0: u32,
-    pub st_rdev: u64, pub st_size: i64, pub st_blksize: i64, pub st_blocks: i64,
+    pub st_rdev: u64, pub st_size: i64, pub st_blksize: BlockSize, pub st_blocks: i64,
     pub st_atime: i64, pub st_atime_ns: i64,
     pub st_mtime: i64, pub st_mtime_ns: i64,
     pub st_ctime: i64, pub st_ctime_ns: i64,
@@ -448,7 +472,7 @@ impl LinuxStat {
     }
     pub fn from_ext2(st: &crate::kernel::ext2::Stat) -> Self {
         let mut s = Self::zeroed();
-        s.st_dev = 2; s.st_ino = st.ino as u64; s.st_nlink = st.links as u64;
+        s.st_dev = 2; s.st_ino = st.ino as u64; s.st_nlink = st.links as Links;
         s.st_mode = st.mode as u32; s.st_uid = st.uid as u32; s.st_gid = st.gid as u32;
         s.st_size = st.size as i64; s.st_blksize = 4096; s.st_blocks = st.blocks as i64;
         s.st_atime = st.atime as i64; s.st_mtime = st.mtime as i64; s.st_ctime = st.ctime as i64;

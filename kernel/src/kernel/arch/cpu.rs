@@ -104,6 +104,30 @@ pub fn spin_hint() {
     }
 }
 
+/// Everything written to memory so far is there before a device hears of what is
+/// written to its registers next, and what it wrote is read after its "ready".
+#[inline(always)]
+pub fn device_fence() {
+    // x86 keeps this order itself; only the compiler has to.
+    #[cfg(target_arch = "x86_64")]
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    #[cfg(target_arch = "aarch64")]
+    unsafe { asm!("dmb osh", options(nostack, preserves_flags)); }
+}
+
+/// A counter that runs all the time, at a constant speed.
+#[inline(always)]
+pub fn cycles() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    return unsafe { core::arch::x86_64::_rdtsc() };
+    #[cfg(target_arch = "aarch64")]
+    {
+        let count: u64;
+        unsafe { asm!("mrs {}, cntvct_el0", out(reg) count, options(nostack, nomem, preserves_flags)); }
+        count
+    }
+}
+
 /// Mask interrupts and halt forever.  Terminal state for panics and
 /// unrecoverable errors.
 pub fn halt_forever() -> ! {

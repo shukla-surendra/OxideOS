@@ -70,11 +70,11 @@ on AAVMF — same boot protocol as x86-64. Detail in [docs/arm/](arm/README.md).
 | Framebuffer GUI desktop — ramfb; compositor and window manager run unchanged | ✅ |
 | Heap: bump allocator over the Limine memory map | ✅ |
 | GICv2 + generic timer IRQ at 100 Hz — kernel idles in `wfi`, no more event-stream stopgap | ✅ |
-| Memory: frame allocator + TTBR0/1 paging (4 KB granule) | 🔜 next |
-| Scheduler context switch | ⏳ |
-| User mode (EL0) + SVC syscalls (Linux aarch64 ABI) | ⏳ |
-| Networking: virtio-net | ⏳ |
-| Userspace programs built for aarch64 | ⏳ |
+| Memory: frame allocator + TTBR0/1 paging (4 KB granule), shared with x86 | ✅ |
+| Scheduler, files, IPC: shared with x86 | ✅ |
+| User mode (EL0) + SVC syscalls: OxideOS's own calls and those of Linux, tested by `make test-arm` | ✅ |
+| Networking: e1000e | ✅ |
+| Userspace programs built for aarch64; Firefox | ✅ |
 
 ---
 
@@ -251,7 +251,7 @@ Work items:
 - ✅ **Wayland**: graphical Linux programs on the desktop; see
   [wayland.md](wayland.md). 
 - ✅ **Firefox**: Alpine's package runs; see [firefox.md](firefox.md). To make it
-  practical: several cores, sound, and ARM user programs.
+  practical: several cores and sound.
 - **Package manager `opkg`** (P21.2): gzip'd tar packages via `miniz_oxide`,
   install/remove/list, fetched over HTTP (M5's httpd as test server),
   `opkg upgrade` with Limine fallback boot entry (P22.6).
@@ -276,13 +276,13 @@ Ordered feature queue (picks up where the status table above leaves off):
 | Step | Feature | Notes | Doc |
 |------|---------|-------|-----|
 | B1 | ✅ GICv2 + timer IRQ | Done. Unblocked B4/B5 — preemption needs a timer interrupt. `wfe`+event-stream stopgap retired; polled drivers can now move to IRQs incrementally | [05-gic-timer-psci.md](arm/05-gic-timer-psci.md) |
-| B2 | Memory: frame allocator, TTBR0/1 paging | 4 KB granule. Starts as a refactor — `mem/paging_allocator.rs` is x86 descriptor format throughout; only the frame bookkeeping is portable | 06-memory.md |
+| B2 | ✅ Memory: frame allocator, TTBR0/1 paging | Done. `mem/paging_allocator.rs` is shared; what an entry looks like is in `arch/<cpu>/page_table.rs` | [06, part 2](arm/06-first-program-plan.md) |
 | B3 | ✅ Framebuffer GUI desktop | Done ahead of B1–B2: ramfb, and the compositor turned out to be portable Limine-fb code needing no changes | — |
-| B4 | Scheduler context switch | x0–x30/SP/ELR/SPSR save-restore | — |
-| B5 | EL0 user mode + SVC syscalls | Linux **aarch64** syscall numbers (differ from x86-64!) | — |
+| B4 | ✅ Scheduler context switch | Done: scheduler, files, IPC and system calls are shared with x86 | [06, part 4](arm/06-first-program-plan.md) |
+| B5 | EL0 user mode + SVC syscalls | ✅ Done, with signal handlers and the calls of Linux, whose **aarch64** numbers are translated | [07](arm/07-linux-programs.md) |
 | B6 | ✅ virtio-blk + FAT16 (ext2 pending) | Done ahead of B1–B5: polled virtio-mmio, real FAT/MBR/diskfs stack reused | [04-virtio-blk.md](arm/04-virtio-blk.md) |
-| B7 | virtio-net + smoltcp | smoltcp is arch-independent | — |
-| B8 | aarch64 userspace builds | oxide-rt SVC stubs; rebuild coreutils/sh; musl aarch64 | — |
+| B7 | ✅ Network | Done with the e1000 driver instead of virtio-net: VMware Fusion has such a card | [07](arm/07-linux-programs.md) |
+| B8 | ✅ aarch64 userspace builds | Done | [07](arm/07-linux-programs.md) |
 
 **End state:** the Track A milestones apply to both architectures — the
 acceptance tests for M1–M5 should pass identically under
@@ -299,7 +299,7 @@ clipboard/login work from Track A is portable and lands on ARM for free.
 
 ```
 NOW        M1  Persistence (ext2 write, block cache, links)      ← 🔥
-           B2  ARM memory (frame allocator + paging)             ← 🔥 (parallel)
+           B2  ARM memory (frame allocator + paging)             ← ✅ done
 NEXT       M2  Truthful procfs/ps/top          B4     ARM scheduler (B1 unblocked it)
            M3  Clipboard, protocol v2, fonts   B4–B5  ARM sched + EL0
 THEN       M4  Login & permissions (needs M1)

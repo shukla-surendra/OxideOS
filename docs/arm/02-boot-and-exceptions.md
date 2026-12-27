@@ -1,5 +1,8 @@
 # 02 — aarch64 boot, exception vectors, serial console
 
+> Since then the kernel has its own entry code and stack (`SP_EL1`), and exceptions save
+> all registers and return: see part 1 of [06](06-first-program-plan.md).
+
 Status: **done** (boots to serial + framebuffer test pattern on QEMU virt).
 
 ## What was built

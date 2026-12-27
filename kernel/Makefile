@@ -17,6 +17,11 @@ ifeq ($(RUST_TARGET),)
 	ifeq ($(KARCH),riscv64)
     	override RUST_TARGET := riscv64gc-unknown-none-elf
 	endif
+    # The compiler must not use the vector registers in the kernel: they are
+    # those of the running program.
+    ifeq ($(KARCH),aarch64)
+        override RUST_TARGET := aarch64-unknown-none-softfloat
+    endif
 endif
 
 ifeq ($(RUST_PROFILE),)
@@ -28,6 +33,11 @@ endif
 $(call USER_VARIABLE,GUI,1)
 ifeq ($(GUI),0)
     override CARGO_FEATURES := --no-default-features
+endif
+# PROGRAM_TESTS=1, for ARM: a kernel that runs its test programs at the start.
+$(call USER_VARIABLE,PROGRAM_TESTS,0)
+ifeq ($(PROGRAM_TESTS),1)
+    override CARGO_FEATURES += --features program-tests
 endif
 
 override RUST_PROFILE_SUBDIR := $(RUST_PROFILE)

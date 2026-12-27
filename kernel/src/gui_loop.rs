@@ -94,8 +94,14 @@ pub unsafe fn run_gui_with_mouse(g: &Graphics) {
     unsafe { gui_proc::init(wm(), g); }
     unsafe { crate::kernel::serial::SERIAL_PORT.write_str("Desktop ready\n"); }
 
-    #[cfg(has_bash)]
+    #[cfg(all(has_bash, target_arch = "x86_64"))]
     { let _ = unsafe { scheduler::spawn(programs::BASH, "bash") }; }
+
+    #[cfg(all(target_arch = "aarch64", feature = "program-tests"))]
+    {
+        let (text, bad) = unsafe { crate::kernel::arch::aarch64::program_tests::run() };
+        d.toasts.push("Test programs", &text, bad);
+    }
 
     d.run()
 }
@@ -106,7 +112,6 @@ impl Desktop<'_> {
         let mut wayland: Option<scheduler::Pid> = None;
         let mut wayland_start = unsafe { timer::get_ticks() };
         let mut pointer = gui_proc::Pointer::new();
-        #[cfg(target_arch = "x86_64")]
         crate::kernel::proc::container::start_at_boot();
 
         let mut cursor_drawn: Option<(i64, i64)> = None;

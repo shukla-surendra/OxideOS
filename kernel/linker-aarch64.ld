@@ -1,14 +1,15 @@
 /* Tell the linker that we want an aarch64 ELF64 output file */
 OUTPUT_FORMAT(elf64-littleaarch64)
 
-/* We want the symbol kmain to be our entry point */
-ENTRY(kmain)
+/* Sets up the stack and goes to kmain; see arch/aarch64/cpu_setup.rs */
+ENTRY(aarch64_start)
 
 /* Define the program headers we want so the bootloader gives us the right */
 /* MMU permissions; this also allows us to exert more control over the linking */
 /* process. */
 PHDRS
 {
+    stack   PT_LOAD FLAGS(6); /* read and write */
     text    PT_LOAD;
     rodata  PT_LOAD;
     data    PT_LOAD;
@@ -21,6 +22,14 @@ SECTIONS
     /* Any address in this region will do, but often 0xffffffff80000000 is chosen as */
     /* that is the beginning of the region. */
     . = 0xffffffff80000000;
+
+    /* First, so that nothing is mapped below: the kernel's stack must not be able */
+    /* to overflow into anything. Takes no room in the file. */
+    .kernel_stack (NOLOAD) : {
+        KEEP(*(.kernel_stack))
+    } :stack
+
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
 
     .text : {
         *(.text .text.*)

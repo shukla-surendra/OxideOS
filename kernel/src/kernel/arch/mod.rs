@@ -16,7 +16,9 @@ pub mod cpu;
 #[cfg(target_arch = "x86_64")]
 pub mod x86_64;
 #[cfg(target_arch = "x86_64")]
-pub use x86_64::{gdt, idt, interrupts, interrupts_asm};
+pub use x86_64::{fpu, gdt, idt, interrupts, interrupts_asm, page_table, power, signal_frame};
 
 #[cfg(target_arch = "aarch64")]
 pub mod aarch64;
+#[cfg(target_arch = "aarch64")]
+pub use aarch64::{fpu, page_table, power, signal_frame};

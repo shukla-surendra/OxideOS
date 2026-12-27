@@ -13,7 +13,7 @@ use crate::kernel::fs::{rootfs, EACCES, EEXIST, EINVAL, EISDIR, ENOENT, ENOTDIR,
 use crate::kernel::fs::ramfs::{FdBackend, FdEntry};
 use crate::kernel::kobj;
 use crate::kernel::proc::container;
-use crate::kernel::user_mode::TaskContext;
+use super::linux_entry::Call;
 use crate::kernel::vfs::{self, LinuxStat, Resolved, S_IFDIR, S_IFREG};
 
 const EPERM:      i64 = -1;
@@ -57,14 +57,14 @@ fn dir(fd: u64) -> Dir { if fd as i32 == -100 { None } else { Some(fd as i32) } 
 /// Make the call `c` asks for. `None`: it is not one of these.
 ///
 /// Must run in the calling program's address space.
-pub unsafe fn call(c: &TaskContext) -> Option<i64> {
-    let (a, b, d, e, f) = (c.rdi, c.rsi, c.rdx, c.r10, c.r8);
+pub unsafe fn call(c: &Call) -> Option<i64> {
+    let (a, b, d, e, f) = (c.arg(0), c.arg(1), c.arg(2), c.arg(3), c.arg(4));
     let path = |ptr: u64| unsafe { user_string(ptr) };
     let nofollow = |flags: u64| flags & AT_SYMLINK_NOFOLLOW == 0;
     macro_rules! with { ($ptr:expr, |$p:ident| $body:expr) => {
         match path($ptr) { Some($p) => $body, None => EFAULT }
     } }
-    let result = match c.rax {
+    let result = match c.call_number() {
         2   => with!(a, |p| open_at(None, p, b as u32, d as u32)),
         85  => with!(a, |p| open_at(None, p, O_CREAT | O_WRONLY | O_TRUNC, b as u32)), // creat
         95  => set_umask(a as u32),
@@ -72,7 +72,10 @@ pub unsafe fn call(c: &TaskContext) -> Option<i64> {
         4   => with!(a, |p| stat_at(None, p, b, true)),
         6   => with!(a, |p| stat_at(None, p, b, false)),
         262 => with!(b, |p| if p.is_empty() && e & AT_EMPTY_PATH != 0 {
-            match dir(a) { Some(fd) => KernelRuntime.fstat_impl(fd, d), None => stat_at(None, b".", d, true) }
+            match dir(a) { Some(fd) => match unsafe { super::linux::bytes(d, size_of::<LinuxStat>() as u64) } {
+                Ok(_) => KernelRuntime.fstat_impl(fd, d),
+                Err(e) => e,
+            }, None => stat_at(None, b".", d, true) }
         } else { stat_at(dir(a), p, d, nofollow(e)) }),
         332 => with!(b, |p| statx(dir(a), p, d, f)),
         21  => with!(a, |p| access_at(None, p, b, true)),

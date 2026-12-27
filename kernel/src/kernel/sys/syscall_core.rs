@@ -8,7 +8,7 @@ use core::{mem::size_of, ptr, slice};
 
 pub const TIMER_HZ: u64 = 100;
 pub const USER_SPACE_START: u64 = 0x1000;
-pub const KERNEL_SPACE_BASE: u64 = 0xFFFF_8000_0000_0000;
+pub const KERNEL_SPACE_BASE: u64 = crate::kernel::arch::page_table::DIRECT_MAP;
 
 // ── Syscall numbers (Linux x86-64 ABI) ────────────────────────────────────
 //
@@ -1079,6 +1079,7 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
         Syscall::Getcwd        => unsafe { sys_getcwd(runtime, request.arg1, request.arg2) },
         Syscall::Stat          => unsafe { sys_stat(runtime, request.arg1, request.arg2, request.arg3) },
         Syscall::Fstat         => {
+            if let Err(e) = validate_user_range(request.arg2, STAT_SIZE) { return SyscallResult::err(e); }
             let r = runtime.fstat_impl(request.arg1 as i32, request.arg2);
             if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
         }
@@ -1708,7 +1709,7 @@ unsafe fn sys_stat<R: SyscallRuntime>(
 }
 
 /// Size of the Linux x86-64 `struct stat` that stat/lstat/fstat fill in.
-const STAT_SIZE: u64 = 144;
+const STAT_SIZE: u64 = size_of::<crate::kernel::vfs::LinuxStat>() as u64;
 
 /// Turn a runtime return value (negative = errno) into a SyscallResult.
 fn result(r: i64) -> SyscallResult {

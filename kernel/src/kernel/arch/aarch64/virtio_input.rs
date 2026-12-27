@@ -16,9 +16,8 @@
 //!
 //! Registers are reached through the Limine HHDM (base revision 2 maps MMIO;
 //! see docs/arm/02-boot-and-exceptions.md).  Ring/buffer memory comes from
-//! the kernel heap, which lives in the HHDM, so `phys = virt - hhdm_offset`.
+//! `alloc_dma`, which lives in the HHDM, so `phys = virt - hhdm_offset`.
 
-use alloc::alloc::{alloc_zeroed, Layout};
 use alloc::vec::Vec;
 use core::sync::atomic::{fence, Ordering};
 
@@ -84,6 +83,7 @@ const EV_KEY: u16 = 0x01;
 const EV_REL: u16 = 0x02;
 const REL_X: u16 = 0x00;
 const REL_Y: u16 = 0x01;
+const REL_WHEEL: u16 = 0x08;
 const BTN_LEFT: u16 = 0x110;
 const BTN_RIGHT: u16 = 0x111;
 const BTN_MIDDLE: u16 = 0x112;
@@ -216,17 +216,11 @@ unsafe fn init_device(base: u64, version: u32, hhdm: u64) -> Option<InputDev> {
         let used_bytes = 6 + 8 * qsize as u64;
         let ring_total = (used_off + used_bytes + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
 
-        let ring = alloc_zeroed(Layout::from_size_align(ring_total as usize, PAGE_SIZE as usize).ok()?);
-        if ring.is_null() {
-            return None;
-        }
+        let ring = crate::kernel::paging_allocator::alloc_dma(ring_total as usize)? as *mut u8;
         let ring_phys = ring as u64 - hhdm;
 
         // Event buffers: qsize × 8-byte virtio_input_event.
-        let buf = alloc_zeroed(Layout::from_size_align(8 * qsize as usize, 8).ok()?);
-        if buf.is_null() {
-            return None;
-        }
+        let buf = crate::kernel::paging_allocator::alloc_dma(8 * qsize as usize)? as *mut u8;
         let buf_phys = buf as u64 - hhdm;
 
         let desc = ring as *mut VirtqDesc;
@@ -372,6 +366,10 @@ unsafe fn handle_event(etype: u16, code: u16, value: u32) {
     use crate::kernel::interrupts::{MOUSE_CONTROLLER, MOUSE_CURSOR, SCREEN_DIMENSIONS};
 
     match etype {
+        EV_REL if code == REL_WHEEL => unsafe {
+            // It counts up as positive, the desktop down.
+            if let Some(mouse) = (*core::ptr::addr_of_mut!(MOUSE_CONTROLLER)).as_mut() { mouse.turn_wheel((value as i32).saturating_neg()); }
+        },
         EV_KEY => {
             let pressed = value != 0; // 1 = press, 2 = autorepeat
             match code {
@@ -396,7 +394,7 @@ unsafe fn handle_event(etype: u16, code: u16, value: u32) {
                     // evdev Y grows downward; MouseCursor::update expects the
                     // PS/2 convention (positive = up), so flip the sign.
                     REL_Y => cursor.update(0, -d, w, h),
-                    _ => {} // wheel etc. — nothing consumes these yet
+                    _ => {}
                 }
             }
         },

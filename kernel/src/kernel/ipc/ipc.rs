@@ -8,6 +8,8 @@ const MAX_QUEUES: usize = 16;
 pub const MAX_MSG_SIZE: usize = 256;
 const MSG_QUEUE_DEPTH: usize = 64; // enough for a full compositor frame
 
+/// Programs receive it like this.
+#[repr(C)]
 #[derive(Copy, Clone)]
 pub struct Message {
     pub type_id: u32,

@@ -20,7 +20,8 @@ use crate::kernel::paging_allocator as pa;
 use crate::kernel::proc::container;
 use crate::kernel::scheduler::{self, Resume, CURRENT_PROC_IDX, CURRENT_TASK_IDX, SCHED};
 use crate::kernel::timer::get_ticks;
-use crate::kernel::user_mode::{TaskContext, CURRENT_SYSCALL_CTX};
+use super::linux_entry::Call;
+use crate::kernel::user_mode::CURRENT_SYSCALL_CTX;
 
 const EFAULT:       i64 = -14;
 const EMFILE:       i64 = -24;
@@ -38,13 +39,13 @@ const CLOEXEC:  u64 = 0x8_0000;
 /// Make the call `c` asks for. `None`: it is not one of these.
 ///
 /// Must run in the calling program's address space.
-pub unsafe fn call(c: &TaskContext) -> Option<i64> {
+pub unsafe fn call(c: &Call) -> Option<i64> {
     unsafe {
         RESUME = (*(&raw mut SCHED)).tasks[CURRENT_TASK_IDX].resume.take();
-        let (a, b, d, e, f) = (c.rdi, c.rsi, c.rdx, c.r10, c.r8);
+        let (a, b, d, e, f) = (c.arg(0), c.arg(1), c.arg(2), c.arg(3), c.arg(4));
         let fd = a as i32;
-        let forward = || handle_syscall(c.rax, a, b, d, e, f).value;
-        Some(match c.rax {
+        let forward = || handle_syscall(c.call_number(), a, b, d, e, f).value;
+        Some(match c.call_number() {
             // read, write, readv, writev
             0  => receive_into(fd, One(b, d), 0, 0, 0).unwrap_or_else(|| or_wait_for_key(fd, pipe_error(fd, forward()))),
             1  => send_from(fd, One(b, d), 0, 0, 0).unwrap_or_else(|| pipe_error(fd, forward())),
@@ -61,8 +62,8 @@ pub unsafe fn call(c: &TaskContext) -> Option<i64> {
             41 => socket(a, b, d),
             42 => connect(fd, b, d),
             43 => accept(fd, b, d, 0),
-            44 => send_from(fd, One(b, d), e, f, c.r9).unwrap_or(ENOTSOCK),
-            45 => receive_into(fd, One(b, d), e, f, c.r9).unwrap_or(ENOTSOCK),
+            44 => send_from(fd, One(b, d), e, f, c.arg(5)).unwrap_or(ENOTSOCK),
+            45 => receive_into(fd, One(b, d), e, f, c.arg(5)).unwrap_or(ENOTSOCK),
             46 => send_message(fd, b, d),
             47 => receive_message(fd, b, d),
             48 => match unix(fd) {
@@ -73,7 +74,7 @@ pub unsafe fn call(c: &TaskContext) -> Option<i64> {
             },
             49 if internet_socket(fd).is_none() => bind(fd, b, d),
             50 if internet_socket(fd).is_none() => unix(fd).map_or_else(|e| e, |id| kobj::listen(id, (b as i32).clamp(0, 4096) as usize)),
-            51 | 52 => name_of(fd, c.rax == 52, b, d),
+            51 | 52 => name_of(fd, c.call_number() == 52, b, d),
             53 => socket_pair(a, b, d, e),
             54 => set_option(fd, b, d, e, f),
             55 => get_option(fd, b, d, e, f),
@@ -85,9 +86,9 @@ pub unsafe fn call(c: &TaskContext) -> Option<i64> {
             232 | 281 => epoll_wait(fd, b, d as i32, ms(e as i32)),
             233 => epoll_control(fd, b, d as i32, e),
             270 | 271 => {
-                let limit = if c.rax == 270 { f } else { d };
+                let limit = if c.call_number() == 270 { f } else { d };
                 let limit = match limit { 0 => None, _ => match timeout(limit, 1) { Ok(t) => Some(t), Err(e) => return Some(e) } };
-                if c.rax == 270 { select(a, b, d, e, limit) } else { poll(a, b, limit) }
+                if c.call_number() == 270 { select(a, b, d, e, limit) } else { poll(a, b, limit) }
             }
             283 if !matches!(a, 0 | 1 | 7 | 8 | 9) => EINVAL,
             283 => install(kobj::timer(a == 0 || a == 8), b),
@@ -117,7 +118,7 @@ static mut RESUME: Option<Resume> = None;
 fn resumed() -> Option<Resume> {
     unsafe {
         let c = (*(&raw const CURRENT_SYSCALL_CTX)).as_ref()?;
-        (*(&raw const RESUME)).filter(|r| r.rip == c.rip && r.rsp == c.rsp)
+        (*(&raw const RESUME)).filter(|r| r.rip == c.pc() && r.rsp == c.stack())
     }
 }
 
@@ -1063,8 +1064,9 @@ unsafe fn select(count: u64, reads: u64, writes: u64, excepts: u64, ticks: Optio
     ready
 }
 
-/// `struct epoll_event` is packed on x86-64.
-const EPOLL_EVENT: u64 = 12;
+/// Size of `struct epoll_event`, which is packed on x86-64, and where its data is.
+const EPOLL_EVENT: u64 = if cfg!(target_arch = "x86_64") { 12 } else { 16 };
+const EPOLL_DATA:  u64 = EPOLL_EVENT - 8;
 
 unsafe fn epoll_control(fd: i32, operation: u64, target: i32, event: u64) -> i64 {
     let id = match object(fd) { Ok(id) => id, Err(e) => return e };
@@ -1072,9 +1074,9 @@ unsafe fn epoll_control(fd: i32, operation: u64, target: i32, event: u64) -> i64
     let change = match operation { 1 => Change::Add, 2 => Change::Remove, 3 => Change::Modify, _ => return EINVAL };
     let (mut events, mut data) = (0u32, 0u64);
     if change != Change::Remove {
-        match unsafe { get::<[u32; 3]>(event) } {
-            Ok([e, low, high]) => { events = e; data = low as u64 | (high as u64) << 32; }
-            Err(e) => return e,
+        match unsafe { (get(event), get(event.wrapping_add(EPOLL_DATA))) } {
+            (Ok(e), Ok(d)) => (events, data) = (e, d),
+            (Err(e), _) | (_, Err(e)) => return e,
         }
     }
     kobj::epoll_change(id, change, target, on, events, data)
@@ -1089,7 +1091,8 @@ unsafe fn epoll_wait(fd: i32, events: u64, max: i32, ticks: Option<u64>) -> i64 
     let mut found = Vec::new();
     let look_at = kobj::epoll_collect(id, max as usize, &mut found);
     for (i, &(bits, data)) in found.iter().enumerate() {
-        let _ = unsafe { put(events + i as u64 * EPOLL_EVENT, [bits, data as u32, (data >> 32) as u32]) };
+        let at = events + i as u64 * EPOLL_EVENT;
+        let _ = unsafe { put(at, bits).and_then(|_| put(at + EPOLL_DATA, data)) };
     }
     let count = found.len() as i64;
     drop(found);

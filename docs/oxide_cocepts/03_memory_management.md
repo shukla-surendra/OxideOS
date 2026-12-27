@@ -145,13 +145,17 @@ means free.
   is what lets a single physical frame be safely shared by more than one
   page table (see copy-on-write, below).
 
-### Layer 2 — `PageTableManager`: walking and building the tree
+### Layer 2 — walking and building the tree
+
+> This layer is now split: `Entry`, with the bits, is in `arch/<cpu>/page_table.rs`,
+> one for each processor, and `make_entry`, `find_entry` and `map` in
+> `paging_allocator.rs` walk the tables of both.
 
 This is the direct software counterpart to the hardware walk described in
 Part 1.
 
-- `PageTableEntry` is an 8-byte value: physical address in bits 12–51,
-  flags in the low 12 bits and bit 63. `PageTableFlags` defines
+- `Entry` (x86-64) is an 8-byte value: physical address in bits 12–51,
+  flags in the low 12 bits and bit 63. It has methods for
   `PRESENT`, `WRITABLE`, `USER`, `NO_EXECUTE`, plus one OxideOS-specific
   bit: `COW` (bit 9). Bits 9–11 are architecturally ignored by the MMU for
   every paging-structure entry, which makes bit 9 safe to repurpose as a
@@ -210,7 +214,7 @@ page fault or a timer interrupt while running arbitrary user code.
   address to load into CR3.
 - `map_user_region_in` / `unmap_user_region_in` — map or unmap pages in a
   *specific* process's table (identified by its CR3) without touching the
-  currently-loaded CR3, by temporarily pointing the `PageTableManager` at
+  currently-loaded CR3, by walking
   the target table.
 - `free_user_page_table()` — on process exit, walks the user half of the
   table, frees every leaf data frame and every intermediate table frame,

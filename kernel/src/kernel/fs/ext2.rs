@@ -234,20 +234,11 @@ static mut CACHE: Cache = Cache { slots: Vec::new(), clock: 0, dirty: Vec::new()
 fn cache() -> &'static mut Cache { unsafe { &mut *(&raw mut CACHE) } }
 
 /// How many blocks to keep: an eighth of the memory, but no more than 64 MB.
-#[cfg(target_arch = "x86_64")]
 fn cache_size() -> usize { (crate::kernel::paging_allocator::frame_stats().1 / 8).clamp(64, 16384) }
-#[cfg(not(target_arch = "x86_64"))]
-fn cache_size() -> usize { 4096 }
 
-#[cfg(target_arch = "x86_64")]
 fn new_page() -> Option<*mut u8> {
     use crate::kernel::paging_allocator as pa;
     pa::alloc_frame().map(|f| pa::frame_bytes(f).as_mut_ptr())
-}
-#[cfg(not(target_arch = "x86_64"))]
-fn new_page() -> Option<*mut u8> {
-    let page: &'static mut [u8] = vec![0u8; MAX_BLOCK].leak();
-    Some(page.as_mut_ptr())
 }
 
 /// Start with an empty cache.
@@ -1370,17 +1361,14 @@ unsafe fn read_inode_at(state: &mut Ext2State, inode_no: u32, offset: u32, more:
 
 // What `mmap` needs of an open file.
 
-#[cfg(target_arch = "x86_64")]
 pub unsafe fn inode_of(fd: i32) -> Option<u32> {
     let state = unsafe { mounted() }?;
     slot_of(state, fd).map(|idx| state.fds[idx].inode_no)
 }
 
-#[cfg(target_arch = "x86_64")]
 pub unsafe fn size_of(fd: i32) -> u64 { unsafe { fstat(fd) }.map_or(0, |s| s.size as u64) }
 
 /// Read at `offset`, which stays apart from where `read_fd` goes on.
-#[cfg(target_arch = "x86_64")]
 pub unsafe fn read_at(fd: i32, offset: u64, buf: &mut [u8]) -> i64 {
     let state = unsafe { &mut *(&raw mut EXT2) };
     let Some(idx) = slot_of(state, fd) else { return EBADF };
@@ -1389,7 +1377,6 @@ pub unsafe fn read_at(fd: i32, offset: u64, buf: &mut [u8]) -> i64 {
 }
 
 /// Write at `offset`, whether or not the file was opened for writing.
-#[cfg(target_arch = "x86_64")]
 pub unsafe fn write_at(fd: i32, offset: u64, buf: &[u8]) -> i64 {
     let state = unsafe { &mut *(&raw mut EXT2) };
     let Some(idx) = slot_of(state, fd) else { return EBADF };

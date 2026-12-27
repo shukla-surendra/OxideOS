@@ -160,8 +160,8 @@ pub unsafe fn init() -> bool {
     pci_dev.enable_bus_mastering();
 
     // Allocate RX ring and TX buffers.
-    let rx_buf: &'static mut [u8; RX_BUF_SIZE] = super::dma_zeroed();
-    let tx_bufs: &'static mut [[u8; TX_BUF_SIZE]; TX_DESC_COUNT] = super::dma_zeroed();
+    let rx_buf: &'static mut [u8; RX_BUF_SIZE] = super::card::dma_zeroed();
+    let tx_bufs: &'static mut [[u8; TX_BUF_SIZE]; TX_DESC_COUNT] = super::card::dma_zeroed();
 
     let mut nic = Rtl8139 {
         io_base,

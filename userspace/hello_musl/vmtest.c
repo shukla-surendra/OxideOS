@@ -33,8 +33,13 @@ struct kernel_statx {
     uint64_t rest[14];
 };
 _Static_assert(sizeof(struct kernel_statx) == 256, "as in the kernel");
+#ifdef __aarch64__
+#define SYS_STATX 291
+#else
+#define SYS_STATX 332
+#endif
 static int kernel_statx(int dir, const char *path, int flags, unsigned mask, struct kernel_statx *to) {
-    return syscall(332, dir, path, flags, mask, to);
+    return syscall(SYS_STATX, dir, path, flags, mask, to);
 }
 
 static volatile int failures; /* also counted right before an expected fault */
@@ -62,6 +67,10 @@ static void reservations(void)
     mid[5] = 1;
     CHECK(mid[5] == 1 && mid[PAGE] == 0);
     CHECK(FAULTS(*(volatile char *)(mid - 1)) && FAULTS(*(volatile char *)(mid + (1 << 20))));
+    /* Closed again, it is closed to system calls, too, and keeps what it has. */
+    CHECK(mprotect(mid, PAGE, PROT_NONE) == 0);
+    CHECK(pipe((int *)mid) == -1 && errno == EFAULT);
+    CHECK(mprotect(mid, PAGE, RW) == 0 && mid[5] == 1);
     CHECK(mmap(mid, PAGE, RW, ANON | MAP_FIXED, -1, 0) == mid && mid[5] == 0);
     CHECK(munmap(p, 64UL << 30) == 0 && FAULTS(*(volatile char *)mid));
 
@@ -70,6 +79,55 @@ static void reservations(void)
     for (unsigned long i = 0; i < 16; i++) lazy[i << 30] = i;
     for (unsigned long i = 0; i < 16; i++) CHECK(lazy[i << 30] == (char)i && lazy[(i << 30) + PAGE] == 0);
     munmap(lazy, 16UL << 30);
+}
+
+/* OxideOS's own calls take the same addresses as those of Linux. A bad one must
+ * not stop the system. */
+static long own_call(long n, long a, long b, long c)
+{
+#ifdef __aarch64__
+    register long x8 asm("x8") = n, r asm("x0") = a, x1 asm("x1") = b, x2 asm("x2") = c;
+    asm volatile("svc #1" : "+r"(r) : "r"(x8), "r"(x1), "r"(x2) : "memory");
+#else
+    long r;
+    asm volatile("int $0x80" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c) : "memory", "rcx", "r8", "r9", "r10", "r11");
+#endif
+    return r;
+}
+static void bad_addresses(void)
+{
+    const long bad[] = { 0x10000000010, 0xFFFF800000100000 };
+    int s = socket(AF_INET, SOCK_STREAM, 0), p[2];
+    CHECK(s >= 0 && pipe(p) == 0 && write(p[1], "12345678", 8) == 8);
+    for (int i = 0; i < 2; i++) {
+        long list[2] = { bad[i], 8 };
+        CHECK(own_call(42, s, bad[i], 16) == -EFAULT);
+        CHECK(own_call(19, p[0], (long)list, 1) == -EFAULT && own_call(20, p[1], (long)list, 1) == -EFAULT);
+        CHECK(own_call(5, p[0], bad[i], 0) < 0 && own_call(63, bad[i], 0, 0) == -EFAULT && own_call(228, 1, bad[i], 0) == -EFAULT);
+        CHECK(syscall(SYS_fstat, p[0], bad[i]) == -1 && syscall(SYS_uname, bad[i]) == -1 && syscall(SYS_readv, p[0], list, 1) == -1);
+    }
+    close(s); close(p[0]); close(p[1]);
+}
+
+/* OxideOS's shared memory stays as it is, whoever ends while using it. */
+static void segment(void)
+{
+    long id = own_call(29, 0x53484D, 3 * 4096, 0);
+    long *at = (long *)own_call(30, id, 0, 0);
+    CHECK(id >= 0 && (long)at > 0);
+    if (id < 0 || (long)at <= 0) return;
+    at[0] = 100; at[512] = 101; at[1024] = 102; at[1] = 0;
+    for (int round = 0; round < 5; round++) {
+        int child = fork();
+        if (!child) { int other = fork(); if (!other) { at[1]++; _exit(0); } waitpid(other, 0, 0); _exit(0); }
+        CHECK(waitpid(child, 0, 0) == child);
+        long *new = mmap(0, 64 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        for (int i = 0; i < 64; i++) new[i * 512] = -1;
+        CHECK(at[0] == 100 && at[512] == 101 && at[1024] == 102);
+        munmap(new, 64 * 4096);
+    }
+    CHECK(at[1] == 5);
+    CHECK(own_call(67, (long)at, 0, 0) == 0 && own_call(67, (long)at, 0, 0) < 0);
 }
 
 static void giving_back(void)
@@ -165,6 +223,7 @@ static void stack(void)
 /* The GS register belongs to the thread; WebAssembly in Firefox needs it. */
 static void *own_gs(void *arg)
 {
+#ifndef __aarch64__
     uint64_t mine[2] = { (uintptr_t)arg, 0 }, seen, base;
     CHECK(syscall(SYS_arch_prctl, 0x1001, mine) == 0);
     for (int i = 0; i < 20; i++) {
@@ -173,6 +232,7 @@ static void *own_gs(void *arg)
         CHECK(seen == (uintptr_t)arg);
     }
     CHECK(syscall(SYS_arch_prctl, 0x1004, &base) == 0 && base == (uintptr_t)mine);
+#endif
     return NULL;
 }
 
@@ -233,6 +293,8 @@ int main(void)
     signal(SIGSEGV, fault);
     signal(SIGBUS, fault);
     RUN(reservations());
+    RUN(bad_addresses());
+    RUN(segment());
     RUN(giving_back());
     RUN(moving());
     RUN(files());

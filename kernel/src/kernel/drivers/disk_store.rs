@@ -17,7 +17,7 @@
 //!
 //! Up to four independent stores can exist, one per ATA disk position.
 
-use super::ata;
+use crate::kernel::ata;
 use crate::kernel::serial::SERIAL_PORT;
 
 // ── Constants ─────────────────────────────────────────────────────────────

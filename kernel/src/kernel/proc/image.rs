@@ -3,11 +3,12 @@
 extern crate alloc;
 use alloc::{vec, vec::Vec};
 
+use crate::kernel::arch::signal_frame::SIGTRAMP_BYTES;
 use crate::kernel::paging_allocator as pa;
 use super::elf_loader::{self, LoadError};
 use super::mmap::{Access, Backing, MmapTable};
 use super::scheduler::{
-    PAGE_SIZE, SIGTRAMP_BYTES, USER_CODE_ADDR, USER_SIGTRAMP, USER_STACK_SIZE, USER_STACK_TOP,
+    PAGE_SIZE, USER_CODE_ADDR, USER_SIGTRAMP, USER_STACK_SIZE, USER_STACK_TOP,
 };
 
 /// Most that arguments and environment may take of the stack.
@@ -71,17 +72,23 @@ unsafe fn fill(cr3: u64, code: &[u8], args: &[&[u8]], env: &[&[u8]]) -> Result<I
     const AT_EUID:   u64 = 12;
     const AT_GID:    u64 = 13;
     const AT_EGID:   u64 = 14;
+    #[cfg(target_arch = "aarch64")]
+    const AT_HWCAP:  u64 = 16;
     let (uid, gid) = super::container::ids();
     let (uid, gid) = (uid as u64, gid as u64);
     program.aux.extend([
         (AT_PAGESZ, PAGE_SIZE as u64), (AT_UID, uid), (AT_EUID, uid), (AT_GID, gid), (AT_EGID, gid),
     ]);
+    // What the CPU can do. On x86 programs ask it themselves.
+    #[cfg(target_arch = "aarch64")]
+    program.aux.push((AT_HWCAP, crate::kernel::arch::fpu::abilities()));
     let mut random = [0u8; 16];
     let random = crate::kernel::random::fill(&mut random).then_some(random);
     // glibc's dynamic linker needs the stack that the ABI promises: a multiple
-    // of 16. Our own older programs start as if they had been called.
+    // of 16. Our own older programs start as if they had been called, but for
+    // those on ARM, where the CPU refuses any other stack.
     const AT_BASE: u64 = 7;
-    let called = !program.aux.iter().any(|a| a.0 == AT_BASE) && super::container::current().is_none();
+    let called = cfg!(target_arch = "x86_64") && !program.aux.iter().any(|a| a.0 == AT_BASE) && super::container::current().is_none();
     let (rsp, stack) = initial_stack(args, env, program.aux, random, called).ok_or(LoadError::TooManyArguments)?;
     unsafe { pa::copy_to_region_in(cr3, rsp, &stack); }
     Ok(Image { cr3, entry: program.start, rsp, mmap })

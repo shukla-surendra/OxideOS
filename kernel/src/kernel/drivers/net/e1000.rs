@@ -1,7 +1,8 @@
-//! Intel 82540EM (e1000) Ethernet driver.
+//! Intel 82540EM (e1000) Ethernet driver, and its successor 82574L (e1000e).
 //!
 //! Supports VirtualBox "Intel PRO/1000 MT Desktop (82540EM)" — the default
-//! VirtualBox NAT adapter, and QEMU's default `-M pc` NIC.
+//! VirtualBox NAT adapter, and QEMU's default `-M pc` NIC. On ARM: "e1000e" of
+//! VMware Fusion and QEMU.
 //!
 //! Registers are reached through the MMIO BAR0 when it can be mapped.  QEMU's
 //! e1000 implements its I/O BAR only as a stub that reads back zero, so MMIO
@@ -14,8 +15,8 @@
 extern crate alloc;
 
 use core::sync::atomic::{AtomicBool, Ordering};
-use core::arch::asm;
 use super::pci;
+use crate::kernel::arch::cpu;
 
 // ── Supported PCI device IDs (all vendor 0x8086) ─────────────────────────────
 
@@ -95,11 +96,16 @@ const TX_DD:   u8 = 1 << 0;
 
 // ── I/O port helpers ──────────────────────────────────────────────────────────
 
+#[cfg(target_arch = "x86_64")]
+use core::arch::asm;
+
+#[cfg(target_arch = "x86_64")]
 #[inline]
 fn port_outl(port: u16, val: u32) {
     unsafe { asm!("out dx, eax", in("dx") port, in("eax") val, options(nomem, nostack)); }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
 fn port_inl(port: u16) -> u32 {
     let v: u32;
@@ -115,6 +121,7 @@ enum Regs {
     /// Uncached kernel mapping of BAR0.
     Mmio(usize),
     /// IOADDR/IODATA port pair.
+    #[cfg(target_arch = "x86_64")]
     Io(u16),
 }
 
@@ -141,6 +148,7 @@ impl E1000 {
             Regs::Mmio(base) => unsafe {
                 core::ptr::read_volatile((base + reg as usize) as *const u32)
             },
+            #[cfg(target_arch = "x86_64")]
             Regs::Io(io) => {
                 port_outl(io, reg);
                 port_inl(io + 4)
@@ -153,6 +161,7 @@ impl E1000 {
             Regs::Mmio(base) => unsafe {
                 core::ptr::write_volatile((base + reg as usize) as *mut u32, v)
             },
+            #[cfg(target_arch = "x86_64")]
             Regs::Io(io) => {
                 port_outl(io, reg);
                 port_outl(io + 4, v);
@@ -214,13 +223,14 @@ pub unsafe fn init() -> bool {
             Regs::Mmio(virt)
         }
         None => match pci_dev.first_io_bar() {
+            #[cfg(target_arch = "x86_64")]
             Some(io) => {
                 sp.write_str("[net] e1000 I/O base=");
                 sp.write_hex(io as u32);
                 sp.write_str("\n");
                 Regs::Io(io)
             }
-            None => {
+            _ => {
                 sp.write_str("[net] e1000 found but no usable BAR — skipping\n");
                 return false;
             }
@@ -232,11 +242,11 @@ pub unsafe fn init() -> bool {
     let mut nic = E1000 {
         regs,
         mac:     [0; 6],
-        rx_ring: super::dma_zeroed(),
-        rx_bufs: super::dma_zeroed(),
+        rx_ring: super::card::dma_zeroed(),
+        rx_bufs: super::card::dma_zeroed(),
         rx_tail: 0,
-        tx_ring: super::dma_zeroed(),
-        tx_bufs: super::dma_zeroed(),
+        tx_ring: super::card::dma_zeroed(),
+        tx_bufs: super::card::dma_zeroed(),
         tx_tail: 0,
     };
 
@@ -244,13 +254,19 @@ pub unsafe fn init() -> bool {
     let ctrl = nic.r(CTRL);
     nic.w(CTRL, ctrl | (1 << 26));
     for _ in 0..20_000u32 {
-        unsafe { core::arch::asm!("pause", options(nostack, nomem)); }
+        cpu::spin_hint();
     }
 
     // Mask all interrupts.
     nic.w(IMC, 0xFFFF_FFFF);
 
-    nic.read_mac();
+    // It clears the bit when it is done.
+    for _ in 0..1_000_000u32 {
+        if nic.r(CTRL) & (1 << 26) == 0 { break; }
+    }
+    nic.w(IMC, 0xFFFF_FFFF);
+
+    nic.read_mac(pci_dev.device);
 
     for i in 0..128u32 {
         nic.w(MTA + i * 4, 0);
@@ -290,17 +306,17 @@ impl E1000 {
             if v & (1 << 4) != 0 {
                 return Some((v >> 16) as u16);
             }
-            unsafe { core::arch::asm!("pause", options(nostack, nomem)); }
+            cpu::spin_hint();
         }
         None
     }
 
-    fn read_mac(&mut self) {
-        if let (Some(w0), Some(w1), Some(w2)) = (
-            self.eeprom_read(0),
-            self.eeprom_read(1),
-            self.eeprom_read(2),
-        ) {
+    fn read_mac(&mut self, device: u16) {
+        // The register works in another way on the newer ones, which fill in
+        // RAL0/RAH0 themselves.
+        let old = !matches!(device, 0x10D3 | 0x1539);
+        let word = |n| if old { self.eeprom_read(n) } else { None };
+        if let (Some(w0), Some(w1), Some(w2)) = (word(0), word(1), word(2)) {
             let mac = [
                 w0 as u8, (w0 >> 8) as u8,
                 w1 as u8, (w1 >> 8) as u8,
@@ -335,6 +351,7 @@ impl E1000 {
         self.w(RDLEN, (RX_RING * 16) as u32);
         self.w(RDH,   0);
         self.rx_tail = RX_RING - 1;
+        cpu::device_fence();
         self.w(RDT,   self.rx_tail as u32);
 
         // RCTL: EN | BAM | BSIZE=2048 | SECRC
@@ -365,11 +382,11 @@ impl E1000 {
         let slot = self.tx_tail;
         let mut wait = 100_000u32;
         loop {
-            let s = self.tx_ring[slot].status;
+            let s = unsafe { (&raw const self.tx_ring[slot].status).read_volatile() };
             if s & TX_DD != 0 || s == 0 { break; }
             wait -= 1;
             if wait == 0 { return false; }
-            unsafe { core::arch::asm!("pause", options(nostack, nomem)); }
+            cpu::spin_hint();
         }
 
         let len = frame.len();
@@ -381,6 +398,7 @@ impl E1000 {
         self.tx_ring[slot].status = 0;
 
         self.tx_tail = (slot + 1) % TX_RING;
+        cpu::device_fence();
         self.w(TDT, self.tx_tail as u32);
         true
     }
@@ -389,7 +407,8 @@ impl E1000 {
 
     pub fn recv(&mut self, out: &mut [u8]) -> usize {
         let next = (self.rx_tail + 1) % RX_RING;
-        if self.rx_ring[next].status & RX_DD == 0 { return 0; }
+        if unsafe { (&raw const self.rx_ring[next].status).read_volatile() } & RX_DD == 0 { return 0; }
+        cpu::device_fence();
 
         let len = self.rx_ring[next].length as usize;
         let n   = len.min(out.len());
@@ -397,6 +416,7 @@ impl E1000 {
 
         self.rx_ring[next].status = 0;
         self.rx_tail = next;
+        cpu::device_fence();
         self.w(RDT, self.rx_tail as u32);
         n
     }

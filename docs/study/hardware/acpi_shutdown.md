@@ -1,6 +1,6 @@
 # ACPI — Power Management & Shutdown
 
-**Source:** `kernel/src/kernel/drivers/shutdown.rs`
+**Source:** `kernel/src/kernel/arch/x86_64/power.rs`
 
 ---
 
@@ -22,7 +22,7 @@ To shut down, the OS:
 
 ## Shutdown strategies in OxideOS
 
-`shutdown.rs` tries multiple methods in order, from easiest to hardest:
+`power.rs` tries multiple methods in order, from easiest to hardest:
 
 ```rust
 pub fn poweroff() -> ! {
@@ -94,7 +94,7 @@ The RSDP contains:
 - `xsdt_addr: u64` (in XSDP extension) — physical address of XSDT (ACPI 2.0)
 
 ```rust
-// shutdown.rs line 78-87
+// power.rs line 78-87
 let rev = core::ptr::read_unaligned(core::ptr::addr_of!((*rsdp).revision));
 let fadt_phys = if rev >= 2 {
     find_table_in_xsdt(xsdt_phys, b"FACP")?   // ACPI 2.0+
@@ -109,7 +109,7 @@ The RSDT/XSDT is an array of physical pointers to other SDTs. Each SDT starts wi
 a common header that includes a 4-byte signature. To find the FADT (signature `"FACP"`):
 
 ```rust
-// shutdown.rs find_table_in_rsdt() — line 96
+// power.rs find_table_in_rsdt() — line 96
 for i in 0..entries {
     let phys = read_unaligned(ptrs.add(i)) as u64;
     let header = (phys + HHDM) as *const AcpiSdtHeader;
@@ -126,7 +126,7 @@ a physical address to the kernel's virtual mapping of it.
 
 Once the FADT is found, read `PM1a_CNT_BLK`:
 ```rust
-// shutdown.rs line 90
+// power.rs line 90
 let pm1a = read_unaligned(addr_of!((*fadt).pm1a_cnt_blk)) as u16;
 ```
 
@@ -144,7 +144,7 @@ The hardware interprets this write as "enter sleep state S5" and powers off.
 
 ## Reboot via 8042
 
-`shutdown.rs reboot()` uses the PS/2 controller to reset the CPU:
+`power.rs reboot()` uses the PS/2 controller to reset the CPU:
 
 ```rust
 // Wait for 8042 input buffer empty (bit 1 of port 0x64)

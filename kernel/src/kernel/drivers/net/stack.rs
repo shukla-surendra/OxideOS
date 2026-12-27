@@ -13,7 +13,6 @@
 extern crate alloc;
 
 use alloc::{collections::VecDeque, vec::Vec};
-use core::sync::atomic::Ordering;
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -23,9 +22,7 @@ use smoltcp::socket::udp::{self, Socket as UdpSocket};
 use smoltcp::time::Instant;
 use smoltcp::wire::{EthernetAddress, IpAddress, IpCidr, Ipv4Address, Ipv4Cidr};
 
-use super::rtl8139;
-use super::e1000;
-use super::pcnet;
+use super::card;
 
 // ── Resolved network configuration ────────────────────────────────────────
 
@@ -71,24 +68,10 @@ impl Device for NicDevice {
             buf[..frame.len()].copy_from_slice(&frame);
             return Some((RtlRxToken { data: buf, len: frame.len() }, RtlTxToken));
         }
-        let n = loop { let n = unsafe {
-            // Try RTL8139 first, then e1000.
-            let n = {
-                let ptr = core::ptr::addr_of_mut!(rtl8139::DRIVER);
-                match &mut *ptr { Some(nic) => nic.recv(&mut buf), None => 0 }
-            };
-            if n > 0 { n } else {
-                let n2 = {
-                    let ptr = core::ptr::addr_of_mut!(e1000::DRIVER);
-                    match &mut *ptr { Some(nic) => nic.recv(&mut buf), None => 0 }
-                };
-                if n2 > 0 { n2 } else {
-                    let ptr = core::ptr::addr_of_mut!(pcnet::DRIVER);
-                    match &mut *ptr { Some(nic) => nic.recv(&mut buf), None => 0 }
-                }
-            }
+        let n = loop {
+            let n = unsafe { card::receive(&mut buf) };
+            if !pretends_to_be_local(&buf[..n]) { break n; }
         };
-        if !pretends_to_be_local(&buf[..n]) { break n; } };
         if n == 0 { return None; }
         Some((RtlRxToken { data: buf, len: n }, RtlTxToken))
     }
@@ -183,23 +166,7 @@ impl TxToken for RtlTxToken {
             if returning().len() < 512 { returning().push_back(buf[..len].into()); }
             return result;
         }
-        unsafe {
-            // Send via whichever driver is present.
-            let ptr = core::ptr::addr_of_mut!(rtl8139::DRIVER);
-            if let Some(nic) = &mut *ptr {
-                nic.send(&buf[..len]);
-            } else {
-                let ptr = core::ptr::addr_of_mut!(e1000::DRIVER);
-                if let Some(nic) = &mut *ptr {
-                    nic.send(&buf[..len]);
-                } else {
-                    let ptr = core::ptr::addr_of_mut!(pcnet::DRIVER);
-                    if let Some(nic) = &mut *ptr {
-                        nic.send(&buf[..len]);
-                    }
-                }
-            }
-        }
+        unsafe { card::send(&buf[..len]); }
         result
     }
 }
@@ -207,22 +174,10 @@ impl TxToken for RtlTxToken {
 // ── Initialisation ─────────────────────────────────────────────────────────
 
 pub unsafe fn init() {
-    // Get MAC from whichever driver initialised successfully.
-    let mac = unsafe {
-        if rtl8139::PRESENT.load(Ordering::Relaxed) {
-            let ptr = core::ptr::addr_of!(rtl8139::DRIVER);
-            match &*ptr { Some(d) => d.mac, None => return }
-        } else if e1000::PRESENT.load(Ordering::Relaxed) {
-            let ptr = core::ptr::addr_of!(e1000::DRIVER);
-            match &*ptr { Some(d) => d.mac, None => return }
-        } else if pcnet::PRESENT.load(Ordering::Relaxed) {
-            let ptr = core::ptr::addr_of!(pcnet::DRIVER);
-            match &*ptr { Some(d) => d.mac, None => return }
-        } else {
-            (*core::ptr::addr_of_mut!(NET_CONFIG)).ip = [0; 4];
-            mac()
-        }
-    };
+    let mac = card::address().unwrap_or_else(|| {
+        unsafe { (*core::ptr::addr_of_mut!(NET_CONFIG)).ip = [0; 4]; }
+        mac()
+    });
     unsafe { MAC = mac; }
 
     let hw_addr = EthernetAddress(mac);

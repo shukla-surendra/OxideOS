@@ -45,48 +45,6 @@ mod boot_init;
 
 extern crate alloc;
 
-/// aarch64 heap: a linked-list allocator over the largest usable Limine
-/// memory-map region, addressed through the HHDM.  (x86 uses the paging
-/// allocator in `kernel/mem/`; this moves there too once aarch64 paging lands.)
-#[cfg(target_arch = "aarch64")]
-mod heap {
-    use linked_list_allocator::LockedHeap;
-
-    #[global_allocator]
-    static HEAP: LockedHeap = LockedHeap::empty();
-
-    /// Cap so the identity of "largest region" can't hand us all of RAM
-    /// before a real frame allocator exists.
-    const HEAP_MAX_BYTES: u64 = 256 * 1024 * 1024;
-
-    pub unsafe fn init(memory_map: &limine::request::MemoryMapRequest, hhdm_offset: u64) -> u64 {
-        use limine::memory_map::EntryType;
-
-        let Some(resp) = memory_map.get_response() else { return 0 };
-        let mut best: Option<(u64, u64)> = None;
-        for entry in resp.entries() {
-            if entry.entry_type == EntryType::USABLE {
-                if best.map(|(_, len)| entry.length > len).unwrap_or(true) {
-                    best = Some((entry.base, entry.length));
-                }
-            }
-        }
-        let Some((base, len)) = best else { return 0 };
-        let size = len.min(HEAP_MAX_BYTES);
-        unsafe {
-            HEAP.lock().init((hhdm_offset + base) as *mut u8, size as usize);
-        }
-        size
-    }
-
-    /// Used and total bytes.
-    #[allow(dead_code)] // the headless build has no settings
-    pub fn usage() -> (u64, u64) {
-        let heap = HEAP.lock();
-        (heap.used() as u64, heap.size() as u64)
-    }
-}
-
 #[cfg(feature = "gui")]
 use gui::graphics::Graphics;
 use kernel::serial::SERIAL_PORT;
@@ -96,9 +54,11 @@ use kernel::interrupts;
 use limine::BaseRevision;
 use limine::request::{
     FramebufferRequest, MemoryMapRequest, RsdpRequest,
-    HhdmRequest, ExecutableFileRequest, StackSizeRequest,
+    HhdmRequest, ExecutableFileRequest,
     RequestsEndMarker, RequestsStartMarker,
 };
+#[cfg(target_arch = "x86_64")]
+use limine::request::StackSizeRequest;
 
 // ── Limine boot protocol requests ─────────────────────────────────────────────
 // Must stay in the crate root so the linker can place them in .requests sections.
@@ -137,8 +97,10 @@ pub static RSDP_REQUEST: RsdpRequest = RsdpRequest::new();
 /// start menu went deeper than that and overflowed into the page tables
 /// Limine places directly below the stack, unmapping random kernel pages
 /// (a "Non-present" #PF in memcpy a few frames later).
+#[cfg(target_arch = "x86_64")]
 const BOOT_STACK_SIZE: u64 = 1024 * 1024;
 
+#[cfg(target_arch = "x86_64")] // ARM has a stack of its own, see cpu_setup.rs
 #[used] #[unsafe(link_section = ".requests")]
 static STACK_SIZE_REQUEST: StackSizeRequest = StackSizeRequest::new().with_size(BOOT_STACK_SIZE);
 
@@ -295,21 +257,28 @@ unsafe extern "C" fn kmain() -> ! {
     // an interrupt already pending, which would fire the moment IRQs unmask.
     unsafe {
         kernel::arch::aarch64::timer::mask();
+        kernel::arch::aarch64::cpu_setup::init();
         exceptions::init();
-        SERIAL_PORT.write_str("✓ EL1 exception vectors installed\n");
+        SERIAL_PORT.write_str(if exceptions::self_test() {
+            "✓ Exceptions: vectors installed, registers survive\n"
+        } else { "✗ Exceptions: a register was changed\n" });
     }
 
-    // ── Stage 3: Heap ──────────────────────────────────────────────────────
-    let hhdm_offset = HHDM_REQUEST.get_response().map(|r| r.offset()).unwrap_or(0);
-    let heap_bytes = unsafe { heap::init(&MEMORY_MAP_REQUEST, hhdm_offset) };
+    // ── Stage 3: Memory ────────────────────────────────────────────────────
     unsafe {
-        SERIAL_PORT.write_str("✓ Heap: ");
-        SERIAL_PORT.write_decimal((heap_bytes / (1024 * 1024)) as u32);
-        SERIAL_PORT.write_str(" MB\n");
-    }
-    if heap_bytes == 0 {
-        unsafe { SERIAL_PORT.write_str("✗ No usable memory region — halting\n"); }
-        hcf();
+        use kernel::{arch::page_table, paging_allocator};
+
+        // Written into the kernel, as on x86.
+        if HHDM_REQUEST.get_response().map(|r| r.offset()) != Some(page_table::DIRECT_MAP) {
+            SERIAL_PORT.write_str("✗ Physical memory is not where the kernel expects it — halting\n");
+            hcf();
+        }
+        paging_allocator::init_paging_heap(&MEMORY_MAP_REQUEST);
+        SERIAL_PORT.write_fmt(format_args!("✓ Memory: {} MB\n", paging_allocator::frame_stats().1 / 256));
+        match page_table::self_test() {
+            Ok(()) => SERIAL_PORT.write_str("✓ Page tables: map, fork, protect and unmap work\n"),
+            Err(what) => SERIAL_PORT.write_fmt(format_args!("✗ Page tables: {what}\n")),
+        }
     }
 
     // ── Stage 3.5: Interrupt controller + timer interrupt ──────────────────
@@ -347,6 +316,8 @@ unsafe extern "C" fn kmain() -> ! {
     // Same sequence as the x86 boot path.
     unsafe {
         kernel::fs::ramfs::RAMFS.init();
+        kernel::procfs::populate();
+        kernel::env::init_defaults();
         kernel::arch::aarch64::disks::init();
         if kernel::ata::is_present() { kernel::disk_store::mount(0); }
         if kernel::ata::is_present_sec() { kernel::disk_store::mount(3); }
@@ -354,6 +325,7 @@ unsafe extern "C" fn kmain() -> ! {
         kernel::fat::init();
         kernel::fs::rootfs::mount();
         kernel::diskfs::populate();
+        kernel::net::init();
         SERIAL_PORT.write_str("✓ Storage initialised\n");
     }
     if STORAGE_BOOT_TEST {
@@ -380,6 +352,8 @@ unsafe extern "C" fn kmain() -> ! {
     }
 
     // ── Stage 5 (headless): serial console ─────────────────────────────────
+    #[cfg(all(not(feature = "gui"), feature = "program-tests"))]
+    unsafe { kernel::arch::aarch64::program_tests::run(); }
     #[cfg(not(feature = "gui"))]
     unsafe { console::run(); }
 

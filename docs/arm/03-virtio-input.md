@@ -82,6 +82,6 @@ stub in `stubs.rs` is gone.
   QEMU, use `-M virt,gic-version=2,highmem=off -device qemu-xhci -device usb-kbd
   -device usb-tablet` (without `highmem=off`, PCI config space is above the
   4 GB that is mapped). Devices behind a USB hub are not supported.
-- Fusion's disk is SATA (see doc 04); there is no network driver yet.
+- Fusion's disk is SATA (see doc 04), its network card an e1000e (see doc 07).
   `platform.rs` tells the machines apart. With no UART there, the kernel log
   goes to a buffer in memory (see `serial.rs`).

@@ -133,9 +133,18 @@ pub unsafe fn shmat(
     let pages = (*segtab)[id].pages;
     let phys  = (*segtab)[id].phys_base;
 
-    // Map the physical frames into this process's address space.
-    if unsafe { pa::map_phys_pages_in(cr3, vaddr, phys, pages, true) }.is_err() {
-        return -12; // ENOMEM
+    // The page table holds each frame, too, as it lets go of them when the process
+    // ends. A forked child may have them mapped already without being attached.
+    let end = vaddr + pages as u64 * PAGE_SIZE;
+    unsafe { pa::unmap_range(cr3, vaddr, end); }
+    for i in 0..pages as u64 {
+        let frame = phys + i * PAGE_SIZE;
+        pa::hold_frame(frame);
+        if !unsafe { pa::map_page(cr3, vaddr + i * PAGE_SIZE, frame, pa::PageKind::Shared, false) } {
+            pa::release_frame(frame);
+            unsafe { pa::unmap_range(cr3, vaddr, end); }
+            return -12; // ENOMEM
+        }
     }
 
     (*segtab)[id].refcount += 1;
@@ -143,18 +152,19 @@ pub unsafe fn shmat(
     vaddr as i64
 }
 
-/// Return the physical base address of segment `shmid`, or 0 if not valid.
-/// Used by the compositor to access shm data via the HHDM.
-pub fn seg_phys_base(shmid: usize) -> u64 {
-    if shmid >= MAX_SEGMENTS { return 0; }
-    unsafe {
-        let segtab = &raw const SEGTAB;
-        if (*segtab)[shmid].active { (*segtab)[shmid].phys_base } else { 0 }
-    }
+/// Where the kernel can read a picture of `w` by `h` pixels that starts at pixel
+/// (`x`, `y`) of the segment, whose rows are `stride` pixels apart. None unless all
+/// of it is in the segment: programs choose these numbers.
+pub fn picture(shmid: u32, x: u64, y: u64, w: u64, h: u64, stride: u64) -> Option<*const u32> {
+    let first = y.checked_mul(stride)?.checked_add(x)?;
+    let end = h.checked_sub(1)?.checked_mul(stride)?.checked_add(first)?.checked_add(w)?;
+    if end > segment_pages(shmid) as u64 * PAGE_SIZE / 4 { return None; }
+    let base = unsafe { (*(&raw const SEGTAB))[shmid as usize].phys_base } + crate::kernel::arch::page_table::DIRECT_MAP;
+    Some((base + first * 4) as *const u32)
 }
 
 /// Return the number of pages mapped for segment `shmid`, or 0 if not valid.
-/// Used by `fork()` to compute the virtual range to exclude from COW sharing.
+/// Tells whether a futex is in the segment.
 pub fn segment_pages(shmid: u32) -> usize {
     let id = shmid as usize;
     if id >= MAX_SEGMENTS { return 0; }
@@ -165,7 +175,7 @@ pub fn segment_pages(shmid: u32) -> usize {
 }
 
 /// Detach the shared segment previously attached at `addr`.
-pub unsafe fn shmdt(addr: u64, attaches: &mut [ShmAttach; MAX_ATTACH]) -> i64 {
+pub unsafe fn shmdt(addr: u64, attaches: &mut [ShmAttach; MAX_ATTACH], cr3: u64) -> i64 {
     let segtab = &raw mut SEGTAB;
 
     let slot = match attaches.iter().position(|a| a.active && a.vaddr == addr) {
@@ -177,6 +187,7 @@ pub unsafe fn shmdt(addr: u64, attaches: &mut [ShmAttach; MAX_ATTACH]) -> i64 {
     attaches[slot] = ShmAttach::empty();
 
     if shmid < MAX_SEGMENTS && (*segtab)[shmid].active {
+        unsafe { pa::unmap_range(cr3, addr, addr + (*segtab)[shmid].pages as u64 * PAGE_SIZE); }
         (*segtab)[shmid].refcount = (*segtab)[shmid].refcount.saturating_sub(1);
         // Segments live for the OS lifetime; we don't free on last detach.
     }

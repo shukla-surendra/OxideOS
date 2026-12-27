@@ -4,19 +4,11 @@ Memory management is the most abstract part of the OS — but your kernel has
 two concrete implementations you can read. Start simple (bump allocator),
 then go deeper (page tables).
 
-> **Architecture scope:** everything in this doc (`mem/paging_allocator.rs`)
-> is **x86-64 only** — the whole `mem` module is `#[cfg(target_arch =
-> "x86_64")]`-gated in `kernel/mod.rs`. aarch64 doesn't have page tables set
-> up by the kernel yet (`docs/arm/README.md` row 4: 🔜 "4 KB granule,
-> TTBR0/1"). Until that lands, the aarch64 build gets its heap from a much
-> simpler `linked_list_allocator::LockedHeap` set up directly in
-> `main.rs`'s aarch64 `kmain()` (the `mod heap { ... }` block right after
-> the `#![no_std]` attributes) — it just hands out the single largest
-> `Usable` region Limine reports, capped at 256 MB, with **no virtual
-> memory, no isolation, and no per-process address spaces** — every access
-> uses Limine's identity/HHDM mapping directly. That's a fine starting
-> point precisely because aarch64 has no userspace processes yet (see doc
-> 05) to isolate from each other.
+> **Architecture scope:** the allocator (`mem/paging_allocator.rs`) is the same for
+> x86-64 and aarch64. What a page table entry looks like differs, and is in
+> `arch/x86_64/page_table.rs` and `arch/aarch64/page_table.rs`. This doc explains the
+> x86-64 one; for the differences see the table in
+> [part 2 of the ARM plan](../arm/06-first-program-plan.md).
 
 > New to Rust? `GlobalAlloc`/`unsafe impl`/`static` patterns below are
 > covered generically in `00_rust_for_os_readers.md §7, §9`.
@@ -133,22 +125,20 @@ the root pointer. Switching CR3 = switching the entire address space.
 
 ### Read `paging_allocator.rs`
 
-**`PageTableEntry` (line 51):** 8-byte value with a physical address in bits 12–51
-and flags in bits 0–11:
+**`Entry`** (in `arch/x86_64/page_table.rs`): 8-byte value with a physical address in
+bits 12–51 and flags around it:
 - `PRESENT` (bit 0) — entry is valid
 - `WRITABLE` (bit 1) — writes allowed
 - `USER` (bit 2) — Ring 3 can access this page
 - `NO_EXECUTE` (bit 63) — can't jump to this page
 
-**`PageTable` (line 65):** just `[PageTableEntry; 512]` — exactly 4096 bytes,
-one page.
+A table is just `[Entry; 512]` — exactly 4096 bytes, one page.
 
-**`PhysicalFrameAllocator` (line ~84):** manages the freelist of physical 4KB frames
-not used by the kernel. `allocate_frame()` pops one off; future work can push freed
-frames back.
+**`PhysicalFrameAllocator`:** knows which physical 4KB frames are free, and how often
+each is held. `allocate_frame()` finds one, `free_frame()` gives it back.
 
-**`PageTableManager::map()` (line 245):** given a virtual address and a physical
-frame, walks (or creates) the four-level table and installs the mapping.
+**`map()`:** given a page table, a virtual address and a new entry, walks (or creates)
+the four-level table with `make_entry()` and installs the mapping.
 This is the function that makes virtual memory work.
 
 **CR3 and process isolation:** in `scheduler.rs`, every task has its own `cr3`

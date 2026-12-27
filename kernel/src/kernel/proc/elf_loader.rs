@@ -1,4 +1,4 @@
-//! ELF64 loader for x86-64 programs.
+//! ELF64 loader.
 //!
 //! A program linked at a fixed address (ET_EXEC) goes there; a position-
 //! independent one (ET_DYN) goes wherever the `mmap` area has room. A program
@@ -12,6 +12,7 @@
 extern crate alloc;
 use alloc::{borrow::Cow, vec, vec::Vec};
 
+use crate::kernel::arch::page_table::code_written;
 use crate::kernel::paging_allocator;
 use super::mmap::{Access, Backing, MmapTable};
 
@@ -21,7 +22,8 @@ const ELFCLASS64:  u8  = 2;
 const ELFDATA2LSB: u8  = 1;
 const ET_EXEC:     u16 = 2;
 const ET_DYN:      u16 = 3;
-const EM_X86_64:   u16 = 0x3E;
+/// Programs for this processor: x86-64 or AArch64.
+const MACHINE:     u16 = if cfg!(target_arch = "aarch64") { 183 } else { 62 };
 const PT_LOAD:     u32 = 1;
 const PT_INTERP:   u32 = 3;
 /// End of the half of the address space that belongs to programs.
@@ -105,7 +107,7 @@ impl<'a> Elf<'a> {
         if ehdr.e_ident[4] != ELFCLASS64   { return Err(Invalid("not ELF64")); }
         if ehdr.e_ident[5] != ELFDATA2LSB  { return Err(Invalid("not little-endian")); }
         if ![ET_EXEC, ET_DYN].contains(&ehdr.e_type) { return Err(Invalid("not an executable")); }
-        if ehdr.e_machine != EM_X86_64     { return Err(Invalid("not x86-64")); }
+        if ehdr.e_machine != MACHINE       { return Err(Invalid("made for another processor")); }
 
         let size = ehdr.e_phentsize as usize;
         if size < size_of::<Elf64Phdr>() { return Err(Invalid("phdr too small")); }
@@ -117,7 +119,8 @@ impl<'a> Elf<'a> {
             .collect();
 
         for p in phdrs.iter().filter(|p| p.p_type == PT_LOAD) {
-            let in_file = p.p_offset.checked_add(p.p_filesz).is_some_and(|end| end <= data.len() as u64);
+            // One of only zeros may have any offset.
+            let in_file = p.p_filesz == 0 || p.p_offset.checked_add(p.p_filesz).is_some_and(|end| end <= data.len() as u64);
             if !in_file { return Err(Invalid("segment beyond EOF")); }
             let in_memory = p.p_vaddr.checked_add(p.p_memsz).is_some_and(|end| end <= USER_END - PAGE_SIZE);
             if !in_memory || p.p_filesz > p.p_memsz { return Err(Invalid("bad segment address")); }
@@ -153,10 +156,11 @@ impl<'a> Elf<'a> {
             paging_allocator::map_user_region_in(cr3, base, pages as usize, true, true)
                 .map_err(|_| LoadError::NoMemory)?;
             // New pages are zeroed, so only what is in the file is written.
-            paging_allocator::with_page_table(cr3, || for p in self.segments() {
+            paging_allocator::with_page_table(cr3, || for p in self.segments().filter(|p| p.p_filesz != 0) {
                 let src = &self.data[p.p_offset as usize..][..p.p_filesz as usize];
                 let dst = p.p_vaddr.wrapping_add(bias) as *mut u8;
                 core::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
+                code_written(dst as u64, src.len() as u64);
             });
         }
         Ok(bias)
@@ -224,5 +228,5 @@ fn read_interpreter(path: &str) -> Option<Cow<'static, [u8]>> {
         return crate::kernel::fs::rootfs::read(&path).map(Into::into);
     }
     if let Some(file) = crate::kernel::fs::rootfs::read(path) { return Some(file.into()); }
-    (path == "/lib/ld-musl-x86_64.so.1").then_some(super::programs::MUSL_LIBC.into())
+    super::programs::linker(path).map(Into::into)
 }
