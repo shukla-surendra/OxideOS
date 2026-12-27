@@ -79,7 +79,7 @@ Linux partition on disk 0.
 runs one command at a time and flushes the disk's cache after every write, so
 a finished write survives a power cut. CD-ROM drives are skipped.
 
-`make vmware` gives the VM a 1 GB ext2 disk and never replaces an existing
+`make vm-arm` gives the VM a 2 GB ext2 disk and never replaces an existing
 one. `files-flat.vmdk` is a plain disk image, so with the VM shut down you can
 check it or copy a file out from the Mac (tools from `brew install e2fsprogs`):
 
@@ -94,7 +94,7 @@ if=none,id=d,format=raw,file=disk.img -device ide-hd,drive=d,bus=a.0` to a
 
 ## Bugs found in shared code (fixed for both arches)
 
-- **`make disk` produced FAT32, not FAT16.** `mformat -F` forces FAT32, so
+- **The disk recipe produced FAT32, not FAT16.** `mformat -F` forces FAT32, so
   the kernel's FAT16 driver could never mount `oxide_disk.img` (root-dir
   LBA computed equal to data-start LBA — `fat_size_16 = 0` is the FAT32
   tell). The recipe now uses `mkfs.fat -F 16 -s 1`, giving 8192 512-byte
@@ -116,7 +116,7 @@ image logged `boot #1` then `boot #2`, and `mtype -i oxide_disk.img
 ::/bootcnt.txt` on the host shows the persisted count — write → power-off →
 read proven end to end. The FAT guard logs
 `[store] disk0 is a FAT filesystem — store disabled on it`, and
-`make KARCH=x86_64` still builds (porting rule 3).
+the x86-64 build still builds (porting rule 3).
 
 ## Not yet done
 

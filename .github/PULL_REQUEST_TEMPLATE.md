@@ -16,7 +16,7 @@
 
 <!-- How did you verify this? QEMU target used, commands run, output observed -->
 
-- [ ] `make run-bios` boots without regression
+- [ ] `make test` passes
 - [ ] Relevant userspace programs still work
 - [ ] New feature tested with: <!-- describe -->
 

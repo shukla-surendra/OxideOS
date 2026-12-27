@@ -58,6 +58,6 @@ Status: **done** (boots to serial + framebuffer test pattern on QEMU virt).
 ## Run it
 
 ```sh
-make KARCH=aarch64 run        # SDL window + serial on stdout
-make KARCH=aarch64 run MODE=uefi QEMUFLAGS="-display none"   # headless serial
+make run-arm                  # a window, and serial on stdout
+make run-arm GUI=0            # headless: the shell on serial
 ```

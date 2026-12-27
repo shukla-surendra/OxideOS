@@ -21,42 +21,35 @@ sudo apt install \
     util-linux \
     gcc-x86-64-linux-gnu
 
-# 3. One-time assets (downloaded automatically on first build)
-make                  # fetches limine/, ovmf/ and builds the ISO
-
-# 4. Create the persistent data disk (needed for ATA tests)
-make disk             # creates oxide_disk.img (4 MB FAT16)
+# 3. Build and run; the boot loader is fetched the first time
+make run
 ```
 
 ---
 
-## Daily Build Loop
+## Commands
 
-```bash
-# Fastest: rebuild kernel, reuse cached userspace
-make kernel && make run-bios
+The commands for using OxideOS are in the [README](../README.md#commands): `make run`,
+`make run-arm`, `make vm`, `make vm-arm`. All of them rebuild what changed, programs
+included. For development there are also:
 
-# After userspace changes
-make userspace && make kernel && make run-bios
+| Command | What it does |
+|---|---|
+| `make test` | All tests: `test-x86`, then `test-arm` |
+| `make test-x86` | Boots without the desktop, uses the serial shell, checks that files survive a power cut |
+| `make test-arm` | Runs the ARM test programs on several emulated processors and on that of an Apple Silicon Mac |
+| `make docs` | Shows this documentation and that of the code at http://localhost:8000 |
+| `make clean` | Deletes what was built, except `userspace/bin`. Disks and virtual machines stay |
 
-# After touching both
-make && make run-bios
-
-# Full clean rebuild (e.g. after changing the linker script)
-make distclean && make run-bios
-```
-
----
-
-## Choosing the Right QEMU Target
+Files can be made by name, too: `make oxide_os-x86_64.iso`, `make oxide_os-aarch64.iso KARCH=aarch64`,
+`make oxide_disk.img` (a FAT16 disk for `/disk`), `make oxide_install.img` (for a USB drive).
 
 | What you're testing | Use |
 |--------------------|-----|
-| Kernel logic, syscalls, shell | `make run-bios` — fastest boot, ATA disk works |
-| GUI, window manager, mouse | `make run-gui-x86_64` — SDL window with mouse |
-| Networking | Either target — RTL8139 attached to both |
+| Kernel logic, syscalls, shell | `make run GUI=0`: a shell in the terminal, quick to start |
+| Desktop, windows, mouse | `make run` |
+| With other QEMU options | `make run QEMUFLAGS="-m 4G"` |
 | Installer (`/bin/install`) | See [Testing the Installer](#testing-the-installer) below |
-| Installed disk boot | `make run-install-x86_64` or manual QEMU command |
 
 ---
 
@@ -179,10 +172,8 @@ minfo -i test_target.img@@65M ::
 For sharing or testing without running the installer:
 
 ```bash
-make install-image      # builds oxide_install.img (192 MB)
-make run-install-x86_64 # UEFI boot from install image in QEMU
-make run-install-bios   # BIOS boot from install image in QEMU
-make install-vdi        # convert to VirtualBox VDI
+make oxide_install.img  # 192 MB
+qemu-system-x86_64 -M pc -cpu max -m 2G -serial stdio -drive file=oxide_install.img,format=raw,if=ide,index=0
 ```
 
 The pre-built image is functionally equivalent to a freshly-installed disk. It is rebuilt from scratch each time and includes the latest kernel binary.
@@ -195,8 +186,7 @@ The pre-built image is functionally equivalent to a freshly-installed disk. It i
 
 The ATA disk requires legacy IDE mode (`-M pc`). On q35 + UEFI, the IDE controller is in native PCI mode and `0x1F0` returns `0xFF`.
 
-- Use `make run-bios` for development (uses `-M pc`)
-- On q35, `if=ide` means AHCI, which the driver doesn't support. The `make` targets add a `piix3-ide` controller and put the disks on that instead
+- `make run` uses `-M pc`; do so, too, if you start QEMU yourself. On q35, `if=ide` means AHCI, which the driver doesn't support
 
 ### Kernel panic / BSOD
 
@@ -211,7 +201,7 @@ Ensure the binary was:
 2. Added to `proc/programs.rs` with `include_bytes!`
 3. Registered in `programs::find()` and `programs::NAMES`
 
-Run `make userspace` before `make kernel` — the kernel embeds binaries at compile time.
+The `make` commands build the programs before the kernel, which embeds them.
 
 ### Installer: "No secondary disk detected"
 

@@ -95,6 +95,7 @@ install_linux() {
     sudo apt-get install -y \
         qemu-system-x86 \
         qemu-system-arm \
+        qemu-efi-aarch64 \
         qemu-system-misc \
         qemu-system-gui \
         qemu-utils
@@ -161,16 +162,9 @@ install_linux() {
     echo ""
     echo "Next steps:"
     echo "  1. Reload your shell (or run: source ~/.cargo/env)"
-    echo "  2. Build the kernel and create a bootable ISO:"
-    echo "       make"
-    echo "  3. Run in QEMU:"
+    echo "  2. Build and run it in QEMU:"
     echo "       make run"
-    echo "     or with SDL display:"
-    echo "       make run-gui"
-    echo ""
-    echo "Optional disk images:"
-    echo "  make disk      # FAT16 persistent storage"
-    echo "  make ext2-disk # ext2 secondary drive"
+    echo "  'make' lists the other commands."
     echo ""
 }
 
@@ -190,6 +184,8 @@ install_macos() {
         xorriso \
         mtools \
         dosfstools \
+        e2fsprogs \
+        ca-certificates \
         qemu \
         lld
     success "Core/ISO/disk/QEMU/LLD tools installed."
@@ -225,10 +221,6 @@ install_macos() {
     check git                    "git"
     check curl                   "curl"
 
-    warn "e2fsprogs (mke2fs) and gdisk/util-linux (sgdisk/sfdisk) have no"
-    warn "  Homebrew equivalent used here — 'make ext2-disk' and"
-    warn "  'make install-image' are Linux-only for now."
-
     LLD_BIN="$(brew --prefix lld 2>/dev/null)/bin"
     for PROFILE_FILE in "$HOME/.zshrc" "$HOME/.bashrc"; do
         [ -f "$PROFILE_FILE" ] || continue
@@ -251,17 +243,11 @@ install_macos() {
     echo "       export PATH=\"$LLD_BIN:\$PATH\""
     echo "  2. Use the nightly toolchain in this repo:"
     echo "       rustup override set nightly"
-    echo "  3. Build the kernel and create a bootable ISO:"
-    echo "       make all"
-    echo "  4. Run in QEMU:"
-    echo "       make run          # GUI, cocoa display (SDL is unavailable on Homebrew's qemu)"
-    echo "       make run-bios     # headless, serial output — fastest for iteration"
+    echo "  3. Build and run it in QEMU:"
+    echo "       make run        # x86-64"
+    echo "       make run-arm    # ARM: at full speed on an Apple Silicon Mac"
+    echo "  'make' lists the other commands."
     echo ""
-    echo "Optional disk images:"
-    echo "  make disk      # FAT16 persistent storage"
-    echo ""
-    warn "Note: 'make' alone runs the 'setup' target (this script) because it's"
-    warn "  first in the Makefile — use 'make all' to build."
 }
 
 # ── Dispatch ────────────────────────────────────────────────────────────────────

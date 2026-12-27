@@ -10,7 +10,49 @@ use super::theme::mix;
 
 /// Icons with a coloured tile, for apps.
 #[derive(Clone, Copy, PartialEq)]
-pub enum Icon { Files, Browser, Terminal, Notepad, Settings, Monitor, Calculator, Shell, Edit, Program, Launcher }
+pub enum Icon { Files, Browser, Terminal, Notepad, Settings, Monitor, Calculator, Shell, Edit, Program, Launcher,
+    /// Of an installed program: its number in `set_pictures`, or none but the name.
+    Picture(usize), Letter(&'static str) }
+
+/// An icon that came with a program: pixels multiplied by their opacity.
+pub struct Picture { w: usize, h: usize, pixels: Vec<u32> }
+
+impl Picture {
+    /// From width, height and pixels, as `pkg` writes them.
+    pub fn new(data: &[u8]) -> Option<Self> {
+        let mut words = data.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c));
+        let (w, h) = (words.next()? as usize, words.next()? as usize);
+        let pixels: Vec<u32> = words.collect();
+        (w > 0 && h > 0 && w <= 512 && h <= 512 && pixels.len() == w * h).then_some(Self { w, h, pixels })
+    }
+
+    /// At another size: each pixel the mean of those it stands for.
+    fn sized(&self, size: usize) -> Vec<u32> {
+        let range = |i: usize, len: usize| { let from = i * len / size; from..((i + 1) * len / size).clamp(from + 1, len.max(from + 1)) };
+        let mut out = Vec::with_capacity(size * size);
+        for y in 0..size {
+            for x in 0..size {
+                let (mut sum, mut n) = ([0u32; 4], 0);
+                for sy in range(y, self.h) {
+                    for sx in range(x, self.w) {
+                        let p = self.pixels.get(sy * self.w + sx).copied().unwrap_or(0);
+                        for (i, s) in sum.iter_mut().enumerate() { *s += p >> (8 * i) & 0xFF; }
+                        n += 1;
+                    }
+                }
+                out.push((0..4).fold(0, |c, i| c | (sum[i] / n) << (8 * i)));
+            }
+        }
+        out
+    }
+}
+
+static mut PICTURES: Vec<Picture> = Vec::new();
+
+pub fn set_pictures(pictures: Vec<Picture>) {
+    // Only the GUI loop gets here.
+    unsafe { PICTURES = pictures; DRAWN = Vec::new(); }
+}
 
 /// Signs in one colour.
 #[derive(Clone, Copy, PartialEq)]
@@ -127,6 +169,8 @@ fn icon_parts(icon: Icon) -> ((u32, u32), &'static [Part]) {
         Icon::Program => ((0xFF6D7488, 0xFF3C4152), &[
             (Line(35, 34, 21, 48, 7), W), (Line(21, 48, 35, 62, 7), W), (Line(61, 34, 75, 48, 7), W),
             (Line(75, 48, 61, 62, 7), W), (Line(53, 30, 43, 66, 6), 0xFFBFC5D6)]),
+        // Not drawn from shapes.
+        Icon::Picture(_) | Icon::Letter(_) => ((0, 0), &[]),
         Icon::Launcher => ((0xFF4A4E5E, 0xFF2D303B), &[
             (Box(24, 24, 12, 12, 4), W), (Box(42, 24, 12, 12, 4), W), (Box(60, 24, 12, 12, 4), W),
             (Box(24, 42, 12, 12, 4), W), (Box(42, 42, 12, 12, 4), W), (Box(60, 42, 12, 12, 4), W),
@@ -204,11 +248,14 @@ fn work_out(tile: Option<(u32, u32)>, parts: &[Part], tint: u32, size: u64) -> V
 
 fn put(g: &Graphics, x: u64, y: u64, size: u64, icon: Result<Icon, (Sign, u32)>, alpha: u32) {
     if size == 0 { return; }
+    let k = g.scale();
+    let (x, y, size) = (x * k, y * k, size * k);
     // Only the GUI loop draws icons.
     let drawn = unsafe { &mut *core::ptr::addr_of_mut!(DRAWN) };
     let i = drawn.iter().position(|d| d.icon == icon && d.size == size).unwrap_or_else(|| {
         if drawn.len() >= 160 { drawn.clear(); }
         let pixels = match icon {
+            Ok(Icon::Picture(i)) => unsafe { &*core::ptr::addr_of!(PICTURES) }.get(i).map_or(Vec::new(), |p| p.sized(size as usize)),
             Ok(i) => { let (tile, parts) = icon_parts(i); work_out(Some(tile), parts, W, size) }
             Err((s, tint)) => work_out(None, sign_parts(s), tint, size),
         };
@@ -218,14 +265,17 @@ fn put(g: &Graphics, x: u64, y: u64, size: u64, icon: Result<Icon, (Sign, u32)>,
     for (n, &p) in drawn[i].pixels.iter().enumerate() {
         let a = p >> 24;
         if a == 0 { continue; }
-        // Undo the multiplication: `blend_pixel` does it again.
+        // Undo the multiplication: `blend_px` does it again.
         let part = |at: u32| ((p >> at & 0xFF) * 255 / a).min(255) << at;
         let color = if a == 255 { p } else { part(16) | part(8) | part(0) };
-        g.blend_pixel(x + n as u64 % size, y + n as u64 / size, color, (a * alpha / 255) as u8);
+        g.blend_px(x + n as u64 % size, y + n as u64 / size, color, (a * alpha / 255) as u8);
     }
 }
 
-pub fn draw(g: &Graphics, x: u64, y: u64, size: u64, icon: Icon) { put(g, x, y, size, Ok(icon), 255); }
+pub fn draw(g: &Graphics, x: u64, y: u64, size: u64, icon: Icon) {
+    if let Icon::Letter(name) = icon { return letter(g, x, y, size, name); }
+    put(g, x, y, size, Ok(icon), 255);
+}
 
 pub fn sign(g: &Graphics, x: u64, y: u64, size: u64, sign: Sign, color: u32) { put(g, x, y, size, Err((sign, color)), 255); }
 

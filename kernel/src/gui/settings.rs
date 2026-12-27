@@ -308,7 +308,7 @@ impl Settings {
                 let (w, h) = g.get_dimensions();
                 r.push(Row::Slider { label: "Brightness", key: Key::Brightness, min: 20, max: 100, unit: "%" });
                 r.push(Row::Heading("SCREEN"));
-                r.push(Row::Info("Size", format!("{} x {}", w, h)));
+                r.push(Row::Info("Size", match g.scale() { 1 => format!("{} x {}", w, h), k => format!("{} x {}, everything {} times as large", w * k, h * k, k) }));
                 r.push(info("Colours", "16.7 million (24 bit)"));
                 r.push(note("The size is chosen when the computer starts. Brightness darkens the picture itself, not the lamp behind the screen."));
                 kept(&mut r);
@@ -698,13 +698,13 @@ impl Settings {
                 // Only the GUI loop gets here.
                 let thumbs = unsafe { &mut *core::ptr::addr_of_mut!(THUMBS) };
                 let (tw, th, gap) = THUMB;
-                if thumbs.is_empty() { thumbs.extend((0..wallpapers::ALL.len()).map(|i| wallpapers::render(i, tw, th))); }
+                if thumbs.is_empty() { thumbs.extend((0..wallpapers::ALL.len()).map(|i| wallpapers::render(i, tw * g.scale(), th * g.scale()))); }
                 for (n, (name, _)) in wallpapers::ALL.iter().enumerate().skip(*first).take(*columns) {
                     let (x, y) = (r.x + 4 + (n - first) as u64 * (tw + gap), r.y + 6);
                     let cmd = Cmd::Set(Key::Wallpaper, n as i32);
                     let on = prefs::get(Key::Wallpaper) == n as i32;
                     if on || self.hover == Some(cmd) { g.fill_smooth_rect(x - 4, y - 4, tw + 8, th + 8, 6, if on { theme::accent() } else { theme::BUTTON_ON }); }
-                    g.blit(x, y, tw, th, tw, &thumbs[n]);
+                    g.blit(x, y, tw, th, tw * g.scale(), &thumbs[n]);
                     fv::text(g, Rect::new(x + 2, y + th + 8, tw, 20), name, if on { theme::TEXT } else { theme::DIM });
                     self.zone(Rect::new(x, y, tw, th + 28), view, cmd);
                 }

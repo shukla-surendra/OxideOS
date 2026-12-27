@@ -88,6 +88,8 @@ pub struct Toplevel {
     /// The desktop's window, once there is a picture to show.
     pub window: Option<i32>,
     pub title: String,
+    /// The name of the program, as its .desktop file has it.
+    pub app: String,
     /// Size of that window's content.
     pub size: (i32, i32),
     /// As in the kernel's `gui_proc::STATE_*`.
@@ -167,6 +169,14 @@ impl Surface {
         let Some(p) = &self.picture else { return (0, 0) };
         self.target.or(self.source.map(|s| (s[2] / 256, s[3] / 256))).unwrap_or((p.w / self.scale, p.h / self.scale))
     }
+
+    /// The picture as it is, without a part cut out or another size.
+    pub fn is_plain(&self) -> bool {
+        self.source.is_none() && self.picture.as_ref().is_some_and(|p| self.target.is_none_or(|(w, h)| (p.w, p.h) == (w * self.scale, h * self.scale)))
+    }
+
+    /// The part to show, in 1/256 of the picture's pixels. Programs say it in units of `scale`.
+    pub fn part(&self) -> Option<[i32; 4]> { self.source.map(|s| s.map(|v| v.saturating_mul(self.scale))) }
 
     pub fn takes_input(&self, x: i32, y: i32) -> bool {
         let (w, h) = self.size();

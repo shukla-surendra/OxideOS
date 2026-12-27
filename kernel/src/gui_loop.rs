@@ -9,7 +9,7 @@ use crate::gui::bar::{Bar, Part};
 use crate::gui::calendar::{self, Calendar};
 use crate::gui::dock::{self, Dock, Item};
 use crate::gui::file_manager::{Action as FileAction, FileManager};
-use crate::gui::graphics::Graphics;
+use crate::gui::graphics::{Graphics, CURSOR};
 use crate::gui::launcher::{self, Launcher};
 use crate::gui::menu::MenuAction;
 use crate::gui::notepad::NotepadApp;
@@ -115,7 +115,7 @@ impl Desktop<'_> {
         crate::kernel::proc::container::start_at_boot();
 
         let mut cursor_drawn: Option<(i64, i64)> = None;
-        let mut under_cursor = [[0u32; 11]; 19];
+        let mut under_cursor = Vec::new();
         let mut last_pos = (-1i64, -1i64);
         let (mut left_before, mut right_before, mut pressed_again) = (false, false, false);
         let mut focus_before: Option<usize> = None;
@@ -212,6 +212,7 @@ impl Desktop<'_> {
             let mut new_clock = false;
             if now / 100 != last_second {
                 last_second = now / 100;
+                if apps::reload() { self.redraw = true; self.launcher.open = false; }
                 let clock = calendar::clock_text();
                 new_clock = clock != self.clock;
                 self.clock = clock;
@@ -259,7 +260,7 @@ impl Desktop<'_> {
             else {
                 for &(x, y, w, h) in &parts { self.g.present_region(x as i64, y as i64, w as usize, h as usize); }
                 if was != cursor_drawn {
-                    for (x, y) in [was, cursor_drawn].into_iter().flatten() { self.g.present_region(x, y, 11, 19); }
+                    for (x, y) in [was, cursor_drawn].into_iter().flatten() { self.g.present_region(x.max(0), y.max(0), CURSOR.0, CURSOR.1); }
                 }
             }
 
@@ -625,6 +626,14 @@ impl Desktop<'_> {
         self.redraw = true;
         let app = &apps::APPS[i];
         if app.id == "settings" { return self.show_settings(Page::System); }
+        if let Some(command) = app.command {
+            // It takes a while until there is a window.
+            self.toasts.push(app.name, "Starting", false);
+            let started = programs::find("sh").ok_or("there is no shell")
+                .and_then(|sh| unsafe { scheduler::spawn_with(sh, "sh", &[b"-c", command.as_bytes()]) });
+            if let Err(e) = started { self.toasts.push(app.name, &format!("Could not start: {e}"), true); }
+            return;
+        }
         if let Err(e) = self.launch(app.id) { self.toasts.push(app.name, &format!("Could not start: {e}"), true); }
     }
 
@@ -759,14 +768,17 @@ impl Desktop<'_> {
                 self.draw_content(id);
                 // Black where it is off the screen.
                 let seen = (w.width.min(self.screen.0.saturating_sub(w.x)), w.height.min(self.screen.1.saturating_sub(w.y)));
-                pixels = if seen == (w.width, w.height) { overview::shrink(g.pixels(), self.screen.0, (w.x, w.y), seen, size) }
+                let k = g.scale();
+                let times = |p: (u64, u64)| (p.0 * k, p.1 * k);
+                let (stride, at, all, part, small) = (self.screen.0 * k, times((w.x, w.y)), times((w.width, w.height)), times(seen), times(size));
+                pixels = if part == all { overview::shrink(g.pixels(), stride, at, all, small) }
                          else {
-                             let mut whole = alloc::vec![0xFF000000; (w.width * w.height) as usize];
-                             for y in 0..seen.1 {
-                                 let (to, from) = ((y * w.width) as usize, ((w.y + y) * self.screen.0 + w.x) as usize);
-                                 whole[to..to + seen.0 as usize].copy_from_slice(&g.pixels()[from..from + seen.0 as usize]);
+                             let mut whole = alloc::vec![0xFF000000; (all.0 * all.1) as usize];
+                             for y in 0..part.1 {
+                                 let (to, from) = ((y * all.0) as usize, ((at.1 + y) * stride + at.0) as usize);
+                                 whole[to..to + part.0 as usize].copy_from_slice(&g.pixels()[from..from + part.0 as usize]);
                              }
-                             overview::shrink(&whole, w.width, (0, 0), (w.width, w.height), size)
+                             overview::shrink(&whole, all.0, (0, 0), all, small)
                          };
             }
             pictures.push(Picture { window: id, size, pixels });

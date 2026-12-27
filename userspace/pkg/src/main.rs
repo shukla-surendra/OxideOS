@@ -8,6 +8,7 @@
 
 extern crate alloc;
 
+mod apps;
 mod disk;
 mod index;
 mod trust;
@@ -210,6 +211,7 @@ fn install(names: &[&str], upgrade: bool) -> Result<(), String> {
     for b in &bundles { println!("{} is these packages: {}", b.name, b.packages.join(" ")); }
     let all: Vec<&str> = names.iter().flat_map(|n| match bundle(n) { Some(b) => b.packages.to_vec(), None => alloc::vec![*n] }).collect();
     install_packages(&all, upgrade)?;
+    tell_desktop();
     for (link, target) in bundles.iter().filter_map(|b| b.link) {
         if !files::exists(link) { files::symlink(target, link)?; }
     }
@@ -285,6 +287,13 @@ fn make_caches(changes: &[Change]) {
     }
 }
 
+/// Programs may have come or gone.
+fn tell_desktop() {
+    let Ok(text) = files::read_text(disk::INSTALLED) else { return };
+    let paths: Vec<String> = parse_lists(&[], &text).iter().flat_map(|p| disk::listing(p.record)).filter(|f| !f.dir).map(|f| f.path).collect();
+    if let Err(e) = apps::refresh(&paths) { println!("  the desktop was not told about the programs: {e}"); }
+}
+
 type Change<'a, 'b> = (&'b Package<'a>, Option<&'b Package<'a>>);
 
 fn put_on_disk(changes: &[Change], ready: &[(String, Vec<String>, u64)], all: &[Package]) -> Result<(), String> {
@@ -340,6 +349,7 @@ fn remove(names: &[&str]) -> Result<(), String> {
     for n in names.iter().filter(|n| !gone.iter().any(|p| p.name == **n)) {
         println!("{n} stays: other packages need it");
     }
+    tell_desktop();
     rt::sync();
     Ok(())
 }

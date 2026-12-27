@@ -19,11 +19,11 @@ On an Apple Silicon Mac, use the ARM build in VMware Fusion, where it runs at th
 full speed of the processor:
 
 ```
-make vmware
+make vm-arm
 open oxide_os.vmwarevm
 ```
 
-Then type the two commands above in the terminal window of the desktop. `make vmware`
+Then type the two commands above in the terminal window of the desktop. `make vm-arm`
 again puts a new build in the machine and keeps its disk, with Firefox on it. It needs
 a 2 GB disk: a machine made when the disk was smaller must be made anew (move the old
 folder away first).

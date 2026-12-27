@@ -39,7 +39,7 @@ body:
     attributes:
       label: Steps to reproduce
       placeholder: |
-        1. Run `make run-bios`
+        1. Run `make run`
         2. Type `ls /bin`
         3. See kernel panic
     validations:
@@ -65,8 +65,8 @@ body:
     attributes:
       label: How are you running OxideOS?
       options:
-        - make run-bios (QEMU BIOS)
-        - make run-gui-x86_64 (QEMU UEFI + SDL)
+        - make run (QEMU, x86-64)
+        - make run-arm (QEMU, ARM)
         - VirtualBox
         - Real hardware
         - Other

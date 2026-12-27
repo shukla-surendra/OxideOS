@@ -1,11 +1,12 @@
 //! The programs the desktop knows: for the dock, the launcher and Settings.
 
 extern crate alloc;
-use alloc::vec::Vec;
+use alloc::{boxed::Box, format, string::String, vec::Vec};
 
-use super::icons::Icon;
+use super::fileops;
+use super::icons::{self, Icon};
 use super::prefs::{self, Key};
-use crate::kernel::programs;
+use crate::kernel::{fs::rootfs, programs};
 
 pub struct App {
     /// What `spawn_program` starts.
@@ -17,10 +18,13 @@ pub struct App {
     pub built_in: bool,
     /// A small demonstration rather than something to work with.
     pub example:  bool,
+    /// A package's: the command that starts it, and the name its windows have.
+    pub command:  Option<&'static str>,
+    windows:      &'static str,
 }
 
 const fn app(id: &'static str, name: &'static str, desc: &'static str, icon: Icon) -> App {
-    App { id, name, desc, icon, built_in: false, example: false }
+    App { id, name, desc, icon, built_in: false, example: false, command: None, windows: "" }
 }
 const fn built_in(id: &'static str, name: &'static str, desc: &'static str, icon: Icon) -> App {
     App { built_in: true, ..app(id, name, desc, icon) }
@@ -30,7 +34,7 @@ const fn example(id: &'static str, name: &'static str, desc: &'static str) -> Ap
 }
 
 /// The order is kept in the settings file (`Key::Pins`): add new ones at the end.
-pub const APPS: [App; 18] = [
+const OWN: [App; 18] = [
     built_in("filemanager", "Files", "Look through folders, copy and move files", Icon::Files),
     app("browser", "Browser", "Read the web", Icon::Browser),
     built_in("terminal", "Terminal", "Type commands", Icon::Terminal),
@@ -51,14 +55,77 @@ pub const APPS: [App; 18] = [
     example("input", "Echo", "Repeats what you type"),
 ];
 
+/// Those of packages, one for each line of the list. Their numbers follow after ours; None
+/// where a package was removed.
+static mut INSTALLED: Vec<Option<&'static App>> = Vec::new();
+/// Size and time of the list when it was read.
+static mut READ: Option<(u64, u32)> = None;
+/// `pkg` writes it: see userspace/pkg/src/apps.rs.
+const LIST: &str = "/var/lib/oxideos/apps";
+const ICONS: &str = "/var/lib/oxideos/icons";
+/// `Key::Pins` has 31 bits.
+const MAX_INSTALLED: usize = 31 - OWN.len();
+
+/// All of them, by number. A number from `index` or `all` is good until `reload`.
+pub struct Apps;
+pub static APPS: Apps = Apps;
+
+// Only the GUI loop and the calls of programs, one at a time, get at the list.
+fn installed() -> &'static [Option<&'static App>] { unsafe { &*core::ptr::addr_of!(INSTALLED) } }
+
+impl core::ops::Index<usize> for Apps {
+    type Output = App;
+    fn index(&self, i: usize) -> &App {
+        static GONE: App = app("", "Removed", "", Icon::Program);
+        if i < OWN.len() { return &OWN_APPS[i]; }
+        installed().get(i - OWN.len()).copied().flatten().unwrap_or(&GONE)
+    }
+}
+static OWN_APPS: [App; OWN.len()] = OWN;
+
+/// Read the list of installed programs again if it changed. True if so.
+pub fn reload() -> bool {
+    let now = rootfs::stat(LIST).map(|(_, size, time)| (size, time));
+    if unsafe { READ } == now { return false; }
+    let text = fileops::read(LIST).unwrap_or_default();
+    let mut pictures = Vec::new();
+    let list = String::from_utf8_lossy(&text).lines().take(MAX_INSTALLED).map(|line| {
+        // It is kept: windows and the dock refer to it. The list changes seldom.
+        let line: &'static str = Box::leak(Box::from(line));
+        let mut parts = line.split('\t');
+        let mut next = || parts.next().unwrap_or("");
+        let (id, name, desc, command, windows) = (next(), next(), next(), next(), next());
+        if name.is_empty() || command.is_empty() || id.contains('/') { return None; }
+        let icon = fileops::read(&format!("{ICONS}/{id}")).and_then(|d| icons::Picture::new(&d)).map_or(Icon::Letter(name), |p| {
+            pictures.push(p);
+            Icon::Picture(pictures.len() - 1)
+        });
+        Some(&*Box::leak(Box::new(App { command: Some(command), windows, ..app(id, name, desc, icon) })))
+    }).collect();
+    unsafe { (INSTALLED, READ) = (list, now); }
+    icons::set_pictures(pictures);
+    true
+}
+
+/// The program that a window of this name belongs to.
+pub fn of_window(name: &str) -> Option<&'static str> {
+    installed().iter().flatten().find(|a| a.windows == name).or_else(|| installed().iter().flatten().find(|a| a.id.eq_ignore_ascii_case(name))).map(|a| a.id)
+}
+
 /// In the dock to begin with: the first seven.
 pub const PINNED: i32 = 0b111_1111;
 
-pub fn index(id: &str) -> Option<usize> { APPS.iter().position(|a| a.id == id) }
+pub fn index(id: &str) -> Option<usize> {
+    if id.is_empty() { return None; }
+    OWN_APPS.iter().position(|a| a.id == id)
+        .or_else(|| installed().iter().position(|a| a.is_some_and(|a| a.id == id)).map(|i| i + OWN.len()))
+}
 
 /// Whether this build has it.
-pub fn present(app: &App) -> bool { app.built_in || programs::find(app.id).is_some() }
+pub fn present(app: &App) -> bool { app.built_in || app.command.is_some() || programs::find(app.id).is_some() }
 
-pub fn pinned(i: usize) -> bool { prefs::get(Key::Pins) & 1 << i != 0 }
+/// Whether it is in the dock. For installed ones a bit says that it is not: they are
+/// there until someone takes them out.
+pub fn pinned(i: usize) -> bool { (prefs::get(Key::Pins) & 1 << i != 0) != (i >= OWN.len()) }
 
-pub fn all() -> Vec<usize> { (0..APPS.len()).filter(|&i| present(&APPS[i])).collect() }
+pub fn all() -> Vec<usize> { (0..OWN.len() + installed().len()).filter(|&i| present(&APPS[i])).collect() }

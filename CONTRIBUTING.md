@@ -18,7 +18,7 @@ curl https://sh.rustup.rs -sSf | sh
 rustup override set nightly
 
 # 4. Build and run
-make run-bios
+make run
 ```
 
 ## Where to start
@@ -83,7 +83,7 @@ userspace/
 Always test with at least:
 
 ```bash
-make run-bios   # boots, shell works, no panic
+make test       # boots, shell works, files survive a power cut, ARM programs run
 ```
 
 For syscall changes also verify:

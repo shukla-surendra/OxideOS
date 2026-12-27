@@ -86,7 +86,7 @@ arm-tests: $(ARM_TESTS)
 	@rm -f $(filter-out $(ARM_TESTS),$(wildcard $(ARM_TEST_DIR)/*.elf $(ARM_TEST_DIR)/musl/*.elf))
 
 $(ARM_TEST_DIR)/%.elf: arm-tests/%.c arm-tests/oxide.h
-	@command -v $(ARM_GCC) >/dev/null || { echo "$(ARM_GCC) not found: run make setup"; exit 1; }
+	@command -v $(ARM_GCC) >/dev/null || { echo "$(ARM_GCC) not found: run install_dep.sh"; exit 1; }
 	@mkdir -p $(@D)
 	$(ARM_GCC) -static -no-pie -nostdlib -ffreestanding -O2 -Wall -Werror -Wno-unused -fno-stack-protector \
 	    -mno-outline-atomics -fno-tree-loop-distribute-patterns -Wl,--build-id=none -o $@ $<

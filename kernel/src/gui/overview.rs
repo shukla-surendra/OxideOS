@@ -10,7 +10,7 @@ use super::theme::{self, BAR_H};
 use super::window_manager::WindowManager;
 use super::{apps, fonts};
 
-/// A window's picture. A minimized one has none.
+/// A window's picture, in device pixels. A minimized one has none.
 pub struct Picture { pub window: usize, pub size: (u64, u64), pub pixels: Vec<u32> }
 
 pub enum Outcome { Close, Show(usize), CloseWindow(usize) }
@@ -104,7 +104,7 @@ impl Overview {
                 let size = 64.min(r.h / 2);
                 icon(r.x + (r.w - size) / 2, r.y + (r.h - size) / 2, size);
             } else {
-                g.blit(r.x, r.y, r.w, r.h, r.w, &p.pixels);
+                g.blit(r.x, r.y, r.w, r.h, r.w * g.scale(), &p.pixels);
             }
             let title = fv::fit(w.title, self.cell(self.pictures.len()).1.saturating_sub(40));
             let x = r.x + r.w / 2 - (fonts::get_text_width(&title) + 28).min(r.x * 2 + r.w) / 2;

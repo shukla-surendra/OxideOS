@@ -37,7 +37,7 @@ Two tracks run in parallel:
   Linux x86-64 syscall ABI (80+ syscalls), full POSIX signals, pipes, job
   control (`&`, `jobs`, `fg`), select/poll, termios TTY, env vars, FD
   inheritance.
-- **Install to disk:** `/bin/install` + `make install-image` produce a
+- **Install to disk:** `/bin/install` + `make oxide_install.img` produce a
   bootable 192 MB MBR image (FAT32 EFI + FAT16 data).
 
 ### What still breaks the "usable" illusion
@@ -104,7 +104,7 @@ Work items:
   seed `/etc/hostname`, `/etc/hosts`, `/etc/resolv.conf`.
 
 **Acceptance:** `echo hello > /home/note.txt`, reboot, `cat /home/note.txt`
-prints `hello` (✅ `make smoke-persist`). `ln -s` and `ln` behave as on Linux. Second `cat` of a large
+prints `hello` (✅ `make test-x86`). `ln -s` and `ln` behave as on Linux. Second `cat` of a large
 file is near-instant (cache hit).
 
 ### M2 — The system tells you the truth
@@ -286,7 +286,7 @@ Ordered feature queue (picks up where the status table above leaves off):
 
 **End state:** the Track A milestones apply to both architectures — the
 acceptance tests for M1–M5 should pass identically under
-`make KARCH=aarch64 run`. Real ARM hardware (Raspberry Pi 4/5) becomes the
+`make run-arm`. Real ARM hardware (Raspberry Pi 4/5) becomes the
 Track B counterpart of M6 once virtio is replaced by board drivers.
 
 **Cross-track synergy:** B6/M6 share virtio; the arch abstraction forces the

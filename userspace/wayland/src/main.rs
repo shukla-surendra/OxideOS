@@ -37,6 +37,8 @@ pub struct Shared {
     pub keymap: Fd,
     pub keymap_len: u32,
     pub screen: (u32, u32),
+    /// The screen's pixels for each unit of `screen`, across and down.
+    pub scale: i32,
     /// The program (and its object) that copied last.
     source: Option<(u32, u32)>,
     replaced: Vec<(u32, u32)>,
@@ -100,7 +102,7 @@ pub extern "C" fn oxide_main() {
         rt::exit(1);
     };
     let mut shared = Shared {
-        serial: 0, events, keymap: keys, keymap_len: keymap.len() as u32, screen: rt::gui_screen(),
+        serial: 0, events, keymap: keys, keymap_len: keymap.len() as u32, screen: rt::gui_screen(), scale: rt::gui_scale() as i32,
         source: None, replaced: Vec::new(), fetching: None, pasting: Vec::new(),
     };
     let sh = &mut shared;
@@ -145,7 +147,7 @@ pub extern "C" fn oxide_main() {
         let frame = now.wrapping_sub(last_frame) >= FRAME;
         if frame { last_frame = now; }
         clients.retain_mut(|c| {
-            c.draw();
+            c.draw(sh.scale);
             if frame { c.next_frame(now); }
             let connected = c.flush() && !c.over;
             if !connected {

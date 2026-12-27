@@ -76,7 +76,7 @@ stub in `stubs.rs` is gone.
   compare frames across a minute boundary, or move the mouse.
 - When the GIC lands, `INT_STATUS`/`INT_ACK` are already handled; switching
   from polling to IRQ is wiring, not a rewrite.
-- VMware Fusion (`make vmware`) has no virtio-mmio devices. Its keyboard and
+- VMware Fusion (`make vm-arm`) has no virtio-mmio devices. Its keyboard and
   mouse are USB: `pci.rs` finds the xHCI controller through ACPI, `xhci.rs`
   drives it and `usb_hid.rs` decodes the reports. To try the same drivers in
   QEMU, use `-M virt,gic-version=2,highmem=off -device qemu-xhci -device usb-kbd

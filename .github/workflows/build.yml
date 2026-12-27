@@ -75,7 +75,7 @@ jobs:
             -Z build-std-features=compiler-builtins-mem
 
       - name: Build ISO
-        run: make
+        run: make oxide_os-x86_64.iso
 
       - name: Upload ISO artifact
         uses: actions/upload-artifact@v4
@@ -86,16 +86,12 @@ jobs:
 
       # Everything above only proves the kernel compiles. Boot the headless
       # build and drive its serial shell so a kernel that panics at boot, or a
-      # console that stops taking input, fails CI too. Runs after the upload
-      # because it rebuilds oxide_os-x86_64.iso with GUI=0.
-      - name: Boot smoke test (headless)
+      # console that stops taking input, fails CI too. Files on the
+      # ext2 root must also survive a power cut and a reboot.
+      - name: Boot and persistence tests (headless)
         run: |
           sudo apt-get install -y qemu-system-x86
-          make smoke-headless
-
-      # Files on the ext2 root must survive a power cut and a reboot.
-      - name: Persistence smoke test
-        run: make smoke-persist
+          make test-x86
 
       - name: Upload smoke test transcript
         if: failure()

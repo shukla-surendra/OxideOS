@@ -18,7 +18,9 @@ const DOUBLE_CLICK_TICKS: u64 = 50;
 
 /// What was behind the corners of each window when it was last drawn.
 static mut BEHIND: [[u32; CORNERS]; MAX_WINDOWS] = [[0; CORNERS]; MAX_WINDOWS];
-const R: usize = WINDOW_R as usize;
+/// The largest `Graphics::scale`.
+const MAX_SCALE: usize = 2;
+const R: usize = WINDOW_R as usize * MAX_SCALE;
 const CORNERS: usize = 4 * R * R;
 
 /// The buttons in a title bar.
@@ -533,7 +535,7 @@ impl WindowManager {
             let (blur, strength) = if self.focused_window == Some(id) { (28, 0x78) } else { (18, 0x50) };
             g.draw_soft_shadow(w.x, w.y, w.width, w.height, blur, strength);
             if w.x > 0 { g.stroke_smooth_rect(w.x - 1, w.y - 1, w.width + 2, w.height + 2, WINDOW_R + 1, 0xFF0A0A0E, 200); }
-            for (n, (x, y, ..)) in corner_pixels(w) { unsafe { BEHIND[id][n] = g.get_pixel(x, y); } }
+            for (n, (x, y, ..)) in corner_pixels(w, g.scale()) { unsafe { BEHIND[id][n] = g.get_px(x, y); } }
         }
         self.draw_title(g, id);
         g.fill_rect(w.x, w.y + TITLE_H, w.width, w.height.saturating_sub(TITLE_H), theme::BG);
@@ -576,9 +578,10 @@ impl WindowManager {
     pub fn finish_window(&self, g: &Graphics, id: usize, only: Option<(u64, u64, u64, u64)>) {
         if !self.is_window_visible(id) || self.window_states[id] != WindowState::Normal { return; }
         let Some(w) = self.get_window(id) else { return };
-        for (n, (x, y, hole)) in corner_pixels(w) {
-            if only.is_some_and(|(ox, oy, ow, oh)| x < ox || y < oy || x >= ox + ow || y >= oy + oh) { continue; }
-            g.blend_pixel(x, y, unsafe { BEHIND[id][n] }, hole);
+        let k = g.scale();
+        for (n, (x, y, hole)) in corner_pixels(w, k) {
+            if only.is_some_and(|(ox, oy, ow, oh)| x < ox * k || y < oy * k || x >= (ox + ow) * k || y >= (oy + oh) * k) { continue; }
+            g.blend_px(x, y, unsafe { BEHIND[id][n] }, hole);
         }
     }
 
@@ -635,13 +638,14 @@ impl WindowManager {
     }
 }
 
-/// The pixels of a window's four corners: a number for each, where it is, and
-/// how much of what is behind the window shows there.
-fn corner_pixels(w: &Window) -> impl Iterator<Item = (usize, (u64, u64, u8))> + use<> {
-    let (x, y, right, bottom) = (w.x, w.y, w.x + w.width, w.y + w.height);
-    (0..CORNERS).filter_map(move |n| {
-        let (corner, j, i) = (n / (R * R), (n / R % R) as u64, (n % R) as u64);
-        let hole = corner_hole(WINDOW_R, i, j);
+/// The device pixels, `k` for each unit, of a window's four corners: a number for each,
+/// where it is, and how much of what is behind the window shows there.
+fn corner_pixels(w: &Window, k: u64) -> impl Iterator<Item = (usize, (u64, u64, u8))> + use<> {
+    let (x, y, right, bottom) = (w.x * k, w.y * k, (w.x + w.width) * k, (w.y + w.height) * k);
+    let r = R / MAX_SCALE * k as usize;
+    (0..4 * r * r).filter_map(move |n| {
+        let (corner, j, i) = (n / (r * r), (n / r % r) as u64, (n % r) as u64);
+        let hole = corner_hole(WINDOW_R * k, i, j);
         let px = if corner % 2 == 0 { x + i } else { right - 1 - i };
         let py = if corner < 2 { y + j } else { bottom - 1 - j };
         (hole > 0).then_some((n, (px, py, hole)))

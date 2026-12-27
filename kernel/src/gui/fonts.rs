@@ -42,7 +42,8 @@ const fn build_coverage_lut() -> [u8; 256] {
 static COVERAGE: [u8; 256] = build_coverage_lut();
 
 #[inline]
-fn glyph(ch: char, weight: FontWeight, size: RasterHeight) -> Option<RasterizedChar> {
+fn glyph(graphics: &Graphics, ch: char, weight: FontWeight, size: RasterHeight) -> Option<RasterizedChar> {
+    let size = if graphics.scale() == 1 { size } else { RasterHeight::Size32 };
     get_raster(ch, weight, size)
         // Common typographic punctuation is not in the bundled Basic Latin
         // subset: draw an ASCII look-alike.
@@ -69,10 +70,11 @@ fn ascii_lookalike(ch: char) -> Option<char> {
 /// Raster rows of the 20 px face that hold ink; cropped into a 16 px cell.
 const CELL_ROWS: core::ops::Range<usize> = 2..18;
 
-fn blit_glyph(graphics: &Graphics, x: u64, y: u64, g: &RasterizedChar, color: u32,
+fn blit_glyph(graphics: &Graphics, x: u64, y: u64, g: &RasterizedChar, size: usize, color: u32,
               rows: core::ops::Range<usize>) {
     let (sw, sh) = graphics.get_dimensions();
     let raster = g.raster();
+    if graphics.scale() != 1 { return blit_glyph_fine(graphics, x, y, raster, size, color, rows); }
     let rows = rows.start.min(raster.len())..rows.end.min(raster.len());
     for (row, line) in raster[rows].iter().enumerate() {
         let py = y + row as u64;
@@ -81,7 +83,33 @@ fn blit_glyph(graphics: &Graphics, x: u64, y: u64, g: &RasterizedChar, color: u3
             if cov == 0 { continue; }
             let px = x + col as u64;
             if px >= sw { break; }
-            graphics.blend_pixel(px, py, color, COVERAGE[cov as usize]);
+            graphics.blend_px(px, py, color, COVERAGE[cov as usize]);
+        }
+    }
+}
+
+/// For screens with small pixels. The largest raster there is, 32 px, is stretched to
+/// `scale` times the size asked for, with the pixels in between worked out.
+fn blit_glyph_fine(graphics: &Graphics, x: u64, y: u64, raster: &[&[u8]], size: usize, color: u32,
+                   rows: core::ops::Range<usize>) {
+    let k = graphics.scale() as usize;
+    let height = rows.end.min(size) * k;
+    let full = size * k; // pixels that the raster's height becomes
+    let at = |r: usize, c: usize| raster.get(r).and_then(|l| l.get(c)).copied().unwrap_or(0) as usize;
+    let width = raster.first().map_or(0, |l| l.len()) * full / raster.len().max(1);
+    // Where the middle of a pixel is in the raster, in 1/256.
+    let from = |p: usize| ((2 * p + 1) * raster.len() * 128 / full).saturating_sub(128);
+    for row in rows.start * k..height {
+        let sy = from(row);
+        let (r, fy) = (sy / 256, sy % 256);
+        for col in 0..width {
+            let sx = from(col);
+            let (c, fx) = (sx / 256, sx % 256);
+            let above = at(r, c) * (256 - fx) + at(r, c + 1) * fx;
+            let below = at(r + 1, c) * (256 - fx) + at(r + 1, c + 1) * fx;
+            let cover = (above * (256 - fy) + below * fy) >> 16;
+            if cover == 0 { continue; }
+            graphics.blend_px(x * k as u64 + col as u64, (y * k as u64) + (row - rows.start * k) as u64, color, COVERAGE[cover]);
         }
     }
 }
@@ -93,16 +121,16 @@ fn draw_styled(graphics: &Graphics, x: u64, y: u64, text: &str, color: u32,
     let mut cx = x;
     for ch in text.chars() {
         if cx + advance > sw { break; }
-        if let Some(g) = glyph(ch, weight, size) {
-            blit_glyph(graphics, cx, y, &g, color, rows.clone());
+        if let Some(g) = glyph(graphics, ch, weight, size) {
+            blit_glyph(graphics, cx, y, &g, size.val(), color, rows.clone());
         }
         cx += advance;
     }
 }
 
 pub fn draw_char(graphics: &Graphics, x: u64, y: u64, ch: char, color: u32) {
-    if let Some(g) = glyph(ch, FontWeight::Regular, RasterHeight::Size20) {
-        blit_glyph(graphics, x, y, &g, color, CELL_ROWS);
+    if let Some(g) = glyph(graphics, ch, FontWeight::Regular, RasterHeight::Size20) {
+        blit_glyph(graphics, x, y, &g, 20, color, CELL_ROWS);
     }
 }
 

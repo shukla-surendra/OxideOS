@@ -53,18 +53,10 @@ scattered through drivers.
 ## Building and running
 
 ```bash
-# x86-64 (unchanged)
-make KARCH=x86_64        # ISO
-make run                 # QEMU with GUI
-
-# aarch64
-make KARCH=aarch64       # ISO (BOOTAA64.EFI + kernel)
-make KARCH=aarch64 run   # qemu-system-aarch64 -M virt, AAVMF firmware
+make run                 # x86-64
+make run-arm             # ARM; on an Apple Silicon Mac, on its own processor
+make vm-arm              # ARM, for VMware Fusion
 make test-arm            # run the test programs on several machines, ~80 s
-
-# persistent storage: create the FAT16 disk image once — every aarch64 run
-# target then attaches it as a virtio-blk device automatically
-make disk
 ```
 
 The Rust toolchain file carries the `aarch64-unknown-none-softfloat` target (the
@@ -80,6 +72,6 @@ the Limine template and are used as-is.
    HHDM offset and framebuffer identically; code that only consumes Limine
    responses is already portable.
 3. **x86-64 must stay green.** Every ARM feature lands only after
-   `make KARCH=x86_64` still builds and boots.
+   the x86-64 build still works.
 4. **One feature = one commit**, each with its design doc in this
    directory.

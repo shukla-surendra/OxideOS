@@ -7,7 +7,7 @@ detects it, and how the FAT16 filesystem driver exposes files to userspace.
 
 ## 1. Why `-M pc` Instead of `-M q35`
 
-QEMU supports several machine types. The default OxideOS targets (`run`, `run-gui`) use
+QEMU supports several machine types. One is
 `-M q35`, which emulates the Intel ICH9 chipset and boots via UEFI (OVMF firmware).
 
 **The problem:** OVMF on q35 programs the ICH9 IDE controller into *native PCI mode*. In
@@ -25,42 +25,30 @@ expects.
 | `-M q35`     | ICH9          | Native PCI (OVMF)  | No — reads 0xFF   |
 | `-M pc`      | i440FX/PIIX4  | Legacy compat      | Yes               |
 
-The `run-bios` Makefile target uses `-M pc`:
-
-```makefile
-.PHONY: run-bios
-run-bios: $(IMAGE_NAME).iso
-    qemu-system-x86_64 \
-        -M pc \
-        -serial stdio \
-        -cdrom $(IMAGE_NAME).iso \
-        -boot d \
-        $(if $(wildcard $(DISK_IMAGE)),-drive file=$(DISK_IMAGE),format=raw,if=ide) \
-        $(QEMUFLAGS)
-```
+`make run` uses `-M pc`.
 
 ---
 
 ## 2. Creating the Disk Image
 
-The disk image is a raw 4 MB FAT16 volume. The `disk` Makefile target creates it:
+The disk image is a raw 4 MB FAT16 volume. Create it with:
 
 ```bash
-make disk
+make oxide_disk.img
 ```
 
 This runs:
 
 ```makefile
 dd if=/dev/zero bs=512 count=8192 of=oxide_disk.img
-mformat -i oxide_disk.img -F -v OXIDEDISK ::
+mkfs.fat -F 16 -s 1 -n OXIDEDISK oxide_disk.img
 ```
 
 - **`dd`** — writes 8192 × 512 B = 4 MB of zeroes.
-- **`mformat`** — from the `mtools` package; formats the image as FAT16 with volume label
-  `OXIDEDISK`. (`mkfs.fat` from dosfstools is an alternative if mtools is unavailable.)
+- **`mkfs.fat`** — from the `dosfstools` package; formats it as FAT16 with volume label
+  `OXIDEDISK`. `-s 1` makes the clusters small, as FAT16 needs at least 4085 of them.
 
-The image is created once and persists across builds. Delete it with `make clean-disk`.
+The image is created once and persists across builds. To start again, delete the file.
 
 > **Note:** `oxide_disk.img` is listed in `.gitignore`. Commit it separately if you want to
 > ship pre-populated disk contents.
@@ -194,7 +182,7 @@ disk files without a full path prefix.
 
 ### Usage from the Terminal
 
-Once booted with the disk image attached (`make run-bios`), the virtual filesystem is
+Once booted with the disk image attached (`make run`), the virtual filesystem is
 visible:
 
 ```
@@ -215,10 +203,10 @@ Reads and prints a file from the disk.
 
 ```bash
 # 1. Create the disk image (once)
-make disk
+make oxide_disk.img
 
 # 2. Build and boot — disk is auto-attached
-make run-bios
+make run
 ```
 
 The serial log will contain:
@@ -236,7 +224,7 @@ And **Settings → Storage → Disks** in the desktop will list it.
 
 | Symptom | Likely cause | Fix |
 |---------|--------------|-----|
-| `ATA: reset timeout, status=0xFF` | Running with `-M q35` | Use `make run-bios` (which uses `-M pc`) |
-| `ATA: no disk` | Disk image not created or not attached | Run `make disk` first; confirm `oxide_disk.img` exists |
-| `make disk` fails | `mformat` not installed | `sudo apt install mtools` |
+| `ATA: reset timeout, status=0xFF` | Running with `-M q35` | Use `make run`, or `-M pc` if you start QEMU yourself |
+| `ATA: no disk` | Disk image not created or not attached | Run `make oxide_disk.img` first; confirm `oxide_disk.img` exists |
+| `make oxide_disk.img` fails | `mkfs.fat` not installed | `sudo apt install dosfstools` |
 | Files not visible in `ls` | Disk image is blank (no files copied) | Copy files onto the image: `mcopy -i oxide_disk.img myfile.txt ::` |

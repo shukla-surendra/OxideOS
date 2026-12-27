@@ -36,7 +36,7 @@ keeps the order between writing a descriptor and telling the card. The card is p
 
 ## Building
 
-`make KARCH=aarch64` builds `userspace/` for `aarch64-unknown-none` into
+The ARM commands build `userspace/` for `aarch64-unknown-none` into
 `userspace/bin/aarch64/`. The programs in x86 assembly are left out. The C tests with musl
 need `aarch64-linux-musl-gcc`; without it they are left out.
 
