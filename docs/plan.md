@@ -70,9 +70,9 @@ on AAVMF — same boot protocol as x86-64. Detail in [docs/arm/](arm/README.md).
 | Framebuffer GUI desktop — ramfb; compositor and window manager run unchanged | ✅ |
 | Heap: bump allocator over the Limine memory map | ✅ |
 | GICv2 + generic timer IRQ at 100 Hz — kernel idles in `wfi`, no more event-stream stopgap | ✅ |
-| Memory: frame allocator + TTBR0/1 paging (4 KB granule) | 🔜 next |
-| Scheduler context switch | ⏳ |
-| User mode (EL0) + SVC syscalls (Linux aarch64 ABI) | ⏳ |
+| Memory: frame allocator + TTBR0/1 paging (4 KB granule), shared with x86 | ✅ |
+| Scheduler, files, IPC: shared with x86 | ✅ |
+| User mode (EL0) + SVC syscalls: OxideOS's own calls, tested by `make test-arm`; those of Linux are missing | 🔜 next |
 | Networking: virtio-net | ⏳ |
 | Userspace programs built for aarch64 | ⏳ |
 
@@ -279,7 +279,7 @@ Ordered feature queue (picks up where the status table above leaves off):
 | B2 | ✅ Memory: frame allocator, TTBR0/1 paging | Done. `mem/paging_allocator.rs` is shared; what an entry looks like is in `arch/<cpu>/page_table.rs` | [06, part 2](arm/06-first-program-plan.md) |
 | B3 | ✅ Framebuffer GUI desktop | Done ahead of B1–B2: ramfb, and the compositor turned out to be portable Limine-fb code needing no changes | — |
 | B4 | ✅ Scheduler context switch | Done: scheduler, files, IPC and system calls are shared with x86 | [06, part 4](arm/06-first-program-plan.md) |
-| B5 | EL0 user mode + SVC syscalls | 🔜 Programs run with OxideOS's own calls (tests: `make KARCH=aarch64 PROGRAM_TESTS=1`). Missing: signal handlers, and the calls of Linux, which have **aarch64** numbers (differ from x86-64!) | [06, parts 3 to 5](arm/06-first-program-plan.md) |
+| B5 | EL0 user mode + SVC syscalls | 🔜 Programs run with OxideOS's own calls (tests: `make test-arm`). Missing: signal handlers, and the calls of Linux, which have **aarch64** numbers (differ from x86-64!) | [06, parts 3 to 6](arm/06-first-program-plan.md) |
 | B6 | ✅ virtio-blk + FAT16 (ext2 pending) | Done ahead of B1–B5: polled virtio-mmio, real FAT/MBR/diskfs stack reused | [04-virtio-blk.md](arm/04-virtio-blk.md) |
 | B7 | virtio-net + smoltcp | smoltcp is arch-independent | — |
 | B8 | aarch64 userspace builds | oxide-rt SVC stubs; rebuild coreutils/sh; musl aarch64 | — |

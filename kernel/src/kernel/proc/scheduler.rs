@@ -498,6 +498,13 @@ unsafe fn end_process(proc: usize, code: i64) -> (Pid, i64) {
     ((*task).pid, code)
 }
 
+/// A process that was killed from outside may not have been looked at yet: free its
+/// memory now, before its slot is given up. It must not be the running one.
+pub unsafe fn finish_killed(proc: usize) {
+    let task = unsafe { &(*(&raw const SCHED)).tasks[proc] };
+    if let TaskState::Dead(code) = task.state && task.cr3 != 0 { unsafe { end_process(proc, code); } }
+}
+
 /// Some task could run right now, so the main loop should come straight back
 /// instead of idling until the next interrupt.
 pub fn has_more_to_run() -> bool {
@@ -565,6 +572,7 @@ unsafe fn look_at(i: usize, now: u64) -> Option<(Pid, i64)> {
                 None    => ECHILD, // another thread was told first
             };
             if let Some(child) = child {
+                finish_killed((*child).leader);
                 (*child).state      = TaskState::Empty;
                 (*child).pid        = 0;
                 (*child).parent_pid = 0;
@@ -957,20 +965,9 @@ pub unsafe fn fork_task(
 
     let parent_cr3 = (*sched).tasks[parent_idx].cr3;
 
-    // Shared memory must stay shared across fork, not become COW-private.
-    let mut shm_ranges = [(0u64, 0u64); crate::kernel::shm::MAX_ATTACH];
-    let mut shm_count  = 0;
-    for attach in &(*sched).tasks[parent_idx].shm_attaches {
-        if !attach.active { continue; }
-        let pages = crate::kernel::shm::segment_pages(attach.shmid);
-        if pages == 0 { continue; }
-        shm_ranges[shm_count] = (attach.vaddr, attach.vaddr + (pages * PAGE_SIZE) as u64);
-        shm_count += 1;
-    }
-
     // Build the child's page table with copy-on-write sharing.
     let child_cr3 = unsafe {
-        paging_allocator::cow_fork_user_page_table(parent_cr3, &shm_ranges[..shm_count])
+        paging_allocator::cow_fork_user_page_table(parent_cr3)
     }.ok_or("OOM: fork page table")?;
 
     let child_pid  = (child_slot + 1) as Pid;

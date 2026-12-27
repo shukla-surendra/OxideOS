@@ -1,6 +1,7 @@
 # 06 — Plan: running a first program on ARM
 
-Status: **parts 1 to 5 are done**, the rest is a plan (B2, B4 and B5 in [docs/plan.md](../plan.md)).
+Status: **done**, all six parts (B2, B4 and most of B5 in [docs/plan.md](../plan.md)).
+To test it: `make test-arm`.
 
 **Goal:** programs run in VMware Fusion on an Apple Silicon Mac, each with memory
 of its own, several at a time, with working system calls. x86 keeps working.
@@ -22,7 +23,7 @@ shutdown) must be finished and committed first, or the two will collide.
 - `fs`, `proc`, `ipc` and `sys` are shared, too. Only windows of programs, the
   installer, the network cards and the entry for calls of Linux programs are x86 only.
 - Many programs run at a time, also from files: `run /path` in the desktop's terminal.
-  None of ours are built for ARM yet.
+  None of ours are built for ARM yet, but for the test programs.
 - Exceptions save all registers and can return. One of the kernel that it does not
   expect stops the CPU, after writing out the registers.
 
@@ -136,7 +137,7 @@ as before (5.0 ms, `-accel hvf`).
   it, but on ARM that does not stop them from running it. `page_table::init` closes the
   kernel's half at the top level (`UXNTable`, `APTable`).
 
-`make KARCH=aarch64 PROGRAM_TESTS=1 run-aarch64-native` runs small programs (45 since part 5) once the
+`make KARCH=aarch64 PROGRAM_TESTS=1 run-aarch64-native` runs small programs (55 since part 6) once the
 desktop is there, and shows the outcome as a notification, so that it can be seen in
 VMware, too. They print, use bad pointers, touch memory of the kernel, run code where
 none may be, use instructions of the kernel, compare all registers after 50 ms of
@@ -218,24 +219,55 @@ fails there, and only there: the emulated CPUs don't notice.
 **Not enforced, as on x86:** `mprotect` with only `PROT_READ` leaves private memory
 writable.
 
-## Part 6 — Tests and VMware
+## Part 6 — Tests and VMware (done)
 
-- `userspace/arm-tests/`: small C programs without a library, built with
-  `aarch64-linux-musl-gcc`, which is installed here.
-- `make test-arm`: boots the test kernel and reads the serial port, on the
-  machines below. Aim for under a minute, all at the same time.
-- Then the same image in VMware Fusion, by hand or with `vmrun`, on a copy of the VM.
-- x86: all existing suites.
-- Update this file, the status table in `README.md` and `docs/plan.md`.
+`make test-arm` builds the test kernel, boots it on the first three machines below at
+the same time, and ends with an error if anything is wrong. It takes about 30 seconds.
+`GUI=0` tests the kernel without the desktop.
+
+| What | Where |
+|---|---|
+| 10 C programs without a library, for `svc #1` | `userspace/arm-tests/` |
+| Building them into the kernel, only with `PROGRAM_TESTS=1` | `kernel/build.rs` |
+| Starting the machines, reading the serial port, looking at the disks | `tools/test-arm.py` |
+
+- The image is `oxide_os-aarch64-tests.iso`, so that it never replaces the normal one.
+- The kernel runs the 45 programs of part 5, each C program alone, and then all C
+  programs at the same time: 55 tests. After each, all pages must be back.
+- The script also checks that no program is missing, that `/arm-test-file` has the right
+  contents, and that `e2fsck` finds nothing. What the kernel said is in `test-arm-logs/`.
+- To add a test, put a C file with a new name into `userspace/arm-tests/`; it passes if
+  `main` returns 0. `oxide.h` has what it needs.
+- **VMware Fusion** has no serial port that we can use, so it is not part of the command.
+  Start a copy of the VM with the same image: the outcome is a notification after about
+  15 seconds.
+
+Found by these programs, in shared code, so x86 had the same mistakes:
+
+- **Bad addresses stopped the whole system on x86.** 13 of OxideOS's own calls, such as
+  `connect`, `readv`, `poll` and `uname`, used an address without looking at it. They
+  fail with "bad address" now. `bad_pointers` tries all calls. Should a check be missing
+  again, that ends only the program, as on ARM.
+- **Shared memory (`shmget`) was freed when a program that used it ended,** while others
+  went on using it. The programs' page tables now hold the pages, too. It also
+  stays shared in the children of children, and `shmdt` really takes it away.
+- **A killed child's memory was lost** if the parent asked for its end soon enough.
+
+`vmtest` checks the first two on x86.
+
+**Checked:** all 55 pass on the four machines, in QEMU without the desktop, too. The x86
+suites pass. Nine mistakes put in on purpose were each found: shared memory not held, an
+address not checked, a killed child's memory not freed, no copy-on-write, a vector register
+lost, a panic, an endless loop, a missing program, and a file not written back.
 
 ## Test machines
 
-| Machine | What it finds | Checked with part 1 |
+| Machine | What it finds | Name in `make test-arm` |
 |---|---|---|
-| QEMU, `-cpu cortex-a72` | Mistakes in general; the oldest CPU we support | Starts to the desktop |
-| QEMU, `-cpu cortex-a76` | Trouble with `PAN` | Starts to the desktop |
-| QEMU, `-accel hvf -cpu host -M virt,gic-version=3` | Missing cache and TLB maintenance, at full speed | Starts to the desktop |
-| VMware Fusion | The goal itself | Starts to the desktop |
+| QEMU, `-cpu cortex-a72` | Mistakes in general; the oldest CPU we support | `a72` |
+| QEMU, `-cpu cortex-a76` | Trouble with `PAN` | `a76` |
+| QEMU, `-accel hvf -cpu host -M virt,gic-version=3` | Missing cache and TLB maintenance, at full speed | `mac`, only on such a Mac |
+| VMware Fusion | The goal itself | By hand |
 
 `-accel hvf` runs on the Mac's own CPU. It needs `gic-version=3`; QEMU refuses 2.
 An emulated CPU does not imitate caches, so **the first two alone can pass with
@@ -261,7 +293,7 @@ code that fails on the Mac**.
 | 3 One program (done) | Medium | A little (`TaskContext`) |
 | 4 Many programs (done) | Large | **Yes** |
 | 5 On demand, fork (done) | Medium | A little |
-| 6 Tests, VMware | Small | No |
+| 6 Tests, VMware (done) | Small | A little |
 
 The order is fixed. Each part leaves both systems working and is a commit of its
 own. After part 3 we know whether the approach holds; that is the point to stop and

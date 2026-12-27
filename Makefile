@@ -26,7 +26,8 @@ endif
 # `make run-headless` sets it for you; `export GUI=0` makes it stick.
 $(call USER_VARIABLE,GUI,1)
 export GUI
-# PROGRAM_TESTS=1, with KARCH=aarch64: run the kernel's test programs at the start.
+# PROGRAM_TESTS=1, with KARCH=aarch64: a kernel that runs test programs at the start,
+# in an image of its own, oxide_os-aarch64-tests.iso. See test-arm.
 $(call USER_VARIABLE,PROGRAM_TESTS,0)
 export PROGRAM_TESTS
 
@@ -79,7 +80,7 @@ endif
 # SSH_PORT=2222 lets this machine, and no other, reach the guest's port 22 (docs/ssh.md).
 override NETFLAGS := -netdev user,id=net0$(if $(SSH_PORT),$(comma)hostfwd=tcp:127.0.0.1:$(SSH_PORT)-:22) -device rtl8139,netdev=net0
 
-override IMAGE_NAME  := oxide_os-$(KARCH)
+override IMAGE_NAME  := oxide_os-$(KARCH)$(if $(filter 1,$(PROGRAM_TESTS)),-tests)
 override DISK_IMAGE  := oxide_disk.img
 # Size of the FAT16 disk image in 512-byte sectors (4 MB = 8192 sectors).
 override DISK_SECTORS := 8192
@@ -324,7 +325,7 @@ run-headless:
 # download needed) and drive the serial shell: run a command, Ctrl+C a running
 # program, exit and check the shell respawns. Fails on any kernel panic.
 # Overwrites $(IMAGE_NAME).iso with the headless build. x86_64 only for now:
-# the aarch64 kernel has no scheduler, so there is no shell to drive.
+# the shell is not built for ARM yet. For the ARM kernel there is test-arm.
 .PHONY: smoke-headless
 smoke-headless:
 	$(MAKE) $(IMAGE_NAME).iso GUI=0
@@ -341,6 +342,16 @@ smoke-persist:
 	python3 tools/smoke-headless.py $(IMAGE_NAME).iso --log smoke-persist.log --root-disk smoke-root.img
 	$(dir $(MKE2FS))e2fsck -fn smoke-root.img
 	rm -f smoke-root.img
+
+# test-arm: build the ARM kernel with its test programs and run it on emulated CPUs
+# and, on an Apple Silicon Mac, on the real one, all at the same time, each with a
+# new disk that is looked at afterwards. GUI=0 tests the kernel without the desktop.
+# The image, oxide_os-aarch64-tests.iso, does the same in VMware Fusion.
+.PHONY: test-arm
+test-arm:
+	@test -n "$(MKE2FS)" || { echo "mke2fs not found: install e2fsprogs (apt/brew install e2fsprogs)"; exit 1; }
+	$(MAKE) KARCH=aarch64 PROGRAM_TESTS=1 ovmf/ovmf-code-aarch64.fd ovmf/ovmf-vars-aarch64.fd oxide_os-aarch64-tests.iso
+	python3 tools/test-arm.py oxide_os-aarch64-tests.iso --e2fsprogs $(dir $(MKE2FS))
 
 .PHONY: run-hdd
 run-hdd: run-hdd-$(KARCH)
@@ -654,6 +665,9 @@ netsurf:
 
 .PHONY: kernel
 kernel: userspace
+ifeq ($(PROGRAM_TESTS),1)
+	$(MAKE) -C userspace arm-tests
+endif
 	$(MAKE) -C kernel
 
 $(IMAGE_NAME).iso: limine/limine kernel

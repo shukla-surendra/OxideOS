@@ -693,14 +693,10 @@ unsafe fn free_table(frame: u64, level: u32, frames: &mut PhysicalFrameAllocator
 /// The page table of a forked program. `src_cr3` must be the one in use.
 ///
 /// Tables are its own. Pages are shared until one of the two writes: they become
-/// copy-on-write in both. Two kinds stay shared for good: those marked so, and
-/// those in `shm_ranges`, whose frames are held by the segment, not by programs.
+/// copy-on-write in both. Those marked so stay shared for good.
 ///
 /// `None` if there is no memory.
-pub unsafe fn cow_fork_user_page_table(
-    src_cr3:     u64,
-    shm_ranges:  &[(u64, u64)],
-) -> Option<u64> {
+pub unsafe fn cow_fork_user_page_table(src_cr3: u64) -> Option<u64> {
     let dst = unsafe { create_user_page_table() }?;
     let mut complete = true;
     unsafe {
@@ -708,18 +704,14 @@ pub unsafe fn cow_fork_user_page_table(
             if !complete { return; }
             let frames = &mut (*ALLOCATOR.inner.get()).frame_allocator;
             let Some(copy) = make_entry(dst, virt, true, frames) else { complete = false; return };
-            let segment = shm_ranges.iter().any(|r| (r.0..r.1).contains(&virt));
-            if !segment {
-                frames.inc_refcount(entry.frame());
-                if !entry.is_shared() && entry.is_writable() {
-                    *entry = entry.as_cow();
-                    page_table::flush(virt);
-                }
+            frames.inc_refcount(entry.frame());
+            if !entry.is_shared() && entry.is_writable() {
+                *entry = entry.as_cow();
+                page_table::flush(virt);
             }
             *copy = *entry;
         });
         if !complete {
-            for r in shm_ranges { for_entries(dst, r.0, r.1, |_, entry| *entry = Entry::EMPTY); }
             free_user_page_table(dst);
             return None;
         }
@@ -792,31 +784,6 @@ pub unsafe fn alloc_dma(size: usize) -> Option<usize> {
     let virt = (phys + DIRECT_MAP) as usize;
     unsafe { core::ptr::write_bytes(virt as *mut u8, 0, pages * 4096); }
     Some(virt)
-}
-
-/// Map `num_pages` physical frames (starting at `phys_base`, each `4096` bytes apart
-/// in physical memory) into the page table `cr3_phys` at virtual address `virt_base`.
-///
-/// Unlike `map_user_region_in` which allocates new frames, this function maps
-/// SPECIFIC physical frames — required for shared memory.
-pub unsafe fn map_phys_pages_in(
-    cr3_phys:  u64,
-    virt_base: u64,
-    phys_base: u64,
-    num_pages: usize,
-    writable:  bool,
-) -> Result<(), &'static str> {
-    let inner = unsafe { &mut *ALLOCATOR.inner.get() };
-    if !inner.initialized.load(Ordering::Relaxed) { return Err("not init"); }
-
-    for i in 0..num_pages {
-        let virt = virt_base + i as u64 * 4096;
-        let phys = phys_base + i as u64 * 4096;
-        if !unsafe { set_leaf(cr3_phys, virt, Entry::user(phys, writable, false)) } {
-            return Err("OOM: page table");
-        }
-    }
-    Ok(())
 }
 
 /// True if the running program has a page at `virt` and may use it; it is given

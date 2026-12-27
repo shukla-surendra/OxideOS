@@ -76,6 +76,50 @@ static void reservations(void)
     munmap(lazy, 16UL << 30);
 }
 
+/* OxideOS's own calls take the same addresses as those of Linux. A bad one must
+ * not stop the system. */
+static long own_call(long n, long a, long b, long c)
+{
+    long r;
+    asm volatile("int $0x80" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c) : "memory", "rcx", "r8", "r9", "r10", "r11");
+    return r;
+}
+static void bad_addresses(void)
+{
+    const long bad[] = { 0x10000000010, 0xFFFF800000100000 };
+    int s = socket(AF_INET, SOCK_STREAM, 0), p[2];
+    CHECK(s >= 0 && pipe(p) == 0 && write(p[1], "12345678", 8) == 8);
+    for (int i = 0; i < 2; i++) {
+        long list[2] = { bad[i], 8 };
+        CHECK(own_call(42, s, bad[i], 16) == -EFAULT);
+        CHECK(own_call(19, p[0], (long)list, 1) == -EFAULT && own_call(20, p[1], (long)list, 1) == -EFAULT);
+        CHECK(own_call(5, p[0], bad[i], 0) < 0 && own_call(63, bad[i], 0, 0) == -EFAULT && own_call(228, 1, bad[i], 0) == -EFAULT);
+        CHECK(syscall(SYS_fstat, p[0], bad[i]) == -1 && syscall(SYS_uname, bad[i]) == -1 && syscall(SYS_readv, p[0], list, 1) == -1);
+    }
+    close(s); close(p[0]); close(p[1]);
+}
+
+/* OxideOS's shared memory stays as it is, whoever ends while using it. */
+static void segment(void)
+{
+    long id = own_call(29, 0x53484D, 3 * 4096, 0);
+    long *at = (long *)own_call(30, id, 0, 0);
+    CHECK(id >= 0 && (long)at > 0);
+    if (id < 0 || (long)at <= 0) return;
+    at[0] = 100; at[512] = 101; at[1024] = 102; at[1] = 0;
+    for (int round = 0; round < 5; round++) {
+        int child = fork();
+        if (!child) { int other = fork(); if (!other) { at[1]++; _exit(0); } waitpid(other, 0, 0); _exit(0); }
+        CHECK(waitpid(child, 0, 0) == child);
+        long *new = mmap(0, 64 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        for (int i = 0; i < 64; i++) new[i * 512] = -1;
+        CHECK(at[0] == 100 && at[512] == 101 && at[1024] == 102);
+        munmap(new, 64 * 4096);
+    }
+    CHECK(at[1] == 5);
+    CHECK(own_call(67, (long)at, 0, 0) == 0 && own_call(67, (long)at, 0, 0) < 0);
+}
+
 static void giving_back(void)
 {
     char *p = mmap(NULL, 64 * PAGE, RW, ANON, -1, 0);
@@ -237,6 +281,8 @@ int main(void)
     signal(SIGSEGV, fault);
     signal(SIGBUS, fault);
     RUN(reservations());
+    RUN(bad_addresses());
+    RUN(segment());
     RUN(giving_back());
     RUN(moving());
     RUN(files());

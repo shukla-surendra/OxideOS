@@ -49,6 +49,26 @@ c-programs: $(BINDIR)
 	    -O2 -fno-stack-protector -fno-asynchronous-unwind-tables \
 	    -o $(BINDIR)/hello_c.elf hello_c/hello_c.c
 
+# ── Test programs for ARM (C without a library), for `make test-arm` ──────────
+# They become part of the kernel that runs them (kernel/build.rs).
+ifeq ($(UNAME_S),Darwin)
+ARM_GCC := aarch64-linux-musl-gcc
+else
+ARM_GCC := aarch64-linux-gnu-gcc
+endif
+ARM_TESTS := $(patsubst arm-tests/%.c,$(BINDIR)/arm-tests/%.elf,$(wildcard arm-tests/*.c))
+
+.PHONY: arm-tests
+arm-tests: $(ARM_TESTS)
+	@# not those of a source that is gone
+	@rm -f $(filter-out $(ARM_TESTS),$(wildcard $(BINDIR)/arm-tests/*.elf))
+
+$(BINDIR)/arm-tests/%.elf: arm-tests/%.c arm-tests/oxide.h
+	@command -v $(ARM_GCC) >/dev/null || { echo "$(ARM_GCC) not found: run make setup"; exit 1; }
+	@mkdir -p $(@D)
+	$(ARM_GCC) -static -no-pie -nostdlib -ffreestanding -O2 -Wall -Werror -Wno-unused -fno-stack-protector \
+	    -mno-outline-atomics -fno-tree-loop-distribute-patterns -Wl,--build-id=none -o $@ $<
+
 # ── musl-libc C programs (static, no syscall wrapper needed) ─────────────────
 musl-programs: $(BINDIR)
 	$(MUSL_GCC) -static -O2 -o $(BINDIR)/hello_musl.elf hello_musl/hello_musl.c

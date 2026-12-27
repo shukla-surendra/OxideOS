@@ -4,6 +4,7 @@
 *.hdd
 *.img
 *.log
+test-arm-logs/
 *.vdi
 *.vmwarevm/
 oxide_os-*-vmware.zip

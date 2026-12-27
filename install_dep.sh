@@ -77,6 +77,7 @@ install_linux() {
         libssl-dev \
         nasm \
         gcc-x86-64-linux-gnu \
+        gcc-aarch64-linux-gnu \
         musl-tools
     success "Core build tools installed."
 

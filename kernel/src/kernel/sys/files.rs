@@ -72,7 +72,10 @@ pub unsafe fn call(c: &TaskContext) -> Option<i64> {
         4   => with!(a, |p| stat_at(None, p, b, true)),
         6   => with!(a, |p| stat_at(None, p, b, false)),
         262 => with!(b, |p| if p.is_empty() && e & AT_EMPTY_PATH != 0 {
-            match dir(a) { Some(fd) => KernelRuntime.fstat_impl(fd, d), None => stat_at(None, b".", d, true) }
+            match dir(a) { Some(fd) => match unsafe { super::linux::bytes(d, size_of::<LinuxStat>() as u64) } {
+                Ok(_) => KernelRuntime.fstat_impl(fd, d),
+                Err(e) => e,
+            }, None => stat_at(None, b".", d, true) }
         } else { stat_at(dir(a), p, d, nofollow(e)) }),
         332 => with!(b, |p| statx(dir(a), p, d, f)),
         21  => with!(a, |p| access_at(None, p, b, true)),

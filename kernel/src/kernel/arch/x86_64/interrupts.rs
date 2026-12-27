@@ -480,6 +480,21 @@ fn handle_cpu_exception_64(int_no: u64, err_code: u64, frame: *mut InterruptFram
             crate::kernel::user_mode::exit_to_kernel(sig);
         }
 
+        // The kernel used an address of the program that it can't use. System calls
+        // check addresses, so this is a mistake there, but no reason to stop all.
+        if int_no == 14 && crate::kernel::user_mode::is_active() {
+            use crate::kernel::{proc::signals::SIGSEGV, scheduler::{CURRENT_PROC_IDX, SCHED}};
+            let address: u64;
+            asm!("mov {}, cr2", out(reg) address, options(nomem, nostack));
+            if address < paging_allocator::USER_END {
+                SERIAL_PORT.write_fmt(format_args!(
+                    "[program] ended: the kernel used its bad address {address:#x} at {:#x}\n", (*frame).rip));
+                (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX].killed_by = SIGSEGV;
+                crate::kernel::user_mode::CURRENT_SYSCALL_CTX = None;
+                crate::kernel::user_mode::exit_to_kernel(-(SIGSEGV as i64));
+            }
+        }
+
         SERIAL_PORT.write_str("\n=== 64-BIT CPU EXCEPTION ===\n");
         SERIAL_PORT.write_str("Exception #");
         SERIAL_PORT.write_decimal(int_no as u32);

@@ -12,7 +12,7 @@ bench = false
 [features]
 default = ["gui"]
 user_syscalls = []
-# ARM only: run small test programs after the start (make PROGRAM_TESTS=1).
+# ARM only: run test programs after the start (make test-arm).
 program-tests = []
 # Graphical desktop (window manager, compositor, GUI syscalls, BSOD panic
 # screen). Build without it (`make GUI=0`) for a headless kernel that runs
