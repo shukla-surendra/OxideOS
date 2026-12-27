@@ -21,6 +21,17 @@ pub mod page_cache {
     pub fn clear() {}
 }
 
+// ── proc (x86: proc/) — what the allocator asks about the running program ─────
+pub mod proc {
+    pub mod limits {
+        pub fn ending() -> bool { false }
+    }
+    pub mod vm {
+        pub fn fault_in(_virt: u64) -> bool { false }
+        pub fn before_copy() {}
+    }
+}
+
 // ── scheduler (x86: proc/scheduler) ──────────────────────────────────────────
 pub mod scheduler {
     pub type Pid = u16;
@@ -229,10 +240,10 @@ pub mod syscall {
 
     pub fn snapshot_system_info() -> SystemInfo {
         let ticks = unsafe { crate::kernel::timer::get_ticks() };
-        let (used, total) = crate::heap::usage();
+        let (used, total) = crate::kernel::paging_allocator::frame_stats();
         SystemInfo {
-            total_memory: total,
-            free_memory: total - used,
+            total_memory: total as u64 * 4096,
+            free_memory: (total - used) as u64 * 4096,
             uptime_ms: ticks * 10,
             process_count: 0, // no programs on this processor yet
         }

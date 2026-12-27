@@ -58,7 +58,7 @@ so none of it exists yet when this code starts running.
   throughout the kernel — but only once *something* has told Rust how to
   actually get memory, which is the `#[global_allocator]` you already
   read about in the paging-allocator conversation
-  (`kernel/src/kernel/mem/paging_allocator.rs:596-597`).
+  (at the end of the heap part of `kernel/src/kernel/mem/paging_allocator.rs`).
 - `#![no_main]` — skip Rust's normal startup (the bit that would call
   `fn main()` after setting up `argv`, stack guards, etc. — none of which
   exist yet). Instead the kernel defines its own entry point by hand:
@@ -93,23 +93,20 @@ about shared mutable state (page tables, the scheduler, device registers)
 — ends up needing `unsafe` (§7) to get around the borrow checker in
 places where *you*, not the compiler, know the aliasing is safe.
 
-A concrete example — `PageTableManager::map` in
-`paging_allocator.rs:286-291`:
+A concrete example — `map` in `paging_allocator.rs`:
 
 ```rust
 unsafe fn map(
-    &mut self,
-    virt:        u64,
-    phys:        u64,
-    flags:       PageTableFlags,
-    frame_alloc: &mut PhysicalFrameAllocator,
+    root:   u64,
+    virt:   u64,
+    new:    Entry,
+    frames: &mut PhysicalFrameAllocator,
 ) -> Result<(), &'static str> {
 ```
 
-`&mut self` — this method needs exclusive access to the `PageTableManager`
-it's called on (it's about to mutate the table tree). `frame_alloc: &mut
-PhysicalFrameAllocator` — same idea, borrowed from the caller rather than
-owned, because the frame allocator is a long-lived singleton that many
+`frames: &mut PhysicalFrameAllocator` — `map` needs exclusive access to the
+frame allocator (it may take frames for new tables), borrowed from the caller
+rather than owned, because the frame allocator is a long-lived singleton that many
 functions need to mutate over time, not something `map` should consume.
 
 ---
@@ -406,7 +403,7 @@ misuse. `PhysicalFrameAllocator::allocate_frame`
 (`paging_allocator.rs:217-230`) is entirely safe Rust internally — bitmap
 math on plain integers — even though it lives in a file full of `unsafe`,
 because touching a bitmap in memory you already own isn't actually
-unsafe. Compare `PageTableManager::map`, which *is* `unsafe fn` end to
+unsafe. Compare `map` in `paging_allocator.rs`, which *is* `unsafe fn` end to
 end, because it dereferences raw physical-address pointers
 (`self.get_table(...)`) and executes `invlpg` inline assembly
 (`paging_allocator.rs:340`) — operations the compiler has no way to check

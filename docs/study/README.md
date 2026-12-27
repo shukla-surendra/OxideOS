@@ -43,7 +43,7 @@ Work through these in order. Each builds on the previous.
 | 01 | [Mental model + file map](01_mental_model.md) | — | both (has ARM section) | |
 | 02 | [Interrupts: from hardware to handler](02_interrupts.md) | `pic.rs`, `idt.rs`, `interrupts.rs` | x86-64 only¹ | |
 | 03 | [Keyboard: tracing a keypress end-to-end](03_keypress_trace.md) | `keyboard.rs`, `terminal.rs` | both² | |
-| 04 | [Memory: bump allocator and page tables](04_memory.md) | `allocator.rs`, `paging_allocator.rs` | x86-64 only³ | |
+| 04 | [Memory: bump allocator and page tables](04_memory.md) | `allocator.rs`, `paging_allocator.rs`, `page_table.rs` | both³ | |
 | 05 | [Processes: what a task actually is](05_processes.md) | `scheduler.rs`, `elf_loader.rs` | x86-64 only⁴ | |
 | 06 | [Syscalls: crossing the ring boundary](06_syscalls.md) | `syscall_core.rs`, `syscall_handler.rs` | x86-64 only⁴ | |
 | 07 | [Drivers: writing new hardware code](07_drivers.md) | `ata.rs`, `rtc.rs`, `virtio_*.rs` | both — has ARM Model D | |
@@ -57,8 +57,8 @@ for the full ARM port status table:
    real hardware interrupt on aarch64 today (devices are polled instead).
 2. Same *trace* on both architectures — aarch64's virtio-input driver
    feeds the identical `keyboard.rs` decoder x86's PS/2 driver does.
-3. aarch64 has a much simpler `linked_list_allocator` heap (no page
-   tables, no virtual memory) — see the note at the top of doc 04.
+3. The allocator is shared; the doc explains the page table entries of
+   x86-64 — see the note at the top of doc 04.
 4. Not ported yet — aarch64 has no scheduler or userspace processes, so
    there's nothing to make a syscall from.
 

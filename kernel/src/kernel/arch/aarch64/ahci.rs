@@ -7,7 +7,6 @@
 //!
 //! CD-ROM drives sit on the same controller and are skipped.
 
-use alloc::alloc::{alloc_zeroed, Layout};
 use core::sync::atomic::{fence, Ordering};
 
 use super::disks::{self, Disk};
@@ -96,9 +95,7 @@ pub unsafe fn init() {
 }
 
 unsafe fn dma(bytes: usize) -> *mut u8 {
-    let p = unsafe { alloc_zeroed(Layout::from_size_align(bytes, 4096).unwrap()) };
-    assert!(!p.is_null(), "ahci: out of memory");
-    p
+    unsafe { crate::kernel::paging_allocator::alloc_dma(bytes) }.expect("ahci: out of memory") as *mut u8
 }
 
 fn phys(p: *mut u8) -> u64 {

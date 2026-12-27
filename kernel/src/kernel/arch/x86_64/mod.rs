@@ -1,7 +1,8 @@
-//! x86-64 architecture-specific code: GDT/TSS, IDT, interrupt and
+//! x86-64 architecture-specific code: GDT/TSS, IDT, page tables, interrupt and
 //! exception handlers, and the hand-written interrupt entry stubs.
 
 pub mod gdt;
 pub mod idt;
 pub mod interrupts;
 pub mod interrupts_asm;
+pub mod page_table;

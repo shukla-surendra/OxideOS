@@ -10,7 +10,6 @@
 //!
 //! See docs/study/hardware/usb_xhci.md for background.
 
-use alloc::alloc::{alloc_zeroed, Layout};
 use alloc::vec::Vec;
 use core::sync::atomic::{fence, Ordering};
 
@@ -97,9 +96,7 @@ impl Trb {
 /// Zeroed memory the controller can reach by physical address.
 unsafe fn dma(bytes: usize) -> *mut u8 {
     // Page alignment satisfies every structure's alignment and boundary rule.
-    let p = unsafe { alloc_zeroed(Layout::from_size_align(bytes, 4096).unwrap()) };
-    assert!(!p.is_null(), "xhci: out of memory");
-    p
+    unsafe { crate::kernel::paging_allocator::alloc_dma(bytes) }.expect("xhci: out of memory") as *mut u8
 }
 
 fn phys<T>(p: *mut T) -> u64 {

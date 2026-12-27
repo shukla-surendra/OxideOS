@@ -156,10 +156,8 @@ static mut THUMBS: Vec<Vec<u32>> = Vec::new();
 
 /// Used and total bytes.
 pub fn memory() -> (u64, u64) {
-    #[cfg(target_arch = "x86_64")]
-    { let (used, total) = crate::kernel::paging_allocator::frame_stats(); (used as u64 * 4096, total as u64 * 4096) }
-    #[cfg(target_arch = "aarch64")]
-    { crate::heap::usage() }
+    let (used, total) = crate::kernel::paging_allocator::frame_stats();
+    (used as u64 * 4096, total as u64 * 4096)
 }
 
 fn uptime() -> String {

@@ -8,7 +8,7 @@ use core::{mem::size_of, ptr, slice};
 
 pub const TIMER_HZ: u64 = 100;
 pub const USER_SPACE_START: u64 = 0x1000;
-pub const KERNEL_SPACE_BASE: u64 = 0xFFFF_8000_0000_0000;
+pub const KERNEL_SPACE_BASE: u64 = crate::kernel::arch::page_table::DIRECT_MAP;
 
 // ── Syscall numbers (Linux x86-64 ABI) ────────────────────────────────────
 //

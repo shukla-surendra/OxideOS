@@ -276,7 +276,7 @@ Ordered feature queue (picks up where the status table above leaves off):
 | Step | Feature | Notes | Doc |
 |------|---------|-------|-----|
 | B1 | ✅ GICv2 + timer IRQ | Done. Unblocked B4/B5 — preemption needs a timer interrupt. `wfe`+event-stream stopgap retired; polled drivers can now move to IRQs incrementally | [05-gic-timer-psci.md](arm/05-gic-timer-psci.md) |
-| B2 | Memory: frame allocator, TTBR0/1 paging | 4 KB granule. Starts as a refactor — `mem/paging_allocator.rs` is x86 descriptor format throughout; only the frame bookkeeping is portable | 06-memory.md |
+| B2 | ✅ Memory: frame allocator, TTBR0/1 paging | Done. `mem/paging_allocator.rs` is shared; what an entry looks like is in `arch/<cpu>/page_table.rs` | [06, part 2](arm/06-first-program-plan.md) |
 | B3 | ✅ Framebuffer GUI desktop | Done ahead of B1–B2: ramfb, and the compositor turned out to be portable Limine-fb code needing no changes | — |
 | B4 | Scheduler context switch | x0–x30/SP/ELR/SPSR save-restore | — |
 | B5 | EL0 user mode + SVC syscalls | Linux **aarch64** syscall numbers (differ from x86-64!) | — |
@@ -299,7 +299,7 @@ clipboard/login work from Track A is portable and lands on ARM for free.
 
 ```
 NOW        M1  Persistence (ext2 write, block cache, links)      ← 🔥
-           B2  ARM memory (frame allocator + paging)             ← 🔥 (parallel)
+           B2  ARM memory (frame allocator + paging)             ← ✅ done
 NEXT       M2  Truthful procfs/ps/top          B4     ARM scheduler (B1 unblocked it)
            M3  Clipboard, protocol v2, fonts   B4–B5  ARM sched + EL0
 THEN       M4  Login & permissions (needs M1)

@@ -26,6 +26,7 @@ use alloc::vec::Vec;
 use crate::gui::widgets::Window;
 use crate::gui::graphics::Graphics;
 use crate::gui::fonts;
+use crate::kernel::arch::page_table::DIRECT_MAP;
 use crate::kernel::shm;
 
 const MAX_ENTRIES:      usize = 12;
@@ -529,8 +530,7 @@ pub unsafe fn blit_shm(
     let Some(surf) = (unsafe { surface(pid, window_id) }) else { return -9 };
     let (cw, ch) = surf.get_dimensions();
 
-    const HHDM: u64 = 0xFFFF_8000_0000_0000;
-    let base_ptr = (phys + HHDM) as *const u32;
+    let base_ptr = (phys + DIRECT_MAP) as *const u32;
 
     let blit_w = (src_w as u64).min(cw.saturating_sub(dst_x as u64));
     let blit_h = (src_h as u64).min(ch.saturating_sub(dst_y as u64));
@@ -574,7 +574,7 @@ pub unsafe fn poll_event(pid: u32, window_id: u32, event_ptr: u64) -> i64 {
         None     => -6, // EAGAIN
         Some(ev) => {
             // Validate user pointer
-            if event_ptr < 0x1000 || event_ptr >= 0xFFFF_8000_0000_0000 { return -14; }
+            if event_ptr < 0x1000 || event_ptr >= DIRECT_MAP { return -14; }
             unsafe {
                 core::ptr::write_unaligned(event_ptr as *mut GuiEventRaw, ev);
             }

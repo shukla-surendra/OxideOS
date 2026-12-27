@@ -16,9 +16,8 @@
 //!
 //! Registers are reached through the Limine HHDM (base revision 2 maps MMIO;
 //! see docs/arm/02-boot-and-exceptions.md).  Ring/buffer memory comes from
-//! the kernel heap, which lives in the HHDM, so `phys = virt - hhdm_offset`.
+//! `alloc_dma`, which lives in the HHDM, so `phys = virt - hhdm_offset`.
 
-use alloc::alloc::{alloc_zeroed, Layout};
 use alloc::vec::Vec;
 use core::sync::atomic::{fence, Ordering};
 
@@ -216,17 +215,11 @@ unsafe fn init_device(base: u64, version: u32, hhdm: u64) -> Option<InputDev> {
         let used_bytes = 6 + 8 * qsize as u64;
         let ring_total = (used_off + used_bytes + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
 
-        let ring = alloc_zeroed(Layout::from_size_align(ring_total as usize, PAGE_SIZE as usize).ok()?);
-        if ring.is_null() {
-            return None;
-        }
+        let ring = crate::kernel::paging_allocator::alloc_dma(ring_total as usize)? as *mut u8;
         let ring_phys = ring as u64 - hhdm;
 
         // Event buffers: qsize × 8-byte virtio_input_event.
-        let buf = alloc_zeroed(Layout::from_size_align(8 * qsize as usize, 8).ok()?);
-        if buf.is_null() {
-            return None;
-        }
+        let buf = crate::kernel::paging_allocator::alloc_dma(8 * qsize as usize)? as *mut u8;
         let buf_phys = buf as u64 - hhdm;
 
         let desc = ring as *mut VirtqDesc;
