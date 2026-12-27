@@ -1,0 +1,221 @@
+# 06 — Plan: running a first program on ARM
+
+Status: **plan, nothing built yet** (B2, B4 and B5 in [docs/plan.md](../plan.md)).
+
+**Goal:** programs run in VMware Fusion on an Apple Silicon Mac, each with memory
+of its own, several at a time, with working system calls. x86 keeps working.
+
+**Not in this step:** the shell and our other programs, Linux programs, network,
+windows of programs. What they need from this step is at the end.
+
+## Start condition
+
+This changes `mem/paging_allocator.rs`, `proc/vm.rs`, `proc/scheduler.rs`,
+`proc/signals.rs` and `sys/syscall*.rs`. Other work on them (memory limits, clean
+shutdown) must be finished and committed first, or the two will collide.
+
+## Where we are
+
+- The ARM kernel runs on Limine's page tables, with a fixed heap of 256 MB.
+- `mem`, `fs`, `proc`, `ipc` and `sys` are compiled for x86 only. `stubs.rs` stands
+  in for them; its `spawn` always fails.
+- An interrupt can return, but saves only some registers. Any other exception
+  stops the CPU.
+- Little of the shared code names x86 directly. Lines with `asm!` / with x86 registers:
+
+| File | `asm!` | Registers |
+|---|---|---|
+| `mem/paging_allocator.rs` | 18 | 0 |
+| `proc/user_mode.rs` | 7 | 2, and the entry code |
+| `proc/signals.rs` | 3 | 35 |
+| `proc/scheduler.rs` | 1 | 16 |
+| `sys/syscall_handler.rs` | 3 | 22, and the entry code |
+| `sys/syscall.rs` | 7 | 5 |
+| `sys/linux.rs`, `process.rs`, `files.rs` | 0 | 15 |
+| `proc/fpu.rs` | 2 | 0 |
+
+`fs`, `ipc`, `proc/vm.rs` and `proc/mmap.rs` have none, but `vm.rs` relies on how x86
+page tables behave (see part 5).
+
+## Decisions
+
+1. **Share, don't copy.** Scheduler, `vm.rs` and system calls stay one code base.
+   What differs moves to `arch/<cpu>/`: page table entries, saved registers,
+   entering and leaving programs, floating point.
+2. **Keep the scheduler's model.** `launch_at` and `resume_user_context` go into a
+   program and return when it stops; `exit_to_kernel` unwinds. ARM gets the same
+   three functions, so `scheduler::run` does not change.
+3. **Build the kernel without floating point**, with the target
+   `aarch64-unknown-none-softfloat`. The present target lets the compiler use the
+   vector registers in the kernel, which would destroy those of programs. x86 has
+   the same rule. Check that the desktop is not noticeably slower.
+4. **Two kinds of system call, told apart by the number in the instruction:**
+   `svc #0` is a Linux call, `svc #1` one of OxideOS's own, like `int 0x80` on x86.
+   The CPU reports that number, so the two numberings can't be confused.
+   This step needs only `svc #1`.
+5. **Flush the whole TLB at each change of address space.** Simple and right.
+   Address space numbers (ASIDs) can come later, if measurements ask for them.
+
+## Part 1 — Ground work
+
+| What | Where |
+|---|---|
+| Soft-float target | `kernel/Makefile`, `rust-toolchain.toml` |
+| Entry code that switches to `SP_EL1` and a stack of our own, then calls `kmain` | `arch/aarch64/`, `linker-aarch64.ld` |
+| Set the CPU's control registers instead of taking what the firmware left | new `arch/aarch64/cpu_setup.rs` |
+| Save **all** registers, `ELR` and `SPSR` at every exception, and be able to return | `exceptions.rs` |
+| `make run-aarch64-native` (QEMU on the Mac's CPU) | `Makefile` |
+
+- **The stack is the first thing to fix.** The kernel now runs on `SP_EL0`, which is
+  the register that programs use for theirs. With programs, that cannot stay.
+- The stack needs 256 KB; system calls need 128 KB on x86 in development builds.
+  Keep the guard word that x86 has at its low end.
+- Control registers: `CPACR_EL1` lets programs use floating point; `SCTLR_EL1`
+  allows `DC ZVA`, cache maintenance and reading `CTR_EL0`, which C libraries use,
+  and sets `SPAN` (see Traps); `CNTKCTL_EL1` lets programs read the clock.
+
+**Done when** the desktop works as before on all three test machines.
+
+## Part 2 — Memory
+
+Split `mem/paging_allocator.rs`:
+
+- **Shared:** the frame allocator, kernel heap, and the logic of fork,
+  copy-on-write and mapping.
+- **Per CPU**, in `arch/<cpu>/page_table.rs`: the bits of an entry, reading and
+  setting the current table, flushing.
+
+Do this as a change to x86 alone first, with its whole test suite, then add ARM.
+
+| Meaning | x86 | ARM |
+|---|---|---|
+| Present, last level | bit 0 | bits 0 and 1 |
+| Program may use it | bit 2 set | `AP[1]`, bit 6 set |
+| Writable | bit 1 **set** | `AP[2]`, bit 7 **clear** |
+| Not executable | bit 63 | `UXN` bit 54, `PXN` bit 53 |
+| Device memory | bits 3, 4 | `AttrIndx`, by `MAIR_EL1` |
+| Our marks (copy-on-write, shared, written) | bits 9, 10; the CPU sets "written" | bits 55–57, all ours |
+| Must also be set | — | `AF` bit 10, `SH` bits 8–9, `nG` bit 11 for programs |
+
+- Code that tests bits directly (`entry & USER`, `& (1 << 7)`, the mask `0xFFF`)
+  must go through functions: "writable" is inverted on ARM, and flags are also in
+  the high bits.
+- The kernel has its own table on ARM (`TTBR1`), programs another (`TTBR0`). A new
+  program's table starts empty; nothing of the kernel is copied. While no program
+  runs, `TTBR0` points to an empty table.
+- The direct map starts at `0xFFFF_0000_0000_0000` on ARM, not `0xFFFF_8000_…`. That
+  number is written out in about ten places in `paging_allocator.rs`, and in
+  `gui_proc.rs`, `compositor.rs` and `syscall_core.rs`. Make it one constant per CPU.
+- Limine's attributes in `MAIR_EL1` stay as they are; look up the index for normal
+  and for device memory.
+- Then replace the 256 MB heap in `main.rs` by the shared one.
+
+**Done when** the ARM desktop runs on the shared allocator, a boot-time check maps,
+reads, protects and unmaps pages, and x86 passes all suites.
+
+## Part 3 — One program
+
+- `arch/aarch64/user_mode.rs`: `launch_at`, `resume_user_context`, `exit_to_kernel`.
+- `TaskContext` for ARM: `x0`–`x30`, `sp`, `pc`, `pstate`. Both CPUs offer the same
+  functions for what shared code needs: call number, arguments, result, stack,
+  program counter, "make this call again".
+- Exceptions from programs: system calls, page faults, all other errors. An error
+  ends the program, never the system.
+- `pstate` that comes from a program is cleaned: only the condition flags are kept.
+
+The first program is a few hand-written instructions that print a line and exit.
+It is built into a test kernel only.
+
+**Done when** it prints its line, its exit code arrives, and one that reads kernel
+memory is ended while the desktop goes on.
+
+## Part 4 — Many programs
+
+- Compile `fs`, `proc`, `ipc` and `sys` for ARM and remove their stand-ins from
+  `stubs.rs`. This is the largest part: they depend on each other, so they have to
+  come together. The network code comes along without a card.
+- Leave `gui/` (windows of programs), `installer` and the network cards on x86.
+- `elf_loader.rs` accepts ARM programs (machine 183) on ARM. The addresses that
+  programs are given now fit ARM, too.
+- The timer interrupt takes the CPU away from a program: tell the interrupt
+  controller first, then switch. In the other order there is never another tick.
+- Save per program: the 32 vector registers with `FPCR` and `FPSR` (528 bytes, not
+  512), and `TPIDR_EL0`. Programs change `TPIDR_EL0` without a system call, so it is
+  read each time a program stops.
+- `signals.rs`: enough to compile and to end programs. Handlers can wait.
+
+**Done when** two programs that never give up the CPU both make progress, with
+different values in their vector registers and `TPIDR_EL0`, which never mix.
+
+## Part 5 — Memory on demand, and fork
+
+- A page fault leads to `vm::fault_in` or `try_resolve_cow_fault`, by the reason in
+  `ESR_EL1`. Faults of the kernel on a program's memory count as well.
+- **"Written" pages:** `take_dirty_pages` relies on x86 marking a page that was
+  written to. Older ARM CPUs don't. Map shared pages read-only at first; the first
+  write faults, marks the page and makes it writable.
+- **New program code:** after the kernel has written instructions to memory, it must
+  clean the data cache and invalidate the instruction cache for them. x86 needs
+  nothing. Places: program loading, `fault_in` and `mprotect` for executable pages.
+- Changing an entry that is in use: clear it, flush, then write the new one.
+
+**Done when** the test program passes: `mmap`, `brk`, fork with both sides writing,
+a shared file mapping that reaches the disk, 60 processes that fork and wait.
+
+## Part 6 — Tests and VMware
+
+- `userspace/arm-tests/`: small C programs without a library, built with
+  `aarch64-linux-musl-gcc`, which is installed here.
+- `make test-arm`: boots the test kernel and reads the serial port, on the
+  machines below. Aim for under a minute, all at the same time.
+- Then the same image in VMware Fusion, by hand or with `vmrun`, on a copy of the VM.
+- x86: all existing suites.
+- Update this file, the status table in `README.md` and `docs/plan.md`.
+
+## Test machines
+
+| Machine | What it finds | Checked today with the current build |
+|---|---|---|
+| QEMU, `-cpu cortex-a72` | Mistakes in general; the oldest CPU we support | Starts to the desktop |
+| QEMU, `-cpu cortex-a76` | Trouble with `PAN` | Starts to the desktop |
+| QEMU, `-accel hvf -cpu host -M virt,gic-version=3` | Missing cache and TLB maintenance, at full speed | Starts to the desktop |
+| VMware Fusion | The goal itself | Starts to the desktop |
+
+`-accel hvf` runs on the Mac's own CPU. It needs `gic-version=3`; QEMU refuses 2.
+An emulated CPU does not imitate caches, so **the first two alone can pass with
+code that fails on the Mac**.
+
+## Traps
+
+| Trap | What it looks like | Answer |
+|---|---|---|
+| `PAN`: newer CPUs stop the kernel from touching programs' memory | Works on the Cortex-A72, fails on the Mac at the first system call with a pointer | Set `SCTLR_EL1.SPAN`, clear `PSTATE.PAN` |
+| No cache maintenance after loading code | Random illegal instructions, only on real CPUs | Part 5 |
+| `AF` not set in an entry | Endless faults on a page that is there | Always set it |
+| An exception inside an exception overwrites `ELR` and `SPSR` | Returns to a wrong place, seldom | Save both in every frame |
+| No barrier after changing a page table | Seldom, only on real CPUs | `dsb ishst`, flush, `dsb ish`, `isb`, in one function |
+| Kernel stack overflow | Silence: the exception needs the same stack | Guard word; 256 KB |
+
+## Size and order
+
+| Part | Size | Can break x86 |
+|---|---|---|
+| 1 Ground work | Small | No |
+| 2 Memory | Large | **Yes** |
+| 3 One program | Medium | A little (`TaskContext`) |
+| 4 Many programs | Large | **Yes** |
+| 5 On demand, fork | Medium | A little |
+| 6 Tests, VMware | Small | No |
+
+The order is fixed. Each part leaves both systems working and is a commit of its
+own. After part 3 we know whether the approach holds; that is the point to stop and
+look again.
+
+## What later steps need, so that nothing here is in the way
+
+- **Shell and our programs:** `oxide-rt` for ARM with `svc #1`, a linker script, an
+  ARM build of `userspace/`, and random numbers without `rdrand`.
+- **Linux programs:** ARM has its own call numbers and lacks the older calls (`open`,
+  `fork`, `pipe`…). Translate them to the x86 numbers on entry, so that the shared
+  code stays as it is. Different, too: the order of `clone`'s arguments, `struct
+  stat`, `epoll_event`, some `open` flags, and the frame of a signal handler.
