@@ -2,7 +2,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use limine::framebuffer::Framebuffer;
+use crate::kernel::drivers::screen::Screen;
 use crate::kernel::serial::SERIAL_PORT;
 
 // ── Panic framebuffer ─────────────────────────────────────────────────────────
@@ -74,20 +74,18 @@ impl Graphics {
         (y * self.width * self.scale + x) as usize
     }
 
-    pub fn new(framebuffer: Framebuffer) -> Self {
+    pub fn new(screen: Screen) -> Self {
         unsafe {
             SERIAL_PORT.write_str("GUI: Initializing graphics system\n");
             SERIAL_PORT.write_str("  Resolution: ");
-            SERIAL_PORT.write_decimal(framebuffer.width() as u32);
+            SERIAL_PORT.write_decimal(screen.width as u32);
             SERIAL_PORT.write_str("x");
-            SERIAL_PORT.write_decimal(framebuffer.height() as u32);
-            SERIAL_PORT.write_str(" BPP: ");
-            SERIAL_PORT.write_decimal(framebuffer.bpp() as u32);
+            SERIAL_PORT.write_decimal(screen.height as u32);
             SERIAL_PORT.write_str("\n");
         }
 
-        let scale = if framebuffer.width() >= 2560 && framebuffer.height() >= 1520 { 2 } else { 1 };
-        let (width, height) = (framebuffer.width() / scale, framebuffer.height() / scale);
+        let scale = if screen.width >= 2560 && screen.height >= 1520 { 2 } else { 1 };
+        let (width, height) = (screen.width / scale, screen.height / scale);
         let buf_size = (width * height * scale * scale) as usize;
 
         // Allocate back buffer in heap RAM and leak it (kernel lives forever).
@@ -95,15 +93,15 @@ impl Graphics {
         let back_ptr = back_vec.as_mut_ptr();
         core::mem::forget(back_vec);
 
-        let fb_addr = framebuffer.addr();
-        let fb_pitch = framebuffer.pitch();
+        let fb_addr = screen.addr;
+        let fb_pitch = screen.pitch;
 
         // Publish for the panic handler.
         unsafe {
             PANIC_FB = Some(PanicFb {
                 addr:   fb_addr as *mut u32,
-                width:  framebuffer.width(),
-                height: framebuffer.height(),
+                width:  screen.width,
+                height: screen.height,
                 pitch:  fb_pitch,
             });
         }

@@ -58,8 +58,11 @@ pub fn set_pictures(pictures: Vec<Picture>) {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Sign {
     Logo, Globe, Sun, Power, Windows, Drop, Dock, Clock, Apps, Disk, Chip, Info,
-    Right, Left, Check, Close, Minimize, Maximize, Restore, Keyboard, Picture, Pulse,
+    Right, Left, Check, Close, Minimize, Maximize, Restore, Keyboard, Picture, Pulse, Speaker, Silent,
 }
+
+/// For a volume in percent.
+pub fn speaker(volume: i32) -> Sign { if volume == 0 || !crate::kernel::drivers::sound::is_present() { Sign::Silent } else { Sign::Speaker } }
 
 /// Shapes on a grid of 96 by 96.
 enum Shape {
@@ -209,6 +212,11 @@ fn sign_parts(sign: Sign) -> &'static [Part] {
         Sign::Keyboard => &[(Box(6, 20, 84, 56, 10), T), (Box(18, 32, 9, 9, 2), HOLE), (Box(34, 32, 9, 9, 2), HOLE), (Box(50, 32, 9, 9, 2), HOLE),
             (Box(66, 32, 12, 9, 2), HOLE), (Box(18, 54, 9, 9, 2), HOLE), (Box(34, 54, 28, 9, 2), HOLE), (Box(69, 54, 9, 9, 2), HOLE)],
         Sign::Picture => &[(Box(8, 14, 80, 68, 9), T), (Box(16, 22, 64, 52, 2), HOLE), (Oval(34, 38, 7, 7), T), (Poly(&[(18, 74), (42, 46), (56, 62), (66, 52), (78, 66), (78, 74)]), T)],
+        // The rings are cut away except for what is right of the horn.
+        Sign::Speaker => &[(Ring(46, 48, 42, 42, 8), T), (Ring(46, 48, 25, 25, 8), T), (Poly(&[(0, 0), (76, 0), (46, 48), (76, 96), (0, 96)]), HOLE),
+            (Box(8, 34, 20, 28, 4), T), (Poly(&[(22, 36), (48, 14), (48, 82), (22, 60)]), T)],
+        Sign::Silent => &[(Box(8, 34, 20, 28, 4), T), (Poly(&[(22, 36), (48, 14), (48, 82), (22, 60)]), T),
+            (Line(62, 36, 86, 60, 8), T), (Line(86, 36, 62, 60, 8), T)],
         Sign::Pulse => &[(Line(6, 50, 28, 50, 8), T), (Line(28, 50, 39, 20, 8), T), (Line(39, 20, 55, 78, 8), T), (Line(55, 78, 66, 50, 8), T), (Line(66, 50, 90, 50, 8), T)],
     }
 }

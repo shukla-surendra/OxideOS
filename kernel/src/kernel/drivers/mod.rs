@@ -9,6 +9,8 @@
 //!   ata      — ATA/IDE disk controller
 //!   shutdown — ending programs before the machine is switched off
 //!   net/     — network subsystem (PCI, NIC drivers, IP stack)
+//!   sound/   — the sound card, and mixing what programs play
+//!   screen   — the framebuffer, and larger ones in VMware on ARM
 //!
 //! serial, pic, timer, rtc, ata and the network cards are built on x86_64 only; the
 //! aarch64 port has its own in `arch/aarch64/` (none for the network yet) and feeds
@@ -29,3 +31,6 @@ pub mod ata;
 pub mod disk_store;
 pub mod shutdown;
 pub mod net;
+pub mod sound;
+#[cfg(feature = "gui")]
+pub mod screen;

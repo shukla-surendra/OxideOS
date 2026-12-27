@@ -49,6 +49,12 @@ pub unsafe fn get_ticks() -> u64 {
     counter() / (frq / TIMER_HZ).max(1)
 }
 
+/// Nanoseconds since the same moment as `get_ticks`.
+pub fn nanos() -> u64 {
+    let (now, frq) = (counter(), frequency().max(1));
+    now / frq * 1_000_000_000 + now % frq * 1_000_000_000 / frq
+}
+
 /// Silence the timer without needing the GIC.
 ///
 /// UEFI (AAVMF) uses the generic timer during firmware execution and can hand

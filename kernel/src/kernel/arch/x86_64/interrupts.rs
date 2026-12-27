@@ -204,6 +204,8 @@ unsafe fn handle_timer_interrupt(frame: *mut InterruptFrame) {
         SERIAL_PORT.write_str(" ");
     }
 
+    crate::kernel::drivers::sound::tick();
+
     // Preempt user-mode task when the slice runs out.
     if ((*frame).cs & 3) == 3 {
         if crate::kernel::scheduler::slice_is_over() {

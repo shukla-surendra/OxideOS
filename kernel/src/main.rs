@@ -78,6 +78,15 @@ static BASE_REVISION: BaseRevision = BaseRevision::with_revision(2);
 #[used] #[unsafe(link_section = ".requests")]
 static FRAMEBUFFER_REQUEST: FramebufferRequest = FramebufferRequest::new();
 
+#[cfg(feature = "gui")]
+#[used]
+#[unsafe(link_section = ".requests")]
+static COMMAND_LINE_REQUEST: limine::request::ExecutableCmdlineRequest = limine::request::ExecutableCmdlineRequest::new();
+
+/// What limine.conf says in `cmdline`.
+#[cfg(feature = "gui")]
+fn command_line() -> &'static str { COMMAND_LINE_REQUEST.get_response().and_then(|r| r.cmdline().to_str().ok()).unwrap_or_default() }
+
 #[used] #[unsafe(link_section = ".requests")]
 static MEMORY_MAP_REQUEST: MemoryMapRequest = MemoryMapRequest::new();
 
@@ -155,7 +164,7 @@ unsafe extern "C" fn kmain() -> ! {
     if let Some(fb_resp) = FRAMEBUFFER_REQUEST.get_response() {
         if let Some(framebuffer) = fb_resp.framebuffers().next() {
             unsafe { SERIAL_PORT.write_str("✓ Framebuffer acquired\n"); }
-            let graphics = Graphics::new(framebuffer);
+            let graphics = Graphics::new(kernel::drivers::screen::set_up(&framebuffer, command_line()));
             let (width, height) = graphics.get_dimensions();
             unsafe {
                 SERIAL_PORT.write_str("=== INITIALIZING MOUSE ===\n");
@@ -326,6 +335,7 @@ unsafe extern "C" fn kmain() -> ! {
         kernel::fs::rootfs::mount();
         kernel::diskfs::populate();
         kernel::net::init();
+        kernel::drivers::sound::init();
         SERIAL_PORT.write_str("✓ Storage initialised\n");
     }
     if STORAGE_BOOT_TEST {
@@ -337,7 +347,7 @@ unsafe extern "C" fn kmain() -> ! {
     if let Some(fb_resp) = FRAMEBUFFER_REQUEST.get_response() {
         if let Some(framebuffer) = fb_resp.framebuffers().next() {
             unsafe { SERIAL_PORT.write_str("✓ Framebuffer acquired\n"); }
-            let graphics = Graphics::new(framebuffer);
+            let graphics = Graphics::new(kernel::drivers::screen::set_up(&framebuffer, command_line()));
             let (width, height) = graphics.get_dimensions();
             unsafe {
                 interrupts::init_mouse_system(width, height);

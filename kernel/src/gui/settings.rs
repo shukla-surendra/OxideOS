@@ -22,6 +22,7 @@ pub enum Page {
     System, About, Memory, Programs, Power,
     Appearance, Wallpaper, Dock,
     Display,
+    Sound,
     Network, Adapter, Connection,
     Time, Zone,
     Apps, App(usize),
@@ -30,10 +31,11 @@ pub enum Page {
 }
 
 /// The pages in the side bar.
-const TOP: [(Page, Sign, u32); 8] = [
+const TOP: [(Page, Sign, u32); 9] = [
     (Page::System,     Sign::Info,     0xFF3F7FD6),
     (Page::Appearance, Sign::Drop,     0xFFC94F7C),
     (Page::Display,    Sign::Sun,      0xFFC98A1E),
+    (Page::Sound,      Sign::Speaker,  0xFFB8478F),
     (Page::Network,    Sign::Globe,    0xFF1F9C9C),
     (Page::Time,       Sign::Clock,    0xFFD9622F),
     (Page::Apps,       Sign::Apps,     0xFF8A5CCB),
@@ -47,7 +49,7 @@ impl Page {
             Page::System => "System", Page::About => "About", Page::Memory => "Memory",
             Page::Programs => "Running programs", Page::Power => "Power",
             Page::Appearance => "Appearance", Page::Wallpaper => "Wallpaper", Page::Dock => "Dock",
-            Page::Display => "Display", Page::Network => "Network", Page::Adapter => "Network card",
+            Page::Display => "Display", Page::Sound => "Sound", Page::Network => "Network", Page::Adapter => "Network card",
             Page::Connection => "Connection test", Page::Time => "Date & time", Page::Zone => "Time zone",
             Page::Apps => "Apps", Page::App(i) => apps::APPS[i].name,
             Page::Storage => "Storage", Page::Disks => "Disks",
@@ -311,6 +313,15 @@ impl Settings {
                 r.push(Row::Info("Size", match g.scale() { 1 => format!("{} x {}", w, h), k => format!("{} x {}, everything {} times as large", w * k, h * k, k) }));
                 r.push(info("Colours", "16.7 million (24 bit)"));
                 r.push(note("The size is chosen when the computer starts. Brightness darkens the picture itself, not the lamp behind the screen."));
+                kept(&mut r);
+            }
+            Page::Sound => {
+                r.push(Row::Slider { label: "Volume", key: Key::Volume, min: 0, max: 100, unit: "%" });
+                r.push(Row::Heading("SOUND CARD"));
+                let there = crate::kernel::drivers::sound::is_present();
+                r.push(info("State", if there { "HD Audio, ready" } else { "No sound card found" }));
+                if there { r.push(Row::Info("Interruptions", format!("{} since the start", crate::kernel::drivers::sound::gaps()))); }
+                if there { r.push(note("Up to 16 programs can play at the same time. Linux programs use it through ALSA.")); }
                 kept(&mut r);
             }
             Page::Network => {

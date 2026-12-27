@@ -6,15 +6,15 @@ use alloc::{format, string::String};
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use super::fileops;
-use crate::kernel::{drivers::mouse, rtc};
+use crate::kernel::{drivers::{mouse, sound}, rtc};
 
 const FILE: &str = "/etc/desktop.conf";
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Key { Accent, Wallpaper, Brightness, DockSize, DockHides, Clock24, Zone, PointerSpeed, WheelReversed, Pins }
+pub enum Key { Accent, Wallpaper, Brightness, DockSize, DockHides, Clock24, Zone, PointerSpeed, WheelReversed, Pins, Volume }
 
 /// Name in the file, value to begin with, smallest and largest value.
-const KEYS: [(&str, i32, i32, i32); 10] = [
+const KEYS: [(&str, i32, i32, i32); 11] = [
     ("accent",         0,   0,    super::theme::ACCENTS.len() as i32 - 1),
     ("wallpaper",      0,   0,    super::wallpapers::ALL.len() as i32 - 1),
     ("brightness",     100, 20,   100),
@@ -25,6 +25,7 @@ const KEYS: [(&str, i32, i32, i32); 10] = [
     ("pointer-speed",  2,   0,    4),
     ("wheel-reversed", 0,   0,    1),
     ("pins",           super::apps::PINNED, 0, i32::MAX), // one bit for each of `apps::APPS`
+    ("volume",         80,  0,    100),
 ];
 
 static VALUES: [AtomicI32; KEYS.len()] = {
@@ -38,6 +39,9 @@ static CHANGED: AtomicBool = AtomicBool::new(false);
 
 pub fn get(key: Key) -> i32 { VALUES[key as usize].load(Ordering::Relaxed) }
 
+/// The smallest and the largest value.
+pub fn range(key: Key) -> (i32, i32) { let k = &KEYS[key as usize]; (k.2, k.3) }
+
 pub fn on(key: Key) -> bool { get(key) != 0 }
 
 /// Takes effect at once. `save` puts it in the file.
@@ -50,6 +54,7 @@ pub fn set(key: Key, value: i32) {
 
 fn apply() {
     super::graphics::set_brightness(get(Key::Brightness) as u32);
+    sound::set_volume(get(Key::Volume) as u32);
     rtc::set_tz_offset(get(Key::Zone));
     mouse::set_speed([50, 75, 100, 150, 200][get(Key::PointerSpeed) as usize], on(Key::WheelReversed));
 }

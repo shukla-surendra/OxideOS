@@ -19,6 +19,7 @@ help:
 	@echo "  GUI=0          with run, run-arm: no desktop, a shell in this terminal"
 	@echo "  SSH_PORT=2222  with run, run-arm: this port here leads to port 22 there"
 	@echo "  RESOLUTION=1920x1080   size of the screen"
+	@echo "  AUDIO=none     with run, run-arm: no sound card"
 
 # Convenience macro to reliably declare user overridable variables.
 override USER_VARIABLE = $(if $(filter $(origin $(1)),default undefined),$(eval override $(1) := $(2)))
@@ -109,6 +110,10 @@ override NETWORK := $(NET_USER) -device rtl8139,netdev=net0
 override DISKS = $(call drive,$(DISK_IMAGE),fat,ide-hd$(comma)bus=ide.0$(comma)unit=0) $(call drive,$(ROOT_IMAGE),root,ide-hd$(comma)bus=ide.1$(comma)unit=1)
 endif
 
+# What QEMU plays sound with: the first one that this QEMU has. AUDIO=none for no sound.
+AUDIO = $(or $(firstword $(filter coreaudio pipewire pa alsa sdl,$(shell qemu-system-$(KARCH) -audiodev help 2>/dev/null))),none)
+override SOUND = $(if $(filter-out none,$(AUDIO)),-audiodev $(AUDIO)$(comma)id=snd0 -device intel-hda -device hda-output$(comma)audiodev=snd0)
+
 ifeq ($(GUI),0)
 override SCREEN := -display none -serial mon:stdio
 else
@@ -123,7 +128,7 @@ $(call USER_VARIABLE,QEMUFLAGS,)
 .PHONY: run run-arm
 run: root-disk $(FIRMWARE) $(IMAGE_NAME).iso
 	qemu-system-$(KARCH) $(MACHINE) -m 2G $(SCREEN) \
-		-cdrom $(IMAGE_NAME).iso -boot d $(DISKS) $(NETWORK) $(QEMUFLAGS)
+		-cdrom $(IMAGE_NAME).iso -boot d $(DISKS) $(NETWORK) $(SOUND) $(QEMUFLAGS)
 
 # 1024x768 is the largest screen that firmware offers in QEMU.
 run-arm:
@@ -148,6 +153,7 @@ vm:
 	mkdir -p $(VM)
 	cp oxide_os-x86_64.iso $(VM)/oxide_os.iso
 	test -f $(VM)/oxide_os.vmx || cp tools/vmware-x86.vmx $(VM)/oxide_os.vmx
+	grep -q '^sound\.' $(VM)/oxide_os.vmx || grep '^sound\.' tools/vmware-x86.vmx >> $(VM)/oxide_os.vmx
 	@if [ ! -f $(VM)/files.vmdk ]; then \
 		set -e; echo "Creating the machine's disk"; \
 		$(call make_root,$(VM)/files.raw); \
@@ -159,19 +165,23 @@ vm:
 	@echo "   VMware:      open oxide_os.vmx"
 	@echo "   VirtualBox:  new machine with oxide_os.iso and the disk files.vmdk; see README.md"
 
-# files-flat.vmdk is a plain disk image, which files.vmdk describes. Fusion makes the
-# window as wide as the screen of the machine: 1920 does not fit on a MacBook.
+# files-flat.vmdk is a plain disk image, which files.vmdk describes. The
+# desktop draws everything twice as large on a screen this big, and Fusion shows its
+# pixels one to one on a Retina display (gui.fitGuest... in the .vmx), so that it is sharp
+# and the window has the size of 1280x800.
 .PHONY: vm-arm
 vm-arm:
 	$(call not_suspended,$(VM_ARM))
 	$(need_mke2fs)
-	$(MAKE) KARCH=aarch64 GUI=1 oxide_os-aarch64.iso RESOLUTION=$(or $(RESOLUTION),1280x800)
+	$(MAKE) KARCH=aarch64 GUI=1 oxide_os-aarch64.iso RESOLUTION=$(or $(RESOLUTION),2560x1600)
 	mkdir -p $(VM_ARM)
 	cp oxide_os-aarch64.iso $(VM_ARM)/oxide_os.iso
 	test -f $(VM_ARM)/oxide_os.vmx || cp tools/vmware-arm.vmx $(VM_ARM)/oxide_os.vmx
-	@# Machines made before there was a disk, or a network card
+	@# Machines made before there was a disk, a network card, sound, or a sharp screen
 	grep -q '^sata0:0\.' $(VM_ARM)/oxide_os.vmx || grep '^sata0:0\.' tools/vmware-arm.vmx >> $(VM_ARM)/oxide_os.vmx
 	grep -q '^ethernet0\.' $(VM_ARM)/oxide_os.vmx || grep '^ethernet0\.' tools/vmware-arm.vmx >> $(VM_ARM)/oxide_os.vmx
+	grep -q '^sound\.' $(VM_ARM)/oxide_os.vmx || grep '^sound\.' tools/vmware-arm.vmx >> $(VM_ARM)/oxide_os.vmx
+	grep -q '^gui\.fitGuest' $(VM_ARM)/oxide_os.vmx || grep '^gui\.fitGuest' tools/vmware-arm.vmx >> $(VM_ARM)/oxide_os.vmx
 	@if [ ! -f $(VM_ARM)/files-flat.vmdk ]; then \
 		set -e; echo "Creating the machine's disk"; \
 		cp tools/vmware-files.vmdk $(VM_ARM)/files.vmdk; \
@@ -296,7 +306,7 @@ $(IMAGE_NAME).iso: limine/limine kernel
 	mkdir -p iso_root/boot/limine
 	cp -v limine.conf iso_root/boot/limine/
 ifneq ($(RESOLUTION),)
-	sed 's/^\( *resolution:\).*/\1 $(RESOLUTION)/' limine.conf > iso_root/boot/limine/limine.conf
+	sed -e 's/^\( *resolution:\).*/\1 $(RESOLUTION)/' -e 's/screen=.*/screen=$(RESOLUTION)/' limine.conf > iso_root/boot/limine/limine.conf
 endif
 	mkdir -p iso_root/EFI/BOOT
 ifeq ($(KARCH),x86_64)

@@ -251,7 +251,7 @@ Work items:
 - ✅ **Wayland**: graphical Linux programs on the desktop; see
   [wayland.md](wayland.md). 
 - ✅ **Firefox**: Alpine's package runs; see [firefox.md](firefox.md). To make it
-  practical: several cores and sound.
+  practical: several cores.
 - **Package manager `opkg`** (P21.2): gzip'd tar packages via `miniz_oxide`,
   install/remove/list, fetched over HTTP (M5's httpd as test server),
   `opkg upgrade` with Limine fallback boot entry (P22.6).

@@ -6,6 +6,8 @@ mod ipc;
 pub use self::ipc::*;
 
 pub mod kobj;
+pub mod pcm;
+mod pcm_params;
 pub mod pipe;
 pub mod pty;
 pub mod shm;

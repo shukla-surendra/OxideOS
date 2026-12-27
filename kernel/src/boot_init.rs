@@ -93,6 +93,7 @@ pub unsafe fn init_memory_and_fs(
     SERIAL_PORT.write_str("✓ diskfs populated\n");
 
     net::init();
+    crate::kernel::drivers::sound::init();
 }
 
 // ── Allocator smoke-test ──────────────────────────────────────────────────────

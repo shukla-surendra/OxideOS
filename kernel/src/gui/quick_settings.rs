@@ -14,7 +14,7 @@ use super::fonts;
 use crate::kernel::{net, shutdown};
 
 #[derive(Clone, Copy, PartialEq)]
-enum Part { Network, Toggle(Key), Slider, Settings, Restart, Off }
+enum Part { Network, Toggle(Key), Slider(Key), Settings, Restart, Off }
 
 pub enum Outcome { Redraw, Close, Settings(Page) }
 
@@ -24,20 +24,21 @@ pub struct QuickSettings {
     hover:    Option<Part>,
     /// Pressed once; the second time does it.
     sure:     Option<Part>,
-    sliding:  bool,
+    /// What the pointer holds.
+    sliding:  Option<(Key, Rect)>,
 }
 
 const W: u64 = 348;
-const H: u64 = 272;
+const H: u64 = 296;
 
 impl QuickSettings {
-    pub fn new(screen_w: u64) -> Self { Self { open: false, screen_w, hover: None, sure: None, sliding: false } }
+    pub fn new(screen_w: u64) -> Self { Self { open: false, screen_w, hover: None, sure: None, sliding: None } }
 
-    pub fn toggle(&mut self) { self.open = !self.open; self.sure = None; self.sliding = false; }
+    pub fn toggle(&mut self) { self.open = !self.open; self.sure = None; self.sliding = None; }
 
     fn area(&self) -> Rect { Rect::new(self.screen_w - W - 8, BAR_H + 8, W, H) }
 
-    fn parts(&self) -> [(Part, Rect); 7] {
+    fn parts(&self) -> [(Part, Rect); 8] {
         let a = self.area();
         let (x, w) = (a.x + 14, W - 28);
         let third = (w - 16) / 3;
@@ -45,7 +46,8 @@ impl QuickSettings {
             (Part::Network, Rect::new(x, a.y + 14, w, 56)),
             (Part::Toggle(Key::DockHides), Rect::new(x, a.y + 78, (w - 8) / 2, 52)),
             (Part::Toggle(Key::Clock24), Rect::new(x + (w + 8) / 2, a.y + 78, (w - 8) / 2, 52)),
-            (Part::Slider, Rect::new(x + 34, a.y + 146, w - 84, 26)),
+            (Part::Slider(Key::Volume), Rect::new(x + 34, a.y + 146, w - 84, 26)),
+            (Part::Slider(Key::Brightness), Rect::new(x + 34, a.y + 184, w - 84, 26)),
             (Part::Settings, Rect::new(x, a.y + H - 48, third, 34)),
             (Part::Restart, Rect::new(x + third + 8, a.y + H - 48, third, 34)),
             (Part::Off, Rect::new(x + 2 * (third + 8), a.y + H - 48, third, 34)),
@@ -54,11 +56,14 @@ impl QuickSettings {
 
     fn part_at(&self, mx: u64, my: u64) -> Option<(Part, Rect)> { self.parts().into_iter().find(|p| p.1.has(mx, my)) }
 
-    fn slide(&self, r: Rect, mx: u64) { prefs::set(Key::Brightness, 20 + (fv::slider_at(r, mx) * 80 / 1000) as i32); }
+    fn slide(&self, key: Key, r: Rect, mx: u64) {
+        let (min, max) = prefs::range(key);
+        prefs::set(key, min + (fv::slider_at(r, mx) as i32 * (max - min) + 500) / 1000);
+    }
 
     pub fn mouse_move(&mut self, mx: u64, my: u64, held: bool) -> bool {
-        self.sliding &= held;
-        if self.sliding { self.slide(self.parts()[3].1, mx); return true; }
+        if !held { self.sliding = None; }
+        if let Some((key, r)) = self.sliding { self.slide(key, r, mx); return true; }
         let hover = self.part_at(mx, my).map(|p| p.0);
         core::mem::replace(&mut self.hover, hover) != hover
     }
@@ -71,7 +76,7 @@ impl QuickSettings {
             Part::Network     => return Outcome::Settings(Page::Network),
             Part::Settings    => return Outcome::Settings(Page::System),
             Part::Toggle(key) => prefs::set(key, !prefs::on(key) as i32),
-            Part::Slider      => { self.sliding = true; self.slide(r, mx); }
+            Part::Slider(key) => { self.sliding = Some((key, r)); self.slide(key, r, mx); }
             Part::Restart | Part::Off if sure != Some(part) => self.sure = Some(part),
             Part::Restart     => { prefs::save(); shutdown::request(true) }
             Part::Off         => { prefs::save(); shutdown::request(false) }
@@ -105,10 +110,11 @@ impl QuickSettings {
                     fonts::draw_string_bold(g, r.x + 46, r.y + 10, label, theme::TEXT);
                     fonts::draw_string(g, r.x + 46, r.y + 28, if on { "On" } else { "Off" }, theme::DIM);
                 }
-                Part::Slider => {
-                    let v = prefs::get(Key::Brightness);
-                    icons::sign(g, r.x - 32, r.y + 3, 20, Sign::Sun, theme::DIM);
-                    fv::slider(g, r, (v - 20) as u64 * 1000 / 80);
+                Part::Slider(key) => {
+                    let (v, (min, max)) = (prefs::get(key), prefs::range(key));
+                    let sign = if key == Key::Volume { icons::speaker(v) } else { Sign::Sun };
+                    icons::sign(g, r.x - 32, r.y + 3, 20, sign, theme::DIM);
+                    fv::slider(g, r, ((v - min) * 1000 / (max - min)) as u64);
                     let label = format!("{}%", v);
                     fonts::draw_string(g, r.x + r.w + 48 - fonts::get_text_width(&label), r.y + 5, &label, theme::DIM);
                 }

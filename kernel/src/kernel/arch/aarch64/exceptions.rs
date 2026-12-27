@@ -269,7 +269,10 @@ fn irq(frame: &Frame, in_program: bool) {
         }
 
         match intid {
-            gic::INTID_TIMER => super::timer::handle_irq(),
+            gic::INTID_TIMER => {
+                super::timer::handle_irq();
+                crate::kernel::drivers::sound::tick();
+            }
             _ => {
                 UNHANDLED_COUNT.fetch_add(1, Ordering::Relaxed);
             }

@@ -174,7 +174,8 @@ Add these behind a command:
 |---|---|---|
 | `GUI=0` | `run`, `run-arm` | No desktop: a shell in your terminal. Quit with Ctrl+A, then X. |
 | `SSH_PORT=2222` | `run`, `run-arm` | Port 2222 of your computer leads to [ssh](docs/ssh.md) in OxideOS. |
-| `RESOLUTION=1920x1080` | all | Size of the screen. `vm-arm` uses 1280x800 if you don't say. |
+| `RESOLUTION=1920x1080` | all | Size of the screen. `vm-arm` uses 2560x1600 if you don't say, for a Retina display. |
+| `AUDIO=none` | `run`, `run-arm` | No sound card. Otherwise what QEMU finds: `coreaudio`, `pa`, ... |
 
 For example: `make run GUI=0`
 
@@ -368,7 +369,7 @@ OxideOS/
 │           ├── sys/             # syscall dispatch (syscall_core, syscall)
 │           ├── mem/             # paging frame allocator
 │           ├── fs/              # vfs, ramfs, fat, ext2, procfs, diskfs, mbr
-│           ├── drivers/         # ata, pic, timer, keyboard, serial
+│           ├── drivers/         # ata, pic, timer, keyboard, serial, screen, sound
 │           │   └── net/         # rtl8139, e1000, pcnet, smoltcp glue, dns
 │           ├── ipc/             # pipes, shared memory, Unix sockets, epoll
 │           └── arch/            # gdt, idt, interrupts

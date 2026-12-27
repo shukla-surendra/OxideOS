@@ -558,7 +558,14 @@ static MMIO_NEXT: AtomicUsize = AtomicUsize::new(MMIO_WINDOW_START);
 /// Map `size` bytes of device registers at physical `phys` as uncacheable,
 /// kernel-only memory.  Returns the virtual address that corresponds to
 /// `phys` (offset within the page preserved).
-pub unsafe fn map_mmio(phys: u64, size: usize) -> Result<usize, &'static str> {
+pub unsafe fn map_mmio(phys: u64, size: usize) -> Result<usize, &'static str> { unsafe { map_window(phys, size, Entry::device) } }
+
+/// The same for the pixels of a screen, which are ordinary memory: many writes at once
+/// are fast, and need no alignment.
+#[cfg(all(feature = "gui", target_arch = "aarch64"))]
+pub unsafe fn map_pixels(phys: u64, size: usize) -> Result<usize, &'static str> { unsafe { map_window(phys, size, Entry::kernel) } }
+
+unsafe fn map_window(phys: u64, size: usize, entry: fn(u64) -> Entry) -> Result<usize, &'static str> {
     let inner = unsafe { &mut *ALLOCATOR.inner.get() };
     if !inner.initialized.load(Ordering::Relaxed) {
         return Err("Paging allocator not initialized");
@@ -575,7 +582,7 @@ pub unsafe fn map_mmio(phys: u64, size: usize) -> Result<usize, &'static str> {
             map(
                 inner.kernel_root,
                 (virt_base + i * 4096) as u64,
-                Entry::device(phys_base + (i * 4096) as u64),
+                entry(phys_base + (i * 4096) as u64),
                 &mut inner.frame_allocator,
             )?;
         }

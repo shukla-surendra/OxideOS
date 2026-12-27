@@ -174,23 +174,24 @@ pub fn find_device(vendor_id: u16, device_id: u16) -> Option<PciDevice> {
 }
 
 /// The first device of this class and subclass, and its programming interface.
+#[allow(dead_code)] // ARM finds its disks another way
 pub fn find_class(class: u8, subclass: u8) -> Option<(PciDevice, u8)> {
-    for bus in 0..=255u8 {
-        for dev in 0..32u8 {
-            if read32(bus, dev, 0, 0) as u16 == 0xFFFF { continue; }
-            let several = read32(bus, dev, 0, 0x0C) >> 23 & 1 != 0;
-            for func in 0..if several { 8 } else { 1 } {
-                let id = read32(bus, dev, func, 0);
-                if id as u16 == 0xFFFF { continue; }
-                let kind = read32(bus, dev, func, 0x08);
-                if (kind >> 24) as u8 == class && (kind >> 16) as u8 == subclass {
-                    let found = PciDevice { bus, dev, func, vendor: id as u16, device: (id >> 16) as u16 };
-                    return Some((found, (kind >> 8) as u8));
-                }
-            }
-        }
-    }
-    None
+    let found = of_class(class, subclass).next()?;
+    Some((found, (read32(found.bus, found.dev, found.func, 0x08) >> 8) as u8))
+}
+
+/// All devices of this class and subclass.
+pub fn of_class(class: u8, subclass: u8) -> impl Iterator<Item = PciDevice> {
+    let slots = (0..=255u8).flat_map(|bus| (0..32u8).map(move |dev| (bus, dev))).filter(|&(bus, dev)| read32(bus, dev, 0, 0) as u16 != 0xFFFF);
+    slots.flat_map(|(bus, dev)| {
+        let several = read32(bus, dev, 0, 0x0C) >> 23 & 1 != 0;
+        (0..if several { 8 } else { 1 }).map(move |func| (bus, dev, func))
+    }).filter_map(move |(bus, dev, func)| {
+        let id = read32(bus, dev, func, 0);
+        let kind = read32(bus, dev, func, 0x08) >> 16;
+        (id as u16 != 0xFFFF && kind == (class as u32) << 8 | subclass as u32)
+            .then_some(PciDevice { bus, dev, func, vendor: id as u16, device: (id >> 16) as u16 })
+    })
 }
 
 /// Print every detected PCI device (vendor:device, bus/dev/func) to serial.

@@ -147,6 +147,20 @@ static void udp(void)
     CHECK(sendto(s, "answer", 6, 0, (void *)&from, sizeof from) == 6);
     CHECK(recvfrom(c, b, 16, 0, (void *)&from, &n) == 6 && is(from, "127.0.0.1", 7005));
     CHECK(connect(c, (void *)&to, sizeof to) == 0 && send(c, "more", 4, 0) == 4 && recv(s, b, 16, 0) == 4);
+
+    /* Several with one call. There is room for three, two have come. */
+    struct mmsghdr out[2] = {0}, in[3] = {0};
+    struct iovec parts[2] = {{"one", 3}, {"three", 5}}, room[3];
+    char got[3][16];
+    for (int i = 0; i < 2; i++) { out[i].msg_hdr.msg_iov = &parts[i]; out[i].msg_hdr.msg_iovlen = 1; }
+    for (int i = 0; i < 3; i++) {
+        room[i] = (struct iovec){got[i], 16};
+        in[i].msg_hdr = (struct msghdr){.msg_name = &from, .msg_namelen = sizeof from, .msg_iov = &room[i], .msg_iovlen = 1};
+    }
+    CHECK(sendmmsg(c, out, 2, 0) == 2 && out[0].msg_len == 3 && out[1].msg_len == 5);
+    CHECK(recvmmsg(s, in, 3, MSG_WAITFORONE, 0) == 2 && in[0].msg_len == 3 && in[1].msg_len == 5);
+    CHECK(!memcmp(got[0], "one", 3) && !memcmp(got[1], "three", 5) && in[1].msg_hdr.msg_namelen == sizeof from);
+    CHECK(recvmmsg(s, in, 3, MSG_DONTWAIT, 0) == -1 && errno == EAGAIN);
     close(s);
     close(c);
 }
