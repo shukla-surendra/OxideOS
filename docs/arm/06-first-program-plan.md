@@ -1,6 +1,6 @@
 # 06 — Plan: running a first program on ARM
 
-Status: **parts 1 to 4 are done**, the rest is a plan (B2, B4 and B5 in [docs/plan.md](../plan.md)).
+Status: **parts 1 to 5 are done**, the rest is a plan (B2, B4 and B5 in [docs/plan.md](../plan.md)).
 
 **Goal:** programs run in VMware Fusion on an Apple Silicon Mac, each with memory
 of its own, several at a time, with working system calls. x86 keeps working.
@@ -136,7 +136,7 @@ as before (5.0 ms, `-accel hvf`).
   it, but on ARM that does not stop them from running it. `page_table::init` closes the
   kernel's half at the top level (`UXNTable`, `APTable`).
 
-`make KARCH=aarch64 PROGRAM_TESTS=1 run-aarch64-native` runs small programs (33 since part 4) once the
+`make KARCH=aarch64 PROGRAM_TESTS=1 run-aarch64-native` runs small programs (45 since part 5) once the
 desktop is there, and shows the outcome as a notification, so that it can be seen in
 VMware, too. They print, use bad pointers, touch memory of the kernel, run code where
 none may be, use instructions of the kernel, compare all registers after 50 ms of
@@ -177,9 +177,6 @@ same functions, and the scheduler needed no change of its logic.
 - Programs on this machine can talk to each other over the network; there is no card.
 - Switching off asks programs to end first, as on x86.
 
-**Not before part 5:** memory that is given out at its first use (`mmap`, `brk`, a stack
-of over 64 KB), and writing after `fork`. A program that does so is ended.
-
 Found on the way, in shared code: a program that waits for a message (`msgrcv_wait`) was
 given it at its address, but in the kernel's address space; the order of a message's
 fields was up to the compiler; and programs with a part that has nothing in the file,
@@ -193,19 +190,33 @@ A C program with floating point runs from a disk. The x86 suites pass. Mistakes 
 purpose were found, but for one: without invalidating the instruction cache all tests
 still pass on this Mac.
 
-## Part 5 — Memory on demand, and fork
+## Part 5 — Memory on demand, and fork (done)
 
-- A page fault leads to `vm::fault_in` or `try_resolve_cow_fault`, by the reason in
-  `ESR_EL1`. Faults of the kernel on a program's memory count as well; so far
-  they end the program.
-- **"Written" pages** are ready (part 2): the first write to a shared page is a fault,
-  and `try_resolve_cow_fault` lets it go on.
-- **New program code:** after the kernel has written instructions to memory, it must
-  call `page_table::code_written`. Loading does; still to do: `fault_in` and
-  `mprotect` for executable pages.
+- **A page fault** leads to `give_page` in `aarch64/user_mode.rs`. By the reason in
+  `ESR_EL1` it calls `vm::fault_in` (nothing is there yet) or `try_resolve_cow_fault`
+  (a write was refused). Then the instruction is tried again. This holds for programs,
+  and for the kernel when it uses their memory. If neither helps, the program ends.
+- **"Written" pages:** the first write to a page of a shared file is a fault, too. So
+  the kernel knows what to write back.
+- **New program code:** `code_written` is called for every executable page that is
+  mapped, copied after `fork`, or made executable by `mprotect`.
+- **No memory left:** the biggest program ends with 137, as on x86.
 
-**Done when** the test program passes: `mmap`, `brk`, fork with both sides writing,
-a shared file mapping that reaches the disk, 60 processes that fork and wait.
+Found on the way, in shared code: system calls used memory that the program had closed
+with `mprotect`. Now they fail with "bad address"; `vmtest` checks it on x86.
+
+**Checked:** 45 test programs on the four machines. New are `mmap`, `brk`, 1 MB of
+stack, `mprotect`, code that a program writes itself, `fork` with both sides writing,
+60 children at a time, and files in memory. The three with files need an ext2 disk and
+are left out without one; `/arm-test-file` stays there, to be looked at from outside. The
+x86 suites pass.
+
+Mistakes put in on purpose were found, but for two: without `code_written` for mapped
+or copied pages all tests still pass on this Mac. Without it in `mprotect`, `new_code`
+fails there, and only there: the emulated CPUs don't notice.
+
+**Not enforced, as on x86:** `mprotect` with only `PROT_READ` leaves private memory
+writable.
 
 ## Part 6 — Tests and VMware
 
@@ -235,7 +246,7 @@ code that fails on the Mac**.
 | Trap | What it looks like | Answer |
 |---|---|---|
 | `PAN`: newer CPUs stop the kernel from touching programs' memory | Works on the Cortex-A72, fails on the Mac at the first system call with a pointer | Done in part 1 |
-| No cache maintenance after loading code | Random illegal instructions, only on real CPUs | Done for loading; the rest in part 5 |
+| No cache maintenance after loading code | Random illegal instructions, only on real CPUs | Done in parts 4 and 5 |
 | `AF` not set in an entry | Endless faults on a page that is there | Done in part 2 |
 | An exception inside an exception overwrites `ELR` and `SPSR` | Returns to a wrong place, seldom | Done in part 1 |
 | No barrier after changing a page table | Seldom, only on real CPUs | Done in part 2: `page_table::flush` and `installed` |
@@ -249,7 +260,7 @@ code that fails on the Mac**.
 | 2 Memory (done) | Large | **Yes** |
 | 3 One program (done) | Medium | A little (`TaskContext`) |
 | 4 Many programs (done) | Large | **Yes** |
-| 5 On demand, fork | Medium | A little |
+| 5 On demand, fork (done) | Medium | A little |
 | 6 Tests, VMware | Small | No |
 
 The order is fixed. Each part leaves both systems working and is a commit of its

@@ -819,10 +819,10 @@ pub unsafe fn map_phys_pages_in(
     Ok(())
 }
 
-/// True if the running program has a page at `virt`; it is given its memory if
-/// it was not touched yet. For reading a program's strings without a fault.
+/// True if the running program has a page at `virt` and may use it; it is given
+/// its memory if it was not touched yet. For reading a program's strings without a fault.
 pub unsafe fn is_page_mapped_current(virt: u64) -> bool {
-    unsafe { user_entry(virt).is_some() }
+    unsafe { user_entry(virt).is_some_and(|e| e.is_user()) }
 }
 
 /// True if the page at `virt` has its memory already.
@@ -952,6 +952,7 @@ pub unsafe fn map_page(cr3: u64, virt: u64, frame: u64, kind: PageKind, execute:
     let mut entry = Entry::user(frame, matches!(kind, PageKind::Private | PageKind::Shared), execute);
     if matches!(kind, PageKind::CopyOnWrite | PageKind::SharedForReading) { entry.set_cow(); }
     if matches!(kind, PageKind::Shared | PageKind::SharedForReading) { entry.set_shared(); }
+    if execute { page_table::code_written(frame + DIRECT_MAP, 4096); }
     unsafe { set_leaf(cr3, virt, entry) }
 }
 
@@ -1016,6 +1017,7 @@ pub unsafe fn unmap_range(cr3: u64, start: u64, end: u64) {
 pub unsafe fn set_access(cr3: u64, start: u64, end: u64, access: bool, execute: bool) {
     unsafe {
         for_entries(cr3, start, end, |virt, entry| {
+            if access && execute { page_table::code_written(entry.frame() + DIRECT_MAP, 4096); }
             entry.set_access(access, execute);
             page_table::flush(virt);
         });

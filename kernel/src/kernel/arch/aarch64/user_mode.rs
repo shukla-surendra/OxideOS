@@ -12,8 +12,9 @@ use super::exceptions::Frame;
 use super::page_table;
 use super::serial::SERIAL_PORT;
 use super::signal_frame;
-use crate::kernel::proc::{container, signals::{self, Fault}};
-use crate::kernel::scheduler::{CURRENT_PROC_IDX, SCHED};
+use crate::kernel::paging_allocator;
+use crate::kernel::proc::{container, limits, signals::{self, Fault}, vm};
+use crate::kernel::scheduler::{CURRENT_PROC_IDX, SCHED, SIGKILL};
 use crate::kernel::syscall::handle_syscall;
 
 /// The registers of a program that is not running. The entry code knows this
@@ -167,12 +168,44 @@ pub unsafe fn exit_to_kernel(code: i64) -> ! {
     }
 }
 
+/// The first use of a page, or the first write to one that is shared: it gets its
+/// memory or its copy now. False if that is not why the CPU refused the access;
+/// if true, the instruction can be tried again.
+pub unsafe fn give_page(frame: &Frame) -> bool {
+    const CLASS_CODE: u64 = 0x20;
+    const WRITE: u64 = 1 << 6;
+    // Why, without the level of the page table where it was noticed.
+    const NOT_THERE:   u64 = 0x04;
+    const NOT_ALLOWED: u64 = 0x0C;
+    match frame.esr & 0x3C {
+        NOT_THERE => unsafe { vm::fault_in(frame.far) },
+        NOT_ALLOWED if frame.esr >> 26 != CLASS_CODE && frame.esr & WRITE != 0 =>
+            unsafe { paging_allocator::try_resolve_cow_fault(frame.far) },
+        _ => false,
+    }
+}
+
+/// There was no memory for the page that a program touched, and it is this one
+/// that has to go.
+unsafe fn end_if_told() {
+    if !limits::ending() { return; }
+    unsafe {
+        (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX].killed_by = SIGKILL;
+        exit_to_kernel(128 + SIGKILL as i64);
+    }
+}
+
 /// A program made a system call or did something that the CPU refused, or the
 /// kernel did for it (vector 4). When this returns, it goes on with what is in
 /// `frame`.
 pub unsafe fn on_program_exception(frame: &mut Frame, vector: u64) {
     const SYNCHRONOUS: u64 = 8;
     const SVC: u64 = 0x15;
+    const CODE: u64 = 0x20;
+    const DATA: u64 = 0x24;
+    if vector == SYNCHRONOUS && matches!(frame.esr >> 26, CODE | DATA) && unsafe { give_page(frame) } {
+        return unsafe { end_if_told() };
+    }
     if vector == SYNCHRONOUS && frame.esr >> 26 == SVC {
         // The number in the instruction tells whose call it is.
         let result = match frame.esr as u16 {
