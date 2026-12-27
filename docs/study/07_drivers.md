@@ -240,7 +240,7 @@ in its own section above.)
   control-register values by OR-ing named `const` bytes together rather
   than magic numbers, so `0xB6` reads as "channel 2, square wave, binary
   mode" instead of an opaque literal — the same readability goal
-  `PageTableFlags` serves in the memory-management code (doc 04).
+  `Entry` (in `arch/<cpu>/page_table.rs`) serves in the memory-management code (doc 04).
 - **Function pointers as the callback boundary** — `KEY_CALLBACK: Option<
   unsafe fn(u8)>` in `keyboard.rs` is how a low-level driver hands events
   upward without knowing who's listening; doc 03's Rust-patterns section

@@ -3,6 +3,7 @@
 //! Port status — implemented feature by feature, mirroring `arch/x86_64/`:
 //!   [x] serial.rs       PL011 UART (QEMU virt)        (x86: drivers/serial)
 //!   [x] cpu_setup.rs   entry, stack, control registers (x86: gdt + boot_init)
+//!   [x] page_table.rs   entries, TTBR0/TTBR1, flushing (x86: page_table)
 //!   [x] exceptions.rs   EL1 vector table + handlers   (x86: idt + interrupts)
 //!   [x] timer.rs        ARM generic timer, polled     (x86: PIT in drivers/timer)
 //!   [x] rtc.rs          PL031 real-time clock         (x86: CMOS in drivers/rtc)
@@ -22,6 +23,7 @@ pub mod disks;
 pub mod exceptions;
 pub mod gic;
 pub mod gicv3;
+pub mod page_table;
 pub mod pci;
 pub mod platform;
 pub mod psci;

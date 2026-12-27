@@ -12,9 +12,8 @@
 //! `disks.rs` numbers the disks and gives the filesystem code its interface.
 //!
 //! Registers are reached through the Limine HHDM; ring and request buffers
-//! come from the kernel heap (also in the HHDM), so `phys = virt - hhdm`.
+//! are `alloc_dma` memory (also in the HHDM), so `phys = virt - hhdm`.
 
-use alloc::alloc::{alloc_zeroed, Layout};
 use core::sync::atomic::{fence, Ordering};
 
 use crate::kernel::serial::SERIAL_PORT;
@@ -196,17 +195,11 @@ unsafe fn init_device(base: u64, version: u32, hhdm: u64) -> Option<BlkDev> {
         let used_bytes = 6 + 8 * qsize as u64;
         let ring_total = (used_off + used_bytes + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
 
-        let ring = alloc_zeroed(Layout::from_size_align(ring_total as usize, PAGE_SIZE as usize).ok()?);
-        if ring.is_null() {
-            return None;
-        }
+        let ring = crate::kernel::paging_allocator::alloc_dma(ring_total as usize)? as *mut u8;
         let ring_phys = ring as u64 - hhdm;
 
         // One page holds the request header, status byte and sector buffer.
-        let req = alloc_zeroed(Layout::from_size_align(PAGE_SIZE as usize, PAGE_SIZE as usize).ok()?);
-        if req.is_null() {
-            return None;
-        }
+        let req = crate::kernel::paging_allocator::alloc_dma(PAGE_SIZE as usize)? as *mut u8;
         let req_phys = req as u64 - hhdm;
 
         let desc = ring as *mut VirtqDesc;

@@ -186,8 +186,8 @@ fn process_one(gfx: &Graphics, msg: &crate::kernel::ipc::Message) {
             let phys = crate::kernel::shm::seg_phys_base(shmid);
             if phys == 0 { return; }
 
-            const HHDM: u64 = 0xFFFF800000000000;
-            let base_ptr = (phys + HHDM) as *const u32;
+            use crate::kernel::arch::page_table::DIRECT_MAP;
+            let base_ptr = (phys + DIRECT_MAP) as *const u32;
 
             // Clip blit rect to content area.
             let blit_w = src_w.min(cw.saturating_sub(dst_x));

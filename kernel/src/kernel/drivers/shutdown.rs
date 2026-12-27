@@ -62,8 +62,7 @@ struct FadtMinimal {
     pm1b_cnt_blk:     u32,
 }
 
-// Fixed HHDM offset used across the kernel.
-const HHDM: u64 = 0xFFFF800000000000;
+use crate::kernel::arch::page_table::DIRECT_MAP as HHDM;
 
 /// Try to find the FADT and return (pm1a_cnt_port, slp_typ_s5).
 /// Returns `None` if ACPI tables cannot be found or parsed.

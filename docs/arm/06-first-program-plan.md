@@ -1,6 +1,6 @@
 # 06 — Plan: running a first program on ARM
 
-Status: **part 1 is done**, the rest is a plan (B2, B4 and B5 in [docs/plan.md](../plan.md)).
+Status: **parts 1 and 2 are done**, the rest is a plan (B2, B4 and B5 in [docs/plan.md](../plan.md)).
 
 **Goal:** programs run in VMware Fusion on an Apple Silicon Mac, each with memory
 of its own, several at a time, with working system calls. x86 keeps working.
@@ -16,8 +16,10 @@ shutdown) must be finished and committed first, or the two will collide.
 
 ## Where we are
 
-- The ARM kernel runs on Limine's page tables, with a fixed heap of 256 MB.
-- `mem`, `fs`, `proc`, `ipc` and `sys` are compiled for x86 only. `stubs.rs` stands
+- The kernel's half is mapped by Limine's page tables, to which we add the heap. The
+  programs' half is ours, and empty.
+- `mem` is shared by both CPUs.
+- `fs`, `proc`, `ipc` and `sys` are compiled for x86 only. `stubs.rs` stands
   in for them; its `spawn` always fails.
 - Exceptions save all registers and can return. One that the kernel does not expect
   stops the CPU, after writing out the registers.
@@ -25,7 +27,6 @@ shutdown) must be finished and committed first, or the two will collide.
 
 | File | `asm!` | Registers |
 |---|---|---|
-| `mem/paging_allocator.rs` | 18 | 0 |
 | `proc/user_mode.rs` | 7 | 2, and the entry code |
 | `proc/signals.rs` | 3 | 35 |
 | `proc/scheduler.rs` | 1 | 16 |
@@ -85,16 +86,15 @@ a changed register, a stack overflow and a bad address were each reported. Drawi
 whole desktop takes 5.2 ms with and without floating point (`-accel hvf`).
 In VMware there is no serial port, so that the self-test's result can't be seen there.
 
-## Part 2 — Memory
+## Part 2 — Memory (done)
 
-Split `mem/paging_allocator.rs`:
+| What | Where |
+|---|---|
+| Shared: frames, kernel heap, mapping, fork, copy-on-write | `mem/paging_allocator.rs` |
+| Per CPU: the bits of an entry, the table in use, flushing | `arch/<cpu>/page_table.rs` |
 
-- **Shared:** the frame allocator, kernel heap, and the logic of fork,
-  copy-on-write and mapping.
-- **Per CPU**, in `arch/<cpu>/page_table.rs`: the bits of an entry, reading and
-  setting the current table, flushing.
-
-Do this as a change to x86 alone first, with its whole test suite, then add ARM.
+The shared code asks an `Entry` (`is_writable`, `as_cow`, `set_access` …) and never
+looks at bits. The two `page_table.rs` offer the same functions:
 
 | Meaning | x86 | ARM |
 |---|---|---|
@@ -103,24 +103,30 @@ Do this as a change to x86 alone first, with its whole test suite, then add ARM.
 | Writable | bit 1 **set** | `AP[2]`, bit 7 **clear** |
 | Not executable | bit 63 | `UXN` bit 54, `PXN` bit 53 |
 | Device memory | bits 3, 4 | `AttrIndx`, by `MAIR_EL1` |
-| Our marks (copy-on-write, shared, written) | bits 9, 10; the CPU sets "written" | bits 55–57, all ours |
+| Our marks: copy-on-write, shared | bits 9, 10 | bits 55, 56 |
+| Written to | bit 6, set by the CPU | A shared page is read-only until then |
 | Must also be set | — | `AF` bit 10, `SH` bits 8–9, `nG` bit 11 for programs |
+| Physical memory is mapped at | `0xFFFF_8000_0000_0000` | `0xFFFF_0000_0000_0000` |
+| A new program's table | Holds the kernel's half, too | Is empty |
 
-- Code that tests bits directly (`entry & USER`, `& (1 << 7)`, the mask `0xFFF`)
-  must go through functions: "writable" is inverted on ARM, and flags are also in
-  the high bits.
-- The kernel has its own table on ARM (`TTBR1`), programs another (`TTBR0`). A new
-  program's table starts empty; nothing of the kernel is copied. While no program
-  runs, `TTBR0` points to an empty table.
-- The direct map starts at `0xFFFF_0000_0000_0000` on ARM, not `0xFFFF_8000_…`. That
-  number is written out in about ten places in `paging_allocator.rs`, and in
-  `gui_proc.rs`, `compositor.rs` and `syscall_core.rs`. Make it one constant per CPU.
-- Limine's attributes in `MAIR_EL1` stay as they are; look up the index for normal
-  and for device memory.
-- Then replace the 256 MB heap in `main.rs` by the shared one.
+- On ARM a page that a program may not read must also be marked not executable, or the
+  program could still run code there. `set_access` does both.
+- An entry in use gets another frame by `replace`: on ARM the page is gone for a
+  moment, as the CPU must never know both.
+- While no program runs, `TTBR0` points to an empty table.
+- Drivers get memory for devices from `alloc_dma`; the heap is no longer in the direct
+  map, so that `virtual - offset` does not work for it.
+- `MAIR_EL1` is left as it is. Limine describes ordinary memory only; an entry that is
+  0 means device memory, and we use the first such.
 
-**Done when** the ARM desktop runs on the shared allocator, a boot-time check maps,
-reads, protects and unmaps pages, and x86 passes all suites.
+At each ARM boot, `page_table::self_test` makes a page table for a program, maps,
+forks, writes, protects, moves and unmaps, and counts the frames afterwards. What a
+program could do is asked of the CPU (`AT S1E0R` and `S1E0W`).
+
+**Checked:** x86 passes all suites, with the split alone and with ARM added. The ARM
+desktop runs on all four machines, with disks (virtio, SATA) and USB input. Seven
+mistakes put in on purpose were each found at boot. Drawing the desktop takes as long
+as before (5.0 ms, `-accel hvf`).
 
 ## Part 3 — One program
 
@@ -160,13 +166,11 @@ different values in their vector registers and `TPIDR_EL0`, which never mix.
 
 - A page fault leads to `vm::fault_in` or `try_resolve_cow_fault`, by the reason in
   `ESR_EL1`. Faults of the kernel on a program's memory count as well.
-- **"Written" pages:** `take_dirty_pages` relies on x86 marking a page that was
-  written to. Older ARM CPUs don't. Map shared pages read-only at first; the first
-  write faults, marks the page and makes it writable.
+- **"Written" pages** are ready (part 2): the first write to a shared page is a fault,
+  and `try_resolve_cow_fault` lets it go on.
 - **New program code:** after the kernel has written instructions to memory, it must
   clean the data cache and invalidate the instruction cache for them. x86 needs
   nothing. Places: program loading, `fault_in` and `mprotect` for executable pages.
-- Changing an entry that is in use: clear it, flush, then write the new one.
 
 **Done when** the test program passes: `mmap`, `brk`, fork with both sides writing,
 a shared file mapping that reaches the disk, 60 processes that fork and wait.
@@ -200,9 +204,9 @@ code that fails on the Mac**.
 |---|---|---|
 | `PAN`: newer CPUs stop the kernel from touching programs' memory | Works on the Cortex-A72, fails on the Mac at the first system call with a pointer | Set `SCTLR_EL1.SPAN`, clear `PSTATE.PAN` |
 | No cache maintenance after loading code | Random illegal instructions, only on real CPUs | Part 5 |
-| `AF` not set in an entry | Endless faults on a page that is there | Always set it |
+| `AF` not set in an entry | Endless faults on a page that is there | Done in part 2 |
 | An exception inside an exception overwrites `ELR` and `SPSR` | Returns to a wrong place, seldom | Save both in every frame |
-| No barrier after changing a page table | Seldom, only on real CPUs | `dsb ishst`, flush, `dsb ish`, `isb`, in one function |
+| No barrier after changing a page table | Seldom, only on real CPUs | Done in part 2: `page_table::flush` and `installed` |
 | Kernel stack overflow | Silence: the exception needs the same stack | Done in part 1 |
 
 ## Size and order
@@ -210,7 +214,7 @@ code that fails on the Mac**.
 | Part | Size | Can break x86 |
 |---|---|---|
 | 1 Ground work (done) | Small | No |
-| 2 Memory | Large | **Yes** |
+| 2 Memory (done) | Large | **Yes** |
 | 3 One program | Medium | A little (`TaskContext`) |
 | 4 Many programs | Large | **Yes** |
 | 5 On demand, fork | Medium | A little |

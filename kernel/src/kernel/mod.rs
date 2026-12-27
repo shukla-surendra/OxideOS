@@ -3,7 +3,6 @@
 // the aarch64 port re-enables them one feature at a time (see docs/arm/).
 pub mod drivers;  // serial, pic, timer, keyboard (cross-arch), ata, shutdown, net/
 pub mod arch;     // cpu facade + per-architecture code (x86_64/, aarch64/)
-#[cfg(target_arch = "x86_64")]
 pub mod mem;      // paging_allocator
 #[cfg(target_arch = "x86_64")]
 pub mod fs;       // ramfs, fat, ext2, mbr, vfs, procfs
@@ -79,14 +78,15 @@ pub use stubs::page_cache;
 #[cfg(target_arch = "aarch64")]
 pub use stubs::{
     ata, disk_store, diskfs, ext2, fat, fs, interrupts,
-    kobj, mbr, net, pipe, programs, random, scheduler, stdin, syscall, user_mode,
+    kobj, mbr, net, pipe, proc, programs, random, scheduler, stdin, syscall, user_mode,
 };
 #[cfg(all(target_arch = "aarch64", feature = "gui"))]
 pub use stubs::{compositor, gui_proc};
 
 // mem/
+pub use mem::paging_allocator;
 #[cfg(target_arch = "x86_64")]
-pub use mem::{page_cache, paging_allocator};
+pub use mem::page_cache;
 
 // fs/ (individual submodules)
 #[cfg(target_arch = "x86_64")]
