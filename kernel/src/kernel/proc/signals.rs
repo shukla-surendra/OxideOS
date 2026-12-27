@@ -9,6 +9,7 @@
 use crate::kernel::arch::signal_frame::{self, enter};
 use super::scheduler::{CURRENT_PROC_IDX, CURRENT_TASK_IDX, EXIT_SLEEPING, NSIG, SCHED, TaskState, USER_SIGTRAMP};
 use crate::kernel::paging_allocator as pa;
+use crate::kernel::sys::linux_entry::Call;
 use crate::kernel::user_mode::{CURRENT_SYSCALL_CTX, TaskContext, exit_to_kernel};
 
 pub const SIG_DFL: u64 = 0;
@@ -165,7 +166,6 @@ pub unsafe fn set_action(signum: u64, action: Action) -> Result<Action, i64> {
     unsafe {
         let slot = &raw mut (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX].signal_actions[signum as usize];
         if bit(signum as u8) & UNSTOPPABLE != 0 { return Err(EINVAL); }
-        if action.handler > SIG_IGN && !signal_frame::HANDLERS { return Err(-38); } // ENOSYS
         Ok(core::ptr::replace(slot, action))
     }
 }
@@ -188,7 +188,7 @@ unsafe fn put<T: Copy>(ptr: u64, value: T) -> Result<(), i64> {
 }
 
 /// The calls of Linux programs that are about signals.
-pub unsafe fn call(c: &TaskContext) -> Option<i64> {
+pub unsafe fn call(c: &Call) -> Option<i64> {
     let done = |r: Result<(), i64>| Some(r.err().unwrap_or(0));
     unsafe {
         let task = &raw mut (*(&raw mut SCHED)).tasks[CURRENT_TASK_IDX];
@@ -203,7 +203,7 @@ pub unsafe fn call(c: &TaskContext) -> Option<i64> {
             })()),
             14 => done(change_mask(c.arg(0), c.arg(1), c.arg(2))),
             15 => {
-                if let Some((ctx, mask)) = signal_frame::restore(c) {
+                if let Some((ctx, mask)) = signal_frame::restore(&c.ctx) {
                     (*task).signal_mask = mask & !UNSTOPPABLE;
                     yield_with(ctx, TaskState::Ready);
                 }
@@ -212,9 +212,9 @@ pub unsafe fn call(c: &TaskContext) -> Option<i64> {
                 CURRENT_SYSCALL_CTX = None;
                 exit_to_kernel(-(SIGSEGV as i64))
             }
-            34 => suspend(c, (*task).signal_mask),
+            34 => suspend(&c.ctx, (*task).signal_mask),
             127 => done(put(c.arg(0), (*task).pending_signals & (*task).signal_mask)),
-            130 => match get(c.arg(0)) { Ok(mask) => suspend(c, mask), Err(e) => Some(e) },
+            130 => match get(c.arg(0)) { Ok(mask) => suspend(&c.ctx, mask), Err(e) => Some(e) },
             131 => done((|| {
                 let mut old = (*task).alt_stack;
                 let on_it = old.has(c.stack());

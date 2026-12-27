@@ -30,12 +30,7 @@ fn get_system_info() -> SystemInfo {
         total_memory: 0, free_memory: 0, uptime_ms: 0, process_count: 0,
     };
     unsafe {
-        core::arch::asm!(
-            "int 0x80",
-            inlateout("rax") 402u64 => _,
-            in("rdi") &mut info as *mut SystemInfo as u64,
-            options(nostack)
-        );
+        oxide_rt::raw::syscall1(402, &mut info as *mut SystemInfo as u64);
     }
     info
 }

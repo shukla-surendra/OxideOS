@@ -8,7 +8,7 @@ use core::arch::asm;
 
 #[derive(Clone, Copy)]
 #[repr(C, align(16))]
-pub struct FpuState { v: [u128; 32], fpcr: u64, fpsr: u64 }
+pub struct FpuState { pub v: [u128; 32], pub fpcr: u64, pub fpsr: u64 }
 
 const _: () = assert!(size_of::<FpuState>() == 528);
 
@@ -48,4 +48,29 @@ impl FpuState {
             asm!(".arch_extension fp", "msr fpcr, {}", "msr fpsr, {}", ".arch_extension nofp", in(reg) (*this).fpcr, in(reg) (*this).fpsr, options(nomem, nostack, preserves_flags));
         }
     }
+}
+
+/// What programs may use of this CPU, as bits with Linux's meanings (`AT_HWCAP`).
+/// Not SVE and pointer signatures, which stay off.
+pub fn abilities() -> u64 {
+    let (features, more, kinds): (u64, u64, u64);
+    unsafe {
+        asm!("mrs {}, id_aa64isar0_el1", "mrs {}, id_aa64isar1_el1", "mrs {}, id_aa64pfr0_el1",
+            out(reg) features, out(reg) more, out(reg) kinds, options(nomem, nostack, preserves_flags));
+    }
+    // (register, where its four bits are, the least value, the bit of Linux)
+    let known = [
+        (features,  4, 1,  3), (features,  4, 2,  4),                        // AES, PMULL
+        (features,  8, 1,  5), (features, 12, 1,  6), (features, 12, 2, 21), // SHA1, SHA2, SHA512
+        (features, 16, 1,  7), (features, 20, 2,  8), (features, 28, 1, 12), // CRC32, atomics, RDM
+        (features, 32, 1, 17), (features, 36, 1, 18), (features, 40, 1, 19), // SHA3, SM3, SM4
+        (features, 44, 1, 20), (features, 48, 1, 23),                        // dot product, FHM
+        (more, 0, 1, 16), (more, 12, 1, 13), (more, 16, 1, 14), (more, 20, 1, 15), // DC CVAP, JSCVT, FCMA, LRCPC
+    ];
+    let field = |register: u64, at: u32| register >> at & 0xF;
+    let mut found = known.iter().filter(|k| field(k.0, k.1) >= k.2).fold(0, |all, k| all | 1 << k.3);
+    // These two have 0 for "yes" and 0xF for "no", and 1 for "half precision too".
+    match field(kinds, 16) { 0 => found |= 1 << 0, 1 => found |= 1 << 0 | 1 << 9, _ => {} }
+    match field(kinds, 20) { 0 => found |= 1 << 1, 1 => found |= 1 << 1 | 1 << 10, _ => {} }
+    found
 }

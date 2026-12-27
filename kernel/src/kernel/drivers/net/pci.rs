@@ -1,46 +1,68 @@
-//! Minimal PCI configuration-space access (port I/O method).
+//! Minimal PCI configuration-space access.
 //!
-//! The PCI host bridge exposes two 32-bit ports:
+//! x86-64: the PCI host bridge exposes two 32-bit ports:
 //!   0xCF8 — CONFIG_ADDRESS (write the target address)
 //!   0xCFC — CONFIG_DATA    (read/write the 32-bit register)
 //!
 //! Address format: [31]=enable, [30:24]=0, [23:16]=bus, [15:11]=device,
 //!                 [10:8]=function, [7:2]=register, [1:0]=0
+//!
+//! ARM: a window in memory, see arch/aarch64/pci.rs.
 
-use core::arch::asm;
+#[cfg(target_arch = "x86_64")]
+mod access {
+    use core::arch::asm;
 
-const PCI_CFG_ADDR: u16 = 0xCF8;
-const PCI_CFG_DATA: u16 = 0xCFC;
+    const PCI_CFG_ADDR: u16 = 0xCF8;
+    const PCI_CFG_DATA: u16 = 0xCFC;
 
-/// Build the 32-bit PCI CONFIG_ADDRESS value.
-fn pci_addr(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
-    (1u32 << 31)
-        | ((bus  as u32) << 16)
-        | ((dev  as u32) << 11)
-        | ((func as u32) << 8)
-        | ((offset & 0xFC) as u32)
+    /// Build the 32-bit PCI CONFIG_ADDRESS value.
+    fn pci_addr(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
+        (1u32 << 31)
+            | ((bus  as u32) << 16)
+            | ((dev  as u32) << 11)
+            | ((func as u32) << 8)
+            | ((offset & 0xFC) as u32)
+    }
+
+    fn outl(port: u16, val: u32) {
+        unsafe { asm!("out dx, eax", in("dx") port, in("eax") val, options(nomem, nostack)); }
+    }
+    fn inl(port: u16) -> u32 {
+        let v: u32;
+        unsafe { asm!("in eax, dx", out("eax") v, in("dx") port, options(nomem, nostack)); }
+        v
+    }
+
+    /// Read a 32-bit PCI config register.
+    pub fn read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
+        outl(PCI_CFG_ADDR, pci_addr(bus, dev, func, offset));
+        inl(PCI_CFG_DATA)
+    }
+
+    /// Write a 32-bit PCI config register.
+    pub fn write32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
+        outl(PCI_CFG_ADDR, pci_addr(bus, dev, func, offset));
+        outl(PCI_CFG_DATA, val);
+    }
 }
 
-fn outl(port: u16, val: u32) {
-    unsafe { asm!("out dx, eax", in("dx") port, in("eax") val, options(nomem, nostack)); }
-}
-fn inl(port: u16) -> u32 {
-    let v: u32;
-    unsafe { asm!("in eax, dx", out("eax") v, in("dx") port, options(nomem, nostack)); }
-    v
+#[cfg(target_arch = "aarch64")]
+mod access {
+    use crate::kernel::arch::aarch64::pci::config;
+
+    /// Read a 32-bit PCI config register: all ones if there is nothing.
+    pub fn read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
+        config(bus, dev, func, offset).map_or(!0, |at| unsafe { at.read_volatile() })
+    }
+
+    /// Write a 32-bit PCI config register.
+    pub fn write32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
+        if let Some(at) = config(bus, dev, func, offset) { unsafe { at.write_volatile(val) } }
+    }
 }
 
-/// Read a 32-bit PCI config register.
-pub fn read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
-    outl(PCI_CFG_ADDR, pci_addr(bus, dev, func, offset));
-    inl(PCI_CFG_DATA)
-}
-
-/// Write a 32-bit PCI config register.
-pub fn write32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
-    outl(PCI_CFG_ADDR, pci_addr(bus, dev, func, offset));
-    outl(PCI_CFG_DATA, val);
-}
+pub use access::{read32, write32};
 
 /// Read a 16-bit PCI config register.
 pub fn read16(bus: u8, dev: u8, func: u8, offset: u8) -> u16 {

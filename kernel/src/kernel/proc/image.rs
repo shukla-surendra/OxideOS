@@ -72,11 +72,16 @@ unsafe fn fill(cr3: u64, code: &[u8], args: &[&[u8]], env: &[&[u8]]) -> Result<I
     const AT_EUID:   u64 = 12;
     const AT_GID:    u64 = 13;
     const AT_EGID:   u64 = 14;
+    #[cfg(target_arch = "aarch64")]
+    const AT_HWCAP:  u64 = 16;
     let (uid, gid) = super::container::ids();
     let (uid, gid) = (uid as u64, gid as u64);
     program.aux.extend([
         (AT_PAGESZ, PAGE_SIZE as u64), (AT_UID, uid), (AT_EUID, uid), (AT_GID, gid), (AT_EGID, gid),
     ]);
+    // What the CPU can do. On x86 programs ask it themselves.
+    #[cfg(target_arch = "aarch64")]
+    program.aux.push((AT_HWCAP, crate::kernel::arch::fpu::abilities()));
     let mut random = [0u8; 16];
     let random = crate::kernel::random::fill(&mut random).then_some(random);
     // glibc's dynamic linker needs the stack that the ABI promises: a multiple

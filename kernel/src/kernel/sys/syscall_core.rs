@@ -1709,7 +1709,7 @@ unsafe fn sys_stat<R: SyscallRuntime>(
 }
 
 /// Size of the Linux x86-64 `struct stat` that stat/lstat/fstat fill in.
-const STAT_SIZE: u64 = 144;
+const STAT_SIZE: u64 = size_of::<crate::kernel::vfs::LinuxStat>() as u64;
 
 /// Turn a runtime return value (negative = errno) into a SyscallResult.
 fn result(r: i64) -> SyscallResult {

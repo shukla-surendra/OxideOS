@@ -1,0 +1,100 @@
+//! Where system calls of Linux programs arrive, on both processors.
+//!
+//! Inside the kernel they have the numbers and the order of arguments of x86-64.
+//! ARM's entry translates them (`arch/aarch64/linux_calls.rs`).
+
+use super::syscall::handle_syscall;
+use super::syscall_core::{Syscall, SyscallResult};
+use crate::kernel::paging_allocator::user_can_access;
+use crate::kernel::proc::{container, signals, vm};
+use crate::kernel::serial::SERIAL_PORT;
+use crate::kernel::user_mode::{TaskContext, CURRENT_SYSCALL_CTX};
+
+/// A system call, and the registers of the program that makes it.
+pub struct Call {
+    pub ctx:    TaskContext,
+    pub number: u64,
+    pub args:   [u64; 6],
+}
+
+impl Call {
+    pub fn with_x86_numbers(ctx: TaskContext) -> Self {
+        Self { ctx, number: ctx.call_number(), args: core::array::from_fn(|n| ctx.arg(n)) }
+    }
+    pub fn call_number(&self) -> u64 { self.number }
+    pub fn arg(&self, n: usize) -> u64 { self.args[n] }
+    /// Where the program's stack is.
+    pub fn stack(&self) -> u64 { self.ctx.stack() }
+}
+
+/// Make the call and return its result. Does not return if the program has to wait.
+pub unsafe fn enter(mut c: Call) -> i64 {
+    unsafe {
+        // preadv2 and pwritev2, which musl uses for pwrite, are another of the
+        // reads and writes unless they ask for something special. RWF_NOAPPEND
+        // (0x20) is how our pwrite is anyway.
+        if let 327 | 328 = c.number && c.args[5] & !0x20 == 0 {
+            let write = c.number - 327;
+            if c.args[3] as i64 == -1 {
+                c.number = 19 + write;
+            } else if c.args[2] == 1 && user_can_access(c.args[1], 16) {
+                let [ptr, len] = (c.args[1] as *const [u64; 2]).read_unaligned();
+                (c.number, c.args[1], c.args[2]) = (17 + write, ptr, len);
+            }
+        }
+        CURRENT_SYSCALL_CTX = Some(c.ctx);
+        let result = dispatch(&c);
+        CURRENT_SYSCALL_CTX = None;
+        signals::after_call(&c.ctx, result);
+        result
+    }
+}
+
+unsafe fn dispatch(c: &Call) -> i64 {
+    unsafe {
+        if let Some(result) = super::linux::call(c).or_else(|| signals::call(c)) { return result; }
+        // Linux's sleep calls take a timespec; see `Syscall::Nanosleep`.
+        const NANOSLEEP: u64 = 440;
+        let [a, b, d, e, f, g] = c.args;
+        let result = match c.number {
+            // Six arguments, one more than `handle_syscall` takes.
+            9 => return vm::map(a, b, d, e, f as i32, g),
+            // OxideOS's own calls start at 400, where Linux has others by now:
+            // its pidfd_open is our InstallBegin. Programs that enter here find
+            // ours 1000 higher.
+            n @ 400..1000 => {
+                SERIAL_PORT.write_fmt(format_args!("[sys] no such Linux call: {n}\n"));
+                SyscallResult::err(-38) // ENOSYS
+            }
+            1900 => {
+                let text = if b != 0 && user_can_access(b, d) {
+                    core::str::from_utf8(core::slice::from_raw_parts(b as *const u8, d as usize)).ok()
+                } else { None };
+                SyscallResult::ok(text.map_or(-14, |t| container::call(a, t, e)))
+            }
+            // These know nothing of containers, and can do anything.
+            1400..2000 if container::confined() => SyscallResult::err(-38),
+            n @ 1400..2000 => handle_syscall(n - 1000, a, b, d, e, f),
+            // chdir(path) and mkdir(path, mode); ours take the path's length
+            80 | 83 => match super::syscall::user_string(a) {
+                Some(path) => handle_syscall(c.number, a, path.len() as u64, 0, 0, 0),
+                None       => SyscallResult::err(-14), // EFAULT
+            },
+            61 => SyscallResult::ok(super::syscall::linux_wait4(a as i32, b, d)),
+            // membarrier(command): make every thread see memory the same way.
+            // With one processor a task switch does that. 0 asks what there
+            // is: the global, private and register-private commands.
+            324 => SyscallResult::ok(if a == 0 { 0x19 } else { 0 }),
+            59 => SyscallResult::err(super::syscall::linux_execve(a, b, d)),
+            35 => handle_syscall(NANOSLEEP, a, 0, 0, 0, 0),
+            // clock_nanosleep(clock, flags, request, _), relative times only
+            230 if b == 0 => handle_syscall(NANOSLEEP, d, 0, 0, 0, 0),
+            n if Syscall::from(n) == Syscall::Invalid => {
+                handle_syscall(n, 0, 0, 0, 0, 0); // logs it
+                SyscallResult::err(-38) // ENOSYS
+            }
+            n => handle_syscall(n, a, b, d, e, f),
+        };
+        result.value
+    }
+}

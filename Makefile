@@ -236,7 +236,7 @@ clean-install:
 
 # A VM for VMware Fusion on an Apple Silicon Mac, which only runs ARM guests.
 # Running it again puts the new build in the VM and keeps the VM's files, which
-# are on a 1 GB ext2 disk (files-flat.vmdk is a plain disk image).
+# are on a 2 GB ext2 disk (files-flat.vmdk is a plain disk image).
 # Usage: make vmware && open oxide_os.vmwarevm
 VMWARE_VM := oxide_os.vmwarevm
 # Fusion makes the VM window as wide as the guest's screen, so 1920 runs off a
@@ -254,20 +254,20 @@ vmware:
 	mkdir -p $(VMWARE_VM)
 	cp oxide_os-aarch64.iso $(VMWARE_VM)/oxide_os.iso
 	test -f $(VMWARE_VM)/oxide_os.vmx || cp tools/vmware-arm.vmx $(VMWARE_VM)/oxide_os.vmx
-	@# VMs made before there was a disk
+	@# VMs made before there was a disk, or a network card
 	grep -q '^sata0:0\.' $(VMWARE_VM)/oxide_os.vmx || grep '^sata0:0\.' tools/vmware-arm.vmx >> $(VMWARE_VM)/oxide_os.vmx
+	grep -q '^ethernet0\.' $(VMWARE_VM)/oxide_os.vmx || grep '^ethernet0\.' tools/vmware-arm.vmx >> $(VMWARE_VM)/oxide_os.vmx
 	@if [ ! -f $(VMWARE_VM)/files-flat.vmdk ]; then \
 		set -e; echo "Creating the VM's disk"; \
-		dd if=/dev/zero of=$(VMWARE_VM)/files.tmp bs=1048576 count=0 seek=1024 2>/dev/null; \
+		dd if=/dev/zero of=$(VMWARE_VM)/files.tmp bs=1048576 count=0 seek=$(EXT2_SIZE_MB) 2>/dev/null; \
 		$(MKE2FS) -q -F -t ext2 -b 4096 -L OXIDEROOT $(VMWARE_VM)/files.tmp; \
 		cp tools/vmware-files.vmdk $(VMWARE_VM)/files.vmdk; \
 		mv $(VMWARE_VM)/files.tmp $(VMWARE_VM)/files-flat.vmdk; \
 	fi
 	@echo "✓  Open it with:  open $(VMWARE_VM)"
 
-# A VM for VMware Workstation, Player or Fusion on an Intel or AMD computer. This is
-# the build that runs programs: containers, packages, Firefox. Copy the folder there
-# and open oxide_os.vmx. Again: a new build comes in, the VM's 2 GB disk stays.
+# A VM for VMware Workstation, Player or Fusion on an Intel or AMD computer. Copy the
+# folder there and open oxide_os.vmx. Again: a new build comes in, the VM's 2 GB disk stays.
 VMWARE_X86_VM := oxide_os-x86.vmwarevm
 .PHONY: vmware-x86
 vmware-x86:
@@ -325,7 +325,7 @@ run-headless:
 # download needed) and drive the serial shell: run a command, Ctrl+C a running
 # program, exit and check the shell respawns. Fails on any kernel panic.
 # Overwrites $(IMAGE_NAME).iso with the headless build. x86_64 only for now:
-# the shell is not built for ARM yet. For the ARM kernel there is test-arm.
+# it needs a BIOS. For the ARM kernel there is test-arm.
 .PHONY: smoke-headless
 smoke-headless:
 	$(MAKE) $(IMAGE_NAME).iso GUI=0
@@ -370,6 +370,9 @@ Q35_DISKS  = -device piix3-ide$(comma)id=ata $(call q35_disk,$(DISK_IMAGE),fatdi
 # aarch64 kernel's polled virtio-blk driver picks it up; run `make disk` once
 # to create it).
 VBLK_FLAG  := $(if $(wildcard $(DISK_IMAGE)),-drive if=none$(comma)file=$(DISK_IMAGE)$(comma)format=raw$(comma)id=vblk0 -device virtio-blk-device$(comma)drive=vblk0)
+
+# The card of VMware Fusion.
+VNET_FLAG  := -netdev user$(comma)id=net0 -device e1000e$(comma)netdev=net0
 
 .PHONY: run-x86_64
 run-x86_64: root-disk ovmf/ovmf-code-$(KARCH).fd ovmf/ovmf-vars-$(KARCH).fd $(IMAGE_NAME).iso
@@ -482,6 +485,7 @@ run-aarch64: ovmf/ovmf-code-$(KARCH).fd ovmf/ovmf-vars-$(KARCH).fd $(IMAGE_NAME)
 		-drive if=pflash,unit=1,format=raw,file=ovmf/ovmf-vars-$(KARCH).fd \
 		-cdrom $(IMAGE_NAME).iso \
 		$(VBLK_FLAG) \
+		$(VNET_FLAG) \
 		$(QEMUFLAGS)
 
 # GUI variant (default `make run` MODE): same machine with an SDL window.
@@ -499,6 +503,7 @@ run-gui-aarch64: ovmf/ovmf-code-$(KARCH).fd ovmf/ovmf-vars-$(KARCH).fd $(IMAGE_N
 		-cdrom $(IMAGE_NAME).iso \
 		-display $(DISPLAY_BACKEND) \
 		$(VBLK_FLAG) \
+		$(VNET_FLAG) \
 		$(QEMUFLAGS)
 
 # On the CPU of an Apple Silicon Mac instead of an emulated one: fast, and it finds
@@ -518,6 +523,7 @@ run-aarch64-native: ovmf/ovmf-code-$(KARCH).fd ovmf/ovmf-vars-$(KARCH).fd $(IMAG
 		-cdrom $(IMAGE_NAME).iso \
 		-display $(DISPLAY_BACKEND) \
 		$(VBLK_FLAG) \
+		$(VNET_FLAG) \
 		$(QEMUFLAGS)
 
 .PHONY: run-headless-aarch64
@@ -531,6 +537,7 @@ run-headless-aarch64: ovmf/ovmf-code-$(KARCH).fd ovmf/ovmf-vars-$(KARCH).fd $(IM
 		-drive if=pflash,unit=1,format=raw,file=ovmf/ovmf-vars-$(KARCH).fd \
 		-cdrom $(IMAGE_NAME).iso \
 		$(VBLK_FLAG) \
+		$(VNET_FLAG) \
 		$(QEMUFLAGS)
 
 .PHONY: run-hdd-aarch64
@@ -545,6 +552,7 @@ run-hdd-aarch64: ovmf/ovmf-code-$(KARCH).fd ovmf/ovmf-vars-$(KARCH).fd $(IMAGE_N
 		-drive if=pflash,unit=1,format=raw,file=ovmf/ovmf-vars-$(KARCH).fd \
 		-hda $(IMAGE_NAME).hdd \
 		$(VBLK_FLAG) \
+		$(VNET_FLAG) \
 		$(QEMUFLAGS)
 
 .PHONY: run-riscv64
@@ -655,7 +663,7 @@ limine/limine:
 
 .PHONY: userspace
 userspace:
-	$(MAKE) -C userspace
+	$(MAKE) -C userspace KARCH=$(KARCH)
 
 # The NetSurf web browser: fetched, built and then embedded by the next kernel
 # build. Optional, because it downloads sources and needs a musl cross compiler.

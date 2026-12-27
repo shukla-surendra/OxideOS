@@ -27,12 +27,13 @@ struct Field {
     relative: bool,
 }
 
-/// Where one kind of report keeps its position and buttons.
+/// Where one kind of report keeps its position, buttons and wheel.
 #[derive(Default)]
 pub struct PointerReport {
     id: u8,
     x: Option<Field>,
     y: Option<Field>,
+    wheel: Option<Field>,
     buttons: [Option<usize>; 3],
 }
 
@@ -189,6 +190,10 @@ impl PointerReport {
                     cursor.move_to(x.scale(vx, w), y.scale(vy, h));
                 }
             }
+            if let (Some(wheel), Some(mouse)) = (self.wheel, (*(&raw mut MOUSE_CONTROLLER)).as_mut()) {
+                // It counts up as positive, the desktop down.
+                mouse.turn_wheel(wheel.read(data).saturating_neg());
+            }
             set_buttons(held, self.buttons.map(|b| b.is_some_and(|at| bit(data, at))));
         }
     }
@@ -272,6 +277,7 @@ pub fn parse_pointer(desc: &[u8]) -> Option<Hid> {
                         match (page, usage) {
                             (1, 0x30) => r.x = Some(field),
                             (1, 0x31) => r.y = Some(field),
+                            (1, 0x38) => r.wheel = Some(field),
                             (9, 1..=3) => r.buttons[usage as usize - 1] = Some(at),
                             _ => {}
                         }

@@ -1,6 +1,5 @@
 // ── Category modules ──────────────────────────────────────────────────────────
-// What is still x86_64 only: windows of programs, the installer, the network
-// cards and the entry for system calls of Linux programs (see docs/arm/).
+// What is still x86_64 only: the installer (see docs/arm/).
 pub mod drivers;  // serial, pic, timer, keyboard (cross-arch), ata, shutdown, net/
 pub mod arch;     // cpu facade + per-architecture code (x86_64/, aarch64/)
 pub mod mem;      // paging_allocator
@@ -9,7 +8,7 @@ pub mod proc;     // scheduler, elf_loader, user_mode, programs, env, tty
 pub mod ipc;      // ipc, pipe, shm, stdin
 pub mod random;   // getrandom
 pub mod sys;      // syscall_core, syscall, syscall_handler
-#[cfg(all(target_arch = "x86_64", feature = "gui"))]
+#[cfg(feature = "gui")]
 pub mod gui;      // compositor, gui_proc
 
 // ── Remaining root files ──────────────────────────────────────────────────────
@@ -69,8 +68,6 @@ pub use arch::aarch64::user_mode;
 pub use arch::aarch64::disks as ata;
 #[cfg(target_arch = "aarch64")]
 pub use stubs::interrupts;
-#[cfg(all(target_arch = "aarch64", feature = "gui"))]
-pub use stubs::{compositor, gui_proc};
 
 // mem/
 pub use mem::paging_allocator;
@@ -107,7 +104,7 @@ pub use sys::syscall;
 pub use sys::syscall_handler;
 
 // gui/ (kernel-side)
-#[cfg(all(target_arch = "x86_64", feature = "gui"))]
+#[cfg(feature = "gui")]
 pub use gui::compositor;
-#[cfg(all(target_arch = "x86_64", feature = "gui"))]
+#[cfg(feature = "gui")]
 pub use gui::gui_proc;

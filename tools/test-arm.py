@@ -37,9 +37,13 @@ def e2(tool, *more):
 
 
 def expected_programs():
-    """The C programs there should be, and all of them together."""
+    """The C programs there should be, those that use musl if there was a compiler for
+    them, and all of the former together."""
     names = [f[:-2] for f in sorted(os.listdir(os.path.join(ROOT, "userspace", "arm-tests"))) if f.endswith(".c")]
-    return names + ["all_c_programs"]
+    musl = os.path.join(ROOT, "userspace", "bin", "aarch64", "tests", "musl")
+    musl = os.listdir(musl) if os.path.isdir(musl) else []
+    built = [f[:-4] for f in musl if f.endswith(".elf")]
+    return sorted({*names, *built}) + ["all_c_programs"]
 
 
 def look(log, ended):
@@ -89,6 +93,7 @@ def test(name, tmp, results):
          "-drive", "if=pflash,unit=0,format=raw,readonly=on,file=" + FIRMWARE % "code",
          "-drive", "if=pflash,unit=1,format=raw,file=" + variables,
          "-drive", "if=none,id=root,format=raw,file=" + disk, "-device", "virtio-blk-device,drive=root",
+         "-netdev", "user,id=net", "-device", "e1000e,netdev=net",
          "-cdrom", args.iso], stderr=subprocess.PIPE)
     try:
         while True:

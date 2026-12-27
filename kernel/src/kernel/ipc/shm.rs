@@ -152,14 +152,15 @@ pub unsafe fn shmat(
     vaddr as i64
 }
 
-/// Return the physical base address of segment `shmid`, or 0 if not valid.
-/// Used by the compositor to access shm data via the HHDM.
-pub fn seg_phys_base(shmid: usize) -> u64 {
-    if shmid >= MAX_SEGMENTS { return 0; }
-    unsafe {
-        let segtab = &raw const SEGTAB;
-        if (*segtab)[shmid].active { (*segtab)[shmid].phys_base } else { 0 }
-    }
+/// Where the kernel can read a picture of `w` by `h` pixels that starts at pixel
+/// (`x`, `y`) of the segment, whose rows are `stride` pixels apart. None unless all
+/// of it is in the segment: programs choose these numbers.
+pub fn picture(shmid: u32, x: u64, y: u64, w: u64, h: u64, stride: u64) -> Option<*const u32> {
+    let first = y.checked_mul(stride)?.checked_add(x)?;
+    let end = h.checked_sub(1)?.checked_mul(stride)?.checked_add(first)?.checked_add(w)?;
+    if end > segment_pages(shmid) as u64 * PAGE_SIZE / 4 { return None; }
+    let base = unsafe { (*(&raw const SEGTAB))[shmid as usize].phys_base } + crate::kernel::arch::page_table::DIRECT_MAP;
+    Some((base + first * 4) as *const u32)
 }
 
 /// Return the number of pages mapped for segment `shmid`, or 0 if not valid.

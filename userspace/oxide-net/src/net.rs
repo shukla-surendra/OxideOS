@@ -277,33 +277,20 @@ fn io_err(kind: ErrorKind, host: &str) -> String {
 
 // ── Randomness for TLS ────────────────────────────────────────────────────────
 
-/// ChaCha20 CSPRNG seeded from RDRAND (when the CPU has it) mixed with TSC
-/// jitter, the tick counter and the PID.
+/// ChaCha20 CSPRNG seeded from the kernel's random bytes, mixed with the jitter of
+/// the processor's counter, the tick counter and the PID.
 fn tls_rng() -> ChaCha20Rng {
     let mut seed = [0u8; 32];
-    let has_rdrand = core::arch::x86_64::__cpuid(1).ecx & (1 << 30) != 0;
+    oxide_rt::random(&mut seed);
     let mut acc: u64 = 0x9E37_79B9_7F4A_7C15 ^ get_time() ^ ((getpid() as u64) << 32);
     for chunk in seed.chunks_mut(8) {
-        let mut v = unsafe { core::arch::x86_64::_rdtsc() };
-        if has_rdrand {
-            for _ in 0..10 {
-                let r: u64;
-                let ok: u8;
-                unsafe {
-                    core::arch::asm!("rdrand {r}", "setc {ok}", r = out(reg) r, ok = out(reg_byte) ok,
-                                     options(nomem, nostack));
-                }
-                if ok != 0 { v ^= r; break; }
-            }
-        }
-        // Stir with a few TSC samples around syscalls (timing jitter).
+        // Stir with a few samples around syscalls (timing jitter).
         for _ in 0..4 {
-            acc = (acc ^ unsafe { core::arch::x86_64::_rdtsc() }).wrapping_mul(0x100_0000_01B3);
+            acc = (acc ^ oxide_rt::counter()).wrapping_mul(0x100_0000_01B3);
             acc ^= get_time();
         }
-        v ^= acc;
-        acc = acc.rotate_left(29) ^ v;
-        chunk.copy_from_slice(&v.to_le_bytes());
+        for (to, noise) in chunk.iter_mut().zip(acc.to_le_bytes()) { *to ^= noise; }
+        acc = acc.rotate_left(29);
     }
     ChaCha20Rng::from_seed(seed)
 }

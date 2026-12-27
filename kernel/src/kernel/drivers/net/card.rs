@@ -1,9 +1,13 @@
-//! The network card of this machine, whichever of the three kinds it is.
+//! The network card of this machine, whichever of the three kinds it is. On ARM
+//! there is a driver for one of them.
 
 use core::sync::atomic::Ordering;
-use super::{e1000, pci, pcnet, rtl8139};
+use super::e1000;
+#[cfg(target_arch = "x86_64")]
+use super::{pci, pcnet, rtl8139};
 
 /// `$then` with the driver that found its card as `$nic`, or `$none`.
+#[cfg(target_arch = "x86_64")]
 macro_rules! with_card { ($nic:ident => $then:expr, $none:expr) => { unsafe {
     if let Some($nic) = &mut *(&raw mut rtl8139::DRIVER) { $then }
     else if let Some($nic) = &mut *(&raw mut e1000::DRIVER) { $then }
@@ -11,7 +15,15 @@ macro_rules! with_card { ($nic:ident => $then:expr, $none:expr) => { unsafe {
     else { $none }
 } } }
 
+#[cfg(target_arch = "aarch64")]
+macro_rules! with_card { ($nic:ident => $then:expr, $none:expr) => { unsafe {
+    if let Some($nic) = &mut *(&raw mut e1000::DRIVER) { $then } else { $none }
+} } }
+
 /// Look for a card. False if there is none that has a driver.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn init() -> bool { unsafe { e1000::init() } }
+#[cfg(target_arch = "x86_64")]
 pub unsafe fn init() -> bool {
     pci::enumerate_to_serial();
     unsafe { rtl8139::init() || e1000::init() || pcnet::init() }
@@ -19,15 +31,16 @@ pub unsafe fn init() -> bool {
 
 /// Its hardware address, if there is a card.
 pub fn address() -> Option<[u8; 6]> {
-    let present = [&rtl8139::PRESENT, &e1000::PRESENT, &pcnet::PRESENT].iter().any(|p| p.load(Ordering::Relaxed));
-    if !present { return None; }
     with_card!(nic => Some(nic.mac), None)
 }
 
 pub fn name() -> &'static str {
-    if rtl8139::PRESENT.load(Ordering::Relaxed) { return "RTL8139"; }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if rtl8139::PRESENT.load(Ordering::Relaxed) { return "RTL8139"; }
+        if pcnet::PRESENT.load(Ordering::Relaxed)   { return "PCnet";   }
+    }
     if e1000::PRESENT.load(Ordering::Relaxed)   { return "e1000";   }
-    if pcnet::PRESENT.load(Ordering::Relaxed)   { return "PCnet";   }
     "None"
 }
 

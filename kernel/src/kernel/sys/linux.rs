@@ -20,7 +20,8 @@ use crate::kernel::paging_allocator as pa;
 use crate::kernel::proc::container;
 use crate::kernel::scheduler::{self, Resume, CURRENT_PROC_IDX, CURRENT_TASK_IDX, SCHED};
 use crate::kernel::timer::get_ticks;
-use crate::kernel::user_mode::{TaskContext, CURRENT_SYSCALL_CTX};
+use super::linux_entry::Call;
+use crate::kernel::user_mode::CURRENT_SYSCALL_CTX;
 
 const EFAULT:       i64 = -14;
 const EMFILE:       i64 = -24;
@@ -38,7 +39,7 @@ const CLOEXEC:  u64 = 0x8_0000;
 /// Make the call `c` asks for. `None`: it is not one of these.
 ///
 /// Must run in the calling program's address space.
-pub unsafe fn call(c: &TaskContext) -> Option<i64> {
+pub unsafe fn call(c: &Call) -> Option<i64> {
     unsafe {
         RESUME = (*(&raw mut SCHED)).tasks[CURRENT_TASK_IDX].resume.take();
         let (a, b, d, e, f) = (c.arg(0), c.arg(1), c.arg(2), c.arg(3), c.arg(4));
@@ -1063,8 +1064,9 @@ unsafe fn select(count: u64, reads: u64, writes: u64, excepts: u64, ticks: Optio
     ready
 }
 
-/// `struct epoll_event` is packed on x86-64.
-const EPOLL_EVENT: u64 = 12;
+/// Size of `struct epoll_event`, which is packed on x86-64, and where its data is.
+const EPOLL_EVENT: u64 = if cfg!(target_arch = "x86_64") { 12 } else { 16 };
+const EPOLL_DATA:  u64 = EPOLL_EVENT - 8;
 
 unsafe fn epoll_control(fd: i32, operation: u64, target: i32, event: u64) -> i64 {
     let id = match object(fd) { Ok(id) => id, Err(e) => return e };
@@ -1072,9 +1074,9 @@ unsafe fn epoll_control(fd: i32, operation: u64, target: i32, event: u64) -> i64
     let change = match operation { 1 => Change::Add, 2 => Change::Remove, 3 => Change::Modify, _ => return EINVAL };
     let (mut events, mut data) = (0u32, 0u64);
     if change != Change::Remove {
-        match unsafe { get::<[u32; 3]>(event) } {
-            Ok([e, low, high]) => { events = e; data = low as u64 | (high as u64) << 32; }
-            Err(e) => return e,
+        match unsafe { (get(event), get(event.wrapping_add(EPOLL_DATA))) } {
+            (Ok(e), Ok(d)) => (events, data) = (e, d),
+            (Err(e), _) | (_, Err(e)) => return e,
         }
     }
     kobj::epoll_change(id, change, target, on, events, data)
@@ -1089,7 +1091,8 @@ unsafe fn epoll_wait(fd: i32, events: u64, max: i32, ticks: Option<u64>) -> i64 
     let mut found = Vec::new();
     let look_at = kobj::epoll_collect(id, max as usize, &mut found);
     for (i, &(bits, data)) in found.iter().enumerate() {
-        let _ = unsafe { put(events + i as u64 * EPOLL_EVENT, [bits, data as u32, (data >> 32) as u32]) };
+        let at = events + i as u64 * EPOLL_EVENT;
+        let _ = unsafe { put(at, bits).and_then(|_| put(at + EPOLL_DATA, data)) };
     }
     let count = found.len() as i64;
     drop(found);

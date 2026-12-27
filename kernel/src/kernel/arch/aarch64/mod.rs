@@ -7,7 +7,8 @@
 //!   [x] exceptions.rs   EL1 vector table + handlers   (x86: idt + interrupts)
 //!   [x] user_mode.rs    entering and leaving programs (x86: proc/user_mode)
 //!   [x] fpu.rs          vector registers of programs  (x86: fpu)
-//!   [ ] signal_frame.rs handlers for signals          (x86: signal_frame)
+//!   [x] linux_calls.rs  numbers of Linux calls     (x86: sys/syscall_handler)
+//!   [x] signal_frame.rs handlers for signals          (x86: signal_frame)
 //!   [x] timer.rs        ARM generic timer, polled     (x86: PIT in drivers/timer)
 //!   [x] rtc.rs          PL031 real-time clock         (x86: CMOS in drivers/rtc)
 //!   [x] psci.rs         PSCI power off / reset        (x86: power)
@@ -27,6 +28,7 @@ pub mod exceptions;
 pub mod fpu;
 pub mod gic;
 pub mod gicv3;
+pub mod linux_calls;
 pub mod page_table;
 pub mod pci;
 pub mod platform;

@@ -21,11 +21,11 @@ mapping, HHDM, memory map, framebuffer).
 | 4 | Memory: frame allocator, heap, paging | ✅ 4-level x86 paging | ✅ shared with x86; TTBR0/1, 4 KB pages | [06, part 2](06-first-program-plan.md) |
 | 5 | Framebuffer GUI desktop | ✅ | ✅ ramfb — compositor/window manager run unchanged | — |
 | 6 | Scheduler context switch | ✅ | ✅ shared with x86; preemption by the timer | [06, part 4](06-first-program-plan.md) |
-| 7 | User mode (EL0) + syscalls (SVC, Linux aarch64 ABI) | ✅ SYSCALL/SYSRET | 🔜 programs run with OxideOS's own calls; no Linux calls yet | [06, parts 3 to 6](06-first-program-plan.md) |
+| 7 | User mode (EL0) + syscalls (SVC, Linux aarch64 ABI) | ✅ SYSCALL/SYSRET | ✅ `svc #0` is Linux with its ARM numbers, `svc #1` OxideOS's own calls | [07](07-linux-programs.md) |
 | 8 | Disk: block driver + FAT/ext2 | ✅ ATA PIO | ✅ virtio-blk, SATA/AHCI (polled) + ext2 root, FAT16, MBR, diskfs | [04-virtio-blk.md](04-virtio-blk.md) |
 | 9 | Input: keyboard + mouse | ✅ PS/2 | ✅ virtio-input (polled virtio-mmio) | 03-virtio-input.md |
-| 10 | Networking | ✅ RTL8139/e1000/PCnet | ⏳ planned (virtio-net) | — |
-| 11 | Userspace programs (aarch64 builds) | ✅ | ⏳ planned; test programs in C, and programs from files with `run /path` | — |
+| 10 | Networking | ✅ RTL8139/e1000/PCnet | ✅ e1000/e1000e (Intel 82574L) over PCIe, polled | [07](07-linux-programs.md) |
+| 11 | Userspace programs (aarch64 builds) | ✅ | ✅ all in Rust; ARM packages and containers of Linux. Not the ones in x86 assembly | [07](07-linux-programs.md) |
 
 ✅ done · 🔜 next up · ⏳ planned
 
@@ -43,7 +43,7 @@ counterpart:
 | Power off / reboot | ACPI PM / keyboard-controller reset ports | PSCI (`SYSTEM_OFF` / `SYSTEM_RESET` via SMC/HVC) |
 | Disk | ATA PIO (ports `0x1F0`…) | virtio-blk (virtio-mmio) or SATA (AHCI), both polled |
 | Keyboard/mouse | 8042 PS/2 (ports `0x60`/`0x64`) | virtio-input (virtio-mmio at `0x0a00_0000`, polled) |
-| NIC | RTL8139 / e1000 / PCnet (PCI port I/O) | virtio-net |
+| NIC | RTL8139 / e1000 / PCnet (PCI port I/O) | e1000e (memory-mapped, PCIe) |
 | Discovery | PCI config ports `0xCF8`/`0xCFC`, ACPI | Device tree / ECAM PCIe, ACPI (AAVMF) |
 
 There is **no port I/O on ARM at all** — every device is memory-mapped.
@@ -60,7 +60,7 @@ make run                 # QEMU with GUI
 # aarch64
 make KARCH=aarch64       # ISO (BOOTAA64.EFI + kernel)
 make KARCH=aarch64 run   # qemu-system-aarch64 -M virt, AAVMF firmware
-make test-arm            # run the test programs on several machines, ~30 s
+make test-arm            # run the test programs on several machines, ~80 s
 
 # persistent storage: create the FAT16 disk image once — every aarch64 run
 # target then attaches it as a virtio-blk device automatically

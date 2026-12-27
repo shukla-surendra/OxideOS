@@ -165,7 +165,7 @@ def main():
             def run(line, *outputs, without=(), timeout=60):
                 start = s.pos
                 s.send(line.encode() + b"\r")
-                s.expect(line.encode(), 10, "the echo of the command")
+                s.expect_echo(line.encode(), 10)
                 s.expect(b"\n", 10, "the end of the line")
                 for o in outputs:
                     s.expect(o.encode(), timeout, "the output of %r" % line)

@@ -23,6 +23,7 @@ Usage: smoke-headless.py ISO [--log FILE] [--qemu BIN] [--nic MODEL] [--boot-tim
                          [--root-disk IMG]
 """
 
+import re
 import argparse
 import os
 import select
@@ -78,6 +79,17 @@ class Serial:
                 raise Failure("timed out after %ss waiting for %s (%r)"
                               % (timeout, what, needle.decode(errors="replace")))
             self._read(deadline)
+
+    def expect_echo(self, line, timeout):
+        """Wait for a typed line to come back. The kernel's own messages may be in it."""
+        message = rb"(?:scheduler|\[\w+\]|SYSCALL)[^\n]*\n"
+        echo = re.compile(rb"(?:%s)?" % message + (rb"(?:%s)*" % message).join(re.escape(line[i:i + 1]) for i in range(len(line))))
+        deadline = time.monotonic() + timeout
+        while not (found := echo.search(self.buf, self.pos)):
+            if time.monotonic() >= deadline:
+                raise Failure("timed out after %ss waiting for the echo of the command (%r)" % (timeout, line.decode(errors="replace")))
+            self._read(deadline)
+        self.pos = found.end()
 
     def send(self, data):
         # Terminals send CR for Enter; the console translates it, so send what

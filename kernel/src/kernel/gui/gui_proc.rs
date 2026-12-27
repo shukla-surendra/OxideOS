@@ -30,7 +30,7 @@ use crate::kernel::arch::page_table::DIRECT_MAP;
 use crate::kernel::shm;
 
 const MAX_ENTRIES:      usize = 12;
-const EVENT_RING_SIZE:  usize = 64;
+const EVENT_RING_SIZE:  usize = 256; // a key takes up to four, and a busy program must not lose any
 const TITLE_BUF_LEN:    usize = 64;
 const TITLE_BAR_H:      u64   = 34; // pixels — matches TITLEBAR_H in window_manager
 
@@ -525,23 +525,20 @@ pub unsafe fn blit_shm(
     src_x: u32, src_y: u32, src_w: u32, src_h: u32,
     dst_x: u32, dst_y: u32,
 ) -> i64 {
-    let phys = shm::seg_phys_base(shm_id as usize);
-    if phys == 0 { return -9; }
+    if shm::segment_pages(shm_id) == 0 { return -9; }
     let Some(surf) = (unsafe { surface(pid, window_id) }) else { return -9 };
     let (cw, ch) = surf.get_dimensions();
-
-    let base_ptr = (phys + DIRECT_MAP) as *const u32;
 
     let blit_w = (src_w as u64).min(cw.saturating_sub(dst_x as u64));
     let blit_h = (src_h as u64).min(ch.saturating_sub(dst_y as u64));
     if blit_w == 0 || blit_h == 0 { return 0; }
 
-    unsafe { damage(pid, window_id, dst_x, dst_y, src_w, src_h); }
     let stride_px = src_w as u64; // stride = source image width in pixels
+    let Some(picture) = shm::picture(shm_id, src_x as u64, src_y as u64, blit_w, blit_h, stride_px) else { return -22 };
+    unsafe { damage(pid, window_id, dst_x, dst_y, src_w, src_h); }
     for row in 0..blit_h {
-        let sy = src_y as u64 + row;
         let dy = dst_y as u64 + row;
-        let src_row = unsafe { base_ptr.add((sy * stride_px + src_x as u64) as usize) };
+        let src_row = unsafe { picture.add((row * stride_px) as usize) };
         for col in 0..blit_w {
             let pixel = unsafe { src_row.add(col as usize).read_volatile() };
             surf.put_pixel(dst_x as u64 + col, dy, pixel);
