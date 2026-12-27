@@ -34,11 +34,24 @@ pub mod proc {
 
 // ── scheduler (x86: proc/scheduler) ──────────────────────────────────────────
 pub mod scheduler {
+    use crate::kernel::user_mode::TaskContext;
     pub type Pid = u16;
 
     #[allow(dead_code)] // the desktop has no console
     pub fn session(_pid: Pid) -> Pid { 0 }
     pub fn has_more_to_run() -> bool { false }
+
+    /// What a program that has stopped, but not ended, returns.
+    pub const EXIT_SLEEPING: i64 = i64::MIN + 1;
+    /// Where the last one goes on.
+    pub static mut YIELDED: Option<TaskContext> = None;
+    pub unsafe fn yield_now(mut ctx: TaskContext) {
+        ctx.set_result(0);
+        unsafe {
+            YIELDED = Some(ctx);
+            crate::kernel::user_mode::exit_to_kernel(EXIT_SLEEPING)
+        }
+    }
 
     #[derive(Clone, Copy, PartialEq)]
     pub enum TaskState {
@@ -165,12 +178,6 @@ pub mod kobj {
 #[path = "fs/ext2.rs"]
 pub mod ext2;
 
-pub mod user_mode {
-    /// Console bytes from (future) user processes — nowhere to go yet.
-    pub fn output_write(_bytes: &[u8]) {}
-    pub fn console_write(_bytes: &[u8]) {}
-}
-
 // ── fat: REAL FAT16 driver (x86: fs/fat) over virtio-blk ─────────────────────
 #[path = "fs/fat.rs"]
 pub mod fat;
@@ -234,8 +241,24 @@ pub mod syscall {
         pub process_count: u64,
     }
 
-    pub unsafe fn handle_syscall(_num: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -> SyscallResult {
-        SyscallResult { value: 0, error: false }
+    /// Enough for the first programs.
+    pub unsafe fn handle_syscall(num: u64, a1: u64, a2: u64, a3: u64, _a4: u64, _a5: u64) -> SyscallResult {
+        use crate::kernel::{paging_allocator as pa, scheduler, user_mode};
+        let value = match num {
+            1 => unsafe { // Write
+                if a1 != 1 && a1 != 2 { -9 }
+                else if !pa::user_can_access(a2, a3) { -14 }
+                else { user_mode::console_write(core::slice::from_raw_parts(a2 as *const u8, a3 as usize)); a3 as i64 }
+            },
+            24 => unsafe { // SchedYield
+                if let Some(ctx) = user_mode::CURRENT_SYSCALL_CTX { scheduler::yield_now(ctx); }
+                0
+            },
+            39 => 0, // GetPid
+            60 => unsafe { user_mode::exit_to_kernel(a1 as i32 as i64) }, // Exit
+            _ => -38,
+        };
+        SyscallResult { value, error: value < 0 }
     }
 
     pub fn snapshot_system_info() -> SystemInfo {

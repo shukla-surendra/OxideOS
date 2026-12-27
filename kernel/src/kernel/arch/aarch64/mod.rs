@@ -5,6 +5,7 @@
 //!   [x] cpu_setup.rs   entry, stack, control registers (x86: gdt + boot_init)
 //!   [x] page_table.rs   entries, TTBR0/TTBR1, flushing (x86: page_table)
 //!   [x] exceptions.rs   EL1 vector table + handlers   (x86: idt + interrupts)
+//!   [x] user_mode.rs    entering and leaving programs (x86: proc/user_mode)
 //!   [x] timer.rs        ARM generic timer, polled     (x86: PIT in drivers/timer)
 //!   [x] rtc.rs          PL031 real-time clock         (x86: CMOS in drivers/rtc)
 //!   [x] psci.rs         PSCI power off / reset        (x86: drivers/shutdown)
@@ -30,7 +31,10 @@ pub mod psci;
 pub mod rtc;
 pub mod serial;
 pub mod timer;
+#[cfg(feature = "program-tests")]
+pub mod program_tests;
 pub mod usb_hid;
+pub mod user_mode;
 pub mod virtio_blk;
 pub mod virtio_input;
 pub mod xhci;

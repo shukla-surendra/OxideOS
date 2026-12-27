@@ -349,6 +349,8 @@ unsafe extern "C" fn kmain() -> ! {
     }
 
     // ── Stage 5 (headless): serial console ─────────────────────────────────
+    #[cfg(all(not(feature = "gui"), feature = "program-tests"))]
+    unsafe { kernel::arch::aarch64::program_tests::run(); }
     #[cfg(not(feature = "gui"))]
     unsafe { console::run(); }
 

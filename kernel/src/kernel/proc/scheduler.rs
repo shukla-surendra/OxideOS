@@ -562,7 +562,7 @@ unsafe fn look_at(i: usize, now: u64) -> Option<(Pid, i64)> {
             let mut msg = crate::kernel::ipc::Message::empty();
             if crate::kernel::ipc::msgrcv(queue_id, &mut msg) == 0 {
                 core::ptr::write_unaligned(msg_ptr as *mut crate::kernel::ipc::Message, msg);
-                (*task).ctx.rax = 0; // success
+                (*task).ctx.set_result(0);
                 (*task).state   = TaskState::Ready;
             }
         }
@@ -579,7 +579,7 @@ unsafe fn look_at(i: usize, now: u64) -> Option<(Pid, i64)> {
                 (*child).pid        = 0;
                 (*child).parent_pid = 0;
             }
-            (*task).ctx.rax = result as u64;
+            (*task).ctx.set_result(result);
             (*task).state   = TaskState::Ready;
         }
         _ => {}
@@ -716,7 +716,7 @@ pub unsafe fn preempt(ctx: TaskContext) -> ! {
 
 /// Called by the Sleep syscall.  Yields until `wake_tick`.
 pub unsafe fn sleep_task(wake_tick: u64, mut ctx: TaskContext) -> ! {
-    ctx.rax = 0;
+    ctx.set_result(0);
     let sched = &raw mut SCHED;
     let cur   = (*sched).current;
     (*sched).tasks[cur].ctx   = ctx;
@@ -725,12 +725,11 @@ pub unsafe fn sleep_task(wake_tick: u64, mut ctx: TaskContext) -> ! {
 }
 
 /// Park the current task until `wake_tick`, then run the system call it is in
-/// the middle of again. `ctx` is the state at syscall entry: `rip` is just past
-/// the 2-byte `int 0x80` and `rax` still holds the syscall number, so winding
-/// `rip` back makes the task issue the same call. A signal wakes the task
+/// the middle of again. `ctx` is the state at syscall entry, just past the
+/// instruction and with the call's number and arguments still in place. A signal wakes the task
 /// early; whether the call restarts after a handler is up to SA_RESTART.
 pub unsafe fn sleep_and_restart_syscall(wake_tick: u64, mut ctx: TaskContext) -> ! {
-    ctx.rip -= 2;
+    ctx.repeat_call();
     let sched = &raw mut SCHED;
     let cur   = (*sched).current;
     (*sched).tasks[cur].restarting = true;
@@ -857,16 +856,16 @@ unsafe fn queue_signal(i: usize, signum: u8) {
     (*task).pending_signals |= bit(signum);
     match (*task).state {
         TaskState::Sleeping(_) => {
-            if !(*task).restarting { (*task).ctx.rax = EINTR as u64; }
+            if !(*task).restarting { (*task).ctx.set_result(EINTR); }
             (*task).state = TaskState::Ready;
         }
         TaskState::Futex(..) => wake_futex_task(i, EINTR),
         TaskState::Event(_) => {
             // Calls that wait for a set of descriptors end; reads and the like
             // are made again.
-            if matches!((*task).ctx.rax, 7 | 23 | 232 | 270 | 271 | 281) {
-                (*task).ctx.rip += 2;
-                (*task).ctx.rax = EINTR as u64;
+            if matches!((*task).ctx.call_number(), 7 | 23 | 232 | 270 | 271 | 281) {
+                (*task).ctx.skip_call();
+                (*task).ctx.set_result(EINTR);
                 (*task).resume = None;
                 (*task).restarting = false;
             }
@@ -902,8 +901,8 @@ pub struct Resume { pub rip: u64, pub rsp: u64, pub deadline: u64, pub done: usi
 /// the next attempt to know.
 pub unsafe fn wait_for_event(until: u64, deadline: u64, done: usize, mut ctx: TaskContext) -> ! {
     let task = &raw mut (*(&raw mut SCHED)).tasks[CURRENT_TASK_IDX];
-    (*task).resume = Some(Resume { rip: ctx.rip, rsp: ctx.rsp, deadline, done });
-    ctx.rip -= 2; // back to the `syscall` or `int 0x80` instruction
+    (*task).resume = Some(Resume { rip: ctx.pc(), rsp: ctx.stack(), deadline, done });
+    ctx.repeat_call();
     (*task).restarting = true;
     (*task).ctx    = ctx;
     (*task).state  = TaskState::Event(until);
@@ -1166,7 +1165,7 @@ pub unsafe fn current_process_alive() -> bool {
 /// Let the other tasks run first. Returns at once when there are none.
 pub unsafe fn yield_now(mut ctx: TaskContext) {
     if !has_more_to_run() { return; }
-    ctx.rax = 0;
+    ctx.set_result(0);
     let sched = &raw mut SCHED;
     let cur   = (*sched).current;
     (*sched).tasks[cur].ctx   = ctx;
@@ -1199,7 +1198,7 @@ pub unsafe fn futex_key(addr: u64) -> FutexKey {
 pub unsafe fn futex_wait(key: FutexKey, bits: u32, until: u64, mut ctx: TaskContext) -> ! {
     static mut ARRIVALS: u64 = 0;
     ARRIVALS += 1;
-    ctx.rax = 0;
+    ctx.set_result(0);
     let task = &raw mut (*(&raw mut SCHED)).tasks[CURRENT_TASK_IDX];
     (*task).ctx        = ctx;
     (*task).futex_seq  = ARRIVALS;
@@ -1210,7 +1209,7 @@ pub unsafe fn futex_wait(key: FutexKey, bits: u32, until: u64, mut ctx: TaskCont
 
 unsafe fn wake_futex_task(i: usize, result: i64) {
     let task = &raw mut (*(&raw mut SCHED)).tasks[i];
-    (*task).ctx.rax = result as u64;
+    (*task).ctx.set_result(result);
     (*task).state   = TaskState::Ready;
 }
 
@@ -1258,7 +1257,7 @@ pub unsafe fn wait_for_pid(
     child_pid:  Pid,
     mut ctx:    crate::kernel::user_mode::TaskContext,
 ) -> ! {
-    ctx.rax = 0; // will be overwritten with the exit code on wakeup
+    ctx.set_result(0); // will be overwritten with the exit code on wakeup
     let sched = &raw mut SCHED;
     (*sched).tasks[parent_idx].ctx   = ctx;
     (*sched).tasks[parent_idx].state = TaskState::Waiting(child_pid);
@@ -1275,7 +1274,7 @@ pub unsafe fn wait_for_msg(
     msg_ptr:  u64,
     mut ctx:  crate::kernel::user_mode::TaskContext,
 ) -> ! {
-    ctx.rax = 0;
+    ctx.set_result(0);
     let sched = &raw mut SCHED;
     let cur   = (*sched).current;
     (*sched).tasks[cur].ctx   = ctx;

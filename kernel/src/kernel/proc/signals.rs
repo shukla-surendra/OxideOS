@@ -136,8 +136,8 @@ pub unsafe fn deliver(idx: usize) -> Option<u8> {
             if core::mem::take(&mut (*task).restarting) {
                 let done = (*task).resume.map_or(0, |r| r.done);
                 if done > 0 || action.flags & SA_RESTART == 0 {
-                    (*task).ctx.rip += 2;
-                    (*task).ctx.rax = if done > 0 { done as u64 } else { EINTR as u64 };
+                    (*task).ctx.skip_call();
+                    (*task).ctx.set_result(if done > 0 { done as i64 } else { EINTR });
                     (*task).resume = None;
                 }
             }
@@ -213,7 +213,7 @@ pub unsafe fn after_call(ctx: &TaskContext, result: i64) {
     unsafe {
         let task = &raw const (*(&raw const SCHED)).tasks[CURRENT_TASK_IDX];
         if (*task).pending_signals & !(*task).signal_mask != 0 && (*task).state == TaskState::Running {
-            yield_with(TaskContext { rax: result as u64, ..*ctx }, TaskState::Ready);
+            yield_with({ let mut c = *ctx; c.set_result(result); c }, TaskState::Ready);
         }
     }
 }
@@ -360,7 +360,7 @@ unsafe fn suspend(c: &TaskContext, mask: u64) -> Option<i64> {
         (*task).in_sigsuspend = true;
         (*task).signal_mask = mask & !UNSTOPPABLE;
         let state = if (*task).pending_signals & !(*task).signal_mask != 0 { TaskState::Ready } else { TaskState::Sleeping(u64::MAX) };
-        yield_with(TaskContext { rax: EINTR as u64, ..*c }, state)
+        yield_with({ let mut c = *c; c.set_result(EINTR); c }, state)
     }
 }
 

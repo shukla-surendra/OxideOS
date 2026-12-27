@@ -1,6 +1,6 @@
 # 06 — Plan: running a first program on ARM
 
-Status: **parts 1 and 2 are done**, the rest is a plan (B2, B4 and B5 in [docs/plan.md](../plan.md)).
+Status: **parts 1 to 3 are done**, the rest is a plan (B2, B4 and B5 in [docs/plan.md](../plan.md)).
 
 **Goal:** programs run in VMware Fusion on an Apple Silicon Mac, each with memory
 of its own, several at a time, with working system calls. x86 keeps working.
@@ -21,8 +21,9 @@ shutdown) must be finished and committed first, or the two will collide.
 - `mem` is shared by both CPUs.
 - `fs`, `proc`, `ipc` and `sys` are compiled for x86 only. `stubs.rs` stands
   in for them; its `spawn` always fails.
-- Exceptions save all registers and can return. One that the kernel does not expect
-  stops the CPU, after writing out the registers.
+- Test programs run, one at a time. Files with programs can't be started yet.
+- Exceptions save all registers and can return. One of the kernel that it does not
+  expect stops the CPU, after writing out the registers.
 - Little of the shared code names x86 directly. Lines with `asm!` / with x86 registers:
 
 | File | `asm!` | Registers |
@@ -128,21 +129,44 @@ desktop runs on all four machines, with disks (virtio, SATA) and USB input. Seve
 mistakes put in on purpose were each found at boot. Drawing the desktop takes as long
 as before (5.0 ms, `-accel hvf`).
 
-## Part 3 — One program
+## Part 3 — One program (done)
 
-- `arch/aarch64/user_mode.rs`: `launch_at`, `resume_user_context`, `exit_to_kernel`.
-- `TaskContext` for ARM: `x0`–`x30`, `sp`, `pc`, `pstate`. Both CPUs offer the same
-  functions for what shared code needs: call number, arguments, result, stack,
-  program counter, "make this call again".
-- Exceptions from programs: system calls, page faults, all other errors. An error
-  ends the program, never the system.
-- `pstate` that comes from a program is cleaned: only the condition flags are kept.
+| What | Where |
+|---|---|
+| `launch_at`, `resume_user_context`, `exit_to_kernel`, `TaskContext` | `arch/aarch64/user_mode.rs` |
+| System calls and errors of programs | `on_program_exception` there |
+| Test programs | `arch/aarch64/program_tests.rs` |
 
-The first program is a few hand-written instructions that print a line and exit.
-It is built into a test kernel only.
+- `TaskContext` is `x0`–`x30`, `sp`, `pc`, `pstate`: how a `Frame` begins. Both CPUs
+  have the same functions for it: `pc`, `stack`, `call_number`, `set_result`,
+  `repeat_call`, `skip_call`. The scheduler uses only these. `signals.rs`, the entry of
+  system calls and the starting of programs still name x86 registers.
+- A system call is `svc #1` with the number in `x8`, arguments from `x0` and the result
+  in `x0`. The numbers are those of x86. `svc #0` is answered with "no such call".
+- Of `pstate`, only the condition flags are taken from a program.
+- An error ends the program with the number of a signal, as on x86.
+- **Programs could run the kernel's code.** Limine maps it so that programs can't read
+  it, but on ARM that does not stop them from running it. `page_table::init` closes the
+  kernel's half at the top level (`UXNTable`, `APTable`).
+- Until part 4, `stubs.rs` answers four calls (write, yield, get the number of the
+  process, exit), and nothing stops a program that never makes one.
+- System calls run with interrupts masked. Part 4 must decide where to allow them.
 
-**Done when** it prints its line, its exit code arrives, and one that reads kernel
-memory is ended while the desktop goes on.
+`make KARCH=aarch64 PROGRAM_TESTS=1 run-aarch64-native` runs 20 small programs once the
+desktop is there, and shows the outcome as a notification, so that it can be seen in
+VMware, too. They print, use bad pointers, touch memory of the kernel, run code where
+none may be, use instructions of the kernel, compare all registers after 50 ms of
+interrupts, and five of them take turns at the same addresses. After each, all pages must
+be back.
+
+**Checked:** all pass on the four machines, with the desktop and without, and the
+desktop goes on. QEMU does not emulate the check for a stack pointer that is not
+aligned, so that one counts only on a real CPU. Mistakes put in on purpose were found:
+`pstate` not cleaned, TLB not flushed, vector registers not cleared, a register lost,
+any `svc` accepted.
+
+**Does the approach hold?** Yes. Entering, leaving and waiting work as on x86, with the
+same functions, and the scheduler needed no change of its logic.
 
 ## Part 4 — Many programs
 
@@ -169,8 +193,7 @@ different values in their vector registers and `TPIDR_EL0`, which never mix.
 - **"Written" pages** are ready (part 2): the first write to a shared page is a fault,
   and `try_resolve_cow_fault` lets it go on.
 - **New program code:** after the kernel has written instructions to memory, it must
-  clean the data cache and invalidate the instruction cache for them. x86 needs
-  nothing. Places: program loading, `fault_in` and `mprotect` for executable pages.
+  call `page_table::code_written`, which is there for ARM. x86 needs nothing. Places: program loading, `fault_in` and `mprotect` for executable pages.
 
 **Done when** the test program passes: `mmap`, `brk`, fork with both sides writing,
 a shared file mapping that reaches the disk, 60 processes that fork and wait.
@@ -202,10 +225,10 @@ code that fails on the Mac**.
 
 | Trap | What it looks like | Answer |
 |---|---|---|
-| `PAN`: newer CPUs stop the kernel from touching programs' memory | Works on the Cortex-A72, fails on the Mac at the first system call with a pointer | Set `SCTLR_EL1.SPAN`, clear `PSTATE.PAN` |
+| `PAN`: newer CPUs stop the kernel from touching programs' memory | Works on the Cortex-A72, fails on the Mac at the first system call with a pointer | Done in part 1 |
 | No cache maintenance after loading code | Random illegal instructions, only on real CPUs | Part 5 |
 | `AF` not set in an entry | Endless faults on a page that is there | Done in part 2 |
-| An exception inside an exception overwrites `ELR` and `SPSR` | Returns to a wrong place, seldom | Save both in every frame |
+| An exception inside an exception overwrites `ELR` and `SPSR` | Returns to a wrong place, seldom | Done in part 1 |
 | No barrier after changing a page table | Seldom, only on real CPUs | Done in part 2: `page_table::flush` and `installed` |
 | Kernel stack overflow | Silence: the exception needs the same stack | Done in part 1 |
 
@@ -215,7 +238,7 @@ code that fails on the Mac**.
 |---|---|---|
 | 1 Ground work (done) | Small | No |
 | 2 Memory (done) | Large | **Yes** |
-| 3 One program | Medium | A little (`TaskContext`) |
+| 3 One program (done) | Medium | A little (`TaskContext`) |
 | 4 Many programs | Large | **Yes** |
 | 5 On demand, fork | Medium | A little |
 | 6 Tests, VMware | Small | No |

@@ -34,6 +34,10 @@ const USER_NO_EXECUTE:   u64 = 1 << 54;
 const COW:         u64 = 1 << 55;
 const SHARED:      u64 = 1 << 56;
 
+/// In upper levels: whatever the entries below say, programs can neither run code
+/// there nor read or write.
+const CLOSED: u64 = 1 << 60 | 1 << 61;
+
 const FRAME: u64 = 0x0000_FFFF_FFFF_F000;
 
 /// `KIND_SHIFT` bits for memory and for device registers.
@@ -135,7 +139,7 @@ pub unsafe fn init() {
     const TCR_CLEAR: u64 = 0xFFFF       // all about the programs' half, set below
         | 1 << 22                       // the number of a table (ASID) is in TTBR0
         | 1 << 37 | 1 << 39 | 1 << 40   // the CPU must not ignore or change bits by itself
-        | 1 << 41;
+        | 1 << 41 | 1 << 42;            // it must heed CLOSED, below
     const TCR_SET: u64 = 16             // 48-bit addresses, in pages of 4 KB
         | 0b01 << 8 | 0b01 << 10 | 0b11 << 12; // the tables are ordinary, cached memory
 
@@ -149,8 +153,14 @@ pub unsafe fn init() {
     let tcr = read!("tcr_el1");
     assert!((tcr >> 16) & 0x3F == 16 && (tcr >> 30) & 0b11 == 0b10,
             "the kernel's half is not in 4 KB pages with 48-bit addresses");
+    // The bootloader maps the kernel's code so that programs can't read it, but
+    // they could run it.
+    let kernel = unsafe { &mut *((kernel_root() + DIRECT_MAP) as *mut [Entry; 512]) };
+    for entry in kernel.iter_mut().filter(|e| e.is_present()) { entry.0 |= CLOSED; }
+
     unsafe {
         asm!(
+            "dsb ishst",
             "msr ttbr0_el1, {none}",
             "isb",
             "msr tcr_el1, {tcr}",
@@ -207,6 +217,21 @@ pub fn flush(virt: u64) {
     unsafe {
         asm!("dsb ishst", "tlbi vaae1is, {}", "dsb ish", "isb",
              in(reg) (virt >> 12) & ((1 << 44) - 1), options(nostack, preserves_flags));
+    }
+}
+
+/// Instructions were written to memory, here at any address that maps it. The CPU
+/// reads them through another cache, which must not have older ones.
+#[allow(dead_code)] // so far only for the test programs
+pub fn code_written(at: u64, len: u64) {
+    let line = 4u64 << ((read!("ctr_el0") >> 16) & 0xF);
+    let mut a = at & !(line - 1);
+    unsafe {
+        while a < at + len {
+            asm!("dc cvau, {}", in(reg) a, options(nostack, preserves_flags));
+            a += line;
+        }
+        asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack, preserves_flags));
     }
 }
 

@@ -7,14 +7,15 @@
 //! Every exception saves all registers in a `Frame` on the kernel's stack, calls
 //! `aarch64_exception` and puts back what is in the frame then. As `ELR` and
 //! `SPSR` are part of it, an exception inside the handling of another is fine.
-//! Those that the kernel does not expect are written to the serial port and stop
-//! the CPU.
+//! Those from programs go to `user_mode.rs`. Those of the kernel that it does not
+//! expect are written to the serial port and stop the CPU.
 
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::gic;
 use super::serial::SERIAL_PORT;
+use super::user_mode::{self, TaskContext};
 use crate::kernel::arch::cpu;
 
 /// The registers at an exception. The entry code knows this layout.
@@ -33,6 +34,13 @@ pub struct Frame {
     pub far:    u64,
 }
 const _: () = assert!(size_of::<Frame>() == 288);
+
+impl Frame {
+    /// The part that is a program's, if it was interrupted.
+    pub fn context(&self) -> TaskContext {
+        TaskContext { x: self.x, sp: self.sp_el0, pc: self.elr, pstate: self.spsr }
+    }
+}
 
 global_asm!(
     r#"
@@ -211,6 +219,7 @@ extern "C" fn aarch64_exception(frame: &mut Frame, vector: u64) {
     const IRQ: u64 = 1;
     const CLASS_BRK: u64 = 0x3C;
     if vector & 3 == IRQ { return irq(); }
+    if vector >= 8 { return unsafe { user_mode::on_program_exception(frame, vector) }; }
     if vector == 4 && frame.esr >> 26 == CLASS_BRK {
         match frame.esr as u16 {
             CHECK_OUTER => {
