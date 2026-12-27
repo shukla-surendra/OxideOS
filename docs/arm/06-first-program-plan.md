@@ -227,7 +227,7 @@ the same time, and ends with an error if anything is wrong. It takes about 30 se
 
 | What | Where |
 |---|---|
-| 10 C programs without a library, for `svc #1` | `userspace/arm-tests/` |
+| 9 C programs without a library, for `svc #1` | `userspace/arm-tests/` |
 | Building them into the kernel, only with `PROGRAM_TESTS=1` | `kernel/build.rs` |
 | Starting the machines, reading the serial port, looking at the disks | `tools/test-arm.py` |
 
