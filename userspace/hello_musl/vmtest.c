@@ -62,6 +62,10 @@ static void reservations(void)
     mid[5] = 1;
     CHECK(mid[5] == 1 && mid[PAGE] == 0);
     CHECK(FAULTS(*(volatile char *)(mid - 1)) && FAULTS(*(volatile char *)(mid + (1 << 20))));
+    /* Closed again, it is closed to system calls, too, and keeps what it has. */
+    CHECK(mprotect(mid, PAGE, PROT_NONE) == 0);
+    CHECK(pipe((int *)mid) == -1 && errno == EFAULT);
+    CHECK(mprotect(mid, PAGE, RW) == 0 && mid[5] == 1);
     CHECK(mmap(mid, PAGE, RW, ANON | MAP_FIXED, -1, 0) == mid && mid[5] == 0);
     CHECK(munmap(p, 64UL << 30) == 0 && FAULTS(*(volatile char *)mid));
 

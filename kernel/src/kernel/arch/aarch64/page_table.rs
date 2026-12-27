@@ -87,6 +87,8 @@ impl Entry {
     pub fn is_shared(self) -> bool { self.0 & SHARED != 0 }
     pub fn frame(self) -> u64 { self.0 & FRAME }
 
+    fn is_executable(self) -> bool { self.0 & USER_NO_EXECUTE == 0 }
+
     pub fn with_frame(self, frame: u64) -> Self { Self(self.0 & !FRAME | frame & FRAME) }
     /// Not to be written any more, but copied then.
     pub fn as_cow(self) -> Self { Self(self.0 | READ_ONLY | COW) }
@@ -237,6 +239,7 @@ pub fn code_written(at: u64, len: u64) {
 /// Change an entry that is in use to another frame. The CPU must never know both,
 /// so the page is gone for a moment.
 pub unsafe fn replace(entry: &mut Entry, new: Entry, virt: u64) {
+    if new.is_executable() { code_written(new.frame() + DIRECT_MAP, 4096); }
     unsafe {
         (entry as *mut Entry).write_volatile(Entry::EMPTY);
         flush(virt);

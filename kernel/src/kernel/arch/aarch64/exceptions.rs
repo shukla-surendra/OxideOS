@@ -222,9 +222,11 @@ extern "C" fn aarch64_exception(frame: &mut Frame, vector: u64) {
     const CLASS_DATA: u64 = 0x25;
     if vector & 3 == IRQ { return irq(frame, vector >= 8); }
     if vector >= 8 { return unsafe { user_mode::on_program_exception(frame, vector) }; }
-    // The kernel copied to or from memory of a program that it can't use that way.
-    if vector == 4 && frame.esr >> 26 == CLASS_DATA && frame.far >> 47 == 0 && user_mode::is_active() {
-        return unsafe { user_mode::on_program_exception(frame, vector) };
+    // The kernel copies to or from memory of a program. If that can't be used so,
+    // it is the program's fault.
+    if vector == 4 && frame.esr >> 26 == CLASS_DATA && frame.far >> 47 == 0 {
+        if unsafe { user_mode::give_page(frame) } { return; }
+        if user_mode::is_active() { return unsafe { user_mode::on_program_exception(frame, vector) }; }
     }
     if vector == 4 && frame.esr >> 26 == CLASS_BRK {
         match frame.esr as u16 {

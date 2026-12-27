@@ -8,9 +8,11 @@ use core::arch::global_asm;
 
 use super::{page_table, serial::SERIAL_PORT, user_mode::TaskContext};
 use crate::kernel::arch::cpu;
-use crate::kernel::fs::rootfs;
-use crate::kernel::paging_allocator::{self as pa, PageKind};
-use crate::kernel::scheduler::{self, Pid, SCHED, SIGKILL};
+use crate::kernel::{ext2, page_cache};
+use crate::kernel::fs::{ramfs::{FdBackend, FdEntry}, rootfs};
+use crate::kernel::paging_allocator as pa;
+use crate::kernel::proc::vm;
+use crate::kernel::scheduler::{self, Pid, CURRENT_PROC_IDX, SCHED, SIGKILL};
 use crate::kernel::timer::get_ticks;
 
 const CODE: u64 = 0x40_0000;
@@ -153,7 +155,7 @@ programs! {
         "5: ldr x1, [x19, #8]\n mov x2, #0x1234\n cmp x1, x2\n b.ne 3f\n mrs x1, tpidr_el0\n cmp x1, x20\n b.ne 3f\n mov x0, #0\n mov x8, #60\n svc #1"
         "6: mrs x1, tpidr_el0\n str x1, [x19, #8]\n mov x0, #0\n mov x8, #60\n svc #1"
         "3: mov x0, #1\n mov x8, #60\n svc #1";
-    // Parent and child only read their memory: writing is for later.
+    // Parent and child only read their memory.
     "fork", 43:
         "mov x8, #57\n svc #1\n cbz x0, 2f\n tbnz x0, #63, 3f\n mov x8, #61\n svc #1\n 3: mov x8, #60\n svc #1"
         "2: mov x0, #43\n mov x8, #60\n svc #1";
@@ -162,6 +164,93 @@ programs! {
         "mov x0, #15\n adr x1, 2f\n mov x2, #0\n mov x8, #13\n svc #1\n cmn x0, #38\n b.ne 2f"
         "mov x8, #39\n svc #1\n mov x1, #15\n mov x8, #62\n svc #1"
         "2: mov x0, #1\n mov x8, #60\n svc #1";
+    // Memory that is there from its first use on, by the program or by the kernel
+    // for it. Then none is left of it.
+    "mmap", 0:
+        "mov x20, #1\n mov x0, #0\n mov x1, #0x100000\n mov x8, #9\n svc #1\n tbnz x0, #63, 3f\n mov x19, x0"
+        "mov x20, #2\n mov x1, #0\n 2: ldr x2, [x19, x1]\n cbnz x2, 3f\n add x2, x1, #1\n str x2, [x19, x1]\n add x1, x1, #1, lsl #12\n cmp x1, #0x100, lsl #12\n b.ne 2b"
+        "mov x20, #3\n mov x1, #0\n 2: ldr x2, [x19, x1]\n sub x2, x2, #1\n cmp x2, x1\n b.ne 3f\n add x1, x1, #1, lsl #12\n cmp x1, #0x100, lsl #12\n b.ne 2b"
+        "mov x20, #4\n mov x0, #0\n mov x1, #4096\n mov x8, #9\n svc #1\n tbnz x0, #63, 3f\n mov x21, x0\n add x1, x0, #4\n mov x8, #22\n svc #1\n cbnz x0, 3f\n ldr x1, [x21]\n cbz x1, 3f"
+        "mov x20, #5\n mov x0, x19\n mov x1, #0x100000\n mov x8, #11\n svc #1\n cbnz x0, 3f\n mov x0, x19\n mov x1, sp\n mov x8, #22\n svc #1\n tbz x0, #63, 3f\n mov x20, #0"
+        "3: mov x0, x20\n mov x8, #60\n svc #1";
+    "unmapped", -11:
+        "mov x0, #0\n mov x1, #4096\n mov x8, #9\n svc #1\n mov x19, x0\n str x0, [x19]\n mov x1, #4096\n mov x8, #11\n svc #1"
+        "ldr x0, [x19]\n mov x0, #0\n mov x8, #60\n svc #1";
+    "brk", 0:
+        "mov x20, #1\n mov x0, #0\n mov x8, #12\n svc #1\n tbnz x0, #63, 3f\n mov x19, x0"
+        "mov x20, #2\n add x0, x19, #0x100, lsl #12\n mov x21, x0\n mov x8, #12\n svc #1\n cmp x0, x21\n b.ne 3f"
+        "mov x20, #3\n mov x1, x19\n 2: ldr x2, [x1]\n cbnz x2, 3f\n str x1, [x1]\n add x1, x1, #1, lsl #12\n cmp x1, x21\n b.lo 2b"
+        "mov x20, #4\n mov x1, x19\n 2: ldr x2, [x1]\n cmp x2, x1\n b.ne 3f\n add x1, x1, #1, lsl #12\n cmp x1, x21\n b.lo 2b\n mov x20, #0"
+        "3: mov x0, x20\n mov x8, #60\n svc #1";
+    // 1 MB of stack.
+    "stack", 0:
+        "mov x19, sp\n mov x20, #256\n 2: sub sp, sp, #1, lsl #12\n str x20, [sp]\n subs x20, x20, #1\n b.ne 2b"
+        "mov x20, #1\n 2: ldr x1, [sp]\n cmp x1, x20\n b.ne 3f\n add sp, sp, #1, lsl #12\n add x20, x20, #1\n cmp x20, #257\n b.ne 2b"
+        "mov x1, sp\n cmp x1, x19\n cset x20, ne\n 3: mov x0, x20\n mov x8, #60\n svc #1";
+    // Memory that is closed: the kernel does not use it for the program either. Open
+    // again, it has kept what was there.
+    "protect", -11:
+        "mov x0, #0\n mov x1, #4096\n mov x8, #9\n svc #1\n mov x19, x0\n str x19, [x19]"
+        "mov x1, #4096\n mov x2, #0\n mov x8, #10\n svc #1\n cbnz x0, 3f\n mov x0, x19\n mov x1, sp\n mov x8, #22\n svc #1\n tbz x0, #63, 3f"
+        "mov x0, x19\n mov x1, #4096\n mov x2, #3\n mov x8, #10\n svc #1\n ldr x1, [x19]\n cmp x1, x19\n b.ne 3f"
+        "mov x0, x19\n mov x1, #4096\n mov x2, #0\n mov x8, #10\n svc #1\n ldr x1, [x19]"
+        "3: mov x0, #1\n mov x8, #60\n svc #1";
+    // Writes a function 20 times, each time a different one, and calls it. Leaves it
+    // to the kernel that the CPU sees the new one. Then the same with a child's copy.
+    "new_code", 0:
+        "mov x0, #0\n mov x1, #4096\n mov x8, #9\n svc #1\n mov x19, x0\n mov x21, #20"
+        "2: mov x20, #1\n mov w1, #0xD2800000\n orr w1, w1, w21, lsl #5\n mov w2, #0x03C0\n movk w2, #0xD65F, lsl #16\n stp w1, w2, [x19]" // mov x0, #x21; ret
+        "mov x0, x19\n mov x1, #4096\n mov x2, #5\n mov x8, #10\n svc #1\n cbnz x0, 3f\n mov x20, #2\n blr x19\n cmp x0, x21\n b.ne 3f"
+        "mov x20, #3\n mov x0, x19\n mov x1, #4096\n mov x2, #3\n mov x8, #10\n svc #1\n cbnz x0, 3f\n subs x21, x21, #1\n b.ne 2b"
+        "mov x20, #4\n mov x0, x19\n mov x1, #4096\n mov x2, #7\n mov x8, #10\n svc #1\n cbnz x0, 3f\n mov x8, #57\n svc #1\n tbnz x0, #63, 3f\n cbz x0, 4f"
+        "mov x8, #61\n svc #1\n mov x20, x0\n b 3f"
+        "4: str xzr, [x19, #256]\n blr x19\n cmp x0, #1\n cset x20, ne"
+        "3: mov x0, x20\n mov x8, #60\n svc #1";
+    // As new_code, but in memory that can't be run.
+    "run_data", -11: "mov x0, #0\n mov x1, #4096\n mov x8, #9\n svc #1\n str x0, [x0]\n br x0";
+
+    // Parent and child write to the same places in the stack, the heap and memory
+    // from mmap, and each keeps its own. In the last page the kernel does it.
+    "fork_write", 43:
+        "sub sp, sp, #16\n mov x0, #0\n mov x1, #0x3000\n mov x8, #9\n svc #1\n tbnz x0, #63, 9f\n mov x19, x0"
+        "mov x0, #0\n mov x8, #12\n svc #1\n mov x21, x0\n add x0, x0, #1, lsl #12\n mov x8, #12\n svc #1\n add x22, x19, #2, lsl #12"
+        "mov x1, #1\n str x1, [sp]\n str x1, [x19]\n str x1, [x21]\n str x1, [x22]"
+        "mov x8, #57\n svc #1\n tbnz x0, #63, 9f\n cbz x0, 4f\n mov x23, x0"
+        "mov x1, #2\n str x1, [sp]\n str x1, [x19]\n str x1, [x21]\n str x1, [x19, #4096]"
+        "mov x0, x23\n mov x8, #61\n svc #1\n mov x20, x0"
+        "mov x2, #2\n ldr x1, [sp]\n cmp x1, x2\n b.ne 9f\n ldr x1, [x19]\n cmp x1, x2\n b.ne 9f\n ldr x1, [x21]\n cmp x1, x2\n b.ne 9f\n ldr x1, [x19, #4096]\n cmp x1, x2\n b.ne 9f"
+        "ldr x1, [x22]\n cmp x1, #1\n b.ne 9f\n mov x0, x20\n mov x8, #60\n svc #1"
+        "4: ldr x1, [sp]\n cmp x1, #1\n b.ne 9f\n ldr x1, [x19]\n cmp x1, #1\n b.ne 9f\n ldr x1, [x21]\n cmp x1, #1\n b.ne 9f\n ldr x1, [x19, #4096]\n cbnz x1, 9f"
+        "mov x1, #3\n str x1, [sp]\n str x1, [x19]\n str x1, [x21]\n mov x20, #5\n 5: mov x8, #24\n svc #1\n subs x20, x20, #1\n b.ne 5b"
+        "ldr x1, [sp]\n cmp x1, #3\n b.ne 9f\n ldr x1, [x19]\n cmp x1, #3\n b.ne 9f\n ldr x1, [x21]\n cmp x1, #3\n b.ne 9f"
+        "mov x0, x22\n add x1, x22, #4\n mov x8, #22\n svc #1\n cbnz x0, 9f\n ldr x1, [x22]\n cmp x1, #1\n b.eq 9f\n mov x0, #43\n mov x8, #60\n svc #1"
+        "9: mov x0, #99\n mov x8, #60\n svc #1";
+    // 60 children at a time. Each ends with its number.
+    "family", 0:
+        "sub sp, sp, #512\n mov x19, #0"
+        "2: mov x8, #57\n svc #1\n cbz x0, 4f\n tbnz x0, #63, 9f\n str x0, [sp, x19, lsl #3]\n add x19, x19, #1\n cmp x19, #60\n b.ne 2b"
+        "mov x19, #0\n 2: ldr x0, [sp, x19, lsl #3]\n mov x8, #61\n svc #1\n cmp x0, x19\n b.ne 9f\n add x19, x19, #1\n cmp x19, #60\n b.ne 2b"
+        "mov x0, #0\n mov x8, #60\n svc #1"
+        "4: str x19, [sp, #504]\n mov x20, #3\n 5: mov x8, #24\n svc #1\n subs x20, x20, #1\n b.ne 5b\n ldr x0, [sp, #504]\n mov x8, #60\n svc #1"
+        "9: mov x0, #99\n mov x8, #60\n svc #1";
+
+    // x0 is where 3 pages of a file are, full of 'a', 'b' and 'c'. What it writes is
+    // its own.
+    "private_file", 0:
+        "mov x19, x0\n ldrb w1, [x19, #9]\n cmp w1, #97\n b.ne 3f\n mov x1, #1234\n str x1, [x19]\n ldr x2, [x19]\n cmp x1, x2\n b.ne 3f"
+        "mov x0, #0\n mov x8, #60\n svc #1\n 3: mov x0, #1\n mov x8, #60\n svc #1";
+    // A function in a file.
+    "run_file", 33: "blr x0\n mov x8, #60\n svc #1";
+    // Parent and child write to a file, and `run_one` looks for that in it. The last
+    // of the three, so that its file stays.
+    "shared_file", 0:
+        "mov x19, x0\n add x21, x19, #1, lsl #12\n add x22, x19, #2, lsl #12\n mov x20, #1"
+        "ldrb w1, [x19, #9]\n cmp w1, #97\n b.ne 3f\n ldrb w1, [x21]\n cmp w1, #98\n b.ne 3f"
+        "mov x20, #2\n mov x1, #1234\n str x1, [x19]\n mov x8, #57\n svc #1\n tbnz x0, #63, 3f\n cbz x0, 4f"
+        "mov x8, #61\n svc #1\n cbnz x0, 3f\n mov x20, #3\n ldr x1, [x22]\n mov x2, #5678\n cmp x1, x2\n cset x20, ne\n b 3f"
+        "4: mov x20, #4\n ldr x1, [x19]\n mov x2, #1234\n cmp x1, x2\n b.ne 3f\n mov x1, #5678\n str x1, [x22]\n mov x20, #0"
+        "3: mov x0, x20\n mov x8, #60\n svc #1";
+
     // The first waits for a message of the second.
     "message", 0:
         "sub sp, sp, #4096\n cmp x0, #1\n b.ne 4f"
@@ -230,6 +319,34 @@ fn code(name: &str) -> &'static [u8] {
     }
 }
 
+/// These have a file in their memory. For that it must be on an ext2 disk.
+const FILE_TESTS: &[&str] = &["shared_file", "private_file", "run_file"];
+/// Stays on the disk, so that another computer can look at it.
+const MAPPED: &str = "/arm-test-file";
+
+fn file_for(name: &str) -> Vec<u8> {
+    let mut file: Vec<u8> = (0..3 * 4096).map(|i| b'a' + (i / 4096) as u8).collect();
+    // mov x0, #33; ret
+    if name == "run_file" { file[..8].copy_from_slice(&[0x20, 0x04, 0x80, 0xD2, 0xC0, 0x03, 0x5F, 0xD6]); }
+    file
+}
+
+/// Open the file and map it for the program in `slot`, as Linux's `mmap` does. Its
+/// calls are still to come.
+unsafe fn map_file(slot: usize, private: bool) -> Result<u64, &'static str> {
+    const READ_WRITE: u32 = 2;
+    unsafe {
+        let file = ext2::open(MAPPED.as_bytes(), READ_WRITE);
+        if file < 0 { return Err("cannot open the file"); }
+        let task = &mut (*(&raw mut SCHED)).tasks[slot];
+        task.fd_table.entries[3] = Some(FdEntry::new(FdBackend::Ext2, file as i32, true));
+        let before = core::mem::replace(&mut *(&raw mut CURRENT_PROC_IDX), slot);
+        let at = vm::map(0, 3 * 4096, if private { 7 } else { 3 }, if private { 2 } else { 1 }, 3, 0);
+        CURRENT_PROC_IDX = before;
+        if at > 0 { Ok(at as u64) } else { Err("cannot map the file") }
+    }
+}
+
 /// Give the scheduler the program `name`, as the `number`th of that name.
 unsafe fn start(name: &str, number: u64) -> Result<Pid, &'static str> {
     unsafe {
@@ -247,10 +364,16 @@ unsafe fn start(name: &str, number: u64) -> Result<Pid, &'static str> {
             // Code that can't be written. The scheduler has only one kind.
             "write_code" | "read_into_code" => {
                 pa::unmap_range(task.cr3, CODE, CODE + 4096);
-                let frame = pa::alloc_frame().ok_or("no memory")?;
-                pa::frame_bytes(frame)[..code(name).len()].copy_from_slice(code(name));
-                page_table::code_written(frame + page_table::DIRECT_MAP, code(name).len() as u64);
-                if !pa::map_page(task.cr3, CODE, frame, PageKind::CopyOnWrite, true) { return Err("no memory"); }
+                pa::map_user_region_in(task.cr3, CODE, 1, false, true)?;
+                let frame = pa::with_page_table(task.cr3, || page_table::translate(CODE, page_table::Access::UserRead));
+                let at = frame.ok_or("no page")? & !0xFFF;
+                pa::frame_bytes(at)[..code(name).len()].copy_from_slice(code(name));
+                page_table::code_written(at + page_table::DIRECT_MAP, code(name).len() as u64);
+            }
+            _ if FILE_TESTS.contains(&name) => {
+                task.first_run = false;
+                task.ctx = TaskContext { pc: task.entry, sp: task.initial_rsp, ..TaskContext::zeroed() };
+                task.ctx.x[0] = map_file(pid as usize - 1, name != "shared_file")?;
             }
             _ => {}
         }
@@ -298,6 +421,8 @@ unsafe fn run_one(name: &str) -> Result<i64, &'static str> {
         "exec_other"    => Some(elf(2, 62)),
         _ => None,
     };
+    let mapped = FILE_TESTS.contains(&name).then(|| file_for(name));
+    if let Some(file) = &mapped { rootfs::write(MAPPED, file).map_err(|_| "cannot write the file")?; }
     const PATH: &str = "/tmp/arm-elf";
     if let Some(file) = &file { rootfs::write(PATH, file).map_err(|_| "cannot write the file")?; }
     let result = unsafe {
@@ -308,6 +433,14 @@ unsafe fn run_one(name: &str) -> Result<i64, &'static str> {
             _                 => run_together(name, 1),
         }
     };
+    if let Some(mut expected) = mapped {
+        if name == "shared_file" {
+            expected[..8].copy_from_slice(&1234u64.to_le_bytes());
+            expected[2 * 4096..][..8].copy_from_slice(&5678u64.to_le_bytes());
+        }
+        page_cache::reclaim(usize::MAX); // what is read now is what was written back
+        if !unsafe { ext2::sync() } || rootfs::read(MAPPED) != Some(expected) { return Err("not in the file"); }
+    }
     if file.is_some() { rootfs::remove(PATH).map_err(|_| "cannot remove the file")?; }
     result
 }
@@ -322,7 +455,8 @@ fn emulated() -> bool {
 /// Run them all. Returns the outcome in words, and whether it is a bad one.
 pub unsafe fn run() -> (String, bool) {
     let mut failed = vec![];
-    let tests: Vec<_> = NAMES.iter().filter(|n| n.0 != "elf_body").collect(); // that is only a part of a file
+    let tests: Vec<_> = NAMES.iter().filter(|n| n.0 != "elf_body") // that is only a part of a file
+        .filter(|n| ext2::is_ready() || !FILE_TESTS.contains(&n.0)).collect();
     for &&(name, expected) in &tests {
         // What the kernel keeps for itself, such as a larger heap, is not lost. It
         // does not grow again when the same is done twice.
@@ -341,6 +475,7 @@ pub unsafe fn run() -> (String, bool) {
         }
         if !good { failed.push(name); }
     }
+    if !ext2::is_ready() { unsafe { SERIAL_PORT.write_str("Left out for want of an ext2 disk: shared_file, private_file, run_file\n"); } }
     let text = if failed.is_empty() { format!("All {} behave as they should", tests.len()) }
                else { format!("{} of {} fail: {}", failed.len(), tests.len(), failed.join(", ")) };
     unsafe { SERIAL_PORT.write_fmt(format_args!("Test programs: {text}\n")); }
