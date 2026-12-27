@@ -17,6 +17,11 @@ ifeq ($(RUST_TARGET),)
 	ifeq ($(KARCH),riscv64)
     	override RUST_TARGET := riscv64gc-unknown-none-elf
 	endif
+    # The compiler must not use the vector registers in the kernel: they are
+    # those of the running program.
+    ifeq ($(KARCH),aarch64)
+        override RUST_TARGET := aarch64-unknown-none-softfloat
+    endif
 endif
 
 ifeq ($(RUST_PROFILE),)

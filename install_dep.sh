@@ -50,7 +50,7 @@ install_rust() {
     info "Adding bare-metal compilation targets..."
     rustup target add --toolchain nightly \
         x86_64-unknown-none \
-        aarch64-unknown-none
+        aarch64-unknown-none-softfloat
 
     info "Adding rustup components..."
     rustup component add --toolchain nightly \

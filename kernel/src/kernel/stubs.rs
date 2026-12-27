@@ -25,6 +25,8 @@ pub mod page_cache {
 pub mod scheduler {
     pub type Pid = u16;
 
+    #[allow(dead_code)] // the desktop has no console
+    pub fn session(_pid: Pid) -> Pid { 0 }
     pub fn has_more_to_run() -> bool { false }
 
     #[derive(Clone, Copy, PartialEq)]

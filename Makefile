@@ -14,6 +14,11 @@ ifeq ($(RUST_TARGET),)
     ifeq ($(KARCH),riscv64)
         override RUST_TARGET := riscv64gc-unknown-none-elf
     endif
+    # The compiler must not use the vector registers in the kernel: they are
+    # those of the running program.
+    ifeq ($(KARCH),aarch64)
+        override RUST_TARGET := aarch64-unknown-none-softfloat
+    endif
 endif
 
 # GUI=1 (default) builds the desktop; GUI=0 builds the headless kernel, whose
@@ -471,6 +476,25 @@ run-gui-aarch64: ovmf/ovmf-code-$(KARCH).fd ovmf/ovmf-vars-$(KARCH).fd $(IMAGE_N
 	qemu-system-$(KARCH) \
 		-M virt,gic-version=2 \
 		-cpu cortex-a72 \
+		-serial stdio \
+		-device ramfb \
+		-device virtio-keyboard-device \
+		-device virtio-mouse-device \
+		-drive if=pflash,unit=0,format=raw,file=ovmf/ovmf-code-$(KARCH).fd,readonly=on \
+		-drive if=pflash,unit=1,format=raw,file=ovmf/ovmf-vars-$(KARCH).fd \
+		-cdrom $(IMAGE_NAME).iso \
+		-display $(DISPLAY_BACKEND) \
+		$(VBLK_FLAG) \
+		$(QEMUFLAGS)
+
+# On the CPU of an Apple Silicon Mac instead of an emulated one: fast, and it finds
+# mistakes with caches that an emulated CPU hides. Usage: make KARCH=aarch64 run-aarch64-native
+.PHONY: run-aarch64-native
+run-aarch64-native: ovmf/ovmf-code-$(KARCH).fd ovmf/ovmf-vars-$(KARCH).fd $(IMAGE_NAME).iso
+	qemu-system-$(KARCH) \
+		-M virt,gic-version=3 \
+		-accel hvf \
+		-cpu host \
 		-serial stdio \
 		-device ramfb \
 		-device virtio-keyboard-device \

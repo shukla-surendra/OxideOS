@@ -1,6 +1,6 @@
 # 06 — Plan: running a first program on ARM
 
-Status: **plan, nothing built yet** (B2, B4 and B5 in [docs/plan.md](../plan.md)).
+Status: **part 1 is done**, the rest is a plan (B2, B4 and B5 in [docs/plan.md](../plan.md)).
 
 **Goal:** programs run in VMware Fusion on an Apple Silicon Mac, each with memory
 of its own, several at a time, with working system calls. x86 keeps working.
@@ -19,8 +19,8 @@ shutdown) must be finished and committed first, or the two will collide.
 - The ARM kernel runs on Limine's page tables, with a fixed heap of 256 MB.
 - `mem`, `fs`, `proc`, `ipc` and `sys` are compiled for x86 only. `stubs.rs` stands
   in for them; its `spawn` always fails.
-- An interrupt can return, but saves only some registers. Any other exception
-  stops the CPU.
+- Exceptions save all registers and can return. One that the kernel does not expect
+  stops the CPU, after writing out the registers.
 - Little of the shared code names x86 directly. Lines with `asm!` / with x86 registers:
 
 | File | `asm!` | Registers |
@@ -56,25 +56,34 @@ page tables behave (see part 5).
 5. **Flush the whole TLB at each change of address space.** Simple and right.
    Address space numbers (ASIDs) can come later, if measurements ask for them.
 
-## Part 1 — Ground work
+## Part 1 — Ground work (done)
 
 | What | Where |
 |---|---|
-| Soft-float target | `kernel/Makefile`, `rust-toolchain.toml` |
-| Entry code that switches to `SP_EL1` and a stack of our own, then calls `kmain` | `arch/aarch64/`, `linker-aarch64.ld` |
-| Set the CPU's control registers instead of taking what the firmware left | new `arch/aarch64/cpu_setup.rs` |
-| Save **all** registers, `ELR` and `SPSR` at every exception, and be able to return | `exceptions.rs` |
-| `make run-aarch64-native` (QEMU on the Mac's CPU) | `Makefile` |
+| Kernel without floating point: target `aarch64-unknown-none-softfloat` | both Makefiles, `rust-toolchain.toml`, CI |
+| Entry code: `SP_EL1`, a stack of our own, then `kmain` | `arch/aarch64/cpu_setup.rs`, `linker-aarch64.ld` |
+| Control registers | `arch/aarch64/cpu_setup.rs` |
+| All registers, `ELR` and `SPSR` saved in a `Frame` at every exception, and put back | `arch/aarch64/exceptions.rs` |
+| QEMU on the Mac's CPU | `make KARCH=aarch64 run-aarch64-native` |
 
-- **The stack is the first thing to fix.** The kernel now runs on `SP_EL0`, which is
-  the register that programs use for theirs. With programs, that cannot stay.
-- The stack needs 256 KB; system calls need 128 KB on x86 in development builds.
-  Keep the guard word that x86 has at its low end.
-- Control registers: `CPACR_EL1` lets programs use floating point; `SCTLR_EL1`
-  allows `DC ZVA`, cache maintenance and reading `CTR_EL0`, which C libraries use,
-  and sets `SPAN` (see Traps); `CNTKCTL_EL1` lets programs read the clock.
+- **The stack** has 1 MB, not 256 KB: the desktop runs on it, too, and needs more than
+  64 KB. System calls will use what is below the main loop.
+- **Overflow is found at once**, so there is no guard word. The stack is the first
+  thing in the kernel's addresses and nothing is mapped below. The entry code of
+  exceptions tests bit 31 of the stack pointer, which only the kernel's addresses have,
+  and reports on a small stack of its own. Part 2 must leave what is below unmapped.
+- Control registers: `CPACR_EL1` lets programs use floating point, but not SVE and
+  SME, whose registers nobody saves. `SCTLR_EL1` allows `DC ZVA`, cache maintenance and
+  reading `CTR_EL0`, which C libraries use, and sets `SPAN` (see Traps). `CNTKCTL_EL1`
+  lets programs read the clock.
+- At each boot, `exceptions::self_test` fills all registers, causes an exception with
+  another inside, and checks that nothing changed.
 
-**Done when** the desktop works as before on all three test machines.
+**Checked** on all four machines below: the desktop starts; in QEMU the self-test
+passes, too, and with `-accel hvf` keys and mouse work. With mistakes put in on purpose,
+a changed register, a stack overflow and a bad address were each reported. Drawing the
+whole desktop takes 5.2 ms with and without floating point (`-accel hvf`).
+In VMware there is no serial port, so that the self-test's result can't be seen there.
 
 ## Part 2 — Memory
 
@@ -174,7 +183,7 @@ a shared file mapping that reaches the disk, 60 processes that fork and wait.
 
 ## Test machines
 
-| Machine | What it finds | Checked today with the current build |
+| Machine | What it finds | Checked with part 1 |
 |---|---|---|
 | QEMU, `-cpu cortex-a72` | Mistakes in general; the oldest CPU we support | Starts to the desktop |
 | QEMU, `-cpu cortex-a76` | Trouble with `PAN` | Starts to the desktop |
@@ -194,13 +203,13 @@ code that fails on the Mac**.
 | `AF` not set in an entry | Endless faults on a page that is there | Always set it |
 | An exception inside an exception overwrites `ELR` and `SPSR` | Returns to a wrong place, seldom | Save both in every frame |
 | No barrier after changing a page table | Seldom, only on real CPUs | `dsb ishst`, flush, `dsb ish`, `isb`, in one function |
-| Kernel stack overflow | Silence: the exception needs the same stack | Guard word; 256 KB |
+| Kernel stack overflow | Silence: the exception needs the same stack | Done in part 1 |
 
 ## Size and order
 
 | Part | Size | Can break x86 |
 |---|---|---|
-| 1 Ground work | Small | No |
+| 1 Ground work (done) | Small | No |
 | 2 Memory | Large | **Yes** |
 | 3 One program | Medium | A little (`TaskContext`) |
 | 4 Many programs | Large | **Yes** |

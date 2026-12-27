@@ -2,6 +2,7 @@
 //!
 //! Port status — implemented feature by feature, mirroring `arch/x86_64/`:
 //!   [x] serial.rs       PL011 UART (QEMU virt)        (x86: drivers/serial)
+//!   [x] cpu_setup.rs   entry, stack, control registers (x86: gdt + boot_init)
 //!   [x] exceptions.rs   EL1 vector table + handlers   (x86: idt + interrupts)
 //!   [x] timer.rs        ARM generic timer, polled     (x86: PIT in drivers/timer)
 //!   [x] rtc.rs          PL031 real-time clock         (x86: CMOS in drivers/rtc)
@@ -16,6 +17,7 @@
 //! See docs/arm/ for the full porting plan and design notes.
 
 pub mod ahci;
+pub mod cpu_setup;
 pub mod disks;
 pub mod exceptions;
 pub mod gic;
