@@ -8,8 +8,8 @@ then go deeper (page tables).
 > x86-64 and aarch64. What a page table entry looks like differs, and is in
 > `arch/x86_64/page_table.rs` and `arch/aarch64/page_table.rs`. This doc explains the
 > x86-64 one; for the differences see the table in
-> [part 2 of the ARM plan](../arm/06-first-program-plan.md). aarch64 has no programs
-> yet, so there the program half is only exercised by a check at boot.
+> [part 2 of the ARM plan](../arm/06-first-program-plan.md). aarch64 runs only
+> small test programs yet.
 
 > New to Rust? `GlobalAlloc`/`unsafe impl`/`static` patterns below are
 > covered generically in `00_rust_for_os_readers.md §7, §9`.

@@ -34,6 +34,11 @@ $(call USER_VARIABLE,GUI,1)
 ifeq ($(GUI),0)
     override CARGO_FEATURES := --no-default-features
 endif
+# PROGRAM_TESTS=1, for ARM: a kernel that runs its test programs at the start.
+$(call USER_VARIABLE,PROGRAM_TESTS,0)
+ifeq ($(PROGRAM_TESTS),1)
+    override CARGO_FEATURES += --features program-tests
+endif
 
 override RUST_PROFILE_SUBDIR := $(RUST_PROFILE)
 ifeq ($(RUST_PROFILE),dev)

@@ -37,6 +37,20 @@ impl TaskContext {
             rip:0, cs:0, rflags:0, rsp:0, ss:0,
         }
     }
+
+    // For code that is the same on all processors; ARM has these functions too.
+
+    /// Where the program goes on, and its stack.
+    pub fn pc(&self) -> u64 { self.rip }
+    pub fn stack(&self) -> u64 { self.rsp }
+    pub fn set_stack(&mut self, sp: u64) { self.rsp = sp; }
+    /// The number of the system call it makes. Gone once the result is set.
+    pub fn call_number(&self) -> u64 { self.rax }
+    pub fn set_result(&mut self, value: i64) { self.rax = value as u64; }
+    /// Go back to the instruction that made the call: `syscall` and `int 0x80`
+    /// have 2 bytes. And past it again.
+    pub fn repeat_call(&mut self) { self.rip -= 2; }
+    pub fn skip_call(&mut self) { self.rip += 2; }
 }
 
 /// Saved syscall-entry context for the currently executing syscall.

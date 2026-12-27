@@ -145,8 +145,8 @@ impl SyscallRuntime for KernelRuntime {
 
         unsafe {
             let Some(mut ctx) = crate::kernel::user_mode::CURRENT_SYSCALL_CTX else { return -38 };
-            ctx.rax = 0;
-            if stack != 0 { ctx.rsp = stack; }
+            ctx.set_result(0);
+            if stack != 0 { ctx.set_stack(stack); }
 
             let sched = &raw mut SCHED;
             let clear = if flags & CHILD_CLEARTID != 0 { child_tid } else { 0 };
@@ -281,7 +281,7 @@ impl SyscallRuntime for KernelRuntime {
                 Some(ctx) => ctx,
                 None      => return -1,
             };
-            child_ctx.rax = 0; // child returns 0 from fork
+            child_ctx.set_result(0); // child returns 0 from fork
 
             match crate::kernel::scheduler::fork_task(parent_idx, child_ctx) {
                 Ok(child_pid) => child_pid as i64,

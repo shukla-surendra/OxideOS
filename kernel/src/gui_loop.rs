@@ -97,6 +97,12 @@ pub unsafe fn run_gui_with_mouse(g: &Graphics) {
     #[cfg(has_bash)]
     { let _ = unsafe { scheduler::spawn(programs::BASH, "bash") }; }
 
+    #[cfg(all(target_arch = "aarch64", feature = "program-tests"))]
+    {
+        let (text, bad) = unsafe { crate::kernel::arch::aarch64::program_tests::run() };
+        d.toasts.push("Test programs", &text, bad);
+    }
+
     d.run()
 }
 

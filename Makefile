@@ -26,6 +26,9 @@ endif
 # `make run-headless` sets it for you; `export GUI=0` makes it stick.
 $(call USER_VARIABLE,GUI,1)
 export GUI
+# PROGRAM_TESTS=1, with KARCH=aarch64: run the kernel's test programs at the start.
+$(call USER_VARIABLE,PROGRAM_TESTS,0)
+export PROGRAM_TESTS
 
 # Port `make docs` serves the documentation site on.
 $(call USER_VARIABLE,DOCS_PORT,8000)
