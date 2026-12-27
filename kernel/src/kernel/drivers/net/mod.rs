@@ -1,26 +1,20 @@
 //! Networking subsystem for OxideOS.
 //!
 //! Layer stack:
-//!   pci.rs     — PCI bus enumeration (config-space port I/O)
+//!   pci.rs     — PCI bus enumeration (config space)
 //!   rtl8139.rs — RTL8139 Ethernet driver (QEMU)
-//!   e1000.rs   — Intel e1000 driver (VirtualBox/VMware, I/O port)
+//!   e1000.rs   — Intel e1000 driver (VirtualBox/VMware; the only one on ARM)
 //!   pcnet.rs   — AMD PCnet driver (VirtualBox PCnet-FAST III)
-//!   card.rs    — whichever of them there is (ARM: no_card.rs)
+//!   card.rs    — whichever of them there is
 //!   stack.rs   — smoltcp integration (Interface + SocketSet)
 //!   socket.rs  — per-process socket table + syscall implementations
 
-#[cfg(target_arch = "x86_64")]
 pub mod pci;
 #[cfg(target_arch = "x86_64")]
 pub mod rtl8139;
-#[cfg(target_arch = "x86_64")]
 pub mod e1000;
 #[cfg(target_arch = "x86_64")]
 pub mod pcnet;
-#[cfg(target_arch = "x86_64")]
-pub mod card;
-#[cfg(not(target_arch = "x86_64"))]
-#[path = "no_card.rs"]
 pub mod card;
 pub mod stack;
 pub mod socket;

@@ -868,7 +868,7 @@ unsafe fn queue_signal(i: usize, signum: u8) {
         TaskState::Event(_) => {
             // Calls that wait for a set of descriptors end; reads and the like
             // are made again.
-            if matches!((*task).ctx.call_number(), 7 | 23 | 232 | 270 | 271 | 281) {
+            if (*task).ctx.waits_for_many() {
                 (*task).ctx.skip_call();
                 (*task).ctx.set_result(EINTR);
                 (*task).resume = None;

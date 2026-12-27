@@ -13,7 +13,7 @@ use crate::kernel::fs::{rootfs, EACCES, EEXIST, EINVAL, EISDIR, ENOENT, ENOTDIR,
 use crate::kernel::fs::ramfs::{FdBackend, FdEntry};
 use crate::kernel::kobj;
 use crate::kernel::proc::container;
-use crate::kernel::user_mode::TaskContext;
+use super::linux_entry::Call;
 use crate::kernel::vfs::{self, LinuxStat, Resolved, S_IFDIR, S_IFREG};
 
 const EPERM:      i64 = -1;
@@ -57,7 +57,7 @@ fn dir(fd: u64) -> Dir { if fd as i32 == -100 { None } else { Some(fd as i32) } 
 /// Make the call `c` asks for. `None`: it is not one of these.
 ///
 /// Must run in the calling program's address space.
-pub unsafe fn call(c: &TaskContext) -> Option<i64> {
+pub unsafe fn call(c: &Call) -> Option<i64> {
     let (a, b, d, e, f) = (c.arg(0), c.arg(1), c.arg(2), c.arg(3), c.arg(4));
     let path = |ptr: u64| unsafe { user_string(ptr) };
     let nofollow = |flags: u64| flags & AT_SYMLINK_NOFOLLOW == 0;

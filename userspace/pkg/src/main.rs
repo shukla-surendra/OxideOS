@@ -64,7 +64,7 @@ fn bundle(name: &str) -> Option<&'static Bundle> { BUNDLES.iter().find(|b| b.nam
 const REPOSITORIES: &str = "/etc/apk/repositories";
 const MIRROR: &str = "dl-cdn.alpinelinux.org/alpine";
 const CACHE: &str = "/var/cache/apk";
-const ARCH: &str = "x86_64";
+const ARCH: &str = if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" };
 
 #[unsafe(no_mangle)]
 pub extern "C" fn oxide_main() {

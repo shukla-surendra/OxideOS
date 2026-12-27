@@ -144,6 +144,11 @@ pub struct PS2Mouse {
 }
 
 impl PS2Mouse {
+    /// The wheel turned by this many notches; positive = scroll down.
+    pub fn turn_wheel(&mut self, notches: i32) {
+        self.wheel = self.wheel.saturating_add(notches).clamp(-20, 20);
+    }
+
     pub fn new() -> Self {
         Self {
             packet_buffer: [0; 4],
@@ -378,7 +383,7 @@ impl PS2Mouse {
             // A wheel moves a few notches at most between packets. Anything
             // else is movement read as wheel, after a byte got lost.
             if !(-8..8).contains(&(self.packet_buffer[3] as i8)) { return; }
-            self.wheel = (self.wheel + self.packet_buffer[3] as i8 as i32).clamp(-20, 20);
+            self.turn_wheel(self.packet_buffer[3] as i8 as i32);
         }
 
         // Bits 6-7 are overflow flags — the delta wrapped around and is meaningless.

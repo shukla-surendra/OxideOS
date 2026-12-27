@@ -616,8 +616,13 @@ static void mistakes(void)
     FAILS(syscall(SYS_recvmsg, s[1], none, 0), EFAULT);
     FAILS(syscall(SYS_recvmsg, s[1], &m, 0), EFAULT);
     FAILS(syscall(SYS_sendmsg, s[1], &m, 0), EFAULT);
+    struct timespec now = { 0, 0 };
+    FAILS(syscall(SYS_ppoll, kernel, 3, &now, NULL, 8), EFAULT);
+    FAILS(syscall(SYS_epoll_pwait, e, kernel, 4, 0, NULL, 8), EFAULT);
+#ifndef __aarch64__
     FAILS(syscall(SYS_poll, kernel, 3, 0), EFAULT);
     FAILS(syscall(SYS_epoll_wait, e, kernel, 4, 0), EFAULT);
+#endif
     FAILS(syscall(SYS_epoll_ctl, e, EPOLL_CTL_ADD, s[0], none), EFAULT);
     FAILS(syscall(SYS_bind, s[0], none, 20), EFAULT);
     FAILS(syscall(SYS_socketpair, AF_UNIX, SOCK_STREAM, 0, kernel), EFAULT);

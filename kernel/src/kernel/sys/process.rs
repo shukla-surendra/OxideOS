@@ -6,12 +6,12 @@ use super::linux::{bytes, put};
 use crate::kernel::fs::EINVAL;
 use crate::kernel::scheduler::{CURRENT_TASK_IDX, SCHED};
 use crate::kernel::proc::container;
-use crate::kernel::user_mode::TaskContext;
+use super::linux_entry::Call;
 
 const EFAULT: i64 = -14;
 
 /// Make the call `c` asks for. `None`: it is not one of these.
-pub unsafe fn call(c: &TaskContext) -> Option<i64> {
+pub unsafe fn call(c: &Call) -> Option<i64> {
     let (a, b, d) = (c.arg(0), c.arg(1), c.arg(2));
     let store = |r: Result<(), i64>| r.err().unwrap_or(0);
     if let Some(result) = container::user_call(c.call_number(), a, b, d) { return Some(result); }

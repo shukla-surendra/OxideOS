@@ -6,6 +6,8 @@ To test it: `make test-arm`.
 **Goal:** programs run in VMware Fusion on an Apple Silicon Mac, each with memory
 of its own, several at a time, with working system calls. x86 keeps working.
 
+What came after it is in [07-linux-programs.md](07-linux-programs.md).
+
 **Not in this step:** the shell and our other programs, Linux programs, network,
 windows of programs. What they need from this step is at the end.
 

@@ -131,7 +131,11 @@ static void make_writable(int sig, siginfo_t *info, void *context)
 
 static void skip_instruction(int sig, siginfo_t *info, void *context)
 {
+#ifdef __aarch64__
+    ((ucontext_t *)context)->uc_mcontext.pc += 4;
+#else
     ((ucontext_t *)context)->uc_mcontext.gregs[REG_RIP] += 2; /* ud2 */
+#endif
     count++;
 }
 
@@ -149,11 +153,16 @@ static void crashes(void)
     p[7] = 42;
     CHECK(count == 1 && p[7] == 42);
     on(SIGILL, skip_instruction, 0);
+#ifdef __aarch64__
+    __asm__ volatile("udf #0");
+    CHECK(count == 2);
+#else
     __asm__ volatile("ud2");
     CHECK(count == 2);
     on(SIGFPE, crash, 0);
     if (!sigsetjmp(back, 1)) __asm__ volatile("xor %%ecx, %%ecx; mov $1, %%eax; cltd; idivl %%ecx" ::: "eax", "ecx", "edx");
-    CHECK(last == SIGFPE);
+    CHECK(last == SIGFPE); /* ARM divides by 0 without complaint */
+#endif
     signal(SIGSEGV, SIG_DFL);
     int status;
     if (fork() == 0) { *(volatile int *)0x1234 = 1; _exit(0); }
@@ -269,10 +278,26 @@ static void threads(void)
     CHECK(pthread_cancel(s) == 0 && pthread_join(s, &result) == 0 && result == PTHREAD_CANCELED);
 }
 
+/* A handler uses all registers, the program must not notice: also those for
+ * floating point, and what it finds in the context is what was there. */
+static void registers_kept(void)
+{
+#ifdef __aarch64__
+    unsigned long flags;
+    double kept;
+    count = 0;
+    on(SIGILL, skip_instruction, 0);
+    __asm__ volatile("fmov d9, #1.5\n cmp xzr, xzr\n udf #0\n mrs %0, nzcv\n fmov %d1, d9"
+                     : "=r"(flags), "=w"(kept) : : "d9", "cc", "memory");
+    CHECK(count == 1 && flags == 0x60000000 && kept == 1.5);
+#endif
+}
+
 /* memmove copies backwards with the direction flag set. An interrupt or a call
  * must not take the flag into the kernel, nor lose it. */
 static void direction(void)
 {
+#ifndef __aarch64__
     unsigned long flags;
     struct timespec start, now;
     clock_gettime(CLOCK_MONOTONIC, &start);
@@ -283,6 +308,7 @@ static void direction(void)
         CHECK(pid == getpid() && (flags & 0x400));
         clock_gettime(CLOCK_MONOTONIC, &now);
     } while (!failures && now.tv_sec - start.tv_sec < 2);
+#endif
 }
 
 /* Several processes that all start others and wait for them: none may lose one. */
@@ -318,6 +344,7 @@ int main(int argc, char **argv)
     RUN(children());
     RUN(through_exec("/bin/signaltest"));
     RUN(threads());
+    RUN(registers_kept());
     RUN(direction());
     RUN(many_children());
     puts(failures ? "signaltest: FAILED" : "signaltest: ALL OK");

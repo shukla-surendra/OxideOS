@@ -77,7 +77,7 @@ programs! {
         "mov x0, #1\n mov x1, sp\n mov x2, #0x100000\n mov x8, #1\n svc #1\n cmp x0, #0\n cinc x20, x20, ge"
         "mov x0, #1\n mov x1, sp\n mov x2, #-1\n mov x8, #1\n svc #1\n cmp x0, #0\n cinc x20, x20, ge"
         "mov x8, #999\n svc #1\n cmp x0, #0\n cinc x20, x20, ge"
-        "mov x8, #64\n svc #0\n cmn x0, #38\n cinc x20, x20, ne"
+        "mov x8, #290\n svc #0\n cmn x0, #38\n cinc x20, x20, ne"
         "mov x0, x20\n mov x8, #60\n svc #1";
     "other_svc", -4: "svc #7\n mov x0, #0\n mov x8, #60\n svc #1";
 
@@ -160,11 +160,18 @@ programs! {
     "fork", 43:
         "mov x8, #57\n svc #1\n cbz x0, 2f\n tbnz x0, #63, 3f\n mov x8, #61\n svc #1\n 3: mov x8, #60\n svc #1"
         "2: mov x0, #43\n mov x8, #60\n svc #1";
-    // It can't handle signals yet, and is told so; SIGTERM ends it.
-    "signal", 143:
-        "mov x0, #15\n adr x1, 2f\n mov x2, #0\n mov x8, #13\n svc #1\n cmn x0, #38\n b.ne 2f"
+    // Its handler gets the number, and it goes on afterwards with all its registers.
+    "signal", 0:
+        "sub sp, sp, #16\n mov x19, sp\n str xzr, [x19]\n mov x20, #7"
+        "mov x0, #15\n adr x1, 2f\n mov x2, #0\n mov x8, #13\n svc #1\n tbnz x0, #63, 3f"
+        "mov x8, #39\n svc #1\n mov x1, #15\n mov x8, #62\n svc #1\n cbnz x0, 3f"
+        "ldr x0, [x19]\n sub x0, x0, x20\n sub x0, x0, #8\n mov x8, #60\n svc #1"
+        "2: str x0, [x19]\n mov x20, #1\n mov x1, #1\n ret"
+        "3: mov x0, #1\n mov x8, #60\n svc #1";
+    // And without one, SIGTERM ends it.
+    "ended_by_signal", 143:
         "mov x8, #39\n svc #1\n mov x1, #15\n mov x8, #62\n svc #1"
-        "2: mov x0, #1\n mov x8, #60\n svc #1";
+        "mov x0, #1\n mov x8, #60\n svc #1";
     // Memory that is there from its first use on, by the program or by the kernel
     // for it. Then none is left of it.
     "mmap", 0:
@@ -312,13 +319,17 @@ fn elf(kind: u16, machine: u16) -> Vec<u8> {
     file
 }
 
-/// `(name, ELF file)` of the programs in C.
-const C_PROGRAMS: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/arm_tests.rs"));
-/// The name of a test that is all of them at the same time.
+/// `(name, ELF file, whether it uses musl)` of the programs in C. Those that do are
+/// the tests of x86: they make the calls of Linux.
+const C_PROGRAMS: &[(&str, &[u8], bool)] = include!(concat!(env!("OUT_DIR"), "/arm_tests.rs"));
+/// The name of a test that is all of them at the same time, but for those with musl:
+/// they use the same files and ports.
 const C_TOGETHER: &str = "all_c_programs";
 
+pub fn find(name: &str) -> Option<&'static [u8]> { C_PROGRAMS.iter().find(|p| p.0 == name).map(|p| p.1) }
+
 fn code(name: &str) -> &'static [u8] {
-    if let Some(program) = C_PROGRAMS.iter().find(|p| p.0 == name) { return program.1; }
+    if let Some(program) = find(name) { return program; }
     let i = NAMES.iter().position(|n| n.0 == name).expect("no such program");
     unsafe {
         let [start, end] = test_programs[i];
@@ -338,8 +349,7 @@ fn file_for(name: &str) -> Vec<u8> {
     file
 }
 
-/// Open the file and map it for the program in `slot`, as Linux's `mmap` does. Its
-/// calls are still to come.
+/// Open the file and map it for the program in `slot`, as Linux's `mmap` does.
 unsafe fn map_file(slot: usize, private: bool) -> Result<u64, &'static str> {
     const READ_WRITE: u32 = 2;
     unsafe {
@@ -391,7 +401,7 @@ unsafe fn start(name: &str, number: u64) -> Result<Pid, &'static str> {
 /// Run `count` programs of that name at the same time. Returns the exit code, if
 /// all have the same.
 unsafe fn run_together(name: &str, count: u64) -> Result<i64, &'static str> {
-    let names: Vec<&str> = if name == C_TOGETHER { C_PROGRAMS.iter().map(|p| p.0).collect() } else { vec![name; count as usize] };
+    let names: Vec<&str> = if name == C_TOGETHER { C_PROGRAMS.iter().filter(|p| !p.2).map(|p| p.0).collect() } else { vec![name; count as usize] };
     let mut running: Vec<Pid> = vec![];
     let mut result = None;
     unsafe {
@@ -405,6 +415,8 @@ unsafe fn run_together(name: &str, count: u64) -> Result<i64, &'static str> {
                 for &pid in &running { scheduler::send_signal(pid, SIGKILL); }
             }
             if let Some((pid, code)) = scheduler::tick() {
+                #[cfg(feature = "gui")]
+                crate::kernel::gui_proc::on_process_exit(pid as u32); // as the desktop does
                 if !running.contains(&pid) { continue; } // a child
                 running.retain(|&p| p != pid);
                 if result.is_some_and(|r| r != code) { killed = true; result = Some(-1000); continue; }
@@ -471,10 +483,13 @@ pub unsafe fn run() -> (String, bool) {
         // What the kernel keeps for itself, such as a larger heap, is not lost. It
         // does not grow again when the same is done twice.
         let (mut result, mut lost) = (Ok(0), 0);
-        for _ in 0..2 {
+        // Those with musl leave files and what the kernel remembers of the disk.
+        let musl = C_PROGRAMS.iter().any(|p| p.0 == name && p.2);
+        for _ in 0..if musl { 1 } else { 2 } {
             let before = pa::frame_stats().0;
             result = unsafe { run_one(name) };
             lost = pa::frame_stats().0 as i64 - before as i64;
+            if musl { lost = 0; }
             if lost == 0 { break; }
         }
         // QEMU does not emulate this one check of a CPU.

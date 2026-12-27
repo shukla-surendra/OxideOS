@@ -11,6 +11,9 @@ use oxide_rt::{self as rt, print, println};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+/// This kind of computer, as images call it.
+const ARCH: &str = if cfg!(target_arch = "aarch64") { "arm64" } else { "amd64" };
+
 const ACCEPT: &str = "Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, \
 application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json\r\n";
 
@@ -126,8 +129,8 @@ impl<'a> Registry<'a> {
         let (body, mut digest) = self.document("manifests", &self.image.version)?;
         let mut json = parse(&body)?;
         if let Some(list) = json["manifests"].as_array() {
-            let ours = list.iter().find(|m| m["platform"]["os"] == "linux" && m["platform"]["architecture"] == "amd64")
-                .ok_or_else(|| format!("{} is not made for x86-64", self.image.short()))?;
+            let ours = list.iter().find(|m| m["platform"]["os"] == "linux" && m["platform"]["architecture"] == ARCH)
+                .ok_or_else(|| format!("{} is not made for {ARCH}", self.image.short()))?;
             let which = digest_in(ours)?;
             let (body, found) = self.document("manifests", &which)?;
             (json, digest) = (parse(&body)?, found);

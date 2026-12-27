@@ -1,5 +1,11 @@
 NASM      := nasm
+# The processor to build for. Programs for ARM go to a folder of their own.
+KARCH     ?= x86_64
+ifeq ($(KARCH),aarch64)
+BINDIR    := bin/aarch64
+else
 BINDIR    := bin
+endif
 CARGO     := cargo
 
 # Linux (Ubuntu, the reference dev platform) uses distro-packaged
@@ -32,7 +38,12 @@ RUST_BINS := $(BINDIR)/hello_rust.elf
 
 .PHONY: all clean rust-programs c-programs musl-programs doc
 
+# ARM: no programs in x86 assembly. The C ones are part of the test image (arm-tests).
+ifeq ($(KARCH),aarch64)
+all: rust-programs
+else
 all: $(BINDIR) $(BINS) c-programs musl-programs rust-programs
+endif
 
 doc: oxide-net/certs/ca-roots.der
 	$(CARGO) doc --no-deps --workspace
@@ -56,14 +67,25 @@ ARM_GCC := aarch64-linux-musl-gcc
 else
 ARM_GCC := aarch64-linux-gnu-gcc
 endif
-ARM_TESTS := $(patsubst arm-tests/%.c,$(BINDIR)/arm-tests/%.elf,$(wildcard arm-tests/*.c))
+ARM_TEST_DIR := bin/aarch64/tests
+ARM_TESTS := $(patsubst arm-tests/%.c,$(ARM_TEST_DIR)/%.elf,$(wildcard arm-tests/*.c))
+# And those of x86 that use musl, if there is a compiler for that.
+ARM_MUSL_GCC := aarch64-linux-musl-gcc
+ifneq ($(shell command -v $(ARM_MUSL_GCC) 2>/dev/null),)
+ARM_MUSL_TESTS := $(patsubst %,$(ARM_TEST_DIR)/musl/%.elf,musl_test threadtest ipctest disktest signaltest ptytest nettest vmtest)
+ARM_TESTS += $(ARM_MUSL_TESTS)
+endif
+
+$(ARM_MUSL_TESTS): $(ARM_TEST_DIR)/musl/%.elf: hello_musl/%.c
+	@mkdir -p $(@D)
+	$(ARM_MUSL_GCC) -static -O2 -Wall -o $@ $<
 
 .PHONY: arm-tests
 arm-tests: $(ARM_TESTS)
 	@# not those of a source that is gone
-	@rm -f $(filter-out $(ARM_TESTS),$(wildcard $(BINDIR)/arm-tests/*.elf))
+	@rm -f $(filter-out $(ARM_TESTS),$(wildcard $(ARM_TEST_DIR)/*.elf $(ARM_TEST_DIR)/musl/*.elf))
 
-$(BINDIR)/arm-tests/%.elf: arm-tests/%.c arm-tests/oxide.h
+$(ARM_TEST_DIR)/%.elf: arm-tests/%.c arm-tests/oxide.h
 	@command -v $(ARM_GCC) >/dev/null || { echo "$(ARM_GCC) not found: run make setup"; exit 1; }
 	@mkdir -p $(@D)
 	$(ARM_GCC) -static -no-pie -nostdlib -ffreestanding -O2 -Wall -Werror -Wno-unused -fno-stack-protector \
@@ -153,43 +175,14 @@ CA_ROOTS := oxide-net/certs/ca-roots.der
 $(CA_ROOTS): oxide-net/certs/update-roots.py
 	python3 $<
 
+RUST_TARGET := $(KARCH)-unknown-none
+RUST_PROGRAMS := hello_rust sh terminal ls cat ps cp mkdir pwd wget edit nc rm mv filemanager \
+    echo grep wc head tail sort sleep kill touch true false forktest install sysmon ping \
+    browser calculator pkg oci wayland
+
 rust-programs: $(BINDIR) $(CA_ROOTS)
-	$(CARGO) +nightly build --release -p hello-rust -p sh -p terminal -p coreutils -p wget -p edit -p nc -p filemanager -p install -p sysmon -p ping -p browser -p calculator -p pkg -p oci -p wayland 2>&1
-	cp target/x86_64-unknown-none/release/hello_rust   $(BINDIR)/hello_rust.elf
-	cp target/x86_64-unknown-none/release/sh           $(BINDIR)/sh.elf
-	cp target/x86_64-unknown-none/release/terminal     $(BINDIR)/terminal.elf
-	cp target/x86_64-unknown-none/release/ls           $(BINDIR)/ls.elf
-	cp target/x86_64-unknown-none/release/cat          $(BINDIR)/cat.elf
-	cp target/x86_64-unknown-none/release/ps           $(BINDIR)/ps.elf
-	cp target/x86_64-unknown-none/release/cp           $(BINDIR)/cp.elf
-	cp target/x86_64-unknown-none/release/mkdir        $(BINDIR)/mkdir.elf
-	cp target/x86_64-unknown-none/release/pwd          $(BINDIR)/pwd.elf
-	cp target/x86_64-unknown-none/release/wget         $(BINDIR)/wget.elf
-	cp target/x86_64-unknown-none/release/edit         $(BINDIR)/edit.elf
-	cp target/x86_64-unknown-none/release/nc           $(BINDIR)/nc.elf
-	cp target/x86_64-unknown-none/release/rm           $(BINDIR)/rm.elf
-	cp target/x86_64-unknown-none/release/mv           $(BINDIR)/mv.elf
-	cp target/x86_64-unknown-none/release/filemanager  $(BINDIR)/filemanager.elf
-	cp target/x86_64-unknown-none/release/echo         $(BINDIR)/echo.elf
-	cp target/x86_64-unknown-none/release/grep         $(BINDIR)/grep.elf
-	cp target/x86_64-unknown-none/release/wc           $(BINDIR)/wc.elf
-	cp target/x86_64-unknown-none/release/head         $(BINDIR)/head.elf
-	cp target/x86_64-unknown-none/release/tail         $(BINDIR)/tail.elf
-	cp target/x86_64-unknown-none/release/sort         $(BINDIR)/sort.elf
-	cp target/x86_64-unknown-none/release/sleep        $(BINDIR)/sleep.elf
-	cp target/x86_64-unknown-none/release/kill         $(BINDIR)/kill.elf
-	cp target/x86_64-unknown-none/release/touch        $(BINDIR)/touch.elf
-	cp "target/x86_64-unknown-none/release/true"       $(BINDIR)/true.elf
-	cp "target/x86_64-unknown-none/release/false"      $(BINDIR)/false.elf
-	cp target/x86_64-unknown-none/release/forktest     $(BINDIR)/forktest.elf
-	cp target/x86_64-unknown-none/release/install      $(BINDIR)/install.elf
-	cp target/x86_64-unknown-none/release/sysmon       $(BINDIR)/sysmon.elf
-	cp target/x86_64-unknown-none/release/ping         $(BINDIR)/ping.elf
-	cp target/x86_64-unknown-none/release/browser      $(BINDIR)/browser.elf
-	cp target/x86_64-unknown-none/release/calculator   $(BINDIR)/calculator.elf
-	cp target/x86_64-unknown-none/release/pkg          $(BINDIR)/pkg.elf
-	cp target/x86_64-unknown-none/release/oci          $(BINDIR)/oci.elf
-	cp target/x86_64-unknown-none/release/wayland      $(BINDIR)/wayland.elf
+	$(CARGO) +nightly build --release --target $(RUST_TARGET) -p hello-rust -p sh -p terminal -p coreutils -p wget -p edit -p nc -p filemanager -p install -p sysmon -p ping -p browser -p calculator -p pkg -p oci -p wayland 2>&1
+	for p in $(RUST_PROGRAMS); do cp target/$(RUST_TARGET)/release/$$p $(BINDIR)/$$p.elf || exit 1; done
 
 clean:
 	rm -rf $(BINDIR)

@@ -33,8 +33,13 @@ struct kernel_statx {
     uint64_t rest[14];
 };
 _Static_assert(sizeof(struct kernel_statx) == 256, "as in the kernel");
+#ifdef __aarch64__
+#define SYS_STATX 291
+#else
+#define SYS_STATX 332
+#endif
 static int kernel_statx(int dir, const char *path, int flags, unsigned mask, struct kernel_statx *to) {
-    return syscall(332, dir, path, flags, mask, to);
+    return syscall(SYS_STATX, dir, path, flags, mask, to);
 }
 
 static volatile int failures; /* also counted right before an expected fault */
@@ -80,8 +85,13 @@ static void reservations(void)
  * not stop the system. */
 static long own_call(long n, long a, long b, long c)
 {
+#ifdef __aarch64__
+    register long x8 asm("x8") = n, r asm("x0") = a, x1 asm("x1") = b, x2 asm("x2") = c;
+    asm volatile("svc #1" : "+r"(r) : "r"(x8), "r"(x1), "r"(x2) : "memory");
+#else
     long r;
     asm volatile("int $0x80" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c) : "memory", "rcx", "r8", "r9", "r10", "r11");
+#endif
     return r;
 }
 static void bad_addresses(void)
@@ -213,6 +223,7 @@ static void stack(void)
 /* The GS register belongs to the thread; WebAssembly in Firefox needs it. */
 static void *own_gs(void *arg)
 {
+#ifndef __aarch64__
     uint64_t mine[2] = { (uintptr_t)arg, 0 }, seen, base;
     CHECK(syscall(SYS_arch_prctl, 0x1001, mine) == 0);
     for (int i = 0; i < 20; i++) {
@@ -221,6 +232,7 @@ static void *own_gs(void *arg)
         CHECK(seen == (uintptr_t)arg);
     }
     CHECK(syscall(SYS_arch_prctl, 0x1004, &base) == 0 && base == (uintptr_t)mine);
+#endif
     return NULL;
 }
 

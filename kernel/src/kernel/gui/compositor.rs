@@ -172,7 +172,7 @@ fn process_one(gfx: &Graphics, msg: &crate::kernel::ipc::Message) {
         MSG_BLIT_SHM => {
             // payload: shmid, src_x, src_y, src_w, src_h, dst_x, dst_y, stride
             if msg.size < 32 { return; }
-            let shmid  = read_u32(&msg.data, 0) as usize;
+            let shmid  = read_u32(&msg.data, 0);
             let src_x  = read_u32(&msg.data, 4) as u64;
             let src_y  = read_u32(&msg.data, 8) as u64;
             let src_w  = read_u32(&msg.data, 12) as u64;
@@ -181,14 +181,6 @@ fn process_one(gfx: &Graphics, msg: &crate::kernel::ipc::Message) {
             let dst_y  = read_u32(&msg.data, 24) as u64;
             let stride = read_u32(&msg.data, 28) as u64; // bytes per row
 
-            // Get the shm segment's physical base address.
-            // The kernel can read it directly via the HHDM mapping.
-            let phys = crate::kernel::shm::seg_phys_base(shmid);
-            if phys == 0 { return; }
-
-            use crate::kernel::arch::page_table::DIRECT_MAP;
-            let base_ptr = (phys + DIRECT_MAP) as *const u32;
-
             // Clip blit rect to content area.
             let blit_w = src_w.min(cw.saturating_sub(dst_x));
             let blit_h = src_h.min(ch.saturating_sub(dst_y));
@@ -196,10 +188,10 @@ fn process_one(gfx: &Graphics, msg: &crate::kernel::ipc::Message) {
 
             // Blit row by row into the framebuffer.
             let stride_px = stride / 4; // stride in pixels (u32 ARGB)
+            let Some(picture) = crate::kernel::shm::picture(shmid, src_x, src_y, blit_w, blit_h, stride_px) else { return };
             for row in 0..blit_h {
-                let sy = src_y + row;
                 let dy = dst_y + row;
-                let src_row_ptr = unsafe { base_ptr.add((sy * stride_px + src_x) as usize) };
+                let src_row_ptr = unsafe { picture.add((row * stride_px) as usize) };
                 let ax = cx + dst_x;
                 let ay = cy + dy;
                 for col in 0..blit_w {

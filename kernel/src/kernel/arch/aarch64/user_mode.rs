@@ -15,6 +15,7 @@ use super::signal_frame;
 use crate::kernel::paging_allocator;
 use crate::kernel::proc::{container, limits, signals::{self, Fault}, vm};
 use crate::kernel::scheduler::{CURRENT_PROC_IDX, SCHED, SIGKILL};
+use crate::kernel::sys::linux_entry::{self, Call};
 use crate::kernel::syscall::handle_syscall;
 
 /// The registers of a program that is not running. The entry code knows this
@@ -43,6 +44,9 @@ impl TaskContext {
     pub fn set_stack(&mut self, sp: u64) { self.sp = sp; }
     /// The number of the system call it makes, and what it passes.
     pub fn call_number(&self) -> u64 { self.x[8] }
+    /// Is it poll, select, epoll_wait or a relative of them? Linux's for ARM are 22,
+    /// 72 and 73, and no other call with one of these numbers waits.
+    pub fn waits_for_many(&self) -> bool { matches!(self.x[8], 7 | 23 | 22 | 72 | 73 | 232 | 270 | 271 | 281) }
     pub fn arg(&self, n: usize) -> u64 { self.x[n] }
     pub fn set_result(&mut self, value: i64) { self.x[0] = value as u64; }
     /// Go back to the instruction that made the call. And past it again.
@@ -209,8 +213,9 @@ pub unsafe fn on_program_exception(frame: &mut Frame, vector: u64) {
     if vector == SYNCHRONOUS && frame.esr >> 26 == SVC {
         // The number in the instruction tells whose call it is.
         let result = match frame.esr as u16 {
-            0 => Some(-38), // ENOSYS: calls of Linux come later
+            0 => Some(unsafe { super::linux_calls::enter(frame.context()) }),
             1 => Some(unsafe { own_call(frame.context()) }),
+            2 => Some(unsafe { linux_entry::enter(Call::with_x86_numbers(frame.context())) }), // our programs
             _ => None,
         };
         if let Some(result) = result {

@@ -55,10 +55,10 @@ make KARCH=x86_64  run     # mature build: everything in the table above
 make KARCH=aarch64 run     # QEMU virt, Cortex-A72, UEFI (AAVMF)
 ```
 
-x86-64 is the mature target. The ARM64 port is **in progress and honest about
-it** — it boots to the full composited desktop with working keyboard, mouse
-and persistent storage, and runs several programs at a time (`make test-arm` checks that), but the shell and
-our other programs are not built for it yet, and it has no network card. Live status table and per-feature
+x86-64 is the mature target. The ARM64 port has the desktop, storage, network, the
+shell and our other programs, and runs ARM Linux programs such as **Firefox**, also in
+VMware Fusion on an Apple Silicon Mac (`make vmware`, see [docs/firefox.md](docs/firefox.md)).
+`make test-arm` tests it. Still x86-64 only: the serial shell tests and the installer. Live status table and per-feature
 design docs: **[docs/arm/](docs/arm/README.md)**.
 
 ---
@@ -444,7 +444,7 @@ debugfs -w -R "write myfile.txt home/myfile.txt" oxide_ext2.img
 | `make clean-ext2` | Delete the root disk **and the files on it** |
 | `make install-image` | Build 192 MB bootable install image |
 | `make test-arm` | Run the ARM test programs on several emulated machines, and on the CPU of an Apple Silicon Mac |
-| `make vmware` | VM for VMware Fusion on an Apple Silicon Mac: the ARM build, the desktop, without our programs yet |
+| `make vmware` | VM for VMware Fusion on an Apple Silicon Mac: the ARM build, with network; runs Firefox |
 | `make vmware-x86` | VM for VMware on an Intel or AMD computer: the full system |
 | `make install-vdi` | Convert install image to VirtualBox VDI |
 | `make run-install-x86_64` | Boot install image in QEMU (UEFI, SDL) |

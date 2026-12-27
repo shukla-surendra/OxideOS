@@ -6,11 +6,11 @@ parentCID=ffffffff
 createType="monolithicFlat"
 
 # Extent description
-RW 2097152 FLAT "files-flat.vmdk" 0
+RW 4194304 FLAT "files-flat.vmdk" 0
 
 # The Disk Data Base
 ddb.adapterType = "lsilogic"
-ddb.geometry.cylinders = "130"
+ddb.geometry.cylinders = "261"
 ddb.geometry.heads = "255"
 ddb.geometry.sectors = "63"
 ddb.virtualHWVersion = "21"

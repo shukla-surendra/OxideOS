@@ -7,9 +7,6 @@ use crate::kernel::proc::signals::{Action, AltStack, Fault, get};
 use crate::kernel::scheduler::{Task, USER_SIGTRAMP};
 use crate::kernel::user_mode::TaskContext;
 
-/// Can programs have handlers?
-pub const HANDLERS: bool = true;
-
 /// Trampoline machine code. When a signal handler of a program that brings none
 /// of its own returns, it `ret`s here, which calls rt_sigreturn.
 pub const SIGTRAMP_BYTES: &[u8] = &[

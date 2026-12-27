@@ -83,6 +83,7 @@ const EV_KEY: u16 = 0x01;
 const EV_REL: u16 = 0x02;
 const REL_X: u16 = 0x00;
 const REL_Y: u16 = 0x01;
+const REL_WHEEL: u16 = 0x08;
 const BTN_LEFT: u16 = 0x110;
 const BTN_RIGHT: u16 = 0x111;
 const BTN_MIDDLE: u16 = 0x112;
@@ -365,6 +366,10 @@ unsafe fn handle_event(etype: u16, code: u16, value: u32) {
     use crate::kernel::interrupts::{MOUSE_CONTROLLER, MOUSE_CURSOR, SCREEN_DIMENSIONS};
 
     match etype {
+        EV_REL if code == REL_WHEEL => unsafe {
+            // It counts up as positive, the desktop down.
+            if let Some(mouse) = (*core::ptr::addr_of_mut!(MOUSE_CONTROLLER)).as_mut() { mouse.turn_wheel((value as i32).saturating_neg()); }
+        },
         EV_KEY => {
             let pressed = value != 0; // 1 = press, 2 = autorepeat
             match code {
@@ -389,7 +394,7 @@ unsafe fn handle_event(etype: u16, code: u16, value: u32) {
                     // evdev Y grows downward; MouseCursor::update expects the
                     // PS/2 convention (positive = up), so flip the sign.
                     REL_Y => cursor.update(0, -d, w, h),
-                    _ => {} // wheel etc. — nothing consumes these yet
+                    _ => {}
                 }
             }
         },

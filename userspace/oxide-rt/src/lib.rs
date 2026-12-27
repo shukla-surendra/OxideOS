@@ -1,7 +1,7 @@
 //! oxide-rt — Minimal runtime library for OxideOS user-space programs.
 //!
 //! Provides:
-//!  - Raw `syscall!` macro for `int 0x80` ABI
+//!  - Raw `syscall!` macro for the kernel's own calls
 //!  - High-level syscall wrappers (print, exit, sleep, …)
 //!  - `#[panic_handler]` that prints the panic message and exits with code 1
 //!  - `_start` entry point that calls the program's `fn oxide_main()`
@@ -141,99 +141,35 @@ macro_rules! syscall {
     };
 }
 
+/// The way into the kernel: `int 0x80` on x86-64, `svc #1` on ARM, with the same
+/// numbers and arguments.
 pub mod raw {
     #[inline(always)]
-    pub unsafe fn syscall0(nr: u64) -> i64 {
+    unsafe fn call(nr: u64, a: [u64; 5]) -> i64 {
         let ret: i64;
         unsafe {
-            core::arch::asm!(
-                "int 0x80",
-                inlateout("rax") nr => ret,
-                options(nostack)
-            );
+            #[cfg(target_arch = "x86_64")]
+            core::arch::asm!("int 0x80", inlateout("rax") nr => ret,
+                in("rdi") a[0], in("rsi") a[1], in("rdx") a[2], in("r10") a[3], in("r8") a[4], options(nostack));
+            #[cfg(target_arch = "aarch64")]
+            core::arch::asm!("svc #1", in("x8") nr, inlateout("x0") a[0] => ret,
+                in("x1") a[1], in("x2") a[2], in("x3") a[3], in("x4") a[4], options(nostack));
         }
         ret
     }
 
     #[inline(always)]
-    pub unsafe fn syscall1(nr: u64, a1: u64) -> i64 {
-        let ret: i64;
-        unsafe {
-            core::arch::asm!(
-                "int 0x80",
-                inlateout("rax") nr => ret,
-                in("rdi") a1,
-                options(nostack)
-            );
-        }
-        ret
-    }
-
+    pub unsafe fn syscall0(nr: u64) -> i64 { unsafe { call(nr, [0; 5]) } }
     #[inline(always)]
-    pub unsafe fn syscall2(nr: u64, a1: u64, a2: u64) -> i64 {
-        let ret: i64;
-        unsafe {
-            core::arch::asm!(
-                "int 0x80",
-                inlateout("rax") nr => ret,
-                in("rdi") a1,
-                in("rsi") a2,
-                options(nostack)
-            );
-        }
-        ret
-    }
-
+    pub unsafe fn syscall1(nr: u64, a: u64) -> i64 { unsafe { call(nr, [a, 0, 0, 0, 0]) } }
     #[inline(always)]
-    pub unsafe fn syscall4(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
-        let ret: i64;
-        unsafe {
-            core::arch::asm!(
-                "int 0x80",
-                inlateout("rax") nr => ret,
-                in("rdi") a1,
-                in("rsi") a2,
-                in("rdx") a3,
-                in("r10") a4,
-                options(nostack)
-            );
-        }
-        ret
-    }
-
+    pub unsafe fn syscall2(nr: u64, a: u64, b: u64) -> i64 { unsafe { call(nr, [a, b, 0, 0, 0]) } }
     #[inline(always)]
-    pub unsafe fn syscall3(nr: u64, a1: u64, a2: u64, a3: u64) -> i64 {
-        let ret: i64;
-        unsafe {
-            core::arch::asm!(
-                "int 0x80",
-                inlateout("rax") nr => ret,
-                in("rdi") a1,
-                in("rsi") a2,
-                in("rdx") a3,
-                options(nostack)
-            );
-        }
-        ret
-    }
-
+    pub unsafe fn syscall3(nr: u64, a: u64, b: u64, c: u64) -> i64 { unsafe { call(nr, [a, b, c, 0, 0]) } }
     #[inline(always)]
-    pub unsafe fn syscall5(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
-        let ret: i64;
-        unsafe {
-            core::arch::asm!(
-                "int 0x80",
-                inlateout("rax") nr => ret,
-                in("rdi") a1,
-                in("rsi") a2,
-                in("rdx") a3,
-                in("r10") a4,
-                in("r8")  a5,
-                options(nostack)
-            );
-        }
-        ret
-    }
+    pub unsafe fn syscall4(nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 { unsafe { call(nr, [a, b, c, d, 0]) } }
+    #[inline(always)]
+    pub unsafe fn syscall5(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i64 { unsafe { call(nr, [a, b, c, d, e]) } }
 }
 
 // ── Syscall numbers (Linux x86-64 ABI) ──────────────────────────────────────
@@ -749,16 +685,21 @@ unsafe fn linux(nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
     unsafe { linux_call(nr, [a, b, c, d, 0, 0]) }
 }
 
-/// Any Linux system call.
+/// Any Linux system call. The numbers and flags are those of x86-64, on ARM too
+/// (`svc #2`).
 ///
 /// # Safety
 /// The arguments must be what the call expects; it may write to memory.
 pub unsafe fn linux_call(nr: u64, [a, b, c, d, e, f]: [u64; 6]) -> i64 {
     let ret: i64;
     unsafe {
+        #[cfg(target_arch = "x86_64")]
         core::arch::asm!("syscall", inlateout("rax") nr => ret,
             in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d, in("r8") e, in("r9") f,
             lateout("rcx") _, lateout("r11") _, options(nostack));
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("svc #2", in("x8") nr, inlateout("x0") a => ret,
+            in("x1") b, in("x2") c, in("x3") d, in("x4") e, in("x5") f, options(nostack));
     }
     ret
 }
@@ -854,14 +795,15 @@ impl FileStat {
     pub fn is_dir(&self)  -> bool { self.kind == Self::KIND_DIR  }
 }
 
-/// The kernel's `struct stat` (Linux x86-64 layout, 144 bytes).
+/// The kernel's `struct stat`: that of Linux, 144 bytes on x86-64 and 128 on ARM.
 #[repr(C, align(8))]
 struct RawStat([u8; 144]);
 
 impl RawStat {
     fn unpack(&self, out: &mut FileStat) {
         let b = &self.0;
-        let mode = u32::from_le_bytes([b[24], b[25], b[26], b[27]]);
+        const MODE: usize = if cfg!(target_arch = "x86_64") { 24 } else { 16 };
+        let mode = u32::from_le_bytes([b[MODE], b[MODE + 1], b[MODE + 2], b[MODE + 3]]);
         out.kind = match mode & 0o170000 {
             0o040000 => FileStat::KIND_DIR,
             0o020000 => FileStat::KIND_DEV,
@@ -1466,6 +1408,25 @@ pub fn arg(i: usize) -> Option<&'static str> {
     }
 }
 
+// ── The processor's counter ──────────────────────────────────────────────────
+
+/// A counter that runs all the time, at a constant speed.
+pub fn counter() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    return unsafe { core::arch::x86_64::_rdtsc() };
+    #[cfg(target_arch = "aarch64")]
+    {
+        let count: u64;
+        unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) count, options(nomem, nostack, preserves_flags)); }
+        count
+    }
+}
+
+/// Fill `buf` with random bytes from the kernel. False if it has no source.
+pub fn random(buf: &mut [u8]) -> bool {
+    unsafe { linux(318, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0) == buf.len() as i64 }
+}
+
 // ── Entry point & panic handler ──────────────────────────────────────────────
 
 unsafe extern "C" {
@@ -1473,6 +1434,19 @@ unsafe extern "C" {
     fn oxide_main();
 }
 
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".global _start",
+    "_start:",
+    // At entry, sp points to argc. It is aligned already.
+    "mov x0, sp",
+    "mov x29, xzr",
+    "mov x30, xzr",
+    "bl oxide_rt_start",
+    "brk #0", // oxide_rt_start never returns
+);
+
+#[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     r#"
     .intel_syntax noprefix

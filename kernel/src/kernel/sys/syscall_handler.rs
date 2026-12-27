@@ -23,9 +23,8 @@
 use core::arch::asm;
 use core::arch::naked_asm;
 use crate::kernel::serial::SERIAL_PORT;
-use crate::kernel::user_mode::{TaskContext, CURRENT_SYSCALL_CTX};
-use super::syscall::handle_syscall;
-use super::syscall_core::{Syscall, SyscallResult};
+use crate::kernel::user_mode::TaskContext;
+use super::linux_entry::{self, Call};
 
 const IA32_STAR:  u32 = 0xC000_0081;
 const IA32_LSTAR: u32 = 0xC000_0082;
@@ -168,75 +167,6 @@ unsafe extern "C" fn syscall_handler_wrapper(ctx: *const TaskContext) -> i64 {
         if (&raw const SYSCALL_STACK as *const u64).read_volatile() != STACK_GUARD {
             panic!("system call stack overflow");
         }
-        let mut c = *ctx;
-        // preadv2 and pwritev2, which musl uses for pwrite, are another of the
-        // reads and writes unless they ask for something special. RWF_NOAPPEND
-        // (0x20) is how our pwrite is anyway.
-        if let 327 | 328 = c.rax && c.r9 & !0x20 == 0 {
-            let write = c.rax - 327;
-            if c.r10 as i64 == -1 {
-                c.rax = 19 + write;
-            } else if c.rdx == 1 && crate::kernel::paging_allocator::user_can_access(c.rsi, 16) {
-                let [ptr, len] = (c.rsi as *const [u64; 2]).read_unaligned();
-                (c.rax, c.rsi, c.rdx) = (17 + write, ptr, len);
-            }
-        }
-        CURRENT_SYSCALL_CTX = Some(c);
-        let result = dispatch(&c);
-        CURRENT_SYSCALL_CTX = None;
-        crate::kernel::proc::signals::after_call(&c, result);
-        result
-    }
-}
-
-unsafe fn dispatch(c: &TaskContext) -> i64 {
-    unsafe {
-        if let Some(result) = super::linux::call(c).or_else(|| crate::kernel::proc::signals::call(c)) { return result; }
-        // Linux's sleep calls take a timespec; see `Syscall::Nanosleep`.
-        const NANOSLEEP: u64 = 440;
-        if c.rax == 9 {
-            // Six arguments, one more than `handle_syscall` takes.
-            return crate::kernel::proc::vm::map(c.rdi, c.rsi, c.rdx, c.r10, c.r8 as i32, c.r9);
-        }
-        let result = match c.rax {
-            // OxideOS's own calls start at 400, where Linux has others by now:
-            // its pidfd_open is our InstallBegin. Programs that enter here find
-            // ours 1000 higher.
-            n @ 400..1000 => {
-                SERIAL_PORT.write_str("[sys] no such Linux call: ");
-                SERIAL_PORT.write_decimal(n as u32);
-                SERIAL_PORT.write_str("\n");
-                SyscallResult::err(-38) // ENOSYS
-            }
-            1900 => {
-                let text = if c.rsi != 0 && crate::kernel::paging_allocator::user_can_access(c.rsi, c.rdx) {
-                    core::str::from_utf8(core::slice::from_raw_parts(c.rsi as *const u8, c.rdx as usize)).ok()
-                } else { None };
-                SyscallResult::ok(text.map_or(-14, |t| crate::kernel::proc::container::call(c.rdi, t, c.r10)))
-            }
-            // These know nothing of containers, and can do anything.
-            1400..2000 if crate::kernel::proc::container::confined() => SyscallResult::err(-38),
-            n @ 1400..2000 => handle_syscall(n - 1000, c.rdi, c.rsi, c.rdx, c.r10, c.r8),
-            // chdir(path) and mkdir(path, mode); ours take the path's length
-            80 | 83 => match super::syscall::user_string(c.rdi) {
-                Some(path) => handle_syscall(c.rax, c.rdi, path.len() as u64, 0, 0, 0),
-                None       => SyscallResult::err(-14), // EFAULT
-            },
-            61 => SyscallResult::ok(super::syscall::linux_wait4(c.rdi as i32, c.rsi, c.rdx)),
-            // membarrier(command): make every thread see memory the same way.
-            // With one processor a task switch does that. 0 asks what there
-            // is: the global, private and register-private commands.
-            324 => SyscallResult::ok(if c.rdi == 0 { 0x19 } else { 0 }),
-            59 => SyscallResult::err(super::syscall::linux_execve(c.rdi, c.rsi, c.rdx)),
-            35 => handle_syscall(NANOSLEEP, c.rdi, 0, 0, 0, 0),
-            // clock_nanosleep(clock, flags, request, _), relative times only
-            230 if c.rsi == 0 => handle_syscall(NANOSLEEP, c.rdx, 0, 0, 0, 0),
-            n if Syscall::from(n) == Syscall::Invalid => {
-                handle_syscall(n, 0, 0, 0, 0, 0); // logs it
-                SyscallResult::err(-38) // ENOSYS
-            }
-            _ => handle_syscall(c.rax, c.rdi, c.rsi, c.rdx, c.r10, c.r8),
-        };
-        result.value
+        linux_entry::enter(Call::with_x86_numbers(*ctx))
     }
 }

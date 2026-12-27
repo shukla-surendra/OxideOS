@@ -217,7 +217,7 @@ fn size(text: &str) -> Option<u64> {
 /// What the running containers use, over one second.
 fn stats() {
     let binary = |bytes: u64| format!("{}.{}M", bytes >> 20, (bytes >> 10) % 1024 * 10 / 1024);
-    let now = || unsafe { core::arch::x86_64::_rdtsc() };
+    let now = rt::counter;
     let all: Vec<_> = Container::all().into_iter().filter(|c| c.running().is_some()).map(|c| (now(), sys::cycles(&c.root()), c)).collect();
     if all.is_empty() { println!("No container is running."); return; }
     rt::sleep_ms(1000);
