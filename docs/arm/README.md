@@ -21,11 +21,11 @@ mapping, HHDM, memory map, framebuffer).
 | 4 | Memory: frame allocator, heap, paging | ✅ 4-level x86 paging | ✅ shared with x86; TTBR0/1, 4 KB pages | [06, part 2](06-first-program-plan.md) |
 | 5 | Framebuffer GUI desktop | ✅ | ✅ ramfb — compositor/window manager run unchanged | — |
 | 6 | Scheduler context switch | ✅ | ✅ shared with x86; preemption by the timer | [06, part 4](06-first-program-plan.md) |
-| 7 | User mode (EL0) + syscalls (SVC, Linux aarch64 ABI) | ✅ SYSCALL/SYSRET | 🔜 programs run with OxideOS's own calls; no Linux calls yet | [06, parts 3 to 5](06-first-program-plan.md) |
+| 7 | User mode (EL0) + syscalls (SVC, Linux aarch64 ABI) | ✅ SYSCALL/SYSRET | 🔜 programs run with OxideOS's own calls; no Linux calls yet | [06, parts 3 to 6](06-first-program-plan.md) |
 | 8 | Disk: block driver + FAT/ext2 | ✅ ATA PIO | ✅ virtio-blk, SATA/AHCI (polled) + ext2 root, FAT16, MBR, diskfs | [04-virtio-blk.md](04-virtio-blk.md) |
 | 9 | Input: keyboard + mouse | ✅ PS/2 | ✅ virtio-input (polled virtio-mmio) | 03-virtio-input.md |
 | 10 | Networking | ✅ RTL8139/e1000/PCnet | ⏳ planned (virtio-net) | — |
-| 11 | Userspace programs (aarch64 builds) | ✅ | ⏳ planned; programs from files run with `run /path` | — |
+| 11 | Userspace programs (aarch64 builds) | ✅ | ⏳ planned; test programs in C, and programs from files with `run /path` | — |
 
 ✅ done · 🔜 next up · ⏳ planned
 
@@ -60,6 +60,7 @@ make run                 # QEMU with GUI
 # aarch64
 make KARCH=aarch64       # ISO (BOOTAA64.EFI + kernel)
 make KARCH=aarch64 run   # qemu-system-aarch64 -M virt, AAVMF firmware
+make test-arm            # run the test programs on several machines, ~30 s
 
 # persistent storage: create the FAT16 disk image once — every aarch64 run
 # target then attaches it as a virtio-blk device automatically

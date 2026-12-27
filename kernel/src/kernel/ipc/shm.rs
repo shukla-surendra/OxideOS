@@ -133,9 +133,18 @@ pub unsafe fn shmat(
     let pages = (*segtab)[id].pages;
     let phys  = (*segtab)[id].phys_base;
 
-    // Map the physical frames into this process's address space.
-    if unsafe { pa::map_phys_pages_in(cr3, vaddr, phys, pages, true) }.is_err() {
-        return -12; // ENOMEM
+    // The page table holds each frame, too, as it lets go of them when the process
+    // ends. A forked child may have them mapped already without being attached.
+    let end = vaddr + pages as u64 * PAGE_SIZE;
+    unsafe { pa::unmap_range(cr3, vaddr, end); }
+    for i in 0..pages as u64 {
+        let frame = phys + i * PAGE_SIZE;
+        pa::hold_frame(frame);
+        if !unsafe { pa::map_page(cr3, vaddr + i * PAGE_SIZE, frame, pa::PageKind::Shared, false) } {
+            pa::release_frame(frame);
+            unsafe { pa::unmap_range(cr3, vaddr, end); }
+            return -12; // ENOMEM
+        }
     }
 
     (*segtab)[id].refcount += 1;
@@ -154,7 +163,7 @@ pub fn seg_phys_base(shmid: usize) -> u64 {
 }
 
 /// Return the number of pages mapped for segment `shmid`, or 0 if not valid.
-/// Used by `fork()` to compute the virtual range to exclude from COW sharing.
+/// Tells whether a futex is in the segment.
 pub fn segment_pages(shmid: u32) -> usize {
     let id = shmid as usize;
     if id >= MAX_SEGMENTS { return 0; }
@@ -165,7 +174,7 @@ pub fn segment_pages(shmid: u32) -> usize {
 }
 
 /// Detach the shared segment previously attached at `addr`.
-pub unsafe fn shmdt(addr: u64, attaches: &mut [ShmAttach; MAX_ATTACH]) -> i64 {
+pub unsafe fn shmdt(addr: u64, attaches: &mut [ShmAttach; MAX_ATTACH], cr3: u64) -> i64 {
     let segtab = &raw mut SEGTAB;
 
     let slot = match attaches.iter().position(|a| a.active && a.vaddr == addr) {
@@ -177,6 +186,7 @@ pub unsafe fn shmdt(addr: u64, attaches: &mut [ShmAttach; MAX_ATTACH]) -> i64 {
     attaches[slot] = ShmAttach::empty();
 
     if shmid < MAX_SEGMENTS && (*segtab)[shmid].active {
+        unsafe { pa::unmap_range(cr3, addr, addr + (*segtab)[shmid].pages as u64 * PAGE_SIZE); }
         (*segtab)[shmid].refcount = (*segtab)[shmid].refcount.saturating_sub(1);
         // Segments live for the OS lifetime; we don't free on last detach.
     }

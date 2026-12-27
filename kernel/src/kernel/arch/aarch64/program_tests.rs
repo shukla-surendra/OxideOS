@@ -1,7 +1,8 @@
-//! Small programs that show whether running programs works: `make PROGRAM_TESTS=1`.
-//! Each is a few instructions, and either passes and exits with the number that
-//! is expected, or does something forbidden and must be ended for it. They run as
-//! all programs do: the scheduler starts them and gives them their turns.
+//! Programs that show whether running programs works: `make test-arm`.
+//! Those here are a few instructions each, and either pass and exit with the number
+//! that is expected, or do something forbidden and must be ended for it. More, in C,
+//! are in userspace/arm-tests. They run as all programs do: the scheduler starts them
+//! and gives them their turns.
 
 use alloc::{format, string::String, vec, vec::Vec};
 use core::arch::global_asm;
@@ -311,7 +312,13 @@ fn elf(kind: u16, machine: u16) -> Vec<u8> {
     file
 }
 
+/// `(name, ELF file)` of the programs in C.
+const C_PROGRAMS: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/arm_tests.rs"));
+/// The name of a test that is all of them at the same time.
+const C_TOGETHER: &str = "all_c_programs";
+
 fn code(name: &str) -> &'static [u8] {
+    if let Some(program) = C_PROGRAMS.iter().find(|p| p.0 == name) { return program.1; }
     let i = NAMES.iter().position(|n| n.0 == name).expect("no such program");
     unsafe {
         let [start, end] = test_programs[i];
@@ -384,15 +391,16 @@ unsafe fn start(name: &str, number: u64) -> Result<Pid, &'static str> {
 /// Run `count` programs of that name at the same time. Returns the exit code, if
 /// all have the same.
 unsafe fn run_together(name: &str, count: u64) -> Result<i64, &'static str> {
+    let names: Vec<&str> = if name == C_TOGETHER { C_PROGRAMS.iter().map(|p| p.0).collect() } else { vec![name; count as usize] };
     let mut running: Vec<Pid> = vec![];
     let mut result = None;
     unsafe {
         let begin = get_ticks();
-        for n in 1..=count { running.push(start(name, if count > 1 { n } else { 0 })?); }
+        for (n, each) in (1..).zip(names) { running.push(start(each, if count > 1 { n } else { 0 })?); }
         let mut killed = false;
         while !running.is_empty() {
             let passed = get_ticks() - begin;
-            if !killed && passed >= if name == "forever" { 10 } else { 1000 } {
+            if !killed && passed >= if name == "forever" { 10 } else { 3000 } {
                 killed = true;
                 for &pid in &running { scheduler::send_signal(pid, SIGKILL); }
             }
@@ -455,9 +463,11 @@ fn emulated() -> bool {
 /// Run them all. Returns the outcome in words, and whether it is a bad one.
 pub unsafe fn run() -> (String, bool) {
     let mut failed = vec![];
+    let c_programs = C_PROGRAMS.iter().map(|p| (p.0, 0)).chain((!C_PROGRAMS.is_empty()).then_some((C_TOGETHER, 0)));
     let tests: Vec<_> = NAMES.iter().filter(|n| n.0 != "elf_body") // that is only a part of a file
-        .filter(|n| ext2::is_ready() || !FILE_TESTS.contains(&n.0)).collect();
-    for &&(name, expected) in &tests {
+        .filter(|n| ext2::is_ready() || !FILE_TESTS.contains(&n.0))
+        .copied().chain(c_programs).collect();
+    for &(name, expected) in &tests {
         // What the kernel keeps for itself, such as a larger heap, is not lost. It
         // does not grow again when the same is done twice.
         let (mut result, mut lost) = (Ok(0), 0);

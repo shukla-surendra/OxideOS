@@ -57,7 +57,7 @@ make KARCH=aarch64 run     # QEMU virt, Cortex-A72, UEFI (AAVMF)
 
 x86-64 is the mature target. The ARM64 port is **in progress and honest about
 it** — it boots to the full composited desktop with working keyboard, mouse
-and persistent storage, and runs several programs at a time, but the shell and
+and persistent storage, and runs several programs at a time (`make test-arm` checks that), but the shell and
 our other programs are not built for it yet, and it has no network card. Live status table and per-feature
 design docs: **[docs/arm/](docs/arm/README.md)**.
 
@@ -443,6 +443,7 @@ debugfs -w -R "write myfile.txt home/myfile.txt" oxide_ext2.img
 | `make smoke-persist` | Test that files survive a reboot |
 | `make clean-ext2` | Delete the root disk **and the files on it** |
 | `make install-image` | Build 192 MB bootable install image |
+| `make test-arm` | Run the ARM test programs on several emulated machines, and on the CPU of an Apple Silicon Mac |
 | `make vmware` | VM for VMware Fusion on an Apple Silicon Mac: the ARM build, the desktop, without our programs yet |
 | `make vmware-x86` | VM for VMware on an Intel or AMD computer: the full system |
 | `make install-vdi` | Convert install image to VirtualBox VDI |

@@ -1079,6 +1079,7 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
         Syscall::Getcwd        => unsafe { sys_getcwd(runtime, request.arg1, request.arg2) },
         Syscall::Stat          => unsafe { sys_stat(runtime, request.arg1, request.arg2, request.arg3) },
         Syscall::Fstat         => {
+            if let Err(e) = validate_user_range(request.arg2, STAT_SIZE) { return SyscallResult::err(e); }
             let r = runtime.fstat_impl(request.arg1 as i32, request.arg2);
             if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
         }

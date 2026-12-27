@@ -306,7 +306,7 @@ pub unsafe fn self_test() -> Result<(), &'static str> {
             check(may(CODE, UserRead) && !may(CODE, UserWrite), "map: code can be written")?;
             check(!may(DATA + 8192, UserRead), "map: too much")?;
 
-            forked = pa::cow_fork_user_page_table(program, &[]).ok_or("fork: no memory")?;
+            forked = pa::cow_fork_user_page_table(program).ok_or("fork: no memory")?;
             check(!may(DATA, UserWrite) && pa::frame_holds(old) == 2, "fork: page not shared")?;
             check(pa::try_resolve_cow_fault(DATA), "fork: no copy made")?;
             check(may(DATA, UserWrite) && frame(DATA) != Some(old), "fork: not a copy")?;

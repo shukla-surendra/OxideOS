@@ -309,6 +309,7 @@ impl SyscallRuntime for KernelRuntime {
                 && (*sched).tasks[i].parent_pid == parent_pid
                 {
                     if let TaskState::Dead(code) = (*sched).tasks[i].state {
+                        crate::kernel::scheduler::finish_killed(i);
                         (*sched).tasks[i].state   = TaskState::Empty;
                         (*sched).tasks[i].pid     = 0;
                         (*sched).tasks[i].parent_pid = 0;
@@ -456,7 +457,7 @@ impl SyscallRuntime for KernelRuntime {
     fn uname_impl(&mut self, buf_ptr: u64) -> i64 {
         // Linux utsname: 6 fields × 65 bytes each = 390 bytes.
         // Fields: sysname, nodename, release, version, machine, domainname.
-        if buf_ptr == 0 { return -14; } // EFAULT
+        if !usable(buf_ptr, 390) { return EFAULT; }
         let buf = buf_ptr as *mut u8;
         let field = 65usize;
         unsafe {
@@ -482,7 +483,7 @@ impl SyscallRuntime for KernelRuntime {
     }
 
     fn clock_gettime_impl(&mut self, clk_id: u64, tp_ptr: u64) -> i64 {
-        if tp_ptr == 0 { return -14; } // EFAULT
+        if !usable(tp_ptr, 16) { return EFAULT; }
         // PIT ticks (100 Hz) since boot.
         let ticks = unsafe { crate::kernel::timer::get_ticks() };
         // CLOCK_REALTIME (0) and CLOCK_REALTIME_COARSE (5) are wall-clock
@@ -552,6 +553,7 @@ impl SyscallRuntime for KernelRuntime {
     }
 
     unsafe fn connect_impl(&mut self, sfd: u64, addr_ptr: u64, addr_len: usize) -> i64 {
+        if !usable(addr_ptr, addr_len as u64) { return EFAULT; }
         unsafe { crate::kernel::net::socket::sys_connect(raw_socket(sfd), addr_ptr as *const u8, addr_len) }
     }
 
@@ -564,10 +566,12 @@ impl SyscallRuntime for KernelRuntime {
     }
 
     unsafe fn send_impl(&mut self, sfd: u64, buf_ptr: u64, len: usize, flags: u32) -> i64 {
+        if !usable(buf_ptr, len as u64) { return EFAULT; }
         unsafe { crate::kernel::net::socket::sys_send(raw_socket(sfd), buf_ptr as *const u8, len, flags) }
     }
 
     unsafe fn recv_impl(&mut self, sfd: u64, buf_ptr: u64, len: usize, flags: u32) -> i64 {
+        if !usable(buf_ptr, len as u64) { return EFAULT; }
         unsafe { crate::kernel::net::socket::sys_recv(raw_socket(sfd), buf_ptr as *mut u8, len, flags) }
     }
 
@@ -577,6 +581,7 @@ impl SyscallRuntime for KernelRuntime {
 
     unsafe fn sendto_impl(&mut self, sfd: u64, buf_ptr: u64, len: usize, flags: u32,
                           addr_ptr: u64, addr_len: usize) -> i64 {
+        if !usable(buf_ptr, len as u64) || !usable(addr_ptr, addr_len as u64) { return EFAULT; }
         unsafe { crate::kernel::net::socket::sys_sendto(
             raw_socket(sfd), buf_ptr as *const u8, len, flags,
             addr_ptr as *const u8, addr_len,
@@ -585,6 +590,8 @@ impl SyscallRuntime for KernelRuntime {
 
     unsafe fn recvfrom_impl(&mut self, sfd: u64, buf_ptr: u64, len: usize, flags: u32,
                             addr_ptr: u64, addr_len_ptr: u64) -> i64 {
+        let address_ok = (addr_ptr == 0 || usable(addr_ptr, 16)) && (addr_len_ptr == 0 || usable(addr_len_ptr, 4));
+        if !usable(buf_ptr, len as u64) || !address_ok { return EFAULT; }
         unsafe { crate::kernel::net::socket::sys_recvfrom(
             raw_socket(sfd), buf_ptr as *mut u8, len, flags,
             addr_ptr as *mut u8, addr_len_ptr as *mut u32,
@@ -735,12 +742,15 @@ impl SyscallRuntime for KernelRuntime {
     }
 
     fn readv_impl(&mut self, fd: i32, iov_ptr: u64, iovcnt: u32) -> i64 {
+        if iovcnt > 1024 { return -22; } // EINVAL
+        if !usable(iov_ptr, iovcnt as u64 * 16) { return EFAULT; }
         let mut total: i64 = 0;
         for i in 0..iovcnt as u64 {
             let iov_entry = iov_ptr + i * 16;
             let base = unsafe { core::ptr::read_unaligned(iov_entry as *const u64) };
             let len  = unsafe { core::ptr::read_unaligned((iov_entry + 8) as *const u64) };
             if len == 0 { continue; }
+            if !usable(base, len) { return if total > 0 { total } else { EFAULT }; }
             let buf = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, len as usize) };
             // Wait only before the first byte: a wait restarts the whole call.
             let r = if total == 0 { self.fs_read(fd, buf) } else { self.read_now(fd, buf) };
@@ -752,12 +762,15 @@ impl SyscallRuntime for KernelRuntime {
     }
 
     fn writev_impl(&mut self, fd: i32, iov_ptr: u64, iovcnt: u32) -> i64 {
+        if iovcnt > 1024 { return -22; } // EINVAL
+        if !usable(iov_ptr, iovcnt as u64 * 16) { return EFAULT; }
         let mut total: i64 = 0;
         for i in 0..iovcnt as u64 {
             let iov_entry = iov_ptr + i * 16;
             let base = unsafe { core::ptr::read_unaligned(iov_entry as *const u64) };
             let len  = unsafe { core::ptr::read_unaligned((iov_entry + 8) as *const u64) };
             if len == 0 { continue; }
+            if !usable(base, len) { return if total > 0 { total } else { EFAULT }; }
             let buf = unsafe { core::slice::from_raw_parts(base as *const u8, len as usize) };
             // Like write(2): stdout/stderr go to the console unless redirected.
             // Wait only before the first byte: a wait restarts the whole call.
@@ -848,6 +861,7 @@ impl SyscallRuntime for KernelRuntime {
     fn getrlimit_impl(&mut self, resource: u32, rlim_ptr: u64) -> i64 {
         // struct rlimit { rlim_cur: u64, rlim_max: u64 } = 16 bytes
         if rlim_ptr == 0 { return -22; }
+        if !usable(rlim_ptr, 16) { return EFAULT; }
         const RLIM_INF: u64 = u64::MAX;
         let limit = match resource {
             3 => crate::kernel::scheduler::USER_STACK_SIZE,      // RLIMIT_STACK
@@ -871,6 +885,7 @@ impl SyscallRuntime for KernelRuntime {
     fn getrusage_impl(&mut self, _who: i32, buf_ptr: u64) -> i64 {
         // struct rusage is 144 bytes — zero it out
         if buf_ptr == 0 { return -22; }
+        if !usable(buf_ptr, 144) { return EFAULT; }
         unsafe {
             core::ptr::write_bytes(buf_ptr as *mut u8, 0, 144);
         }
@@ -880,6 +895,7 @@ impl SyscallRuntime for KernelRuntime {
     fn sysinfo_impl(&mut self, buf_ptr: u64) -> i64 {
         // struct sysinfo (Linux) = 112 bytes
         if buf_ptr == 0 { return -22; }
+        if !usable(buf_ptr, 112) { return EFAULT; }
         unsafe {
             let (total, free) = crate::kernel::proc::limits::seen();
             core::ptr::write_bytes(buf_ptr as *mut u8, 0, 112);
@@ -998,7 +1014,8 @@ impl SyscallRuntime for KernelRuntime {
 
         let n = nfds as usize;
         if n == 0 { return 0; }
-        if n > 64 || fds_ptr < 0x1000 { return -22; } // EINVAL / EFAULT
+        if n > 64 || fds_ptr < 0x1000 { return -22; } // EINVAL
+        if !usable(fds_ptr, nfds * size_of::<PollFd>() as u64) { return EFAULT; }
 
         let fds = unsafe {
             core::slice::from_raw_parts_mut(fds_ptr as *mut PollFd, n)
@@ -1083,6 +1100,9 @@ impl SyscallRuntime for KernelRuntime {
         use crate::kernel::syscall_core::TIMER_HZ;
 
         if nfds > 1024 { return -22; } // EINVAL
+        // Those below 0x1000 count as none.
+        let sets_ok = [read_ptr, write_ptr].iter().all(|&set| set < 0x1000 || usable(set, FD_SET));
+        if !sets_ok || timeout_ptr >= 0x1000 && !usable(timeout_ptr, 16) { return EFAULT; }
 
         // Parse struct timeval { tv_sec: i64, tv_usec: i64 }
         let timeout_ms: i64 = if timeout_ptr == 0 {
@@ -1251,8 +1271,9 @@ impl SyscallRuntime for KernelRuntime {
             use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
             let sched = &raw mut SCHED;
             let idx   = CURRENT_PROC_IDX;
+            let cr3   = (*sched).tasks[idx].cr3;
             let att   = &raw mut (*sched).tasks[idx].shm_attaches;
-            crate::kernel::shm::shmdt(addr, &mut *att)
+            crate::kernel::shm::shmdt(addr, &mut *att, cr3)
         }
     }
 
@@ -1529,10 +1550,21 @@ fn read_from_fdset(ptr: u64, n: usize) -> [u64; 2] {
     unsafe { [*(ptr as *const u64), *((ptr + 8) as *const u64)] }
 }
 
-/// Zero the entire fd_set (128 bytes).
+const EFAULT: i64 = -14;
+
+/// May the running program use these bytes? The kernel must not touch them for it
+/// otherwise.
+fn usable(ptr: u64, len: u64) -> bool {
+    len == 0 || unsafe { crate::kernel::paging_allocator::user_can_access(ptr, len) }
+}
+
+/// Bytes of an fd_set.
+const FD_SET: u64 = 128;
+
+/// Zero the entire fd_set.
 fn clear_fdset(ptr: u64) {
     if ptr == 0 || ptr < 0x1000 { return; }
-    unsafe { core::ptr::write_bytes(ptr as *mut u8, 0, 128); }
+    unsafe { core::ptr::write_bytes(ptr as *mut u8, 0, FD_SET as usize); }
 }
 
 /// Set a single bit in an fd_set.

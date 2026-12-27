@@ -15,7 +15,7 @@ pub const SIG_DFL: u64 = 0;
 pub const SIG_IGN: u64 = 1;
 
 const SIGKILL: u8 = 9;
-const SIGSEGV: u8 = 11;
+pub const SIGSEGV: u8 = 11;
 const SIGSTOP: u8 = 19;
 
 /// They can be neither blocked nor handled.

@@ -7,6 +7,25 @@ fn main() {
     encode_wallpaper();
     probe_optional_binaries();
     if arch == "x86_64" { extract_limine_bios_stages(); }
+    if std::env::var_os("CARGO_FEATURE_PROGRAM_TESTS").is_some() { embed_arm_tests(); }
+}
+
+/// List the C test programs that `make -C userspace arm-tests` has built, as
+/// `(name, bytes)`. Without them the kernel tests only what it has itself;
+/// tools/test-arm.py notices.
+fn embed_arm_tests() {
+    let dir = "../userspace/bin/arm-tests";
+    println!("cargo:rerun-if-changed={dir}");
+    let mut files: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|f| f.path())
+        .filter(|f| f.extension().is_some_and(|e| e == "elf")).collect();
+    files.sort();
+    if files.is_empty() { println!("cargo:warning=no C test programs: run `make -C userspace arm-tests`"); }
+    let list: String = files.iter().map(|f| {
+        let path = f.canonicalize().expect("a test program");
+        println!("cargo:rerun-if-changed={}", path.display());
+        format!("({:?}, include_bytes!({path:?})),", f.file_stem().unwrap().to_str().unwrap())
+    }).collect();
+    std::fs::write(format!("{}/arm_tests.rs", std::env::var("OUT_DIR").unwrap()), format!("&[{list}]")).expect("cannot write arm_tests.rs");
 }
 
 /// Limine ships its hard-disk BIOS boot code only as a C array. Turn it back
