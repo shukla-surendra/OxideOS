@@ -4,9 +4,11 @@
 //! SP_EL0, current EL with SP_ELx, lower EL AArch64, lower EL AArch32), each
 //! with Synchronous / IRQ / FIQ / SError entries.
 //!
-//! Bring-up policy: every exception funnels into one Rust handler that dumps
-//! ESR/ELR/FAR to the PL011 and parks the CPU.  IRQ dispatch arrives with the
-//! GIC in the next port step.
+//! Every exception saves all registers in a `Frame` on the kernel's stack, calls
+//! `aarch64_exception` and puts back what is in the frame then. As `ELR` and
+//! `SPSR` are part of it, an exception inside the handling of another is fine.
+//! Those that the kernel does not expect are written to the serial port and stop
+//! the CPU.
 
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -15,62 +17,52 @@ use super::gic;
 use super::serial::SERIAL_PORT;
 use crate::kernel::arch::cpu;
 
+/// The registers at an exception. The entry code knows this layout.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Frame {
+    /// x0 to x30.
+    pub x:      [u64; 31],
+    /// The stack pointer of programs.
+    pub sp_el0: u64,
+    /// Where to go on, and the state of the CPU there.
+    pub elr:    u64,
+    pub spsr:   u64,
+    /// What happened, and the address it was about.
+    pub esr:    u64,
+    pub far:    u64,
+}
+const _: () = assert!(size_of::<Frame>() == 288);
+
 global_asm!(
     r#"
+    // Has the kernel's stack overflowed? One bit of the address says so (see
+    // cpu_setup.rs), but no register is free to look at it. So put x0 in sp:
+    //   sp = sp + x0;  x0 = sp - x0 (the old sp);  and later back.
     .macro OXIDE_VECTOR idx
     .balign 0x80
-        mov     x0, #\idx
+        sub     sp, sp, #288
+        add     sp, sp, x0
+        sub     x0, sp, x0
+        tbz     x0, #{stack_bit}, 1f
+        sub     x0, sp, x0
+        sub     sp, sp, x0
+        stp     x0, x1, [sp, #0]
+        mov     x1, #\idx
         b       aarch64_exception_entry
-    .endm
-
-    // IRQ slots differ from every other vector: they must *return*.
-    .macro OXIDE_IRQ_VECTOR
-    .balign 0x80
-        b       aarch64_irq_entry
+1:      b       aarch64_stack_overflow
     .endm
 
     .section .text
     .balign 0x800
-    .global aarch64_vector_table
 aarch64_vector_table:
-    OXIDE_VECTOR 0      // Current EL, SP_EL0: Synchronous
-    OXIDE_IRQ_VECTOR    // Current EL, SP_EL0: IRQ  ← the live one (Limine
-                        //   enters with SPSel=0, so this is the slot that fires)
-    OXIDE_VECTOR 2      // Current EL, SP_EL0: FIQ
-    OXIDE_VECTOR 3      // Current EL, SP_EL0: SError
-    OXIDE_VECTOR 4      // Current EL, SP_ELx: Synchronous
-    OXIDE_IRQ_VECTOR    // Current EL, SP_ELx: IRQ  (once anything runs on SP_EL1)
-    OXIDE_VECTOR 6      // Current EL, SP_ELx: FIQ
-    OXIDE_VECTOR 7      // Current EL, SP_ELx: SError
-    OXIDE_VECTOR 8      // Lower EL, AArch64: Synchronous
-    OXIDE_VECTOR 9      // Lower EL, AArch64: IRQ
-    OXIDE_VECTOR 10     // Lower EL, AArch64: FIQ
-    OXIDE_VECTOR 11     // Lower EL, AArch64: SError
-    OXIDE_VECTOR 12     // Lower EL, AArch32: Synchronous
-    OXIDE_VECTOR 13     // Lower EL, AArch32: IRQ
-    OXIDE_VECTOR 14     // Lower EL, AArch32: FIQ
-    OXIDE_VECTOR 15     // Lower EL, AArch32: SError
+    // Kernel on SP_EL0 (not used), kernel, program, 32-bit program;
+    // each: synchronous, IRQ, FIQ, SError
+    .irp idx, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+    OXIDE_VECTOR \idx
+    .endr
 
-    // Handlers never return during bring-up, so no frame save/restore yet.
 aarch64_exception_entry:
-        mrs     x1, esr_el1
-        mrs     x2, elr_el1
-        mrs     x3, far_el1
-        b       aarch64_exception_handler
-
-    // IRQ path — the one exception entry that returns, so it must leave the
-    // interrupted context byte-identical.  The Rust handler follows AAPCS64
-    // and preserves x19-x28 itself, so only the caller-saved set needs saving:
-    // x0-x18 plus the frame pointer and link register.  22 slots keeps SP
-    // 16-byte aligned.
-    //
-    // ELR_EL1/SPSR_EL1 are deliberately not saved: `eret` consumes the values
-    // the CPU wrote on entry, and DAIF.I stays masked for the whole handler,
-    // so nothing can nest and overwrite them.  B4 (scheduler context switch)
-    // is what turns this into a full trap frame.
-aarch64_irq_entry:
-        sub     sp, sp, #176
-        stp     x0,  x1,  [sp, #0]
         stp     x2,  x3,  [sp, #16]
         stp     x4,  x5,  [sp, #32]
         stp     x6,  x7,  [sp, #48]
@@ -79,11 +71,28 @@ aarch64_irq_entry:
         stp     x12, x13, [sp, #96]
         stp     x14, x15, [sp, #112]
         stp     x16, x17, [sp, #128]
-        stp     x18, x29, [sp, #144]
-        str     x30,      [sp, #160]
+        stp     x18, x19, [sp, #144]
+        stp     x20, x21, [sp, #160]
+        stp     x22, x23, [sp, #176]
+        stp     x24, x25, [sp, #192]
+        stp     x26, x27, [sp, #208]
+        stp     x28, x29, [sp, #224]
+        mrs     x2, sp_el0
+        stp     x30, x2,  [sp, #240]
+        mrs     x2, elr_el1
+        mrs     x3, spsr_el1
+        stp     x2,  x3,  [sp, #256]
+        mrs     x2, esr_el1
+        mrs     x3, far_el1
+        stp     x2,  x3,  [sp, #272]
+        mov     x0, sp
+        bl      aarch64_exception
 
-        bl      aarch64_irq_handler
-
+        ldp     x2,  x3,  [sp, #256]
+        msr     elr_el1, x2
+        msr     spsr_el1, x3
+        ldp     x30, x2,  [sp, #240]
+        msr     sp_el0, x2
         ldp     x0,  x1,  [sp, #0]
         ldp     x2,  x3,  [sp, #16]
         ldp     x4,  x5,  [sp, #32]
@@ -93,43 +102,80 @@ aarch64_irq_entry:
         ldp     x12, x13, [sp, #96]
         ldp     x14, x15, [sp, #112]
         ldp     x16, x17, [sp, #128]
-        ldp     x18, x29, [sp, #144]
-        ldr     x30,      [sp, #160]
-        add     sp, sp, #176
+        ldp     x18, x19, [sp, #144]
+        ldp     x20, x21, [sp, #160]
+        ldp     x22, x23, [sp, #176]
+        ldp     x24, x25, [sp, #192]
+        ldp     x26, x27, [sp, #208]
+        ldp     x28, x29, [sp, #224]
+        add     sp, sp, #288
         eret
 
-    // Limine enters the kernel with SPSel=0 (running on SP_EL0), so exceptions
-    // taken through the SP_EL0 vectors pivot onto SP_EL1 — which the bootloader
-    // leaves uninitialised.  Point SP_EL1 at a dedicated exception stack so the
-    // handler prologue doesn't itself fault (observed as a nested data abort
-    // at the first `stp` during bring-up).
+    // x0 is the stack pointer. Nothing returns from here, so all the others are free.
+aarch64_stack_overflow:
+        adrp    x1, overflow_stack_top
+        add     x1, x1, :lo12:overflow_stack_top
+        mov     sp, x1
+        mrs     x1, elr_el1
+        b       aarch64_report_overflow
+
     .section .bss
     .balign 16
-oxide_exception_stack:
-    .skip 0x4000
-oxide_exception_stack_top:
+    .skip   0x4000
+overflow_stack_top:
 
     .section .text
-    .global aarch64_install_vectors
 aarch64_install_vectors:
         adrp    x0, aarch64_vector_table
         add     x0, x0, :lo12:aarch64_vector_table
         msr     vbar_el1, x0
-        adrp    x1, oxide_exception_stack_top
-        add     x1, x1, :lo12:oxide_exception_stack_top
-        mrs     x2, spsel
-        cbnz    x2, 1f          // already on SP_EL1 — don't clobber the live stack
-        msr     spsel, #1
-        mov     sp, x1
-        msr     spsel, #0
-1:
         isb
         ret
-    "#
+
+    // Fill the registers, cause an exception, and see whether all came back.
+    // Returns 0 if so.
+aarch64_check_registers:
+        stp     x29, x30, [sp, #-96]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
+    .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30
+        mov     x\n, #(0x1100 + \n)
+    .endr
+        msr     nzcv, x0            // no flag set
+        cmp     xzr, xzr            // now Z and C are
+        brk     #{check}
+        sub     x0, x0, #0x1000     // leaves the flags alone
+        sub     x0, x0, #0x100
+        cinc    x0, x0, ne
+    .irp n, 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30
+        sub     x\n, x\n, #0x1000
+        sub     x\n, x\n, #(0x100 + \n)
+        cmp     x\n, #0
+        cinc    x0, x0, ne
+    .endr
+        ldp     x19, x20, [sp, #16]
+        ldp     x21, x22, [sp, #32]
+        ldp     x23, x24, [sp, #48]
+        ldp     x25, x26, [sp, #64]
+        ldp     x27, x28, [sp, #80]
+        ldp     x29, x30, [sp], #96
+        ret
+    "#,
+    stack_bit = const super::cpu_setup::STACK_BIT,
+    check = const CHECK_OUTER,
 );
+
+/// The numbers of the `brk` instructions that `self_test` uses.
+const CHECK_OUTER: u16 = 0x0C5;
+const CHECK_INNER: u16 = 0x0C6;
+static INNER_SEEN: AtomicU64 = AtomicU64::new(0);
 
 unsafe extern "C" {
     fn aarch64_install_vectors();
+    fn aarch64_check_registers() -> u64;
 }
 
 /// Point VBAR_EL1 at our vector table.
@@ -153,30 +199,47 @@ const VECTOR_NAMES: [&str; 16] = [
     "Sync (EL0, A32)",    "IRQ (EL0, A32)",    "FIQ (EL0, A32)",    "SError (EL0, A32)",
 ];
 
-/// Full-width 16-digit hex, e.g. `0x00000DEADBEEF000`.
-pub unsafe fn write_hex64(value: u64) {
-    unsafe {
-        SERIAL_PORT.write_str("0x");
-        for shift in (0..16).rev() {
-            let digit = ((value >> (shift * 4)) & 0xF) as u8;
-            SERIAL_PORT.write_byte(if digit < 10 { b'0' + digit } else { b'A' + (digit - 10) });
-        }
-    }
-}
-
 /// Interrupts seen since boot that no handler claimed, by INTID.  A rising
 /// count here means something was enabled in the GIC without being wired up.
 static SPURIOUS_COUNT: AtomicU64 = AtomicU64::new(0);
 static UNHANDLED_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// Called from `aarch64_irq_entry` with interrupts masked.
-///
-/// Claim → dispatch → EOI is the GIC's required order; skipping the EOI leaves
-/// the interrupt at "active" forever and the CPU never sees another one at the
-/// same or lower priority, which presents as "the first tick works and then
-/// everything stops".
+/// Every exception comes here, with interrupts masked. What is in the frame when
+/// this returns is what the CPU goes on with.
 #[unsafe(no_mangle)]
-extern "C" fn aarch64_irq_handler() {
+extern "C" fn aarch64_exception(frame: &mut Frame, vector: u64) {
+    const IRQ: u64 = 1;
+    const CLASS_BRK: u64 = 0x3C;
+    if vector & 3 == IRQ { return irq(); }
+    if vector == 4 && frame.esr >> 26 == CLASS_BRK {
+        match frame.esr as u16 {
+            CHECK_OUTER => {
+                // One inside: it must not spoil the state of this one.
+                unsafe { asm!("brk #{}", const CHECK_INNER); }
+                frame.elr += 4;
+                return;
+            }
+            CHECK_INNER => {
+                INNER_SEEN.fetch_add(1, Ordering::Relaxed);
+                frame.elr += 4;
+                return;
+            }
+            _ => {}
+        }
+    }
+    unexpected(frame, vector)
+}
+
+/// Check at boot that an exception, with another inside, changes no register.
+pub fn self_test() -> bool {
+    let changed = unsafe { aarch64_check_registers() };
+    changed == 0 && INNER_SEEN.load(Ordering::Relaxed) == 1
+}
+
+/// Claim, handle, report as done: the order that the interrupt controller wants.
+/// Without the last there is never another one: "the first tick works and then
+/// everything stops".
+fn irq() {
     unsafe {
         let iar = gic::acknowledge();
         let intid = gic::intid_of(iar);
@@ -207,20 +270,30 @@ pub fn irq_anomaly_counts() -> (u64, u64) {
     )
 }
 
-#[unsafe(no_mangle)]
-extern "C" fn aarch64_exception_handler(vector: u64, esr: u64, elr: u64, far: u64) -> ! {
+fn unexpected(frame: &Frame, vector: u64) -> ! {
+    // The kernel's stack goes on right above the frame.
+    let kernel_sp = frame as *const Frame as u64 + size_of::<Frame>() as u64;
     unsafe {
-        SERIAL_PORT.write_str("\n!!! EL1 EXCEPTION: ");
+        SERIAL_PORT.write_str("\n!!! EXCEPTION: ");
         SERIAL_PORT.write_str(VECTOR_NAMES[(vector & 0xF) as usize]);
-        SERIAL_PORT.write_str("\n  ESR_EL1: ");
-        write_hex64(esr);
-        SERIAL_PORT.write_str("  (EC=");
-        SERIAL_PORT.write_hex(((esr >> 26) & 0x3F) as u32);
-        SERIAL_PORT.write_str(")\n  ELR_EL1: ");
-        write_hex64(elr);
-        SERIAL_PORT.write_str("\n  FAR_EL1: ");
-        write_hex64(far);
+        SERIAL_PORT.write_fmt(format_args!("  (class {:#x})\n", frame.esr >> 26));
+        for (name, value) in [("ESR ", frame.esr), ("ELR ", frame.elr), ("FAR ", frame.far), ("SPSR", frame.spsr),
+                              ("SP  ", kernel_sp), ("SP_EL0", frame.sp_el0)] {
+            SERIAL_PORT.write_fmt(format_args!("  {name} {value:#018x}\n"));
+        }
+        for (i, value) in frame.x.iter().enumerate() {
+            SERIAL_PORT.write_fmt(format_args!("  x{i:<2} {value:#018x}{}", if i % 3 == 2 { "\n" } else { "" }));
+        }
         SERIAL_PORT.write_str("\nCPU parked.\n");
+    }
+    cpu::halt_forever()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn aarch64_report_overflow(sp: u64, elr: u64) -> ! {
+    unsafe {
+        SERIAL_PORT.write_fmt(format_args!(
+            "\n!!! The kernel's stack has overflowed: sp {sp:#x}, at {elr:#x}\nCPU parked.\n"));
     }
     cpu::halt_forever()
 }

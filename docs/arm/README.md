@@ -66,7 +66,8 @@ make KARCH=aarch64 run   # qemu-system-aarch64 -M virt, AAVMF firmware
 make disk
 ```
 
-The Rust toolchain file already carries the `aarch64-unknown-none` target;
+The Rust toolchain file carries the `aarch64-unknown-none-softfloat` target (the
+kernel must not use the vector registers of programs);
 `kernel/linker-aarch64.ld` and the Makefile `KARCH` plumbing existed from
 the Limine template and are used as-is.
 

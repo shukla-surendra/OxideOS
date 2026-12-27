@@ -96,9 +96,11 @@ use kernel::interrupts;
 use limine::BaseRevision;
 use limine::request::{
     FramebufferRequest, MemoryMapRequest, RsdpRequest,
-    HhdmRequest, ExecutableFileRequest, StackSizeRequest,
+    HhdmRequest, ExecutableFileRequest,
     RequestsEndMarker, RequestsStartMarker,
 };
+#[cfg(target_arch = "x86_64")]
+use limine::request::StackSizeRequest;
 
 // ── Limine boot protocol requests ─────────────────────────────────────────────
 // Must stay in the crate root so the linker can place them in .requests sections.
@@ -137,8 +139,10 @@ pub static RSDP_REQUEST: RsdpRequest = RsdpRequest::new();
 /// start menu went deeper than that and overflowed into the page tables
 /// Limine places directly below the stack, unmapping random kernel pages
 /// (a "Non-present" #PF in memcpy a few frames later).
+#[cfg(target_arch = "x86_64")]
 const BOOT_STACK_SIZE: u64 = 1024 * 1024;
 
+#[cfg(target_arch = "x86_64")] // ARM has a stack of its own, see cpu_setup.rs
 #[used] #[unsafe(link_section = ".requests")]
 static STACK_SIZE_REQUEST: StackSizeRequest = StackSizeRequest::new().with_size(BOOT_STACK_SIZE);
 
@@ -295,8 +299,11 @@ unsafe extern "C" fn kmain() -> ! {
     // an interrupt already pending, which would fire the moment IRQs unmask.
     unsafe {
         kernel::arch::aarch64::timer::mask();
+        kernel::arch::aarch64::cpu_setup::init();
         exceptions::init();
-        SERIAL_PORT.write_str("✓ EL1 exception vectors installed\n");
+        SERIAL_PORT.write_str(if exceptions::self_test() {
+            "✓ Exceptions: vectors installed, registers survive\n"
+        } else { "✗ Exceptions: a register was changed\n" });
     }
 
     // ── Stage 3: Heap ──────────────────────────────────────────────────────

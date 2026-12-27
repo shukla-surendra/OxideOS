@@ -122,7 +122,7 @@ jobs:
       - name: Install Rust nightly
         uses: dtolnay/rust-toolchain@nightly
         with:
-          targets: aarch64-unknown-none
+          targets: aarch64-unknown-none-softfloat
           components: rust-src
 
       - name: Cache Rust build
@@ -140,13 +140,13 @@ jobs:
         run: |
           cd kernel
           RUSTFLAGS="-C relocation-model=static" \
-            cargo +nightly build --release --target aarch64-unknown-none
+            cargo +nightly build --release --target aarch64-unknown-none-softfloat
 
       - name: Build kernel (aarch64, headless GUI=0)
         run: |
           cd kernel
           RUSTFLAGS="-C relocation-model=static" \
-            cargo +nightly build --release --no-default-features --target aarch64-unknown-none
+            cargo +nightly build --release --no-default-features --target aarch64-unknown-none-softfloat
 
   # DISABLED. Rolling releases are paused while the build is being stabilised — a
   # green `build` job is the gate for turning this back on, since this job would
