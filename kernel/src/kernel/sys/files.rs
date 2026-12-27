@@ -58,13 +58,13 @@ fn dir(fd: u64) -> Dir { if fd as i32 == -100 { None } else { Some(fd as i32) } 
 ///
 /// Must run in the calling program's address space.
 pub unsafe fn call(c: &TaskContext) -> Option<i64> {
-    let (a, b, d, e, f) = (c.rdi, c.rsi, c.rdx, c.r10, c.r8);
+    let (a, b, d, e, f) = (c.arg(0), c.arg(1), c.arg(2), c.arg(3), c.arg(4));
     let path = |ptr: u64| unsafe { user_string(ptr) };
     let nofollow = |flags: u64| flags & AT_SYMLINK_NOFOLLOW == 0;
     macro_rules! with { ($ptr:expr, |$p:ident| $body:expr) => {
         match path($ptr) { Some($p) => $body, None => EFAULT }
     } }
-    let result = match c.rax {
+    let result = match c.call_number() {
         2   => with!(a, |p| open_at(None, p, b as u32, d as u32)),
         85  => with!(a, |p| open_at(None, p, O_CREAT | O_WRONLY | O_TRUNC, b as u32)), // creat
         95  => set_umask(a as u32),

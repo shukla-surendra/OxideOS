@@ -12,17 +12,17 @@ const EFAULT: i64 = -14;
 
 /// Make the call `c` asks for. `None`: it is not one of these.
 pub unsafe fn call(c: &TaskContext) -> Option<i64> {
-    let (a, b, d) = (c.rdi, c.rsi, c.rdx);
+    let (a, b, d) = (c.arg(0), c.arg(1), c.arg(2));
     let store = |r: Result<(), i64>| r.err().unwrap_or(0);
-    if let Some(result) = container::user_call(c.rax, a, b, d) { return Some(result); }
-    Some(unsafe { match c.rax {
+    if let Some(result) = container::user_call(c.call_number(), a, b, d) { return Some(result); }
+    Some(unsafe { match c.call_number() {
         // getresuid, getresgid: real, effective, saved
         118 => store([a, b, d].into_iter().try_for_each(|p| put(p, container::ids().0))),
         120 => store([a, b, d].into_iter().try_for_each(|p| put(p, container::ids().1))),
         157 => control(a, b),
         // getsid; the console's session goes by the number of the first process
         124 => crate::kernel::scheduler::session_of(a as i32).map_or(-3, |s| s.max(1) as i64),
-        247 => super::syscall::linux_waitid(a, b as i32, d, c.r10),
+        247 => super::syscall::linux_waitid(a, b as i32, d, c.arg(3)),
         // clock_getres: time comes in ticks of the timer
         229 => if b == 0 { 0 } else { store(put(b, [0i64, 10_000_000])) },
         // readahead, fadvise, mlock and its relatives, ioprio_set, ioprio_get

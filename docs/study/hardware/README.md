@@ -15,7 +15,7 @@ line-level references to the source code.
 | ATA / IDE — Disk Controller | `drivers/ata.rs` | [ata_ide.md](ata_ide.md) |
 | PCI Bus — Device Discovery | `drivers/net/pci.rs` | [pci_bus.md](pci_bus.md) |
 | RTL8139 — Ethernet NIC | `drivers/net/rtl8139.rs` | [rtl8139.md](rtl8139.md) |
-| ACPI — Power Management / Shutdown | `drivers/shutdown.rs` | [acpi_shutdown.md](acpi_shutdown.md) |
+| ACPI — Power Management / Shutdown | `arch/x86_64/power.rs` | [acpi_shutdown.md](acpi_shutdown.md) |
 
 ## Modern hardware, compared
 

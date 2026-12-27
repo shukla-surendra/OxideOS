@@ -2,15 +2,14 @@
 pub mod scheduler;
 pub mod elf_loader;
 pub mod image;
-pub mod user_mode;
-pub mod fpu;
 #[cfg(target_arch = "x86_64")]
+pub mod user_mode;
 pub mod signals;
 pub mod mmap;
 pub mod vm;
+#[cfg_attr(target_arch = "aarch64", path = "programs_arm.rs")]
 pub mod programs;
 pub mod env;
-#[cfg(target_arch = "x86_64")]
 pub mod container;
 pub mod limits;
 pub mod tty;

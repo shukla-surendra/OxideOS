@@ -7,11 +7,11 @@
 //!   keyboard — keyboard decode pipeline (cross-arch) + 8042 PS/2 front end (x86)
 //!   mouse    — PS/2 mouse packet decoder + cursor state (cross-arch)
 //!   ata      — ATA/IDE disk controller
-//!   shutdown — ACPI power management
+//!   shutdown — ending programs before the machine is switched off
 //!   net/     — network subsystem (PCI, NIC drivers, IP stack)
 //!
-//! Everything except `keyboard` and `mouse` is built on x86_64 only; the aarch64 port
-//! supplies its own serial/timer/rtc/shutdown in `arch/aarch64/` and feeds
+//! serial, pic, timer, rtc, ata and the network cards are built on x86_64 only; the
+//! aarch64 port has its own in `arch/aarch64/` (none for the network yet) and feeds
 //! the shared keyboard decoder from virtio-input.
 
 #[cfg(target_arch = "x86_64")]
@@ -26,9 +26,6 @@ pub mod keyboard;
 pub mod mouse;
 #[cfg(target_arch = "x86_64")]
 pub mod ata;
-#[cfg(target_arch = "x86_64")]
 pub mod disk_store;
-#[cfg(target_arch = "x86_64")]
 pub mod shutdown;
-#[cfg(target_arch = "x86_64")]
 pub mod net;

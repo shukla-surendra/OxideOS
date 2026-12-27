@@ -1,6 +1,6 @@
 # 06 — Plan: running a first program on ARM
 
-Status: **parts 1 to 3 are done**, the rest is a plan (B2, B4 and B5 in [docs/plan.md](../plan.md)).
+Status: **parts 1 to 4 are done**, the rest is a plan (B2, B4 and B5 in [docs/plan.md](../plan.md)).
 
 **Goal:** programs run in VMware Fusion on an Apple Silicon Mac, each with memory
 of its own, several at a time, with working system calls. x86 keeps working.
@@ -19,25 +19,12 @@ shutdown) must be finished and committed first, or the two will collide.
 - The kernel's half is mapped by Limine's page tables, to which we add the heap. The
   programs' half is ours, and empty.
 - `mem` is shared by both CPUs.
-- `fs`, `proc`, `ipc` and `sys` are compiled for x86 only. `stubs.rs` stands
-  in for them; its `spawn` always fails.
-- Test programs run, one at a time. Files with programs can't be started yet.
+- `fs`, `proc`, `ipc` and `sys` are shared, too. Only windows of programs, the
+  installer, the network cards and the entry for calls of Linux programs are x86 only.
+- Many programs run at a time, also from files: `run /path` in the desktop's terminal.
+  None of ours are built for ARM yet.
 - Exceptions save all registers and can return. One of the kernel that it does not
   expect stops the CPU, after writing out the registers.
-- Little of the shared code names x86 directly. Lines with `asm!` / with x86 registers:
-
-| File | `asm!` | Registers |
-|---|---|---|
-| `proc/user_mode.rs` | 7 | 2, and the entry code |
-| `proc/signals.rs` | 3 | 35 |
-| `proc/scheduler.rs` | 1 | 16 |
-| `sys/syscall_handler.rs` | 3 | 22, and the entry code |
-| `sys/syscall.rs` | 7 | 5 |
-| `sys/linux.rs`, `process.rs`, `files.rs` | 0 | 15 |
-| `proc/fpu.rs` | 2 | 0 |
-
-`fs`, `ipc`, `proc/vm.rs` and `proc/mmap.rs` have none, but `vm.rs` relies on how x86
-page tables behave (see part 5).
 
 ## Decisions
 
@@ -148,11 +135,8 @@ as before (5.0 ms, `-accel hvf`).
 - **Programs could run the kernel's code.** Limine maps it so that programs can't read
   it, but on ARM that does not stop them from running it. `page_table::init` closes the
   kernel's half at the top level (`UXNTable`, `APTable`).
-- Until part 4, `stubs.rs` answers four calls (write, yield, get the number of the
-  process, exit), and nothing stops a program that never makes one.
-- System calls run with interrupts masked. Part 4 must decide where to allow them.
 
-`make KARCH=aarch64 PROGRAM_TESTS=1 run-aarch64-native` runs 20 small programs once the
+`make KARCH=aarch64 PROGRAM_TESTS=1 run-aarch64-native` runs small programs (33 since part 4) once the
 desktop is there, and shows the outcome as a notification, so that it can be seen in
 VMware, too. They print, use bad pointers, touch memory of the kernel, run code where
 none may be, use instructions of the kernel, compare all registers after 50 ms of
@@ -168,32 +152,57 @@ any `svc` accepted.
 **Does the approach hold?** Yes. Entering, leaving and waiting work as on x86, with the
 same functions, and the scheduler needed no change of its logic.
 
-## Part 4 — Many programs
+## Part 4 — Many programs (done)
 
-- Compile `fs`, `proc`, `ipc` and `sys` for ARM and remove their stand-ins from
-  `stubs.rs`. This is the largest part: they depend on each other, so they have to
-  come together. The network code comes along without a card.
-- Leave `gui/` (windows of programs), `installer` and the network cards on x86.
-- `elf_loader.rs` accepts ARM programs (machine 183) on ARM. The addresses that
-  programs are given now fit ARM, too.
-- The timer interrupt takes the CPU away from a program: tell the interrupt
-  controller first, then switch. In the other order there is never another tick.
-- Save per program: the 32 vector registers with `FPCR` and `FPSR` (528 bytes, not
-  512), and `TPIDR_EL0`. Programs change `TPIDR_EL0` without a system call, so it is
-  read each time a program stops.
-- `signals.rs`: enough to compile and to end programs. Handlers can wait.
+| What differs | x86 | ARM |
+|---|---|---|
+| Vector registers of programs | `x86_64/fpu.rs` | `aarch64/fpu.rs`: 32 registers, `FPCR`, `FPSR` |
+| Thread pointer: `set_segment_bases`, `thread_base` | `proc/user_mode.rs` | `aarch64/user_mode.rs` |
+| Stack of a signal handler; signal for an error | `x86_64/signal_frame.rs` | `aarch64/signal_frame.rs` |
+| Switching off | `x86_64/power.rs` | `psci.rs` |
+| Network card | `net/card.rs` | `net/no_card.rs` |
+| Programs in the kernel | `proc/programs.rs` | `proc/programs_arm.rs`: none |
 
-**Done when** two programs that never give up the CPU both make progress, with
-different values in their vector registers and `TPIDR_EL0`, which never mix.
+- Shared code names no registers any more: a system call has `call_number()` and
+  `arg(n)`.
+- **The timer takes the CPU away from a program** after two ticks. The interrupt
+  controller is told first, then `scheduler::preempt` switches.
+- `TPIDR_EL0` is read each time a program stops, and at `fork` and `clone`: programs
+  change it without a system call.
+- `code_written` is called wherever a program is loaded.
+- System calls run with interrupts masked, as on x86.
+- **An error of the kernel on a program's memory** ends the program, for example when it
+  asks to read into memory that it can't write.
+- Setting a handler for a signal fails with "no such call"; ignoring one works.
+- Programs on this machine can talk to each other over the network; there is no card.
+- Switching off asks programs to end first, as on x86.
+
+**Not before part 5:** memory that is given out at its first use (`mmap`, `brk`, a stack
+of over 64 KB), and writing after `fork`. A program that does so is ended.
+
+Found on the way, in shared code: a program that waits for a message (`msgrcv_wait`) was
+given it at its address, but in the kernel's address space; the order of a message's
+fields was up to the compiler; and programs with a part that has nothing in the file,
+which the ARM compiler makes of `.bss`, were refused.
+
+**Checked:** 33 test programs on the four machines, in QEMU with the desktop and without.
+Four that never give up the CPU run at the same time, each with its own values in all
+vector registers, `FPCR` and `TPIDR_EL0`; one that never ends is ended from outside.
+Also: files, pipes, sleeping, threads, `fork`, `exec` of ELF files, signals and messages.
+A C program with floating point runs from a disk. The x86 suites pass. Mistakes put in on
+purpose were found, but for one: without invalidating the instruction cache all tests
+still pass on this Mac.
 
 ## Part 5 — Memory on demand, and fork
 
 - A page fault leads to `vm::fault_in` or `try_resolve_cow_fault`, by the reason in
-  `ESR_EL1`. Faults of the kernel on a program's memory count as well.
+  `ESR_EL1`. Faults of the kernel on a program's memory count as well; so far
+  they end the program.
 - **"Written" pages** are ready (part 2): the first write to a shared page is a fault,
   and `try_resolve_cow_fault` lets it go on.
 - **New program code:** after the kernel has written instructions to memory, it must
-  call `page_table::code_written`, which is there for ARM. x86 needs nothing. Places: program loading, `fault_in` and `mprotect` for executable pages.
+  call `page_table::code_written`. Loading does; still to do: `fault_in` and
+  `mprotect` for executable pages.
 
 **Done when** the test program passes: `mmap`, `brk`, fork with both sides writing,
 a shared file mapping that reaches the disk, 60 processes that fork and wait.
@@ -226,7 +235,7 @@ code that fails on the Mac**.
 | Trap | What it looks like | Answer |
 |---|---|---|
 | `PAN`: newer CPUs stop the kernel from touching programs' memory | Works on the Cortex-A72, fails on the Mac at the first system call with a pointer | Done in part 1 |
-| No cache maintenance after loading code | Random illegal instructions, only on real CPUs | Part 5 |
+| No cache maintenance after loading code | Random illegal instructions, only on real CPUs | Done for loading; the rest in part 5 |
 | `AF` not set in an entry | Endless faults on a page that is there | Done in part 2 |
 | An exception inside an exception overwrites `ELR` and `SPSR` | Returns to a wrong place, seldom | Done in part 1 |
 | No barrier after changing a page table | Seldom, only on real CPUs | Done in part 2: `page_table::flush` and `installed` |
@@ -239,7 +248,7 @@ code that fails on the Mac**.
 | 1 Ground work (done) | Small | No |
 | 2 Memory (done) | Large | **Yes** |
 | 3 One program (done) | Medium | A little (`TaskContext`) |
-| 4 Many programs | Large | **Yes** |
+| 4 Many programs (done) | Large | **Yes** |
 | 5 On demand, fork | Medium | A little |
 | 6 Tests, VMware | Small | No |
 

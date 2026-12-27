@@ -1,7 +1,12 @@
 //! Random bytes for programs (`getrandom`), from the processor's own generator.
 
+/// Few ARM processors have a generator (RNDR), so there is no source yet.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn fill(_buf: &mut [u8]) -> bool { false }
+
 /// Fill `buf`. False if the processor has no generator (RDRAND) or it fails;
 /// there is no other source here that would be safe for cryptography.
+#[cfg(target_arch = "x86_64")]
 pub fn fill(buf: &mut [u8]) -> bool {
     if core::arch::x86_64::__cpuid(1).ecx & (1 << 30) == 0 { return false; }
     for chunk in buf.chunks_mut(8) {

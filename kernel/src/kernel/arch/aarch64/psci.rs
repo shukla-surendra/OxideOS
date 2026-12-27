@@ -1,4 +1,4 @@
-//! PSCI power control (aarch64 counterpart of drivers/shutdown).
+//! PSCI power control (aarch64 counterpart of x86_64/power).
 //!
 //! QEMU virt without EL2/EL3 exposes PSCI through the HVC conduit.  If the
 //! call somehow returns (or the conduit is wrong and traps), the exception
@@ -25,11 +25,6 @@ fn psci_call(function: u64) {
         );
     }
 }
-
-/// No programs run here that could have something to save.
-pub fn request(restart: bool) { if restart { reboot() } else { poweroff() } }
-pub fn poll() {}
-pub fn is_ending() -> bool { false }
 
 pub fn poweroff() -> ! {
     unsafe { SERIAL_PORT.write_str("PSCI SYSTEM_OFF...\n"); }

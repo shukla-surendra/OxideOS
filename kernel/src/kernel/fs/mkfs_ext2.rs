@@ -147,7 +147,7 @@ pub unsafe fn format(disk: usize, lba: u32, sectors: u32, now: u32) -> bool {
 
     // Unique enough to tell two installs apart; nothing relies on more.
     let mut uuid = [0u8; 16];
-    let seed = unsafe { core::arch::x86_64::_rdtsc() };
+    let seed = crate::kernel::arch::cpu::cycles();
     uuid[..8].copy_from_slice(&seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes());
     uuid[8..12].copy_from_slice(&now.to_le_bytes());
     uuid[12..].copy_from_slice(&sectors.to_le_bytes());

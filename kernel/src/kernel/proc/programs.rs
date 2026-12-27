@@ -254,6 +254,9 @@ pub static NETSURF: &[u8] =
 pub static CALCULATOR: &[u8] =
     include_bytes!("../../../../userspace/bin/calculator.elf");
 
+/// The dynamic linker at `path`, if the kernel brings it.
+pub fn linker(path: &str) -> Option<&'static [u8]> { (path == "/lib/ld-musl-x86_64.so.1").then_some(MUSL_LIBC) }
+
 /// Look up a built-in program by name.
 pub fn find(name: &str) -> Option<&'static [u8]> {
     match name {

@@ -24,7 +24,6 @@ pub unsafe fn run() -> ! {
     }
 
     let mut shell_pid = unsafe { spawn_shell() };
-    #[cfg(target_arch = "x86_64")]
     crate::kernel::proc::container::start_at_boot();
 
     loop {
