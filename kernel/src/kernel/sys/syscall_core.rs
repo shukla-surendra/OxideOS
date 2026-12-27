@@ -53,7 +53,7 @@ pub enum Syscall {
     Fchmod        = 91,  // fchmod — stub
     Fchown        = 93,  // fchown — stub
     Lchown        = 94,  // lchown — stub
-    Umask         = 95,  // umask — returns 0o022
+    Umask         = 95,  // umask — see `files.rs`
     Getrlimit     = 97,  // getrlimit — returns sensible max
     Getrusage     = 98,  // getrusage — returns zeros
     Sysinfo       = 99,  // sysinfo — fills struct sysinfo
@@ -748,7 +748,7 @@ pub trait SyscallRuntime {
     /// lchown — stub returns 0 (no symlinks).
     fn lchown_impl(&mut self, _path: &[u8], _uid: u32, _gid: u32) -> i64 { 0 }
 
-    /// umask — returns 0o022 (fixed, no per-process mask yet).
+    /// umask — stub; `files.rs` has the real one.
     fn umask_impl(&mut self, _mask: u32) -> i64 { 0o022 }
 
     /// getrlimit — returns generous limits.
@@ -772,7 +772,7 @@ pub trait SyscallRuntime {
     /// getpgrp — returns current PID.
     fn getpgrp_impl(&mut self) -> i64 { self.current_pid() as i64 }
 
-    /// setsid — returns current PID (no session support).
+    /// setsid — returns the session's number.
     fn setsid_impl(&mut self) -> i64 { self.current_pid() as i64 }
 
     /// setreuid/setregid/setresuid/setresgid — stubs return 0.
@@ -1514,9 +1514,9 @@ unsafe fn sys_read<R: SyscallRuntime>(
     let buf = unsafe { slice::from_raw_parts_mut(buf_ptr as *mut u8, count as usize) };
     if fd == 0 {
         // Try FD-table first (supports dup2-redirected stdin from a pipe).
-        // fs_read returns EBADF (-5) when fd=0 has no FdTable entry.
+        // fs_read returns fs::EBADF (-9) when fd=0 has no FdTable entry.
         let r = runtime.fs_read(fd, buf);
-        if r != EBADF {
+        if r != EBADF && r != crate::kernel::fs::EBADF {
             return if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) };
         }
         // Fallback: stdin ring buffer (one byte per call).
@@ -1562,9 +1562,8 @@ unsafe fn sys_print<R: SyscallRuntime>(
     if let Err(code) = validate_user_range(msg_ptr, len) {
         return SyscallResult::err(code);
     }
-    let msg = unsafe { slice::from_raw_parts(msg_ptr as *const u8, len as usize) };
-    runtime.write_console(msg);
-    SyscallResult::ok(len as i64)
+    // The console, unless stdout is something else.
+    unsafe { sys_write(runtime, 1, msg_ptr, len) }
 }
 
 fn sys_sleep<R: SyscallRuntime>(runtime: &mut R, ms: u64) -> SyscallResult {

@@ -142,6 +142,7 @@ Prefer to install manually? See `install_dep.sh` or the [dependency table](#depe
 - **Links between programs**: Unix sockets with descriptor passing, `epoll`, `eventfd`, `timerfd`, `memfd` and shared memory; see [docs/ipc.md](docs/ipc.md) (test: `ipctest`)
 - **Memory**: Physical frame allocator, `mmap` with pages loaded when touched, a page cache shared between programs, shared file mappings, `mremap`, `brk/sbrk`; see [docs/memory.md](docs/memory.md) (test: `vmtest`)
 - **Signals**: handlers, masks, alternate stacks, real-time signals and timers as on Linux; see [docs/scheduler.md](docs/scheduler.md#signals) (test: `signaltest`)
+- **Pseudo-terminals**: `/dev/ptmx`, line editing, sessions and job control, so you can log in with SSH; see [docs/ssh.md](docs/ssh.md) (test: `ptytest`)
 - **Packages**: `pkg` installs programs from Alpine Linux's repositories, signatures checked; see [docs/packages.md](docs/packages.md)
 - **Wayland**: graphical Linux programs open windows on the desktop; see [docs/wayland.md](docs/wayland.md) (test: `waylandtest`)
 - **Firefox**: Alpine Linux's own package installs with `pkg` and runs, slowly; see [docs/firefox.md](docs/firefox.md)
@@ -168,7 +169,7 @@ Editor:       edit (nano-like)
 GUI apps:     terminal filemanager notepad sysmon browser textbrowser
 System:       install (live disk installer), pkg (package installer)
 musl/C:       hello_musl musl_test threadtest sharedtest ipctest
-              disktest signaltest waylandtest vmtest
+              disktest signaltest ptytest waylandtest vmtest
 Interpreters: lua busybox (embedded), python3 (loaded from /disk at runtime)
 ```
 
@@ -631,6 +632,7 @@ known limitations for each subsystem:
 - [docs/filesystem.md](docs/filesystem.md)
 - [docs/ipc.md](docs/ipc.md)
 - [docs/packages.md](docs/packages.md)
+- [docs/ssh.md](docs/ssh.md)
 - [docs/wayland.md](docs/wayland.md)
 - [docs/firefox.md](docs/firefox.md)
 

@@ -31,7 +31,7 @@ import sys
 import time
 
 PROMPT = b"$ "
-FATAL = (b"KERNEL PANIC", b"CPU EXCEPTION")
+FATAL = (b"KERNEL PANIC", b"CPU EXCEPTION", b"test: FAILED")
 
 
 class Failure(Exception):
@@ -64,7 +64,7 @@ class Serial:
         self.log.flush()
         for marker in FATAL:
             if marker in self.buf:
-                raise Failure("kernel reported %r" % marker.decode())
+                raise Failure("the transcript has %r" % marker.decode())
 
     def expect(self, needle, timeout, what):
         """Wait for `needle` after the last match; consume up to its end."""
@@ -203,6 +203,11 @@ def run(args):
         s.expect(b"signaltest: ALL OK", 60, "signaltest to pass")
         s.expect(PROMPT, 10, "prompt after signaltest")
 
+        step("pseudo-terminals, sh -c, sh in a terminal: ptytest passes")
+        s.send(b"ptytest\r")
+        s.expect(b"ptytest: ALL OK", 60, "ptytest to pass")
+        s.expect(PROMPT, 10, "prompt after ptytest")
+
         step("threads: threadtest passes, Ctrl+C ends a program with threads")
         s.send(b"threadtest\r")
         s.expect(b"threadtest: ALL OK", 60, "threadtest to pass")
@@ -212,6 +217,17 @@ def run(args):
         time.sleep(1)
         s.send(b"\x03")
         s.expect(PROMPT, 15, "prompt after Ctrl+C with threads")
+
+        step("terminal: a program waits for a key, Ctrl+C ends the wait")
+        for key, output in ((b"k", b"disktest: ALL OK"), (b"\x03", None)):
+            s.send(b"disktest tty\r")
+            s.expect(b"through a copy", 10, "output through a copy of stdout")
+            s.expect(b"press k", 10, "disktest asking for a key")
+            time.sleep(1)  # it must wait, not give up
+            s.send(key)
+            if output:
+                s.expect(output, 10, "disktest to get the key")
+            s.expect(PROMPT, 10, "prompt after disktest")
 
         step("exit respawns the shell")
         s.send(b"exit\r")

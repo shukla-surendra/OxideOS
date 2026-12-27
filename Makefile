@@ -68,7 +68,8 @@ endif
 # Network flags: expose an RTL8139 NIC via QEMU user-mode NAT.
 # The guest gets IP 10.0.2.15, gateway 10.0.2.2, DNS 10.0.2.3.
 # Remove these if you don't want networking.
-override NETFLAGS := -netdev user,id=net0 -device rtl8139,netdev=net0
+# SSH_PORT=2222 lets this machine, and no other, reach the guest's port 22 (docs/ssh.md).
+override NETFLAGS := -netdev user,id=net0$(if $(SSH_PORT),$(comma)hostfwd=tcp:127.0.0.1:$(SSH_PORT)-:22) -device rtl8139,netdev=net0
 
 override IMAGE_NAME  := oxide_os-$(KARCH)
 override DISK_IMAGE  := oxide_disk.img

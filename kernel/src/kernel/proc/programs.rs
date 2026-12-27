@@ -184,6 +184,10 @@ pub static DISKTEST: &[u8] =
 pub static SIGNALTEST: &[u8] =
     include_bytes!("../../../../userspace/bin/signaltest.elf");
 
+/// ptytest — tests pseudo-terminals, and the shell in one.
+pub static PTYTEST: &[u8] =
+    include_bytes!("../../../../userspace/bin/ptytest.elf");
+
 /// vmtest — tests memory management, and other things that large programs need.
 pub static VMTEST: &[u8] =
     include_bytes!("../../../../userspace/bin/vmtest.elf");
@@ -290,6 +294,7 @@ pub fn find(name: &str) -> Option<&'static [u8]> {
         "ipctest"    => Some(IPCTEST),
         "disktest"   => Some(DISKTEST),
         "signaltest" => Some(SIGNALTEST),
+        "ptytest" => Some(PTYTEST),
         "vmtest"     => Some(VMTEST),
         "pkg"        => Some(PKG),
         "wayland"    => Some(WAYLAND),
@@ -329,6 +334,7 @@ pub const NAMES: &[&str] = &[
     "ipctest",
     "disktest",
     "signaltest",
+    "ptytest",
     "vmtest",
     "pkg",
     "wayland",

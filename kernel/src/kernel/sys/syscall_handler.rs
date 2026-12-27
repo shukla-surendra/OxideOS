@@ -73,8 +73,9 @@ pub unsafe fn init() {
     let entry_addr = syscall_entry as *const () as u64;
     wrmsr(IA32_LSTAR, entry_addr);
 
-    // FMASK: clear IF (disable interrupts) on syscall entry.
-    wrmsr(IA32_FMASK, 0x200);
+    // FMASK: flags cleared on syscall entry: IF (disable interrupts), DF (the
+    // kernel's copies run forwards) and TF (no single steps in the kernel).
+    wrmsr(IA32_FMASK, 0x700);
 
     SERIAL_PORT.write_str("syscall/sysret enabled (STAR=0x10/0x08)\n");
 }

@@ -284,6 +284,8 @@ pub mod sys {
     pub const CHMOD:    u64 = 90;
     pub const CHOWN:    u64 = 92;
     pub const GETTIME:  u64 = 96;
+    pub const SETPGID:  u64 = 109;
+    pub const GETPGRP:  u64 = 111;
     pub const CLOCK_GETTIME: u64 = 228;
     // OxideOS-specific (≥ 400)
     pub const PRINT:        u64 = 400;
@@ -348,6 +350,8 @@ pub mod ioctl {
     pub const TIOCSPGRP:  u64 = 0x5410;
     pub const TIOCGWINSZ: u64 = 0x5413;
     pub const TIOCSWINSZ: u64 = 0x5414;
+    /// The session of a pseudo-terminal; the console has none.
+    pub const TIOCGSID:   u64 = 0x5429;
 }
 
 /// Perform an ioctl on `fd`. `arg` is typically a pointer to a struct.
@@ -592,6 +596,19 @@ pub fn getpid() -> u32 {
 #[inline]
 pub fn fork() -> i64 {
     unsafe { raw::syscall0(sys::FORK) }
+}
+
+/// Move process `pid` to the process group `group`; 0 is the caller, or the
+/// group that has the process's own number.
+#[inline]
+pub fn setpgid(pid: u32, group: u32) -> i64 {
+    unsafe { raw::syscall2(sys::SETPGID, pid as u64, group as u64) }
+}
+
+/// The process group of the caller.
+#[inline]
+pub fn getpgrp() -> u32 {
+    unsafe { raw::syscall0(sys::GETPGRP) as u32 }
 }
 
 /// Wait for child `pid` to exit.  Returns child's exit code.

@@ -2,11 +2,14 @@
  * the calls that start from an open directory. Needs an ext2 root.
  *
  *   disktest          run everything, and leave some files behind
- *   disktest check    after a restart: are they still as they were? */
+ *   disktest check    after a restart: are they still as they were?
+ *   disktest tty      the terminal, without a disk; somebody has to type a key */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
+#include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -167,6 +170,37 @@ static void relative(void)
 }
 
 /* Past the blocks that the inode knows itself, with a hole. */
+static int mode_of(const char *path)
+{
+    struct stat a;
+    return stat(path, &a) == 0 ? (int)(a.st_mode & 0777) : -1;
+}
+
+/* Who may read a new file. ssh-keygen hides private keys by umask alone. */
+static void new_files(void)
+{
+    int status;
+    mode_t before = umask(077);
+    CHECK(put("secret", "x") && mode_of("secret") == 0600);
+    CHECK(mkdir("private", 0755) == 0 && mode_of("private") == 0700);
+    pid_t child = fork(); /* has the mask of its parent, and then its own */
+    if (child == 0) _exit(umask(0) != 077);
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+    CHECK(umask(before) == 077);
+    CHECK(put("public", "x") && mode_of("public") == (0644 & ~(int)before));
+    int f = creat("created", 0600);
+    CHECK(f >= 0 && close(f) == 0 && mode_of("created") == 0600);
+    CHECK(unlink("secret") == 0 && rmdir("private") == 0 && unlink("public") == 0 && unlink("created") == 0);
+}
+
+static void user(void)
+{
+    struct passwd *p = getpwuid(getuid());
+    CHECK(p && strcmp(p->pw_name, "oxide") == 0 && strcmp(p->pw_dir, getenv("HOME")) == 0);
+    struct group *g = getgrgid(getgid());
+    CHECK(g && strcmp(g->gr_name, "oxide") == 0);
+}
+
 static void big_files(void)
 {
     enum { MB = 24 };
@@ -255,6 +289,21 @@ static void devices(void)
     FAILS(open("/dev/nothing", O_RDWR), ENOENT);
 }
 
+/* What ssh does to ask for a passphrase and to show what the server says. */
+static void terminal(void)
+{
+    char c = 0;
+    int f = open("/dev/tty", O_RDWR), out = dup(1);
+    CHECK(f >= 0 && isatty(f) && out > 2);
+    CHECK(fcntl(f, F_SETFL, O_NONBLOCK) == 0 && (fcntl(f, F_GETFL) & O_NONBLOCK));
+    FAILS(read(f, &c, 1), EAGAIN);
+    CHECK(fcntl(f, F_SETFL, 0) == 0 && !(fcntl(f, F_GETFL) & O_NONBLOCK));
+    CHECK(write(out, "through a copy\n", 15) == 15 && write(f, "press k\n", 8) == 8);
+    CHECK(read(f, &c, 1) == 1 && c == 'k');
+    close(f);
+    close(out);
+}
+
 static void check(void)
 {
     struct stat a;
@@ -278,11 +327,15 @@ int main(int argc, char **argv)
     if (argc > 1 && strcmp(argv[1], "check") == 0) {
         CHECK(chdir("/disktest") == 0);
         check();
+    } else if (argc > 1 && strcmp(argv[1], "tty") == 0) {
+        terminal();
     } else {
         CHECK(mkdir("/disktest", 0755) == 0 && chdir("/disktest") == 0);
         RUN(links());
         RUN(directories());
         RUN(relative());
+        RUN(new_files());
+        RUN(user());
         RUN(big_files());
         RUN(space());
         RUN(scripts("/bin/disktest"));

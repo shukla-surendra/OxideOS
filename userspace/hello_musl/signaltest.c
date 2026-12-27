@@ -269,6 +269,22 @@ static void threads(void)
     CHECK(pthread_cancel(s) == 0 && pthread_join(s, &result) == 0 && result == PTHREAD_CANCELED);
 }
 
+/* memmove copies backwards with the direction flag set. An interrupt or a call
+ * must not take the flag into the kernel, nor lose it. */
+static void direction(void)
+{
+    unsigned long flags;
+    struct timespec start, now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    do {
+        long pid = 39; /* getpid */
+        __asm__ volatile("std\n mov $20000000, %%ecx\n 1: dec %%ecx\n jnz 1b\n syscall\n pushfq\n pop %1\n cld"
+                         : "+a"(pid), "=r"(flags) : : "rcx", "r11", "cc", "memory");
+        CHECK(pid == getpid() && (flags & 0x400));
+        clock_gettime(CLOCK_MONOTONIC, &now);
+    } while (!failures && now.tv_sec - start.tv_sec < 2);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1) return child();
@@ -280,6 +296,7 @@ int main(int argc, char **argv)
     RUN(children());
     RUN(through_exec("/bin/signaltest"));
     RUN(threads());
+    RUN(direction());
     puts(failures ? "signaltest: FAILED" : "signaltest: ALL OK");
     return failures != 0;
 }

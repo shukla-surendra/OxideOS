@@ -45,9 +45,9 @@ pub unsafe fn call(c: &TaskContext) -> Option<i64> {
         let forward = || handle_syscall(c.rax, a, b, d, e, f).value;
         Some(match c.rax {
             // read, write, readv, writev
-            0  => receive_into(fd, One(b, d), 0, 0, 0).unwrap_or_else(|| pipe_error(fd, forward())),
+            0  => receive_into(fd, One(b, d), 0, 0, 0).unwrap_or_else(|| or_wait_for_key(fd, pipe_error(fd, forward()))),
             1  => send_from(fd, One(b, d), 0, 0, 0).unwrap_or_else(|| pipe_error(fd, forward())),
-            19 => receive_into(fd, Many(b, d), 0, 0, 0).unwrap_or_else(|| pipe_error(fd, forward())),
+            19 => receive_into(fd, Many(b, d), 0, 0, 0).unwrap_or_else(|| or_wait_for_key(fd, pipe_error(fd, forward()))),
             20 => send_from(fd, Many(b, d), 0, 0, 0).unwrap_or_else(|| pipe_error(fd, forward())),
             7  => poll(a, b, ms(d as i32)),
             16 => ioctl(fd, b as u32, d)?,
@@ -75,6 +75,7 @@ pub unsafe fn call(c: &TaskContext) -> Option<i64> {
             53 => socket_pair(a, b, d, e),
             54 => set_option(fd, b, d, e, f),
             55 => get_option(fd, b, d, e, f),
+            62 => kill(a as i32, b),
             72 => fcntl(fd, b, d),
             213 if fd <= 0 => EINVAL,
             213 => install(kobj::epoll(), 0),
@@ -141,11 +142,25 @@ unsafe fn wait(ticks: Option<u64>, look_at: u64, done: usize) {
 }
 
 /// Wait until an object that was asked in vain has changed, unless it is not
-/// to be waited for. Returns if so, or if the time is over.
-pub unsafe fn wait_for_object(id: Id) {
+/// to be waited for. Returns if so, or if the time is over, `ticks` from when
+/// the call was made.
+pub unsafe fn wait_for_object(id: Id, ticks: Option<u64>) {
     if kobj::is_nonblock(id) { return; }
-    unsafe { wait(None, kobj::readiness(Source::Object(id)).look_at, 0); }
+    unsafe { wait(ticks, kobj::readiness(Source::Object(id)).look_at, 0); }
 }
+
+/// `result` of reading `fd`. If that is the terminal and nothing was typed yet,
+/// read again when something may have been, unless the program won't wait.
+unsafe fn or_wait_for_key(fd: i32, result: i64) -> i64 {
+    if result == EAGAIN && entry(fd).is_ok_and(|e| e.backend == FdBackend::DevTty && !terminal_nonblock(&e)) {
+        unsafe { wait(None, kobj::readiness(Source::Terminal).look_at, 0); }
+    }
+    result
+}
+
+/// Descriptors of the terminal have no other use for `raw_fd`.
+fn terminal_nonblock(e: &FdEntry) -> bool { e.raw_fd == TERMINAL_NONBLOCK }
+const TERMINAL_NONBLOCK: i32 = 1;
 
 /// Milliseconds, negative for no limit, as ticks. Part of the current tick is
 /// over already, so there is one more.
@@ -168,14 +183,14 @@ unsafe fn timeout(ptr: u64, scale: i64) -> Result<u64, i64> {
 
 // ── The program's memory ────────────────────────────────────────────────────
 
-unsafe fn get<T: Copy>(ptr: u64) -> Result<T, i64> {
+pub(in crate::kernel) unsafe fn get<T: Copy>(ptr: u64) -> Result<T, i64> {
     unsafe {
         if !pa::user_can_access(ptr, size_of::<T>() as u64) { return Err(EFAULT); }
         Ok((ptr as *const T).read_unaligned())
     }
 }
 
-pub(super) unsafe fn put<T: Copy>(ptr: u64, value: T) -> Result<(), i64> {
+pub(in crate::kernel) unsafe fn put<T: Copy>(ptr: u64, value: T) -> Result<(), i64> {
     unsafe {
         if !pa::user_can_access(ptr, size_of::<T>() as u64) { return Err(EFAULT); }
         (ptr as *mut T).write_unaligned(value);
@@ -318,6 +333,7 @@ unsafe fn fcntl(fd: i32, command: u64, arg: u64) -> i64 {
         FdBackend::Pipe   => unsafe { crate::kernel::pipe::is_nonblock(e.raw_fd) },
         FdBackend::Object => kobj::is_nonblock(e.raw_fd),
         FdBackend::Internet => internet::is_nonblock(e.raw_fd as i64),
+        FdBackend::DevTty => terminal_nonblock(&e),
         _ => false,
     };
     match command {
@@ -344,6 +360,8 @@ unsafe fn fcntl(fd: i32, command: u64, arg: u64) -> i64 {
                 FdBackend::Pipe   => unsafe { crate::kernel::pipe::set_nonblock(e.raw_fd, on) },
                 FdBackend::Object => kobj::set_nonblock(e.raw_fd, on),
                 FdBackend::Internet => internet::set_nonblock(e.raw_fd as i64, on),
+                // One of the first three may have no entry of its own yet.
+                FdBackend::DevTty => table().entries[fd as usize] = Some(FdEntry { raw_fd: if on { TERMINAL_NONBLOCK } else { 0 }, ..e }),
                 _ => {}
             }
             0
@@ -359,8 +377,26 @@ unsafe fn fcntl(fd: i32, command: u64, arg: u64) -> i64 {
     }
 }
 
+/// `kill`: a process, a group (negative, or 0 for the caller's own), or with
+/// the signal 0 only the question whether it is there.
+unsafe fn kill(pid: i32, signum: u64) -> i64 {
+    const ESRCH: i64 = -3;
+    if signum > 64 { return EINVAL; }
+    let signum = signum as u8;
+    let number = |n: i32| scheduler::Pid::try_from(n).unwrap_or(0);
+    let found = unsafe { match pid {
+        -1 => return EPERM, // everybody
+        0 => scheduler::signal_group(scheduler::current_ids().1, signum),
+        ..0 => scheduler::signal_group(number(pid.wrapping_neg()), signum),
+        _ if signum == 0 => scheduler::find_live(number(pid)).is_some(),
+        _ => scheduler::send_signal(number(pid), signum),
+    } };
+    unsafe { super::syscall::stop_if_killed(); }
+    if found { 0 } else { ESRCH }
+}
+
 /// `None`: the terminal answers.
-unsafe fn ioctl(fd: i32, request: u32, arg: u64) -> Option<i64> {
+pub(super) unsafe fn ioctl(fd: i32, request: u32, arg: u64) -> Option<i64> {
     const FIONREAD: u32 = 0x541B;
     const FIONBIO:  u32 = 0x5421;
     let written = |r: Result<(), i64>| Some(r.err().unwrap_or(0));
@@ -377,6 +413,8 @@ unsafe fn ioctl(fd: i32, request: u32, arg: u64) -> Option<i64> {
         (FIONREAD, FdBackend::Object) if kobj::is_socket(e.raw_fd) =>
             written(unsafe { put(arg, kobj::available(e.raw_fd) as i32) }),
         (FIONREAD, FdBackend::Pipe) => written(unsafe { put(arg, crate::kernel::pipe::available(e.raw_fd) as i32) }),
+        (_, FdBackend::Object) if let Some((n, master)) = kobj::pty(e.raw_fd) =>
+            Some(unsafe { crate::kernel::pty::ioctl(n, master, request, arg) }),
         (_, FdBackend::DevTty) => None,
         // So that `isatty` can tell.
         _ => Some(ENOTTY),

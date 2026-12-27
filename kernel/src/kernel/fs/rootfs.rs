@@ -115,7 +115,7 @@ fn populate() {
     }
     // Fails if there is one.
     unsafe { ext2::symlink(b"/proc/net/pnp", b"/etc/resolv.conf"); }
-    for path in ["/etc/hostname", "/etc/hosts", "/etc/motd", "/etc/version"] {
+    for path in ["/etc/hostname", "/etc/hosts", "/etc/passwd", "/etc/group", "/etc/motd", "/etc/version"] {
         let Some(wanted) = unsafe { RAMFS.get() }.and_then(|fs| fs.read_file(path)) else { continue };
         let keep = match read(path) {
             Some(cur) => path != "/etc/version" || cur == wanted,

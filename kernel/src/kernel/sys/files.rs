@@ -9,7 +9,7 @@ use super::linux::{bytes, entry, put};
 use super::syscall::{user_string, KernelRuntime};
 use super::syscall_core::SyscallRuntime;
 use crate::kernel::ext2;
-use crate::kernel::fs::{rootfs, EACCES, EEXIST, EINVAL, EISDIR, ENOENT, ENOTDIR, O_CREAT, O_RDWR, O_WRONLY};
+use crate::kernel::fs::{rootfs, EACCES, EEXIST, EINVAL, EISDIR, ENOENT, ENOTDIR, O_CREAT, O_RDWR, O_TRUNC, O_WRONLY};
 use crate::kernel::fs::ramfs::{FdBackend, FdEntry};
 use crate::kernel::kobj;
 use crate::kernel::user_mode::TaskContext;
@@ -34,8 +34,19 @@ const AT_REMOVEDIR:        u64 = 0x200;
 const AT_SYMLINK_FOLLOW:   u64 = 0x400;
 const AT_EMPTY_PATH:       u64 = 0x1000;
 
-/// The process has no umask of its own: nobody but the owner may write.
-const UMASK: u32 = 0o022;
+/// The permissions a file gets that the calling process makes with `mode`.
+fn masked(mode: u32) -> u16 {
+    use crate::kernel::scheduler::{CURRENT_PROC_IDX, SCHED};
+    let umask = unsafe { (*(&raw const SCHED)).tasks[CURRENT_PROC_IDX].umask };
+    (mode & !umask & 0o7777) as u16
+}
+
+/// umask: set the mask, and return the one before.
+fn set_umask(mask: u32) -> i64 {
+    use crate::kernel::scheduler::{CURRENT_PROC_IDX, SCHED};
+    let task = unsafe { &mut (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX] };
+    core::mem::replace(&mut task.umask, mask & 0o777) as i64
+}
 
 /// The directory a relative path starts from; `None` is the working directory.
 type Dir = Option<i32>;
@@ -54,6 +65,8 @@ pub unsafe fn call(c: &TaskContext) -> Option<i64> {
     } }
     let result = match c.rax {
         2   => with!(a, |p| open_at(None, p, b as u32, d as u32)),
+        85  => with!(a, |p| open_at(None, p, O_CREAT | O_WRONLY | O_TRUNC, b as u32)), // creat
+        95  => set_umask(a as u32),
         257 => with!(b, |p| open_at(dir(a), p, d as u32, e as u32)),
         4   => with!(a, |p| stat_at(None, p, b, true)),
         6   => with!(a, |p| stat_at(None, p, b, false)),
@@ -154,7 +167,7 @@ fn open_at(from: Dir, path: &[u8], flags: u32, mode: u32) -> i64 {
     let fd = number(unsafe { vfs::vfs_open(&path, flags) });
     if fd < 0 { return fd; }
     if found.is_none() && on_ext2(&path) {
-        unsafe { ext2::chmod(path.as_bytes(), (mode & !UMASK & 0o7777) as u16); }
+        unsafe { ext2::chmod(path.as_bytes(), masked(mode)); }
     }
     super::linux::set_cloexec(fd as i32, flags & O_CLOEXEC != 0);
     fd
@@ -197,7 +210,7 @@ fn statx(from: Dir, path: &[u8], flags: u64, out: u64) -> i64 {
         uid: st.st_uid, gid: st.st_gid, mode: st.st_mode as u16, _pad: 0,
         ino: st.st_ino, size: st.st_size as u64, blocks: st.st_blocks as u64, attributes_mask: 0,
         times: [time(st.st_atime, st.st_atime_ns), made, time(st.st_ctime, st.st_ctime_ns), time(st.st_mtime, st.st_mtime_ns)],
-        rdev_major: 0, rdev_minor: st.st_rdev as u32, dev_major: 0, dev_minor: st.st_dev as u32, _rest: [0; 14],
+        rdev_major: (st.st_rdev >> 8) as u32, rdev_minor: st.st_rdev as u32 & 0xFF, dev_major: 0, dev_minor: st.st_dev as u32, _rest: [0; 14],
     }) }.err().unwrap_or(0)
 }
 
@@ -223,7 +236,7 @@ fn make_dir(from: Dir, path: &[u8], mode: u32) -> i64 {
     let path = match locate(from, path, false) { Ok(p) => p, Err(e) => return e };
     if stat(&path).is_ok() { return EEXIST; }
     let r = number(unsafe { vfs::vfs_mkdir(&path) });
-    if r == 0 && on_ext2(&path) { unsafe { ext2::chmod(path.as_bytes(), (mode & !UMASK & 0o7777) as u16); } }
+    if r == 0 && on_ext2(&path) { unsafe { ext2::chmod(path.as_bytes(), masked(mode)); } }
     r
 }
 
@@ -273,12 +286,23 @@ fn symlink(target: &[u8], to: Dir, path: &[u8]) -> i64 {
     unsafe { ext2::symlink(target, path.as_bytes()) }
 }
 
+/// The pseudo-terminal behind `/proc/self/fd/N`: its number, and whether that
+/// is the master. Other descriptors are not listed there.
+fn open_terminal(path: &[u8]) -> Option<(usize, bool)> {
+    let fd = core::str::from_utf8(path.strip_prefix(b"/proc/self/fd/")?).ok()?;
+    let e = entry(fd.parse().ok()?).ok()?;
+    if e.backend == FdBackend::Object { kobj::pty(e.raw_fd) } else { None }
+}
+
 pub fn read_link(from: Dir, path: &[u8], out: u64, size: u64) -> i64 {
     use crate::kernel::scheduler::{CURRENT_PROC_IDX, SCHED};
     let target = if path == b"/proc/self/exe" {
         // Tells a program where it is. The dynamic linker needs that to find
         // libraries in the same directory.
         unsafe { (*(&raw const SCHED)).tasks[CURRENT_PROC_IDX].exe() }.to_vec()
+    } else if let Some((n, master)) = open_terminal(path) {
+        // This is how `ttyname` finds the name.
+        if master { b"/dev/ptmx".to_vec() } else { alloc::format!("/dev/pts/{n}").into_bytes() }
     } else {
         let path = match locate(from, path, false) { Ok(p) => p, Err(e) => return e };
         let found = if on_ext2(&path) { unsafe { ext2::readlink(path.as_bytes()) } } else { None };
@@ -297,6 +321,7 @@ pub fn read_link(from: Dir, path: &[u8], out: u64, size: u64) -> i64 {
 
 fn set_mode(from: Dir, path: &[u8], mode: u32) -> i64 {
     match locate(from, path, true) {
+        Ok(p) if let Some(n) = vfs::terminal_at(&p) => { crate::kernel::pty::set_mode(n, mode & 0o7777); 0 }
         Ok(p) => number(KernelRuntime.chmod_impl(p.as_bytes(), (mode & 0o7777) as u16)),
         Err(e) => e,
     }
@@ -305,6 +330,7 @@ fn set_mode(from: Dir, path: &[u8], mode: u32) -> i64 {
 fn set_owner(from: Dir, path: &[u8], uid: u32, gid: u32, follow: bool) -> i64 {
     let path = match locate(from, path, follow) { Ok(p) => p, Err(e) => return e };
     if on_ext2(&path) { return unsafe { ext2::chown(path.as_bytes(), uid, gid) }; }
+    if let Some(n) = vfs::terminal_at(&path) { crate::kernel::pty::set_owner(n, uid, gid); return 0; }
     number(KernelRuntime.chown_impl(path.as_bytes(), uid, gid))
 }
 

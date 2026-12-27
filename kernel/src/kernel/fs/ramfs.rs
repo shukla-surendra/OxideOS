@@ -395,9 +395,9 @@ impl FdTable {
                 return unsafe { crate::kernel::ext2::write_fd(entry.raw_fd, buf) };
             }
             FdBackend::DevNull | FdBackend::DevZero | FdBackend::DevRandom | FdBackend::DevTty => {
-                // DevNull discards; DevTty mirrors to the output capture path
+                // DevNull discards
                 if entry.backend == FdBackend::DevTty {
-                    crate::kernel::user_mode::output_write(buf);
+                    crate::kernel::user_mode::console_write(buf);
                 }
                 return buf.len() as i64;
             }
@@ -494,6 +494,10 @@ impl RamFs {
         // Pre-populated files
         let _ = fs.write_file("/etc/hostname", b"oxideos\n");
         let _ = fs.write_file("/etc/hosts", b"127.0.0.1\tlocalhost oxideos\n");
+        // Who `getuid` says is there (`ssh` refuses to run for a user without a
+        // name), and the owner of the system's files. Home is $HOME, see `env.rs`.
+        let _ = fs.write_file("/etc/passwd", b"root:x:0:0:root:/:/bin/sh\noxide:x:1000:1000:OxideOS user:/:/bin/sh\n");
+        let _ = fs.write_file("/etc/group", b"root:x:0:\noxide:x:1000:\n");
         let _ = fs.write_file("/etc/version",  crate::version::ETC_VERSION.as_bytes());
         let _ = fs.write_file(
             "/etc/motd",

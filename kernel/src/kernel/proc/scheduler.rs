@@ -81,6 +81,8 @@ impl TaskState {
 }
 
 pub const CWD_MAX: usize = 128;
+/// Nobody but the owner may write.
+const DEFAULT_UMASK: u32 = 0o022;
 
 /// Number of signal slots: 1 to 64, as on Linux; 0 is none.
 pub const NSIG: usize = 65;
@@ -133,8 +135,11 @@ pub struct Task {
     pub resume:     Option<Resume>,
     /// PID of the parent that fork'd this task; 0 = no parent.
     pub parent_pid: Pid,
-    /// Process group ID. 0 means "same as pid" (set on first use).
+    /// Process group: those a terminal's Ctrl+C is for together.
     pub pgid:       Pid,
+    /// Session: those that share a controlling terminal, by the pid of the
+    /// first. 0: started by the kernel, or from there; theirs is the console.
+    pub sid:        Pid,
     /// IA32_FS_BASE MSR value for this task's TLS pointer (set via arch_prctl).
     pub fs_base:    u64,
     /// The same for IA32_GS_BASE, which programs may use as they like. Firefox
@@ -148,6 +153,8 @@ pub struct Task {
     /// Current working directory (null-terminated UTF-8 path).
     pub cwd:        [u8; CWD_MAX],
     pub cwd_len:    usize,
+    /// Permissions that files made by the process don't get (`umask`).
+    pub umask:      u32,
     /// Path of the program being run, cut short if it is very long.
     exe:            [u8; CWD_MAX],
     exe_len:        usize,
@@ -203,12 +210,14 @@ impl Task {
             resume:     None,
             parent_pid: 0,
             pgid:       0,
+            sid:        0,
             fs_base:    0,
             gs_base:    0,
             heap_end:   0,
             fd_table:   FdTable::new(),
             cwd,
             cwd_len:    1, // "/"
+            umask:      DEFAULT_UMASK,
             exe:        [0u8; CWD_MAX],
             exe_len:    0,
             pending_signals: 0,
@@ -347,7 +356,8 @@ pub unsafe fn spawn(code: &[u8], name: &str) -> Result<Pid, &'static str> {
     (*task).clear_tid       = 0;
     (*task).resume          = None;
     (*task).parent_pid      = 0;
-    (*task).pgid            = 0;
+    (*task).pgid            = pid;
+    (*task).sid             = 0;
     (*task).fs_base         = 0;
     (*task).gs_base         = 0;
     (*task).heap_end        = 0;
@@ -355,6 +365,7 @@ pub unsafe fn spawn(code: &[u8], name: &str) -> Result<Pid, &'static str> {
     (*task).cwd                 = [0u8; CWD_MAX];
     (*task).cwd[0]              = b'/';
     (*task).cwd_len             = 1;
+    (*task).umask               = DEFAULT_UMASK;
     (*task).set_exe(name.as_bytes());
     (*task).pending_signals     = 0;
     (*task).signal_mask         = 0;
@@ -405,9 +416,16 @@ fn slot_is_free(task: &Task) -> bool {
 /// for is only taken when there is no other.
 unsafe fn free_slot() -> Option<usize> {
     let sched = &raw const SCHED;
-    let slot = slots().find(|&i| (*sched).tasks[i].state == TaskState::Empty)
-        .or_else(|| slots().find(|&i| slot_is_free(&(*sched).tasks[i])))
-        .or_else(|| (USED < MAX_TASKS).then_some(USED))?;
+    // The pid comes with the slot. It must not be that of a group or session
+    // whose first process ended before the others.
+    let unused = |i: usize| !slots().any(|j| {
+        let t = &(*sched).tasks[j];
+        t.state != TaskState::Empty && j != i && (t.pgid as usize == i + 1 || t.sid as usize == i + 1)
+    });
+    let slot = slots().find(|&i| (*sched).tasks[i].state == TaskState::Empty && unused(i))
+        .or_else(|| slots().find(|&i| slot_is_free(&(*sched).tasks[i]) && unused(i)))
+        .or_else(|| (USED < MAX_TASKS).then_some(USED))
+        .or_else(|| slots().find(|&i| slot_is_free(&(*sched).tasks[i])))?;
     USED = USED.max(slot + 1);
     Some(slot)
 }
@@ -447,6 +465,7 @@ unsafe fn end_process(proc: usize, code: i64) -> (Pid, i64) {
     (*task).state = TaskState::Dead(code);
     LOOK_AT_ALL = true;
     drop_threads(proc);
+    if (*task).sid == (*task).pid { crate::kernel::pty::leave((*task).sid); }
     close_files(proc);
     if (*task).cr3 != 0 {
         super::vm::free((*task).cr3, core::mem::replace(&mut (*task).mmap, MmapTable::new()));
@@ -721,6 +740,58 @@ pub unsafe fn send_signal_to_thread(tid: Pid, signum: u8) -> bool {
     }
 }
 
+/// Send `signum` to every process of a group. Returns whether there was one.
+pub unsafe fn signal_group(group: Pid, signum: u8) -> bool {
+    let sched = &raw const SCHED;
+    let mut any = false;
+    for i in slots() {
+        let task = &raw const (*sched).tasks[i];
+        if group == 0 || (*task).pgid != group || is_extra_thread(i) { continue; }
+        any |= signum == 0 && find_live((*task).pid).is_some() || send_signal((*task).pid, signum);
+    }
+    any
+}
+
+/// Whether the session has such a group; processes that nobody waited for count.
+pub fn group_exists(group: Pid, session: Pid) -> bool {
+    group != 0 && slots().any(|i| {
+        let task = unsafe { &(*(&raw const SCHED)).tasks[i] };
+        task.state != TaskState::Empty && task.pgid == group && task.sid == session
+    })
+}
+
+/// Process id, group and session of the running process.
+pub fn current_ids() -> (Pid, Pid, Pid) {
+    let task = unsafe { &(*(&raw const SCHED)).tasks[CURRENT_PROC_IDX] };
+    (task.pid, task.pgid, task.sid)
+}
+
+/// The session of a process; 0 is the running one.
+pub fn session_of(pid: i32) -> Option<Pid> {
+    if pid == 0 { return Some(current_ids().2); }
+    let slot = unsafe { find_live(Pid::try_from(pid).ok()?)? };
+    let tasks = unsafe { &(*(&raw const SCHED)).tasks };
+    Some(tasks[tasks[slot].leader].sid)
+}
+
+/// `setsid`: the running process becomes the first of a new session, which has
+/// no terminal yet. Not for one that leads a group already.
+pub fn new_session() -> i64 {
+    let task = unsafe { &mut (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX] };
+    if group_exists_for(task.pid) { return -1; } // EPERM
+    task.sid  = task.pid;
+    task.pgid = task.pid;
+    task.pid as i64
+}
+
+/// Whether anybody is in the group that has the number of process `pid`.
+fn group_exists_for(pid: Pid) -> bool {
+    slots().any(|i| {
+        let task = unsafe { &(*(&raw const SCHED)).tasks[i] };
+        task.state != TaskState::Empty && task.pgid == pid
+    })
+}
+
 /// The slot of the task with this pid or thread id, unless it has ended.
 pub unsafe fn find_live(pid: Pid) -> Option<usize> {
     let sched = &raw const SCHED;
@@ -863,7 +934,8 @@ pub unsafe fn fork_task(
     (*child).clear_tid  = 0;
     (*child).resume     = None;
     (*child).parent_pid = parent_pid;
-    (*child).pgid       = (*sched).tasks[parent_idx].pgid; // inherit parent's pgid
+    (*child).pgid       = (*sched).tasks[parent_idx].pgid;
+    (*child).sid        = (*sched).tasks[parent_idx].sid;
     (*child).heap_end   = parent_heap;
     (*child).mmap       = parent_mmap;
     (*child).fs_base    = parent_fsbase; // same TLS block, at the same address
@@ -873,6 +945,7 @@ pub unsafe fn fork_task(
     (*child).fd_table   = parent_fd;
     (*child).cwd             = parent_cwd;
     (*child).cwd_len         = parent_cwdl;
+    (*child).umask           = (*sched).tasks[parent_idx].umask;
     (*child).exe             = (*sched).tasks[parent_idx].exe;
     (*child).exe_len         = (*sched).tasks[parent_idx].exe_len;
     // Children inherit handlers and blocked signals, but not pending ones, alarm and shm.
@@ -921,7 +994,8 @@ pub unsafe fn spawn_thread(ctx: TaskContext, fs_base: u64, clear_tid: u64) -> Op
     (*thread).killed_by         = 0;
     (*thread).clear_tid         = clear_tid;
     (*thread).parent_pid        = 0;
-    (*thread).pgid              = 0;
+    (*thread).pgid              = 0; // the leader's count
+    (*thread).sid               = 0;
     (*thread).fs_base           = fs_base;
     (*thread).gs_base           = (*maker).gs_base;
     (*thread).pending_signals   = 0;
