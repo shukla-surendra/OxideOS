@@ -16,3 +16,4 @@ oxide-archive = { path = "../oxide-archive" }
 sha1        = { version = "0.10", default-features = false, features = ["oid"] }
 sha2        = { version = "0.10", default-features = false, features = ["oid"] }
 rsa         = { version = "0.9", default-features = false }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }

@@ -35,7 +35,7 @@ The `ata::init()` function is a carefully choreographed sequence of steps to det
 6.  **Read Data**: The driver reads the 256 words (512 bytes) of IDENTIFY data from the data port (0x1F0).
 7.  **Extract Information**: Finally, it parses this raw data to extract key information, most importantly the total number of sectors on the disk (found in words 60-61 of the IDENTIFY data), which is then stored globally for use by higher-level drivers.
 
-> **QEMU Note**: This ATA PIO driver relies on the IDE controller being available at these fixed legacy I/O ports. This is typically only true when QEMU is run with the `-M pc` machine type (which emulates an older i440FX chipset). The default `-M q35` machine type uses a more modern ICH9 chipset where the IDE controller might not be at these fixed locations. This is why `make run-bios` (which uses `-M pc`) is often required for disk access during development, while `make run-gui-x86_64` (which uses `-M q35`) might not have disk access unless explicitly configured.
+> **QEMU Note**: This ATA PIO driver relies on the IDE controller being available at these fixed legacy I/O ports. This is typically only true when QEMU is run with the `-M pc` machine type (which emulates an older i440FX chipset). The `-M q35` machine type uses a more modern ICH9 chipset where the IDE controller might not be at these fixed locations. This is why `make run` uses `-M pc`.
 
 ## Layer 2: The FAT16 Filesystem Driver
 

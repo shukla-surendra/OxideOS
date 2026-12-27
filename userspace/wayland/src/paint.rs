@@ -18,6 +18,10 @@ impl Rect {
         Self { x: self.x.saturating_add(x), y: self.y.saturating_add(y), ..self }
     }
 
+    pub fn times(self, k: i32) -> Self {
+        Self { x: self.x.saturating_mul(k), y: self.y.saturating_mul(k), w: self.w.saturating_mul(k), h: self.h.saturating_mul(k) }
+    }
+
     pub fn intersect(self, o: Self) -> Self {
         let (x, y) = (self.x.max(o.x), self.y.max(o.y));
         let r = Self { x, y, w: self.right().min(o.right()).saturating_sub(x), h: self.bottom().min(o.bottom()).saturating_sub(y) };

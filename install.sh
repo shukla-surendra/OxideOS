@@ -4,7 +4,7 @@
 # Usage: sudo ./install.sh <device>
 #   e.g. sudo ./install.sh /dev/sdb
 #
-# Build the image first with: make install-image
+# Build the image first with: make oxide_install.img
 set -euo pipefail
 
 IMAGE="oxide_install.img"
@@ -13,13 +13,13 @@ DEVICE="${1:-}"
 if [[ -z "$DEVICE" ]]; then
     echo "Usage: $0 <device>  (e.g. /dev/sdb)"
     echo ""
-    echo "Build the image first: make install-image"
+    echo "Build the image first: make oxide_install.img"
     exit 1
 fi
 
 if [[ ! -f "$IMAGE" ]]; then
     echo "Error: $IMAGE not found."
-    echo "Build it with: make install-image"
+    echo "Build it with: make oxide_install.img"
     exit 1
 fi
 

@@ -54,15 +54,21 @@ fn terminal(name: &str) -> Option<usize> {
 /// The same for an absolute path.
 pub fn terminal_at(path: &str) -> Option<usize> { terminal(path.strip_prefix("/dev/")?) }
 
-/// Open a device that is an end of a pseudo-terminal. `None`: it is none.
-fn open_terminal(name: &str, flags: u32) -> Option<Result<crate::kernel::kobj::Id, i64>> {
-    use crate::kernel::{kobj, pty, scheduler};
+/// Whether this is a file in `/dev/snd`.
+fn is_sound(name: &str) -> bool { matches!(name, "snd/controlC0" | "snd/pcmC0D0p") && crate::kernel::drivers::sound::is_present() }
+
+/// Open a device that is a kernel object: an end of a pseudo-terminal, or the sound
+/// card. `None`: it is none.
+fn open_object(name: &str, flags: u32) -> Option<Result<crate::kernel::kobj::Id, i64>> {
+    use crate::kernel::{drivers::sound, kobj, pty, scheduler};
     const O_NOCTTY:   u32 = 0x100;
     const O_NONBLOCK: u32 = 0x800;
     const ENXIO:      i64 = -6;
     let object = match name {
         "ptmx" => kobj::pty_master(),
         // A session that never had a terminal, or lost it, has not even the console.
+        "snd/controlC0" if sound::is_present() => kobj::sound(true),
+        "snd/pcmC0D0p" if sound::is_present() => kobj::sound(false),
         "tty" => match scheduler::current_ids() {
             (_, _, 0) => return None,
             (_, _, session) => pty::of_session(session).ok_or(ENXIO).and_then(kobj::pty_slave),
@@ -133,7 +139,8 @@ pub unsafe fn vfs_open(path: &str, flags: u32) -> i64 {
     match resolve(path) {
         Resolved::Dev { name: "" } => (*fdt).open_dir(b"/dev"),
         Resolved::Dev { name: "pts" } => (*fdt).open_dir(b"/dev/pts"),
-        Resolved::Dev { name } => match (open_terminal(name, flags), device(name)) {
+        Resolved::Dev { name: "snd" } => (*fdt).open_dir(b"/dev/snd"),
+        Resolved::Dev { name } => match (open_object(name, flags), device(name)) {
             (Some(Ok(id)), _) => {
                 let fd = (*fdt).add(FdEntry::new(FdBackend::Object, id, true));
                 if fd < 0 { crate::kernel::kobj::release(id); }
@@ -260,8 +267,12 @@ pub fn vfs_readdir(path: &str, buf: &mut [u8]) -> i64 {
             }
             n as i64
         }
-        Resolved::Dev { .. } => {
-            let listing = b"null\nptmx\npts/\nrandom\nshm\ntty\nurandom\nzero\n";
+        Resolved::Dev { name } => {
+            let listing: &[u8] = match name {
+                "snd" if is_sound("snd/controlC0") => b"controlC0\npcmC0D0p\n",
+                "snd" => b"",
+                _ => b"null\nptmx\npts/\nrandom\nshm\nsnd/\ntty\nurandom\nzero\n",
+            };
             let n = listing.len().min(buf.len());
             buf[..n].copy_from_slice(&listing[..n]);
             n as i64
@@ -347,7 +358,7 @@ pub unsafe fn vfs_chdir(path: &str) -> i64 {
                    .and_then(|fs| fs.list_dir(rpath))
                    .is_some()
         }
-        Resolved::Dev { name: "pts" } => true,
+        Resolved::Dev { name: "pts" | "snd" } => true,
         Resolved::Dev { name } | Resolved::Shm { name } => name.is_empty(),
         Resolved::Proc { path: rpath } => {
             rpath == "/proc"
@@ -517,8 +528,8 @@ pub unsafe fn vfs_stat_linux(path: &str, out: *mut LinuxStat) -> i64 {
             unsafe { *out = LinuxStat::fill_dir(1); }
             0
         }
-        Resolved::Dev { name: "pts" } => {
-            unsafe { *out = LinuxStat::fill_dir(path_id(b"pts", false)); }
+        Resolved::Dev { name: name @ ("pts" | "snd") } => {
+            unsafe { *out = LinuxStat::fill_dir(path_id(name.as_bytes(), false)); }
             0
         }
         Resolved::Dev { name } if name == "ptmx" || terminal(name).is_some() => {
@@ -526,7 +537,7 @@ pub unsafe fn vfs_stat_linux(path: &str, out: *mut LinuxStat) -> i64 {
             0
         }
         Resolved::Dev { name } => {
-            if device(name).is_none() { return -2; }
+            if device(name).is_none() && !is_sound(name) { return -2; }
             unsafe { *out = LinuxStat::fill_chardev(path_id(name.as_bytes(), false)); }
             0
         }
@@ -617,8 +628,8 @@ pub unsafe fn vfs_stat(path: &str, out: *mut FileStat) -> i64 {
                 0
             }
             Resolved::Dev { name } => {
-                let dir = matches!(name, "" | "pts");
-                if !dir && name != "ptmx" && terminal(name).is_none() && device(name).is_none() { return -7; }
+                let dir = matches!(name, "" | "pts" | "snd");
+                if !dir && name != "ptmx" && terminal(name).is_none() && device(name).is_none() && !is_sound(name) { return -7; }
                 let kind = if dir { StatKind::Directory } else { StatKind::Device };
                 (*out) = FileStat { size: 0, kind: kind as u32, _pad: 0 };
                 0

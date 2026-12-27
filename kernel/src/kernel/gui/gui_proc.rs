@@ -110,7 +110,8 @@ struct GprocEntry {
     events:    [GuiEventRaw; EVENT_RING_SIZE],
     head:      usize,
     tail:      usize,
-    /// The window's private canvas (row-major, stride `back_w`). Drawing
+    /// The window's private canvas in device pixels, `scale()` of them for each
+    /// unit of its size `back_w`, `back_h`. Drawing
     /// syscalls render here; the compositor copies it to the screen, so the
     /// content survives redraws without the task being awake.
     backing:   Vec<u32>,
@@ -129,6 +130,8 @@ struct GprocEntry {
     raw:       Option<Id>,
     /// Size and state as last told: a RESIZE event's data.
     told:      [u8; 6],
+    /// Its pictures come in device pixels.
+    fine:      bool,
 }
 
 use crate::kernel::kobj::{self, Id};
@@ -156,6 +159,7 @@ impl GprocEntry {
             close_by:  0,
             raw:       None,
             told:      [0; 6],
+            fine:      false,
         }
     }
 
@@ -388,8 +392,8 @@ pub unsafe fn create_window(pid: u32, title_bytes: &[u8], width: u32, height: u3
     let title_str: &'static str = unsafe { static_title(slot) };
     // The program's name says which of the desktop's programs it is.
     let app = crate::kernel::scheduler::task_infos().iter().find(|t| t.pid as u32 == pid)
-        .and_then(|t| crate::gui::apps::APPS.iter().find(|a| a.id.as_bytes() == &t.name[..t.name_len]))
-        .map_or("", |a| a.id);
+        .and_then(|t| crate::gui::apps::index(core::str::from_utf8(&t.name[..t.name_len]).ok()?))
+        .map_or("", |i| crate::gui::apps::APPS[i].id);
     let new_win = Window::new(win_x, win_y, win_w, win_h, title_str, app);
 
     let wm_id = unsafe {
@@ -402,7 +406,7 @@ pub unsafe fn create_window(pid: u32, title_bytes: &[u8], width: u32, height: u3
     // Allocate backing buffer for the content area.
     let (_, _, back_cw, back_ch) =
         content_area(wm_id).unwrap_or((win_x, win_y + TITLE_BAR_H, win_w, win_h.saturating_sub(TITLE_BAR_H)));
-    let cap = (back_cw * back_ch) as usize;
+    let cap = (back_cw * back_ch * scale() * scale()) as usize;
 
     unsafe {
         entries()[slot].active    = true;
@@ -416,6 +420,7 @@ pub unsafe fn create_window(pid: u32, title_bytes: &[u8], width: u32, height: u3
         entries()[slot].damage    = NO_DAMAGE;
         entries()[slot].close_by  = 0;
         entries()[slot].raw       = None;
+        entries()[slot].fine      = false;
         entries()[slot].backing   = Vec::with_capacity(cap);
         entries()[slot].backing.resize(cap, 0u32);
         LAYOUT_CHANGED = true;
@@ -446,16 +451,19 @@ pub unsafe fn destroy_window(pid: u32, window_id: u32) -> i64 {
 unsafe fn surface(pid: u32, window_id: u32) -> Option<Graphics> {
     let slot = slot_by_pid_and_win(pid, window_id)?;
     let (_, _, cw, ch) = content_area(window_id as usize)?;
-    let e = unsafe { &mut entries()[slot] };
-    if cw as u32 != e.back_w || ch as u32 != e.back_h || e.backing.len() != (cw * ch) as usize {
+    let (e, k) = (unsafe { &mut entries()[slot] }, scale());
+    if cw as u32 != e.back_w || ch as u32 != e.back_h || e.backing.len() != (cw * ch * k * k) as usize {
         e.back_w = cw as u32;
         e.back_h = ch as u32;
         e.backing.clear();
-        e.backing.resize((cw * ch) as usize, 0u32);
+        e.backing.resize((cw * ch * k * k) as usize, 0u32);
         e.add_damage(0, 0, cw, ch);
     }
-    Some(Graphics::offscreen(&mut e.backing, cw, ch))
+    Some(Graphics::offscreen(&mut e.backing, cw, ch, k))
 }
+
+/// Device pixels for each unit, across and down.
+fn scale() -> u64 { if unsafe { GFX_VALID } { unsafe { (*GFX_PTR).scale() } } else { 1 } }
 
 unsafe fn damage(pid: u32, window_id: u32, x: u32, y: u32, w: u32, h: u32) {
     if let Some(slot) = slot_by_pid_and_win(pid, window_id) {
@@ -548,14 +556,23 @@ pub unsafe fn blit_shm(
 }
 
 /// Copy `pixels` (first one at the rectangle's top left, rows `stride` apart)
-/// into `window_id`'s content area, clipped to it.
+/// into `window_id`'s content area, clipped to it. If the program asked for that
+/// (`CONTROL_FINE`), all of these are device pixels.
 pub unsafe fn blit(
     pid: u32, window_id: u32, pixels: &[u32], stride: u32,
     x: u32, y: u32, w: u32, h: u32,
 ) -> i64 {
     let Some(surf) = (unsafe { surface(pid, window_id) }) else { return -9 };
-    surf.blit(x as u64, y as u64, w as u64, h as u64, stride as u64, pixels);
-    unsafe { damage(pid, window_id, x, y, w, h); }
+    let fine = slot_by_pid_and_win(pid, window_id).is_some_and(|s| unsafe { entries()[s].fine });
+    if fine {
+        surf.blit_px(x as u64, y as u64, w as u64, h as u64, stride as u64, pixels);
+        let k = scale() as u32;
+        let (right, bottom) = (x.saturating_add(w).div_ceil(k), y.saturating_add(h).div_ceil(k));
+        unsafe { damage(pid, window_id, x / k, y / k, right - x / k, bottom - y / k); }
+    } else {
+        surf.blit_coarse(x as u64, y as u64, w as u64, h as u64, stride as u64, pixels);
+        unsafe { damage(pid, window_id, x, y, w, h); }
+    }
     0
 }
 
@@ -603,6 +620,9 @@ pub const CONTROL_RESIZE: u32 = 1; // a, b: size of the content
 pub const CONTROL_STATE:  u32 = 2; // a: STATE_NORMAL, _MAXIMIZED or _MINIMIZED
 pub const CONTROL_EVENTS: u32 = 3; // a: an eventfd of the caller
 pub const CONTROL_SCREEN: u32 = 4; // of any window: width | height << 32 of the screen
+pub const CONTROL_SCALE:  u32 = 5; // of any window: device pixels for each unit, across and down
+pub const CONTROL_FINE:   u32 = 6; // pictures come in device pixels from now on
+pub const CONTROL_APP:    u32 = 7; // a: address, b: length: the name of the program it belongs to
 
 pub unsafe fn set_title(pid: u32, window_id: u32, title: &[u8]) -> i64 {
     let Some(slot) = slot_by_pid_and_win(pid, window_id) else { return -9 };
@@ -618,6 +638,16 @@ pub unsafe fn set_title(pid: u32, window_id: u32, title: &[u8]) -> i64 {
     0
 }
 
+pub unsafe fn set_app(pid: u32, window_id: u32, name: &[u8]) -> i64 {
+    if slot_by_pid_and_win(pid, window_id).is_none() { return -9; }
+    let app = core::str::from_utf8(name).ok().and_then(crate::gui::apps::of_window);
+    if let (Some(app), Some(w)) = (app, unsafe { (*WM_PTR).get_window_mut(window_id as usize) }) {
+        w.app = app;
+        unsafe { LAYOUT_CHANGED = true; }
+    }
+    0
+}
+
 /// `events` is the kernel object for `CONTROL_EVENTS`.
 pub unsafe fn control(pid: u32, window_id: u32, what: u32, a: u64, b: u64, events: Option<Id>) -> i64 {
     if unsafe { WM_PTR.is_null() } { return -1; }
@@ -626,6 +656,7 @@ pub unsafe fn control(pid: u32, window_id: u32, what: u32, a: u64, b: u64, event
         let (w, h) = wm.get_screen_dimensions();
         return (w | h << 32) as i64;
     }
+    if what == CONTROL_SCALE { return scale() as i64; }
     let Some(slot) = slot_by_pid_and_win(pid, window_id) else { return -9 };
     let id = window_id as usize;
     match what {
@@ -660,6 +691,7 @@ pub unsafe fn control(pid: u32, window_id: u32, what: u32, a: u64, b: u64, event
             if let Some(old) = e.raw.replace(events) { kobj::release(old); }
             wm.set_ask_before_close(id, true);
         }
+        CONTROL_FINE => unsafe { entries()[slot].fine = true },
         _ => return -22,
     }
     0
@@ -837,8 +869,8 @@ pub unsafe fn composite_window(graphics: &Graphics, window_id: u32) -> bool {
     // immediately instead of waiting for the app's next present.
     let Some((cx, cy, cw, ch)) = content_area(window_id as usize) else { return false };
     let (bw, bh) = (e.back_w as u64, e.back_h as u64);
-    if bw == 0 || bh == 0 || e.backing.len() != (bw * bh) as usize { return false; }
-    graphics.blit(cx, cy, bw.min(cw), bh.min(ch), bw, &e.backing);
+    if bw == 0 || bh == 0 || e.backing.len() != (bw * bh * scale() * scale()) as usize { return false; }
+    graphics.blit(cx, cy, bw.min(cw), bh.min(ch), bw * scale(), &e.backing);
     true
 }
 
@@ -857,7 +889,7 @@ pub unsafe fn composite_dirty(graphics: &Graphics) -> Option<Vec<(u64, u64, u64,
         if !e.dirty || !wm.is_window_visible(wid) { continue; }
         let Some((cx, cy, cw, ch)) = content_area(wid) else { continue };
         // Resized, and not drawn at the new size yet.
-        if e.back_w as u64 != cw || e.back_h as u64 != ch || e.backing.len() != (cw * ch) as usize { return None; }
+        if e.back_w as u64 != cw || e.back_h as u64 != ch || e.backing.len() != (cw * ch * scale() * scale()) as usize { return None; }
         let [x0, y0, x1, y1] = [e.damage[0], e.damage[1], e.damage[2].min(cw), e.damage[3].min(ch)];
         if x0 >= x1 || y0 >= y1 { continue; }
         let covered = z[i + 1..].iter().filter(|&&a| wm.is_window_visible(a)).filter_map(|&a| wm.get_window(a))
@@ -867,8 +899,9 @@ pub unsafe fn composite_dirty(graphics: &Graphics) -> Option<Vec<(u64, u64, u64,
     }
     let places = changed.iter().map(|&(slot, cx, cy, [x0, y0, x1, y1])| {
         let e = unsafe { &entries()[slot] };
-        let stride = e.back_w as u64;
-        graphics.blit(cx + x0, cy + y0, x1 - x0, y1 - y0, stride, &e.backing[(y0 * stride + x0) as usize..]);
+        let k = scale();
+        let stride = e.back_w as u64 * k;
+        graphics.blit(cx + x0, cy + y0, x1 - x0, y1 - y0, stride, &e.backing[((y0 * stride + x0) * k) as usize..]);
         (cx + x0, cy + y0, x1 - x0, y1 - y0)
     }).collect();
     for &wid in z {

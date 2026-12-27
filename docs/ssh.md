@@ -42,7 +42,7 @@ Alpine's `dropbear` is the server. Start OxideOS so that port 2222 of your machi
 leads to it (from your machine only):
 
 ```
-make run-headless SSH_PORT=2222
+make run GUI=0 SSH_PORT=2222
 ```
 
 Then, in OxideOS, with the line from your own `id_ed25519.pub` between the quotes:

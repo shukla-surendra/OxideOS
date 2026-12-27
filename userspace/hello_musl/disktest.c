@@ -156,6 +156,13 @@ static void relative(void)
     CHECK(fstatat(f, "", &a, AT_EMPTY_PATH) == 0 && a.st_size == 2);
     struct timespec t[2] = { { 1000000000, 0 }, { 1234567890, 0 } };
     CHECK(futimens(f, t) == 0);
+
+    /* A directory's time tells that names in it came or went. */
+    struct stat dir;
+    CHECK(utimensat(AT_FDCWD, "d/at", t, 0) == 0 && stat("d/at", &dir) == 0 && dir.st_mtime == 1234567890);
+    CHECK(mkdir("d/at/new", 0755) == 0 && stat("d/at", &dir) == 0 && dir.st_mtime > 1234567890);
+    CHECK(utimensat(AT_FDCWD, "d/at", t, 0) == 0 && rmdir("d/at/new") == 0);
+    CHECK(stat("d/at", &dir) == 0 && dir.st_mtime > 1234567890);
     close(f);
     CHECK(holds("d/at/file", "at") && stat("d/at/file", &a) == 0 && a.st_mtime == 1234567890 && a.st_atime == 1000000000);
     CHECK(symlinkat("file", d, "at/link") == 0 && readlinkat(d, "at/link", buf, sizeof buf) == 4);

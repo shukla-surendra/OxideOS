@@ -51,14 +51,13 @@ under `kernel/src/kernel/arch/<arch>/` behind an `arch::cpu` facade (no raw
 kernel receives an identical environment on either.
 
 ```bash
-make KARCH=x86_64  run     # mature build: everything in the table above
-make KARCH=aarch64 run     # QEMU virt, Cortex-A72, UEFI (AAVMF)
+make run        # x86-64, the mature build: everything in the table above
+make run-arm    # ARM64
 ```
 
 x86-64 is the mature target. The ARM64 port has the desktop, storage, network, the
 shell and our other programs, and runs ARM Linux programs such as **Firefox**, also in
-VMware Fusion on an Apple Silicon Mac (`make vmware`, see [docs/firefox.md](docs/firefox.md)).
-`make test-arm` tests it. Still x86-64 only: the serial shell tests and the installer. Live status table and per-feature
+VMware Fusion on an Apple Silicon Mac (`make vm-arm`, see [docs/firefox.md](docs/firefox.md)). Still x86-64 only: the serial shell tests and the installer. Live status table and per-feature
 design docs: **[docs/arm/](docs/arm/README.md)**.
 
 ---
@@ -96,36 +95,97 @@ qemu-system-x86_64 \
 ### Build from source
 
 ```bash
-# 1. Clone the repo
 git clone https://github.com/shukla-surendra/OxideOS
 cd OxideOS
-
-# 2. Install all dependencies (Ubuntu/Debian) — Rust nightly, QEMU, cross
-#    toolchains, ISO/disk tools, LLD, etc. Safe to re-run on an existing system.
-make setup
-source "$HOME/.cargo/env"
-
-# 3. Build and run
-make run               # desktop in a QEMU window (Cocoa on macOS, SDL on Linux)
-make run-bios          # BIOS boot, serial output — best for development
-make run-gui-x86_64    # UEFI boot, SDL window with mouse and GUI
-make run-headless      # no desktop: the shell runs on the serial console in your terminal
 ```
 
-The desktop is an optional Cargo feature (`gui`, on by default). `GUI=0` builds a
-headless kernel without the window manager, compositor or GUI syscalls; the
-userspace shell runs on the serial port instead. It works with any target (e.g.
-`make run-bios GUI=0`), and `export GUI=0` makes it the default for your shell.
+Install the tools once, on Ubuntu, Debian or a Mac with [Homebrew](https://brew.sh):
 
-**On macOS** `make setup` does not apply (it uses apt). Install QEMU, xorriso
-and a nightly Rust toolchain yourself (for example `brew install qemu xorriso e2fsprogs ca-certificates`
-and [rustup](https://rustup.rs)), then `make all && make run`. Click inside the
-window to give the OS the mouse; Ctrl+Option+G releases it. In the desktop, open
-**Browser** from the dock (or type `run browser` in the terminal) to browse the web.
-Run `make netsurf` once before `make` to get the [graphical browser](#web-browser-netsurf)
-instead of the text one.
+```bash
+bash install_dep.sh
+source "$HOME/.cargo/env"
+```
 
-Prefer to install manually? See `install_dep.sh` or the [dependency table](#dependencies) below.
+Then choose one of the [four commands](#commands). `make` alone lists them.
+
+---
+
+## Commands
+
+| Command | What you get | Use it on |
+|---|---|---|
+| [`make run`](#make-run) | OxideOS for Intel/AMD (x86-64) in a QEMU window | Linux, Mac |
+| [`make run-arm`](#make-run-arm) | OxideOS for ARM in a QEMU window | Linux, Mac; fast on an Apple Silicon Mac |
+| [`make vm`](#make-vm) | A virtual machine for **VMware** or **VirtualBox** | An Intel/AMD computer with Linux, Windows or macOS |
+| [`make vm-arm`](#make-vm-arm) | A virtual machine for **VMware Fusion** | An Apple Silicon Mac |
+
+Each one builds what it needs, so the first time takes several minutes and downloads
+the boot loader. Your files are on a disk of their own: running a
+command again brings in the new build and keeps them.
+
+### `make run`
+
+Builds the x86-64 system and starts its desktop in QEMU, on Linux and on a Mac.
+
+- Click in the window to give OxideOS the mouse. Ctrl+Alt+G (Ctrl+Option+G on a Mac) gives it back.
+- On an Intel/AMD Linux computer it uses KVM if you may write to `/dev/kvm`, which is much
+  faster. On an Apple Silicon Mac the processor is emulated, so expect it to be slow
+  and use `make run-arm` for daily use.
+- Your files are in `oxide_ext2.img` (2 GB; it only takes the space in use).
+
+### `make run-arm`
+
+The same for ARM. An Apple Silicon Mac runs it on its own processor, at full speed; other
+computers emulate one. Your files are in `oxide_ext2-arm.img`: a disk of its own, because
+programs you install are for one kind of processor.
+
+### `make vm`
+
+Builds the folder `oxide_os-x86.vmwarevm`. Copy it to the Intel/AMD computer, if you
+built it elsewhere. Needs `qemu-img`, which comes with QEMU.
+
+**VMware** (Workstation, Player or Fusion): open `oxide_os.vmx`.
+
+**VirtualBox** uses two files of the same folder:
+
+1. **New**: type *Other*, version *Other/Unknown (64-bit)*, and as ISO image `oxide_os.iso`.
+2. **Hardware**: 2048 MB of memory, one processor, EFI off.
+3. **Hard disk**: *Use an existing virtual hard disk file*, `files.vmdk`.
+4. **Settings → Storage**: both must be on the **IDE** controller.
+5. **Settings → Network → Advanced**: adapter type *Intel PRO/1000 MT Desktop*.
+6. **Start**.
+
+### `make vm-arm`
+
+Builds `oxide_os.vmwarevm`. Then:
+
+```bash
+open oxide_os.vmwarevm
+```
+
+To update it later, choose **Activities → Shut Down** in OxideOS and run `make vm-arm`
+again. Closing the window only suspends the machine; the command tells you if that is so.
+
+### Options
+
+Add these behind a command:
+
+| Option | For | What it does |
+|---|---|---|
+| `GUI=0` | `run`, `run-arm` | No desktop: a shell in your terminal. Quit with Ctrl+A, then X. |
+| `SSH_PORT=2222` | `run`, `run-arm` | Port 2222 of your computer leads to [ssh](docs/ssh.md) in OxideOS. |
+| `RESOLUTION=1920x1080` | all | Size of the screen. `vm-arm` uses 2560x1600 if you don't say, for a Retina display. |
+| `AUDIO=none` | `run`, `run-arm` | No sound card. Otherwise what QEMU finds: `coreaudio`, `pa`, ... |
+
+For example: `make run GUI=0`
+
+### Start again with empty disks
+
+Delete the disk, **and all files on it**: `oxide_ext2.img` (`run`), `oxide_ext2-arm.img`
+(`run-arm`) or the folder of the virtual machine. The next command makes a new one.
+
+Working on OxideOS itself? Tests and the rest are in the
+[developer workflow](docs/dev_workflow.md).
 
 ---
 
@@ -247,8 +307,8 @@ BusyBox shell on OxideOS
 ### Web browser (NetSurf)
 
 ```bash
-make netsurf    # once: downloads NetSurf and its libraries, builds userspace/bin/netsurf.elf
-make run        # the browser is now part of the desktop
+userspace/netsurf/build.sh   # once: downloads NetSurf and its libraries, builds userspace/bin/netsurf.elf
+make run                     # the browser is now part of the desktop
 ```
 
 This needs `x86_64-linux-musl-gcc`, a host C compiler with libpng and zlib,
@@ -272,7 +332,7 @@ contains it, the GPL's terms apply to it, including offering its source.
 musl-gcc -static -O2 -o myprogram myprogram.c
 # Copy to userspace/bin/myprogram.elf
 # Add to kernel/src/kernel/programs.rs
-# make && make run-bios
+# make run
 ```
 
 Without `-static` the program uses shared libraries. OxideOS brings musl's C
@@ -309,7 +369,7 @@ OxideOS/
 │           ├── sys/             # syscall dispatch (syscall_core, syscall)
 │           ├── mem/             # paging frame allocator
 │           ├── fs/              # vfs, ramfs, fat, ext2, procfs, diskfs, mbr
-│           ├── drivers/         # ata, pic, timer, keyboard, serial
+│           ├── drivers/         # ata, pic, timer, keyboard, serial, screen, sound
 │           │   └── net/         # rtl8139, e1000, pcnet, smoltcp glue, dns
 │           ├── ipc/             # pipes, shared memory, Unix sockets, epoll
 │           └── arch/            # gdt, idt, interrupts
@@ -345,49 +405,14 @@ OxideOS/
 | `nasm` | Assemble `.asm` programs | `apt install nasm` |
 | `gcc` cross | Compile C userspace programs | `apt install gcc-x86-64-linux-gnu` |
 
-### QEMU Run Targets
+### Data disk
 
-| Target | Machine | Display | Disk | Notes |
-|--------|---------|---------|------|-------|
-| `make run-bios` | `-M pc` (i440FX) | stdio serial | FAT16 on ATA | **Best for dev** — ATA works, fast boot |
-| `make run-gui-x86_64` | q35 + UEFI | SDL window | FAT16 on ATA | Full GUI + mouse; grab with first click, release Ctrl+Alt+G |
-| `make run-x86_64` | q35 + UEFI | stdio serial | none | Headless UEFI boot |
-| `make run-headless` | q35 + UEFI | none (serial shell) | FAT16 on ATA | Builds with `GUI=0`; Ctrl+C to guest, quit with Ctrl+A X |
-| `make run-kvm-x86_64` | q35 + KVM | GTK | FAT16 | Hardware-accelerated (WSL2: enable nested virt) |
-| `make run-install-x86_64` | q35 + UEFI | SDL | install image | Test the pre-built install image |
-| `make run-install-bios` | `-M pc` | stdio | install image | BIOS-boot the install image |
-
-### Typical Dev Loop
+Besides `/`, OxideOS mounts a FAT16 disk at `/disk` if there is one. `make run` and
+`make run-arm` attach it once it exists:
 
 ```bash
-# Edit kernel source
-$EDITOR kernel/src/kernel/syscall.rs
-
-# Rebuild and test (fastest path)
-make kernel && make run-bios
-
-# After editing userspace
-make userspace && make kernel && make run-bios
-
-# Full clean rebuild
-make distclean && make run-bios
-```
-
-### Persistent FAT16 Data Disk
-
-The kernel mounts a FAT16 disk at `/disk/`. Create it once and it persists across boots:
-
-```bash
-make disk              # creates oxide_disk.img (4 MB FAT16, only needed once)
-make run-bios          # ATA disk auto-detected on this target
-```
-
-Files placed in `oxide_disk.img` are visible as `/disk/<name>`. To populate from the host:
-
-```bash
-sudo mount -o loop oxide_disk.img /mnt
-sudo cp myfile.txt /mnt/
-sudo umount /mnt
+make oxide_disk.img                           # once: 4 MB, empty
+mcopy -i oxide_disk.img myfile.txt ::         # seen as /disk/myfile.txt
 ```
 
 #### Running CPython 3 from disk
@@ -401,7 +426,7 @@ cd userspace
 make python3-rebuild   # builds a static musl CPython 3.12 (run once, slow)
 make python3           # copies python onto ../oxide_disk.img as /python3.elf
 cd ..
-make run-bios
+make run GUI=0
 ```
 
 ```
@@ -413,8 +438,8 @@ Hello from CPython on OxideOS!
 
 ### Root Disk (where your files live)
 
-The `make run*` targets create `oxide_ext2.img`, a 2 GB ext2 disk (it takes only the space in use), the first
-time you use them, and attach it as `/`. Files you save anywhere except `/tmp`
+`make run` creates `oxide_ext2.img`, a 2 GB ext2 disk (it takes only the space in use), the first
+time you use it, and attaches it as `/`. Files you save anywhere except `/tmp`
 are still there after a reboot, and rebuilding the OS doesn't touch them.
 Creating it needs `mke2fs` (e2fsprogs); without the disk, OxideOS still boots
 but `/` is in RAM. If you start QEMU yourself with `-M pc`, attach it with
@@ -425,34 +450,6 @@ To copy files in from the host while OxideOS is not running:
 ```bash
 debugfs -w -R "write myfile.txt home/myfile.txt" oxide_ext2.img
 ```
-
-### Full Makefile Reference
-
-| Target | Description |
-|--------|-------------|
-| `make` | Build ISO (`oxide_os-x86_64.iso`) |
-| `make kernel` | Rebuild kernel only |
-| `make userspace` | Rebuild userspace only |
-| `make netsurf` | Download and build the NetSurf browser (once) |
-| `make run-bios` | QEMU BIOS boot, ATA disk, serial output |
-| `make run-gui-x86_64` | QEMU UEFI boot, SDL window + mouse |
-| `make run-x86_64` | QEMU UEFI boot, serial only |
-| `make run-kvm-x86_64` | QEMU with KVM acceleration |
-| `make disk` | Create 4 MB FAT16 data disk (once) |
-| `make ext2-disk` | Create the 2 GB ext2 root disk (the run targets do this for you) |
-| `make smoke-persist` | Test that files survive a reboot |
-| `make clean-ext2` | Delete the root disk **and the files on it** |
-| `make install-image` | Build 192 MB bootable install image |
-| `make test-arm` | Run the ARM test programs on several emulated machines, and on the CPU of an Apple Silicon Mac |
-| `make vmware` | VM for VMware Fusion on an Apple Silicon Mac: the ARM build, with network; runs Firefox |
-| `make vmware-x86` | VM for VMware on an Intel or AMD computer: the full system |
-| `make install-vdi` | Convert install image to VirtualBox VDI |
-| `make run-install-x86_64` | Boot install image in QEMU (UEFI, SDL) |
-| `make run-install-bios` | Boot install image in QEMU (BIOS) |
-| `make clean` | Remove ISO and build artefacts |
-| `make clean-disk` | Remove `oxide_disk.img` |
-| `make clean-install` | Remove install images |
-| `make distclean` | Remove all build output including `limine/` and `ovmf/` |
 
 ### ATA Disk and QEMU Machine Types
 
@@ -468,7 +465,7 @@ OxideOS uses ATA PIO for disk I/O (port `0x1F0`). This requires the legacy IDE c
 
 - SDL display requires an X server (VcXsrv, WSLg, or X410).
 - KVM acceleration requires nested virtualisation: add `nestedVirtualization=true` to `~/.wslconfig` and restart WSL.
-- All non-GUI targets (`run-bios`, `run-x86_64`) work without an X server.
+- `make run GUI=0` works without an X server.
 
 ---
 
@@ -477,23 +474,13 @@ OxideOS uses ATA PIO for disk I/O (port `0x1F0`). This requires the legacy IDE c
 ### Method A — Pre-built image (simplest)
 
 ```bash
-make install-image          # builds oxide_install.img (192 MB)
+make oxide_install.img      # 192 MB
 sudo ./install.sh /dev/sdX  # DANGER: replaces ALL data on /dev/sdX
 ```
 
 Boot the USB on any x86_64 machine with UEFI or legacy BIOS firmware.
 
-#### VirtualBox with pre-built VDI
-
-```bash
-make install-vdi            # converts oxide_install.img → oxide_install.vdi
-```
-
-1. **New VM** → Name: `OxideOS`, Type: `Other`, Version: `Other/Unknown (64-bit)`
-2. **Hardware** → RAM: 256 MB minimum
-3. **Hard Disk** → *Use an existing virtual hard disk file* → select `oxide_install.vdi`
-4. **Settings → System → Motherboard** → Enable EFI for UEFI boot *(or leave disabled for BIOS boot)*
-5. **Start**
+For VirtualBox, use [`make vm`](#make-vm).
 
 ---
 

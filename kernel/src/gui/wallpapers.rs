@@ -42,7 +42,8 @@ pub const ALL: [(&str, Wallpaper); 11] = [
 static mut SHOWN: Option<(usize, Vec<u32>)> = None;
 
 fn shown(g: &Graphics) -> &'static [u32] {
-    let (w, h) = g.get_dimensions();
+    let ((w, h), k) = (g.get_dimensions(), g.scale());
+    let (w, h) = (w * k, h * k);
     let want = prefs::get(Key::Wallpaper) as usize;
     // Only the GUI loop gets here.
     let shown = unsafe { &mut *core::ptr::addr_of_mut!(SHOWN) };
@@ -61,7 +62,8 @@ pub fn restore(g: &Graphics, x: u64, y: u64, w: u64, h: u64) {
     let (sw, sh) = g.get_dimensions();
     if x >= sw || y >= sh { return; }
     let pixels = shown(g);
-    if let Some(from) = pixels.get((y * sw + x) as usize..) { g.blit(x, y, w.min(sw - x), h.min(sh - y), sw, from); }
+    let k = g.scale();
+    if let Some(from) = pixels.get(((y * sw * k + x) * k) as usize..) { g.blit(x, y, w.min(sw - x), h.min(sh - y), sw * k, from); }
 }
 
 pub fn draw(g: &Graphics) {

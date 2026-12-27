@@ -16,19 +16,21 @@ pkg info <name>        describe a package
 pkg files <name>       list the files of an installed package
 ```
 
-Two browsers have short names, which bring the icons and the font they need:
+Two browsers have short names, which bring the icons and the fonts they need. `fonts`
+stands for fonts for more scripts, among them Chinese, Japanese, Korean and Arabic:
 
 ```
 pkg install firefox    then: firefox
 pkg install netsurf    then: netsurf-gtk3
+pkg install fonts
 ```
 
 Type these in a terminal window of the desktop. The first `pkg install` gets the lists
 by itself. `netsurf` alone starts the browser built into the kernel, if it was
 [built](../README.md#web-browser-netsurf).
 
-Setup scripts of packages are not run. `pkg` itself makes the three lists that graphical
-programs can't do without: kinds of files, picture formats and settings. GTK
+Setup scripts of packages are not run. `pkg` itself makes the four lists that graphical
+programs need: kinds of files, picture formats, settings and fonts. GTK
 reads pictures in a sandbox where it can; here it can't, says so, and goes on
 without one.
 

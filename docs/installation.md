@@ -8,8 +8,8 @@ This guide covers all three ways to get OxideOS running on a disk.
 
 | Method | Steps | Best for |
 |--------|-------|---------|
-| **A — Pre-built image** | `make install-image` → write to disk | USB boot on real hardware |
-| **B — VirtualBox VDI** | `make install-vdi` → attach in VirtualBox | Quick VirtualBox testing |
+| **A — Pre-built image** | `make oxide_install.img` → write to disk | USB boot on real hardware |
+| **B — Virtual machine** | `make vm` → open in VMware or VirtualBox | Trying it without installing |
 | **C — Live installer** | Boot ISO → run `/bin/install` | Traditional install workflow, real hardware |
 
 ---
@@ -21,7 +21,7 @@ The `oxide_install.img` contains a complete OxideOS installation. Write it to an
 ### Build
 
 ```bash
-make install-image
+make oxide_install.img
 ```
 
 Output: `oxide_install.img` (192 MB, MBR-partitioned, BIOS + UEFI bootable)
@@ -43,33 +43,11 @@ Both UEFI and legacy BIOS are supported.
 
 ---
 
-## Method B: VirtualBox VDI
+## Method B: Virtual Machine
 
-### Build
-
-```bash
-make install-vdi
-```
-
-Output: `oxide_install.vdi` (VirtualBox disk image, 192 MB)
-
-### VirtualBox Setup
-
-1. **New VM**
-   - Name: `OxideOS`
-   - Type: `Other`
-   - Version: `Other/Unknown (64-bit)`
-   - RAM: 256 MB (512 MB recommended)
-
-2. **Hard Disk**
-   - Select *Use an existing virtual hard disk file*
-   - Browse to and select `oxide_install.vdi`
-
-3. **Settings → System → Motherboard**
-   - Enable EFI for UEFI boot *(recommended)*
-   - Or leave disabled for legacy BIOS boot
-
-4. **Start** — OxideOS boots directly from the VDI
+`make vm` builds a folder with everything VMware or VirtualBox needs. The steps are in the
+[README](../README.md#make-vm). OxideOS starts from the ISO there and keeps your files
+on a disk of its own, so a new build is a new ISO and nothing is installed.
 
 ---
 
@@ -79,7 +57,7 @@ This replicates the traditional OS installation flow: boot from a CD/ISO, run an
 
 ### What You Need
 
-- `oxide_os-x86_64.iso` (build with `make`)
+- `oxide_os-x86_64.iso` (build with `make oxide_os-x86_64.iso`)
 - A blank target disk (virtual HDD or real disk) — minimum **192 MB**
 
 ### VirtualBox Step-by-Step
@@ -296,11 +274,11 @@ Both work. UEFI is more reliable on modern VMs and real hardware. The installer 
 
 The kernel binary written to disk is a snapshot of the kernel at install time. After rebuilding OxideOS:
 
-1. Build the new kernel: `make`
+1. Build the new kernel: `make oxide_os-x86_64.iso`
 2. Boot the ISO (new kernel) with the installed disk still attached
 3. Run `install` again and type `UPDATE`
 4. The installer replaces the boot partition with the new build and leaves `/` and `/disk` alone.
    (`YES` would erase the whole disk and your files.)
 5. Reboot from disk
 
-Alternatively, just rebuild the install image: `make install-image` and write it again.
+Alternatively, just rebuild the install image: `make oxide_install.img` and write it again.

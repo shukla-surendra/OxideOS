@@ -120,11 +120,11 @@ Then delete the stopgaps: `cpu::wait_for_interrupt()` goes `wfe` → `wfi`, and
 
 ## Acceptance tests
 
-1. ✅ `make KARCH=aarch64 run` — desktop boots, mouse and keyboard still work.
+1. ✅ `make run-arm` — desktop boots, mouse and keyboard still work.
 2. ✅ `cpu::wait_for_interrupt()` is `wfi`, and boot gets past a loop that
    sleeps in it 25 times.
 3. ✅ Zero spurious, zero unhandled INTIDs across boot.
-4. ✅ `make KARCH=x86_64` still builds — porting rule 3, now also enforced by
+4. ✅ The x86-64 build still works — porting rule 3, now also enforced by
    a `build-aarch64` CI job in the other direction.
 
 Test 2 is the one that actually proves the step, because it **fails closed**:

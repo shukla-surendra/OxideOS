@@ -1040,7 +1040,7 @@ unsafe fn dir_insert_entry(
                 unsafe {
                     write_dir_entry_at(pos + used, new_ino, (e.reclen - used) as u16, name, file_type);
                 }
-                return if unsafe { write_block_from_scratch(state, blk) } { 0 } else { EIO };
+                return if unsafe { write_block_from_scratch(state, blk) && dir_changed(state, dir_ino) } { 0 } else { EIO };
             }
             pos += e.reclen;
         }
@@ -1055,6 +1055,8 @@ unsafe fn dir_insert_entry(
             unsafe { write_dir_entry_at(0, new_ino, block_size as u16, name, file_type); }
             if unsafe { write_block_from_scratch(state, blk) } {
                 dir.size_lo += block_size as u32;
+                dir.mtime = now();
+                dir.ctime = dir.mtime;
                 0
             } else { EIO }
         }
@@ -1076,7 +1078,17 @@ unsafe fn dir_set_entry(
     let s = unsafe { &mut *(&raw mut SCRATCH) };
     s[pos..pos + 4].copy_from_slice(&ino.to_le_bytes());
     if ino != 0 { s[pos + 7] = file_type; }
-    unsafe { write_block_from_scratch(state, blk) }
+    unsafe { write_block_from_scratch(state, blk) && dir_changed(state, dir_ino) }
+}
+
+/// Names came or went. Programs that keep lists of a directory, such as those of fonts,
+/// tell by its time that they must look again.
+unsafe fn dir_changed(state: &Ext2State, ino: u32) -> bool {
+    let mut dir = Inode::zero();
+    if !unsafe { read_inode(state, ino, &mut dir) } { return false; }
+    dir.mtime = now();
+    dir.ctime = dir.mtime;
+    unsafe { write_inode(state, ino, &dir) }
 }
 
 /// Add `delta` to the link count of directory `ino`.

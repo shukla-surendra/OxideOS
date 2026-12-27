@@ -10,14 +10,59 @@ use super::theme::mix;
 
 /// Icons with a coloured tile, for apps.
 #[derive(Clone, Copy, PartialEq)]
-pub enum Icon { Files, Browser, Terminal, Notepad, Settings, Monitor, Calculator, Shell, Edit, Program, Launcher }
+pub enum Icon { Files, Browser, Terminal, Notepad, Settings, Monitor, Calculator, Shell, Edit, Program, Launcher,
+    /// Of an installed program: its number in `set_pictures`, or none but the name.
+    Picture(usize), Letter(&'static str) }
+
+/// An icon that came with a program: pixels multiplied by their opacity.
+pub struct Picture { w: usize, h: usize, pixels: Vec<u32> }
+
+impl Picture {
+    /// From width, height and pixels, as `pkg` writes them.
+    pub fn new(data: &[u8]) -> Option<Self> {
+        let mut words = data.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c));
+        let (w, h) = (words.next()? as usize, words.next()? as usize);
+        let pixels: Vec<u32> = words.collect();
+        (w > 0 && h > 0 && w <= 512 && h <= 512 && pixels.len() == w * h).then_some(Self { w, h, pixels })
+    }
+
+    /// At another size: each pixel the mean of those it stands for.
+    fn sized(&self, size: usize) -> Vec<u32> {
+        let range = |i: usize, len: usize| { let from = i * len / size; from..((i + 1) * len / size).clamp(from + 1, len.max(from + 1)) };
+        let mut out = Vec::with_capacity(size * size);
+        for y in 0..size {
+            for x in 0..size {
+                let (mut sum, mut n) = ([0u32; 4], 0);
+                for sy in range(y, self.h) {
+                    for sx in range(x, self.w) {
+                        let p = self.pixels.get(sy * self.w + sx).copied().unwrap_or(0);
+                        for (i, s) in sum.iter_mut().enumerate() { *s += p >> (8 * i) & 0xFF; }
+                        n += 1;
+                    }
+                }
+                out.push((0..4).fold(0, |c, i| c | (sum[i] / n) << (8 * i)));
+            }
+        }
+        out
+    }
+}
+
+static mut PICTURES: Vec<Picture> = Vec::new();
+
+pub fn set_pictures(pictures: Vec<Picture>) {
+    // Only the GUI loop gets here.
+    unsafe { PICTURES = pictures; DRAWN = Vec::new(); }
+}
 
 /// Signs in one colour.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Sign {
     Logo, Globe, Sun, Power, Windows, Drop, Dock, Clock, Apps, Disk, Chip, Info,
-    Right, Left, Check, Close, Minimize, Maximize, Restore, Keyboard, Picture, Pulse,
+    Right, Left, Check, Close, Minimize, Maximize, Restore, Keyboard, Picture, Pulse, Speaker, Silent,
 }
+
+/// For a volume in percent.
+pub fn speaker(volume: i32) -> Sign { if volume == 0 || !crate::kernel::drivers::sound::is_present() { Sign::Silent } else { Sign::Speaker } }
 
 /// Shapes on a grid of 96 by 96.
 enum Shape {
@@ -127,6 +172,8 @@ fn icon_parts(icon: Icon) -> ((u32, u32), &'static [Part]) {
         Icon::Program => ((0xFF6D7488, 0xFF3C4152), &[
             (Line(35, 34, 21, 48, 7), W), (Line(21, 48, 35, 62, 7), W), (Line(61, 34, 75, 48, 7), W),
             (Line(75, 48, 61, 62, 7), W), (Line(53, 30, 43, 66, 6), 0xFFBFC5D6)]),
+        // Not drawn from shapes.
+        Icon::Picture(_) | Icon::Letter(_) => ((0, 0), &[]),
         Icon::Launcher => ((0xFF4A4E5E, 0xFF2D303B), &[
             (Box(24, 24, 12, 12, 4), W), (Box(42, 24, 12, 12, 4), W), (Box(60, 24, 12, 12, 4), W),
             (Box(24, 42, 12, 12, 4), W), (Box(42, 42, 12, 12, 4), W), (Box(60, 42, 12, 12, 4), W),
@@ -165,6 +212,11 @@ fn sign_parts(sign: Sign) -> &'static [Part] {
         Sign::Keyboard => &[(Box(6, 20, 84, 56, 10), T), (Box(18, 32, 9, 9, 2), HOLE), (Box(34, 32, 9, 9, 2), HOLE), (Box(50, 32, 9, 9, 2), HOLE),
             (Box(66, 32, 12, 9, 2), HOLE), (Box(18, 54, 9, 9, 2), HOLE), (Box(34, 54, 28, 9, 2), HOLE), (Box(69, 54, 9, 9, 2), HOLE)],
         Sign::Picture => &[(Box(8, 14, 80, 68, 9), T), (Box(16, 22, 64, 52, 2), HOLE), (Oval(34, 38, 7, 7), T), (Poly(&[(18, 74), (42, 46), (56, 62), (66, 52), (78, 66), (78, 74)]), T)],
+        // The rings are cut away except for what is right of the horn.
+        Sign::Speaker => &[(Ring(46, 48, 42, 42, 8), T), (Ring(46, 48, 25, 25, 8), T), (Poly(&[(0, 0), (76, 0), (46, 48), (76, 96), (0, 96)]), HOLE),
+            (Box(8, 34, 20, 28, 4), T), (Poly(&[(22, 36), (48, 14), (48, 82), (22, 60)]), T)],
+        Sign::Silent => &[(Box(8, 34, 20, 28, 4), T), (Poly(&[(22, 36), (48, 14), (48, 82), (22, 60)]), T),
+            (Line(62, 36, 86, 60, 8), T), (Line(86, 36, 62, 60, 8), T)],
         Sign::Pulse => &[(Line(6, 50, 28, 50, 8), T), (Line(28, 50, 39, 20, 8), T), (Line(39, 20, 55, 78, 8), T), (Line(55, 78, 66, 50, 8), T), (Line(66, 50, 90, 50, 8), T)],
     }
 }
@@ -204,11 +256,14 @@ fn work_out(tile: Option<(u32, u32)>, parts: &[Part], tint: u32, size: u64) -> V
 
 fn put(g: &Graphics, x: u64, y: u64, size: u64, icon: Result<Icon, (Sign, u32)>, alpha: u32) {
     if size == 0 { return; }
+    let k = g.scale();
+    let (x, y, size) = (x * k, y * k, size * k);
     // Only the GUI loop draws icons.
     let drawn = unsafe { &mut *core::ptr::addr_of_mut!(DRAWN) };
     let i = drawn.iter().position(|d| d.icon == icon && d.size == size).unwrap_or_else(|| {
         if drawn.len() >= 160 { drawn.clear(); }
         let pixels = match icon {
+            Ok(Icon::Picture(i)) => unsafe { &*core::ptr::addr_of!(PICTURES) }.get(i).map_or(Vec::new(), |p| p.sized(size as usize)),
             Ok(i) => { let (tile, parts) = icon_parts(i); work_out(Some(tile), parts, W, size) }
             Err((s, tint)) => work_out(None, sign_parts(s), tint, size),
         };
@@ -218,14 +273,17 @@ fn put(g: &Graphics, x: u64, y: u64, size: u64, icon: Result<Icon, (Sign, u32)>,
     for (n, &p) in drawn[i].pixels.iter().enumerate() {
         let a = p >> 24;
         if a == 0 { continue; }
-        // Undo the multiplication: `blend_pixel` does it again.
+        // Undo the multiplication: `blend_px` does it again.
         let part = |at: u32| ((p >> at & 0xFF) * 255 / a).min(255) << at;
         let color = if a == 255 { p } else { part(16) | part(8) | part(0) };
-        g.blend_pixel(x + n as u64 % size, y + n as u64 / size, color, (a * alpha / 255) as u8);
+        g.blend_px(x + n as u64 % size, y + n as u64 / size, color, (a * alpha / 255) as u8);
     }
 }
 
-pub fn draw(g: &Graphics, x: u64, y: u64, size: u64, icon: Icon) { put(g, x, y, size, Ok(icon), 255); }
+pub fn draw(g: &Graphics, x: u64, y: u64, size: u64, icon: Icon) {
+    if let Icon::Letter(name) = icon { return letter(g, x, y, size, name); }
+    put(g, x, y, size, Ok(icon), 255);
+}
 
 pub fn sign(g: &Graphics, x: u64, y: u64, size: u64, sign: Sign, color: u32) { put(g, x, y, size, Err((sign, color)), 255); }
 

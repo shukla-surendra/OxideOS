@@ -20,6 +20,7 @@ const PAGE: u64 = 4096;
 const ENOMEM: i64 = -12;
 const EFAULT: i64 = -14;
 const ENODEV: i64 = -19;
+const ENXIO: i64 = -6;
 
 /// Pages mapped at once when they are in the page cache already.
 const AROUND: u64 = 16;
@@ -200,6 +201,12 @@ pub unsafe fn map(hint: u64, len: u64, prot: u64, flags: u64, fd: i32, offset: u
                 FdEntry { backend: FdBackend::Object, raw_fd: id, .. } if kobj::is_memory_file(id) => {
                     if write && kobj::seals(id).unwrap_or(0) & kobj::SEAL_WRITE != 0 { return kobj::EPERM; }
                     Backing::Memory { id, page: first, shared }
+                }
+                // The buffer of a sound that is played. Other places stand for things that
+                // programs do without if they can't have them.
+                FdEntry { backend: FdBackend::Object, raw_fd: id, .. } if let Some(Some(n)) = kobj::sound_of(id) => {
+                    let Some(id) = crate::kernel::ipc::pcm::memory(n).filter(|_| first == 0 && shared) else { return ENXIO };
+                    Backing::Memory { id, page: 0, shared }
                 }
                 FdEntry { backend: FdBackend::Ext2, raw_fd: file, writable, .. } => {
                     if write && !writable { return EACCES; }

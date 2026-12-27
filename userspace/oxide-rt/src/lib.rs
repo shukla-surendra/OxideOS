@@ -1208,6 +1208,10 @@ pub enum GuiControl<'a> {
     State(u8),
     /// Send all kinds of events, and count up this eventfd for each.
     Events(i32),
+    /// Pictures for `gui_blit`, and their places, are in the screen's own pixels.
+    Fine,
+    /// The name of the program the window belongs to.
+    App(&'a str),
 }
 
 pub fn gui_control(win: i32, what: GuiControl) -> i64 {
@@ -1216,6 +1220,8 @@ pub fn gui_control(win: i32, what: GuiControl) -> i64 {
         GuiControl::Resize(w, h) => (1, w as u64, h as u64),
         GuiControl::State(s)     => (2, s as u64, 0),
         GuiControl::Events(fd)   => (3, fd as u64, 0),
+        GuiControl::Fine         => (6, 0, 0),
+        GuiControl::App(t)       => (7, t.as_ptr() as u64, t.len() as u64),
     };
     unsafe { raw::syscall4(gui_sys::GUI_CONTROL, win as u64, what, a, b) }
 }
@@ -1232,6 +1238,9 @@ pub fn gui_screen() -> (u32, u32) {
     let r = unsafe { raw::syscall4(gui_sys::GUI_CONTROL, 0, 4, 0, 0) };
     if r < 0 { (0, 0) } else { (r as u32, (r >> 32) as u32) }
 }
+
+/// How many of the screen's pixels make one unit of a window's size: 1 or 2.
+pub fn gui_scale() -> u32 { unsafe { raw::syscall4(gui_sys::GUI_CONTROL, 0, 5, 0, 0) }.clamp(1, 2) as u32 }
 
 /// Copy a rectangle of pixels (rows `stride` apart, the first one at its top
 /// left) to `x`, `y` in the window. False if the window is gone.

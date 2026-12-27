@@ -6,7 +6,7 @@ use super::graphics::Graphics;
 use super::icons::{self, Sign};
 use super::theme::{self, BAR_H};
 use super::window_manager::WindowManager;
-use super::{calendar, fonts, wallpapers};
+use super::{calendar, fonts, prefs::{self, Key}, wallpapers};
 use crate::kernel::net;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -22,7 +22,7 @@ impl Bar {
             Part::Launcher => (6, 38),
             Part::Overview => (46, 34),
             Part::Clock    => (self.width / 2 - 100, 200),
-            Part::Tray     => (self.width - 98, 92),
+            Part::Tray     => (self.width - 124, 118),
         };
         Rect::new(x, 3, w, BAR_H - 6)
     }
@@ -61,7 +61,7 @@ impl Bar {
 
         let x = self.rect(Part::Tray).x;
         let net_color = if net::is_present() { theme::TEXT } else { theme::FAINT };
-        for (i, (sign, color)) in [(Sign::Globe, net_color), (Sign::Sun, theme::TEXT), (Sign::Power, theme::TEXT)].into_iter().enumerate() {
+        for (i, (sign, color)) in [(Sign::Globe, net_color), (icons::speaker(prefs::get(Key::Volume)), theme::TEXT), (Sign::Sun, theme::TEXT), (Sign::Power, theme::TEXT)].into_iter().enumerate() {
             icons::sign(g, x + 12 + i as u64 * 26, 8, 16, sign, color);
         }
     }

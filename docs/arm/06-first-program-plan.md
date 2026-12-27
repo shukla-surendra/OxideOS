@@ -56,7 +56,7 @@ shutdown) must be finished and committed first, or the two will collide.
 | Entry code: `SP_EL1`, a stack of our own, then `kmain` | `arch/aarch64/cpu_setup.rs`, `linker-aarch64.ld` |
 | Control registers | `arch/aarch64/cpu_setup.rs` |
 | All registers, `ELR` and `SPSR` saved in a `Frame` at every exception, and put back | `arch/aarch64/exceptions.rs` |
-| QEMU on the Mac's CPU | `make KARCH=aarch64 run-aarch64-native` |
+| QEMU on the Mac's CPU | `make run-arm` |
 
 - **The stack** has 1 MB, not 256 KB: the desktop runs on it, too, and needs more than
   64 KB. System calls will use what is below the main loop.
@@ -139,7 +139,7 @@ as before (5.0 ms, `-accel hvf`).
   it, but on ARM that does not stop them from running it. `page_table::init` closes the
   kernel's half at the top level (`UXNTable`, `APTable`).
 
-`make KARCH=aarch64 PROGRAM_TESTS=1 run-aarch64-native` runs small programs (55 since part 6) once the
+`make run-arm PROGRAM_TESTS=1` runs small programs (55 since part 6) once the
 desktop is there, and shows the outcome as a notification, so that it can be seen in
 VMware, too. They print, use bad pointers, touch memory of the kernel, run code where
 none may be, use instructions of the kernel, compare all registers after 50 ms of

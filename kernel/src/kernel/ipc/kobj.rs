@@ -14,7 +14,7 @@
 extern crate alloc;
 use alloc::{boxed::Box, collections::VecDeque, string::String, vec::Vec};
 
-use super::pty;
+use super::{pcm, pty};
 use crate::kernel::fs::ramfs::{FdBackend, FdEntry};
 use crate::kernel::paging_allocator as pa;
 use crate::kernel::scheduler::wake_event_waiters;
@@ -30,6 +30,7 @@ pub const EEXIST:       i64 = -17;
 pub const EINVAL:       i64 = -22;
 pub const ENFILE:       i64 = -23;
 pub const ENOSPC:       i64 = -28;
+pub const ENOTTY:       i64 = -25;
 pub const ESPIPE:       i64 = -29;
 pub const EPIPE:        i64 = -32;
 pub const ELOOP:        i64 = -40;
@@ -80,6 +81,8 @@ enum Kind {
     Memory(Memory),
     /// An end of a pseudo-terminal: its number, and whether this is the master.
     Pty(usize, bool),
+    /// Something open that plays sound, by its number, or else the sound card itself.
+    Sound(Option<usize>),
 }
 
 static mut OBJECTS: Vec<Option<Object>> = Vec::new();
@@ -127,6 +130,7 @@ pub fn release(id: Id) {
             Kind::Memory(m) => for frame in m.frames { if frame != 0 { pa::release_frame(frame); } },
             Kind::Pty(n, true)  => pty::close_master(n),
             Kind::Pty(n, false) => pty::close_slave(n),
+            Kind::Sound(Some(n)) => pcm::close(n),
             _ => {}
         }
         wake_event_waiters();
@@ -166,6 +170,7 @@ pub fn mode_and_size(id: Id) -> (u32, u64) {
     match get(id).map(|o| &o.kind) {
         Some(Kind::Unix(_))   => (S_IFSOCK | 0o777, 0),
         Some(Kind::Memory(m)) => (0o100777, m.size),
+        Some(Kind::Sound(_))  => (0o020666, 0),
         _ => (0o600, 0),
     }
 }
@@ -203,6 +208,7 @@ pub unsafe fn read(id: Id, buf: &mut [u8]) -> i64 {
         }
         Kind::Pty(n, master) => pty::read(*n, *master, buf),
         Kind::Epoll { .. } => EINVAL,
+        Kind::Sound(_) => EAGAIN, // events of the card, which has none
     }
 }
 
@@ -225,7 +231,7 @@ pub unsafe fn write(id: Id, buf: &[u8]) -> i64 {
             r
         }
         Kind::Pty(n, master) => pty::write(*n, *master, buf),
-        Kind::Timer(_) | Kind::Epoll { .. } => EINVAL,
+        Kind::Timer(_) | Kind::Epoll { .. } | Kind::Sound(_) => EINVAL,
     }
 }
 
@@ -695,6 +701,19 @@ pub fn pty(id: Id) -> Option<(usize, bool)> {
     match get(id)?.kind { Kind::Pty(n, master) => Some((n, master)), _ => None }
 }
 
+// ── Sound ───────────────────────────────────────────────────────────────────
+
+/// Open `controlC0`, or else `pcmC0D0p`.
+pub fn sound(card: bool) -> Result<Id, i64> {
+    let n = if card { None } else { Some(pcm::open()?) };
+    create(Kind::Sound(n)).inspect_err(|_| if let Some(n) = n { pcm::close(n) })
+}
+
+/// What of the sound card `id` stands for, if it does: see `Kind::Sound`.
+pub fn sound_of(id: Id) -> Option<Option<usize>> {
+    match get(id)?.kind { Kind::Sound(n) => Some(n), _ => None }
+}
+
 // ── Event counters ──────────────────────────────────────────────────────────
 
 pub fn event(count: u64, semaphore: bool) -> Result<Id, i64> { create(Kind::Event { count, semaphore }) }
@@ -1004,6 +1023,13 @@ pub fn readiness(source: Source) -> Readiness {
         Kind::Pty(n, master) => {
             let (bits, changes) = pty::readiness(*n, *master);
             version = version.wrapping_add(changes);
+            bits
+        }
+        Kind::Sound(None) => 0,
+        Kind::Sound(Some(n)) => {
+            let (bits, changes, moving) = pcm::readiness(*n);
+            version = version.wrapping_add(changes);
+            if moving { look_at = next_tick(); }
             bits
         }
         Kind::Epoll { watches, .. } => {

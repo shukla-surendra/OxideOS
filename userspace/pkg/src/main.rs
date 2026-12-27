@@ -8,6 +8,7 @@
 
 extern crate alloc;
 
+mod apps;
 mod disk;
 mod index;
 mod trust;
@@ -48,15 +49,23 @@ struct Bundle {
     packages: &'static [&'static str],
     /// A short name for the command: where the link is, and what it leads to.
     link: Option<(&'static str, &'static str)>,
-    /// The command that starts it.
-    start: &'static str,
+    /// What to do then.
+    then: &'static str,
 }
 
 const BUNDLES: &[Bundle] = &[
     // The long-term release is the one that was tested here.
-    Bundle { name: "firefox", packages: &["firefox-esr", "adwaita-icon-theme", "font-cantarell"], link: Some(("/usr/bin/firefox", "firefox-esr")), start: "firefox" },
+    Bundle { name: "firefox", link: Some(("/usr/bin/firefox", "firefox-esr")), then: "Start it from the dock, or from a window of the desktop: firefox",
+        // Cantarell is for its own menus. Pages ask for Arial, Times and Courier, which
+        // Liberation stands in for; Noto has Greek, Cyrillic, symbols and what follows.
+        packages: &["firefox-esr", "adwaita-icon-theme", "font-cantarell", "font-liberation", "font-noto", "font-noto-emoji", "font-noto-devanagari"] },
     // `netsurf` is the one built into the kernel, where there is one.
-    Bundle { name: "netsurf", packages: &["netsurf", "adwaita-icon-theme", "font-cantarell"], link: None, start: "netsurf-gtk3" },
+    Bundle { name: "netsurf", packages: &["netsurf", "adwaita-icon-theme", "font-cantarell", "font-liberation"], link: None,
+        then: "Start it from the dock, or from a window of the desktop: netsurf-gtk3" },
+    // The scripts most people read that are not in the fonts above.
+    Bundle { name: "fonts", link: None, then: "Programs that are open see them when they are started again.",
+        packages: &["font-noto-cjk", "font-noto-arabic", "font-noto-bengali", "font-noto-gujarati", "font-noto-gurmukhi", "font-noto-hebrew",
+            "font-noto-kannada", "font-noto-malayalam", "font-noto-oriya", "font-noto-tamil", "font-noto-telugu", "font-noto-thai"] },
 ];
 
 fn bundle(name: &str) -> Option<&'static Bundle> { BUNDLES.iter().find(|b| b.name == name) }
@@ -210,10 +219,11 @@ fn install(names: &[&str], upgrade: bool) -> Result<(), String> {
     for b in &bundles { println!("{} is these packages: {}", b.name, b.packages.join(" ")); }
     let all: Vec<&str> = names.iter().flat_map(|n| match bundle(n) { Some(b) => b.packages.to_vec(), None => alloc::vec![*n] }).collect();
     install_packages(&all, upgrade)?;
+    tell_desktop();
     for (link, target) in bundles.iter().filter_map(|b| b.link) {
         if !files::exists(link) { files::symlink(target, link)?; }
     }
-    for b in bundles { println!("Start it from a window of the desktop: {}", b.start); }
+    for b in bundles { println!("{}", b.then); }
     Ok(())
 }
 
@@ -262,10 +272,13 @@ fn install_packages(names: &[&str], upgrade: bool) -> Result<(), String> {
 
 /// Setup scripts are not run, but graphical programs need these files, which are
 /// made of what several packages have: kinds of files, picture formats, settings.
-const CACHES: [(&str, &str, &[&str]); 3] = [
+const CACHES: [(&str, &str, &[&str]); 4] = [
     ("/usr/share/mime/packages", "/usr/bin/update-mime-database", &["/usr/share/mime"]),
     ("/usr/lib/gdk-pixbuf-2.0", "/usr/bin/gdk-pixbuf-query-loaders", &["--update-cache"]),
     ("/usr/share/glib-2.0/schemas", "/usr/bin/glib-compile-schemas", &["/usr/share/glib-2.0/schemas"]),
+    // Without it every program reads all fonts when it starts. `-f`: also those lists that
+    // look up to date, because OxideOS once did not change the time of a directory.
+    ("/usr/share/fonts", "/usr/bin/fc-cache", &["-s", "-f"]),
 ];
 
 /// Make those anew that a changed package has something for.
@@ -283,6 +296,13 @@ fn make_caches(changes: &[Change]) {
         };
         if status != 0 { println!("  {program} failed; some programs may lack pictures or settings"); }
     }
+}
+
+/// Programs may have come or gone.
+fn tell_desktop() {
+    let Ok(text) = files::read_text(disk::INSTALLED) else { return };
+    let paths: Vec<String> = parse_lists(&[], &text).iter().flat_map(|p| disk::listing(p.record)).filter(|f| !f.dir).map(|f| f.path).collect();
+    if let Err(e) = apps::refresh(&paths) { println!("  the desktop was not told about the programs: {e}"); }
 }
 
 type Change<'a, 'b> = (&'b Package<'a>, Option<&'b Package<'a>>);
@@ -340,6 +360,7 @@ fn remove(names: &[&str]) -> Result<(), String> {
     for n in names.iter().filter(|n| !gone.iter().any(|p| p.name == **n)) {
         println!("{n} stays: other packages need it");
     }
+    tell_desktop();
     rt::sync();
     Ok(())
 }

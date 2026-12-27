@@ -484,14 +484,15 @@ impl SyscallRuntime for KernelRuntime {
 
     fn clock_gettime_impl(&mut self, clk_id: u64, tp_ptr: u64) -> i64 {
         if !usable(tp_ptr, 16) { return EFAULT; }
-        // PIT ticks (100 Hz) since boot.
-        let ticks = unsafe { crate::kernel::timer::get_ticks() };
+        // Since boot. Videos keep in step with their sound by this clock.
+        let now = crate::kernel::timer::nanos();
+        let ticks = now / 10_000_000;
         // CLOCK_REALTIME (0) and CLOCK_REALTIME_COARSE (5) are wall-clock
         // time: the RTC, read once, plus the ticks since then. Everything
         // else is monotonic time since boot.
         let base = if clk_id == 0 || clk_id == 5 { realtime_base(ticks) } else { 0 };
-        let secs  = base + ticks / 100;
-        let nsecs = (ticks % 100) * 10_000_000;
+        let secs  = base + now / 1_000_000_000;
+        let nsecs = now % 1_000_000_000;
         unsafe {
             core::ptr::write_unaligned(tp_ptr as *mut u64, secs);
             core::ptr::write_unaligned((tp_ptr + 8) as *mut u64, nsecs);
@@ -1500,6 +1501,7 @@ impl SyscallRuntime for KernelRuntime {
     fn gui_control_impl(&mut self, pid: u64, win_id: u32, what: u32, a: u64, b: u64, title: &[u8]) -> i64 {
         use crate::kernel::gui_proc;
         if what == gui_proc::CONTROL_TITLE { return unsafe { gui_proc::set_title(pid as u32, win_id, title) }; }
+        if what == gui_proc::CONTROL_APP { return unsafe { gui_proc::set_app(pid as u32, win_id, title) }; }
         let events = if what == gui_proc::CONTROL_EVENTS { object_id(a as i32) } else { None };
         unsafe { gui_proc::control(pid as u32, win_id, what, a, b, events) }
     }

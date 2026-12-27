@@ -333,8 +333,8 @@ pub unsafe fn udp_socket_new() -> Option<SocketHandle> {
             alloc::vec![0u8; 64 * 1024],
         );
         let tx = udp::PacketBuffer::new(
-            alloc::vec![udp::PacketMetadata::EMPTY; 16],
-            alloc::vec![0u8; 4096],
+            alloc::vec![udp::PacketMetadata::EMPTY; 64],
+            alloc::vec![0u8; 64 * 1024],
         );
         Some(state.sockets.add(UdpSocket::new(rx, tx)))
     }

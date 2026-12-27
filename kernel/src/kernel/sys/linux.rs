@@ -66,6 +66,7 @@ pub unsafe fn call(c: &Call) -> Option<i64> {
             45 => receive_into(fd, One(b, d), e, f, c.arg(5)).unwrap_or(ENOTSOCK),
             46 => send_message(fd, b, d),
             47 => receive_message(fd, b, d),
+            299 | 307 => many_messages(fd, b, d, e, c.call_number() == 307),
             48 => match unix(fd) {
                 _ if internet_socket(fd).is_some() => 0, // closed when the program closes it
                 Ok(_) if b > 2 => EINVAL,
@@ -201,7 +202,7 @@ pub(in crate::kernel) unsafe fn put<T: Copy>(ptr: u64, value: T) -> Result<(), i
     Ok(())
 }
 
-pub(super) unsafe fn bytes(ptr: u64, len: u64) -> Result<&'static mut [u8], i64> {
+pub(in crate::kernel) unsafe fn bytes(ptr: u64, len: u64) -> Result<&'static mut [u8], i64> {
     if len == 0 { return Ok(&mut []); }
     unsafe {
         if !pa::user_can_access(ptr, len) { return Err(EFAULT); }
@@ -454,9 +455,27 @@ pub(super) unsafe fn ioctl(fd: i32, request: u32, arg: u64) -> Option<i64> {
         (FIONREAD, FdBackend::Pipe) => written(unsafe { put(arg, crate::kernel::pipe::available(e.raw_fd) as i32) }),
         (_, FdBackend::Object) if let Some((n, master)) = kobj::pty(e.raw_fd) =>
             Some(unsafe { crate::kernel::pty::ioctl(n, master, request, arg) }),
+        (_, FdBackend::Object) if let Some(sound) = kobj::sound_of(e.raw_fd) => Some(match sound {
+            Some(n) => unsafe { play(e.raw_fd, n, request, arg) },
+            None => unsafe { crate::kernel::ipc::pcm::control(request, arg) },
+        }),
         (_, FdBackend::DevTty) => None,
         // So that `isatty` can tell.
         _ => Some(ENOTTY),
+    }
+}
+
+/// A call about the sound that `id` plays. Two of them may have to wait.
+unsafe fn play(id: Id, n: usize, request: u32, arg: u64) -> i64 {
+    use crate::kernel::ipc::pcm::{self, Later};
+    let done = resumed().map_or(0, |r| r.done);
+    match unsafe { pcm::ioctl(n, kobj::is_nonblock(id), request, arg, done) } {
+        Ok(v) => v,
+        Err(Later::Error(e)) => e,
+        Err(Later::Wait(done)) => {
+            unsafe { wait(None, get_ticks() + 1, done); }
+            EAGAIN
+        }
     }
 }
 
@@ -760,6 +779,22 @@ unsafe fn receive_message(fd: i32, header: u64, flags: u64) -> i64 {
     let r = unsafe { or_wait(id, r, flags, false) };
     if r >= 0 { if let Err(e) = unsafe { put(header, h) } { return e; } }
     r
+}
+
+/// `recvmmsg` and `sendmmsg`: `count` messages with one call. Each has a header and after it
+/// room for how long it was. Only the first is waited for; what had come by then counts.
+unsafe fn many_messages(fd: i32, list: u64, count: u64, flags: u64, sending: bool) -> i64 {
+    const SIZE: u64 = size_of::<MessageHeader>() as u64 + 8;
+    let mut done = 0;
+    while done < count.min(1024) {
+        let header = list + done * SIZE;
+        let flags = if done > 0 { flags | DONTWAIT } else { flags };
+        let r = unsafe { if sending { send_message(fd, header, flags) } else { receive_message(fd, header, flags) } };
+        if r < 0 { return if done > 0 { done as i64 } else { r }; }
+        if let Err(e) = unsafe { put(header + SIZE - 8, r as u32) } { return e; }
+        done += 1;
+    }
+    done as i64
 }
 
 unsafe fn receive_message_once(id: Id, data: Buffers, h: &mut MessageHeader, flags: u64) -> i64 {

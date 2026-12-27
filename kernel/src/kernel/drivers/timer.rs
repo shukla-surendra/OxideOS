@@ -62,6 +62,9 @@ pub unsafe fn get_ticks() -> u64 {
     TIMER_TICKS
 }
 
+/// Nanoseconds since the start, as exact as the ticks are.
+pub fn nanos() -> u64 { unsafe { TIMER_TICKS * 10_000_000 } }
+
 // Additional 64-bit specific timer functions
 
 /// Get uptime in milliseconds (assuming 100Hz timer)

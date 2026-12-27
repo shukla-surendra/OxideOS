@@ -497,8 +497,8 @@ impl Client {
                 let (w, h) = (sh.screen.0 as i32, sh.screen.1 as i32);
                 // The size in mm is unknown; 96 dots to an inch is the usual guess.
                 self.event(new, 0).int(0).int(0).int(w * 254 / 960).int(h * 254 / 960).int(0).string("OxideOS").string("screen").int(0);
-                self.event(new, 1).uint(3).int(w).int(h).int(60_000);
-                if version >= 2 { self.event(new, 3).int(1); }
+                self.event(new, 1).uint(3).int(w * sh.scale).int(h * sh.scale).int(60_000);
+                if version >= 2 { self.event(new, 3).int(sh.scale); }
                 if version >= 4 { self.event(new, 4).string("screen-0"); }
                 if version >= 2 { self.event(new, 2); }
             }
@@ -608,7 +608,7 @@ impl Client {
             1 => {
                 let new = a.uint()?;
                 xdg.shell = Shell::Toplevel(Toplevel {
-                    id: new, window: None, title: String::new(), size: (0, 0), state: 0, resizing: false, active: false,
+                    id: new, window: None, title: String::new(), app: String::new(), size: (0, 0), state: 0, resizing: false, active: false,
                     asked: (0, 0), waiting: None, ask: false, closing: None, decoration: None, canvas: None, dirty: Rect::EMPTY,
                 });
                 self.add(new, Object::Toplevel(surface), version)?;
@@ -647,9 +647,13 @@ impl Client {
                 t.title = a.string()?.unwrap_or_default();
                 if let Some(w) = t.window { rt::gui_control(w, GuiControl::Title(&t.title)); }
             }
-            3 if t.title.is_empty() => t.title = a.string()?.unwrap_or_default(),
+            3 => {
+                t.app = a.string()?.unwrap_or_default();
+                if let Some(w) = t.window { rt::gui_control(w, GuiControl::App(&t.app)); }
+                if t.title.is_empty() { t.title = t.app.clone(); }
+            }
             // Moving and resizing is done at the frame the desktop draws.
-            1 | 3..=8 => {}
+            1 | 4..=8 => {}
             9 | 10 | 11 | 12 => {
                 let state = (opcode == 9 || opcode == 11) as u8;
                 t.ask = true; // It must get an answer even if nothing changes.
@@ -798,7 +802,7 @@ impl Client {
             Some(None) => { everything |= s.picture.is_some(); s.picture = None; }
             Some(Some((buffer, b))) => {
                 let same = s.picture.as_ref().is_some_and(|p| (p.w, p.h) == (b.w, b.h));
-                if same && s.source.is_none() && s.target.is_none() {
+                if same && s.is_plain() {
                     // Only what changed; the rest is still here from last time.
                     let k = s.scale;
                     let d = c.damage.intersect(Rect::new(0, 0, b.w, b.h));
@@ -815,7 +819,7 @@ impl Client {
             }
         }
         let s = self.surfaces.get_mut(&id).unwrap();
-        if let Some(p) = &s.picture && let Some([x, y, w, h]) = s.source
+        if let Some(p) = &s.picture && let Some([x, y, w, h]) = s.part()
             && (x as i64 + w as i64 > p.w as i64 * 256 || y as i64 + h as i64 > p.h as i64 * 256) {
             return Err(fault(id, 2, "the viewport's source is outside the buffer"));
         }
@@ -885,6 +889,8 @@ impl Client {
         t.asked = t.size;
         t.dirty = Rect::ALL;
         rt::gui_control(w.id, GuiControl::Events(sh.events.0));
+        rt::gui_control(w.id, GuiControl::Fine);
+        rt::gui_control(w.id, GuiControl::App(&t.app));
         if t.state == 1 { rt::gui_control(w.id, GuiControl::State(1)); }
         for (output, _) in self.all(|o| matches!(o, Object::Output)) { self.event(id, 0).uint(output); }
         self.fit(sh, id);
@@ -965,16 +971,18 @@ impl Client {
         self.event(id, 0).uint(sh.serial());
     }
 
-    /// Bring what changed to the screen.
-    pub fn draw(&mut self) {
+    /// Bring what changed to the screen, which has `k` pixels for each unit.
+    pub fn draw(&mut self, k: i32) {
         let dirty: Vec<u32> = self.surfaces.iter_mut()
             .filter_map(|(&id, s)| s.toplevel().is_some_and(|t| t.window.is_some() && !t.dirty.is_empty()).then_some(id)).collect();
         for root in dirty {
             let layers = self.layers(root);
             let t = self.surfaces.get_mut(&root).unwrap().toplevel().unwrap();
             let window = t.window.unwrap();
+            // From here on in the screen's pixels
             let all = Rect::new(0, 0, t.size.0, t.size.1);
-            let area = core::mem::take(&mut t.dirty).intersect(all);
+            let area = core::mem::take(&mut t.dirty).intersect(all).times(k);
+            let all = all.times(k);
             if area.is_empty() { continue; }
             // Kept from last time if it still has the right size
             let canvas = t.canvas.take().filter(|c| (c.w, c.h) == (all.w, all.h));
@@ -982,8 +990,8 @@ impl Client {
             let direct = match layers[..] {
                 [(id, x, y)] => {
                     let s = &self.surfaces[&id];
-                    s.picture.as_ref().filter(|p| s.scale == 1 && s.source.is_none() && s.target.is_none()
-                        && Rect::new(x, y, p.w, p.h).intersect(area) == area).map(|p| (p, x, y))
+                    let (x, y) = (x * k, y * k);
+                    s.picture.as_ref().filter(|p| s.scale == k && s.is_plain() && Rect::new(x, y, p.w, p.h).intersect(area) == area).map(|p| (p, x, y))
                 }
                 _ => None,
             };
@@ -1002,7 +1010,7 @@ impl Client {
                 let Some(p) = &s.picture else { continue };
                 let (w, h) = s.size();
                 let image = crate::paint::Image { pixels: p.get(), w: p.w, h: p.h, opaque: p.opaque };
-                crate::paint::draw(c.get_mut(), all.w, area, image, Rect::new(x, y, w, h), s.source);
+                crate::paint::draw(c.get_mut(), all.w, area, image, Rect::new(x, y, w, h).times(k), s.part());
             }
             show(window, &c.get()[area.y as usize * all.w as usize + area.x as usize..], all.w, area);
             self.surfaces.get_mut(&root).unwrap().toplevel().unwrap().canvas = Some(c);
