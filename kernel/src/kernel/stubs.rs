@@ -154,6 +154,7 @@ pub mod ext2;
 pub mod user_mode {
     /// Console bytes from (future) user processes — nowhere to go yet.
     pub fn output_write(_bytes: &[u8]) {}
+    pub fn console_write(_bytes: &[u8]) {}
 }
 
 // ── fat: REAL FAT16 driver (x86: fs/fat) over virtio-blk ─────────────────────

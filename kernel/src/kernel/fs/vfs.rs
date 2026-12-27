@@ -5,6 +5,7 @@
 //! | Prefix       | Backend       |
 //! |--------------|---------------|
 //! | `/dev/shm/*` | files in memory (`kobj`) |
+//! | `/dev/pts/*` | pseudo-terminals (`pty`) |
 //! | `/dev/*`     | DevFS         |
 //! | `/disk/*`    | FAT16         |
 //! | `/ext2/*`    | ext2 (alias of `/`) |
@@ -41,6 +42,37 @@ fn device(name: &str) -> Option<FdBackend> {
         "random" | "urandom" => FdBackend::DevRandom,
         _ => return None,
     })
+}
+
+/// The number of the pseudo-terminal that a name in `/dev` stands for.
+fn terminal(name: &str) -> Option<usize> {
+    let n = name.strip_prefix("pts/")?;
+    if n.starts_with('0') && n.len() > 1 || !n.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    n.parse().ok().filter(|&n| crate::kernel::pty::exists(n))
+}
+
+/// The same for an absolute path.
+pub fn terminal_at(path: &str) -> Option<usize> { terminal(path.strip_prefix("/dev/")?) }
+
+/// Open a device that is an end of a pseudo-terminal. `None`: it is none.
+fn open_terminal(name: &str, flags: u32) -> Option<Result<crate::kernel::kobj::Id, i64>> {
+    use crate::kernel::{kobj, pty, scheduler};
+    const O_NOCTTY:   u32 = 0x100;
+    const O_NONBLOCK: u32 = 0x800;
+    const ENXIO:      i64 = -6;
+    let object = match name {
+        "ptmx" => kobj::pty_master(),
+        // A session that never had a terminal, or lost it, has not even the console.
+        "tty" => match scheduler::current_ids() {
+            (_, _, 0) => return None,
+            (_, _, session) => pty::of_session(session).ok_or(ENXIO).and_then(kobj::pty_slave),
+        },
+        _ => {
+            let n = terminal(name)?;
+            kobj::pty_slave(n).inspect(|_| if flags & O_NOCTTY == 0 { pty::adopt(n); })
+        }
+    };
+    Some(object.inspect(|&id| kobj::set_nonblock(id, flags & O_NONBLOCK != 0)))
 }
 
 pub fn resolve<'a>(path: &'a str) -> Resolved<'a> {
@@ -95,9 +127,16 @@ pub unsafe fn vfs_open(path: &str, flags: u32) -> i64 {
 
     match resolve(path) {
         Resolved::Dev { name: "" } => (*fdt).open_dir(b"/dev"),
-        Resolved::Dev { name } => match device(name) {
-            Some(backend) => (*fdt).open_dev(backend),
-            None => crate::kernel::fs::ENOENT,
+        Resolved::Dev { name: "pts" } => (*fdt).open_dir(b"/dev/pts"),
+        Resolved::Dev { name } => match (open_terminal(name, flags), device(name)) {
+            (Some(Ok(id)), _) => {
+                let fd = (*fdt).add(FdEntry::new(FdBackend::Object, id, true));
+                if fd < 0 { crate::kernel::kobj::release(id); }
+                fd
+            }
+            (Some(Err(e)), _) => e,
+            (None, Some(backend)) => (*fdt).open_dev(backend),
+            (None, None) => crate::kernel::fs::ENOENT,
         },
 
         Resolved::Shm { name: "" } => (*fdt).open_dir(b"/dev/shm"),
@@ -206,8 +245,18 @@ pub fn vfs_readdir(path: &str, buf: &mut [u8]) -> i64 {
             }
             n as i64
         }
+        Resolved::Dev { name: "pts" } => {
+            let mut n = 0;
+            for number in crate::kernel::pty::numbers() {
+                let line = alloc::format!("{number}\n");
+                let Some(to) = buf.get_mut(n..n + line.len()) else { break };
+                to.copy_from_slice(line.as_bytes());
+                n += line.len();
+            }
+            n as i64
+        }
         Resolved::Dev { .. } => {
-            let listing = b"null\nrandom\nshm\ntty\nurandom\nzero\n";
+            let listing = b"null\nptmx\npts/\nrandom\nshm\ntty\nurandom\nzero\n";
             let n = listing.len().min(buf.len());
             buf[..n].copy_from_slice(&listing[..n]);
             n as i64
@@ -293,6 +342,7 @@ pub unsafe fn vfs_chdir(path: &str) -> i64 {
                    .and_then(|fs| fs.list_dir(rpath))
                    .is_some()
         }
+        Resolved::Dev { name: "pts" } => true,
         Resolved::Dev { name } | Resolved::Shm { name } => name.is_empty(),
         Resolved::Proc { path: rpath } => {
             rpath == "/proc"
@@ -404,6 +454,21 @@ impl LinuxStat {
         s.st_dev = 1; s.st_ino = ino; s.st_nlink = 1;
         s.st_mode = S_IFCHR | 0o666; s.st_uid = 1000; s.st_gid = 1000; s
     }
+    /// An end of a pseudo-terminal: the slave with this number, or a master.
+    /// `ttyname` looks whether the open file and the one in `/dev` are the same.
+    pub fn terminal(slave: Option<usize>) -> Self {
+        let Some(n) = slave else {
+            let mut s = Self::fill_chardev(path_id(b"ptmx", false));
+            s.st_rdev = 5 << 8 | 2;
+            return s;
+        };
+        let mut s = Self::fill_chardev(path_id(alloc::format!("pts/{n}").as_bytes(), false));
+        s.st_rdev = 136 << 8 | n as u64;
+        if let Some((mode, uid, gid)) = crate::kernel::pty::owner(n) {
+            s.st_mode = S_IFCHR | mode; s.st_uid = uid; s.st_gid = gid;
+        }
+        s
+    }
 }
 
 // ── vfs_stat_linux ────────────────────────────────────────────────────────
@@ -421,6 +486,14 @@ pub unsafe fn vfs_stat_linux(path: &str, out: *mut LinuxStat) -> i64 {
         },
         Resolved::Dev { name: "" } => {
             unsafe { *out = LinuxStat::fill_dir(1); }
+            0
+        }
+        Resolved::Dev { name: "pts" } => {
+            unsafe { *out = LinuxStat::fill_dir(path_id(b"pts", false)); }
+            0
+        }
+        Resolved::Dev { name } if name == "ptmx" || terminal(name).is_some() => {
+            unsafe { *out = LinuxStat::terminal(terminal(name)); }
             0
         }
         Resolved::Dev { name } => {
@@ -515,8 +588,9 @@ pub unsafe fn vfs_stat(path: &str, out: *mut FileStat) -> i64 {
                 0
             }
             Resolved::Dev { name } => {
-                if !name.is_empty() && device(name).is_none() { return -7; }
-                let kind = if name.is_empty() { StatKind::Directory } else { StatKind::Device };
+                let dir = matches!(name, "" | "pts");
+                if !dir && name != "ptmx" && terminal(name).is_none() && device(name).is_none() { return -7; }
+                let kind = if dir { StatKind::Directory } else { StatKind::Device };
                 (*out) = FileStat { size: 0, kind: kind as u32, _pad: 0 };
                 0
             }

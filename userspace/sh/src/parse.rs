@@ -72,9 +72,11 @@ pub fn parse(line: &str, var: &dyn Fn(&str) -> String) -> Result<Line, &'static 
                     _ => w.push('\\'),
                 }
             }
-            Some('$') if chars.peek().is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_') => {
+            Some('$') if chars.peek().is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '?')) => {
                 let mut name = String::new();
+                if let Some(c) = chars.next_if_eq(&'?') { name.push(c); } else {
                 while let Some(c) = chars.next_if(|c| c.is_ascii_alphanumeric() || *c == '_') { name.push(c); }
+                }
                 let value = var(&name);
                 if quoted || redirect.is_some() {
                     word.get_or_insert_default().push_str(&value);
@@ -114,6 +116,8 @@ mod tests {
         assert_eq!(words(r#"a\ b \"c "say \"hi\" \n" '\'"#), ["a b", "\"c", r#"say "hi" \n"#, "\\"]);
         assert_eq!(words("get http://x/?a=1&b=2"), ["get", "http://x/?a=1&b=2"]);
         assert_eq!(words(""), [""; 0]);
+        let l = parse("echo $?x \"$?\" ?", &|n| if n == "?" { "3".into() } else { n.into() }).unwrap();
+        assert_eq!(l.commands, [["echo", "3x", "3", "?"]]);
     }
 
     #[test]

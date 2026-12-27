@@ -122,6 +122,8 @@ pub use ipc::pipe;
 #[cfg(target_arch = "x86_64")]
 pub use ipc::kobj;
 #[cfg(target_arch = "x86_64")]
+pub use ipc::pty;
+#[cfg(target_arch = "x86_64")]
 pub use ipc::shm;
 #[cfg(target_arch = "x86_64")]
 pub use ipc::stdin;

@@ -20,6 +20,8 @@ pub unsafe fn call(c: &TaskContext) -> Option<i64> {
         // getresuid, getresgid: real, effective, saved
         118 | 120 => store([a, b, d].into_iter().try_for_each(|p| put(p, USER))),
         157 => control(a, b),
+        // getsid; the console's session goes by the number of the first process
+        124 => crate::kernel::scheduler::session_of(a as i32).map_or(-3, |s| s.max(1) as i64),
         247 => super::syscall::linux_waitid(a, b as i32, d, c.r10),
         // clock_getres: time comes in ticks of the timer
         229 => if b == 0 { 0 } else { store(put(b, [0i64, 10_000_000])) },

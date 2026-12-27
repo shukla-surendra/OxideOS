@@ -53,6 +53,16 @@ const USER_STACK_PAGES: usize = 64;
 pub fn output_write(bytes: &[u8]) {
     crate::kernel::scheduler::output_push(bytes);
 }
+
+/// What programs write to the terminal, whichever descriptor they use: to the
+/// serial port, and while a program is running also to the desktop's terminal.
+pub fn console_write(bytes: &[u8]) {
+    for &byte in bytes {
+        unsafe { crate::kernel::serial::SERIAL_PORT.write_byte(byte); }
+    }
+    if is_active() { output_write(bytes); }
+}
+
 const USER_PROGRAM: [u8; 23] = [
     0x48, 0xC7, 0xC0, 0x28, 0x00, 0x00, 0x00,
     0xCD, 0x80,

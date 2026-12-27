@@ -39,16 +39,7 @@ impl SyscallRuntime for KernelRuntime {
     }
 
     fn write_console(&mut self, bytes: &[u8]) {
-        // Always echo to serial for debugging.
-        unsafe {
-            for &byte in bytes {
-                SERIAL_PORT.write_byte(byte);
-            }
-        }
-        // While a user program is running, also capture output for the GUI terminal.
-        if crate::kernel::user_mode::is_active() {
-            crate::kernel::user_mode::output_write(bytes);
-        }
+        crate::kernel::user_mode::console_write(bytes);
     }
 
     fn fill_system_info(&self, info: &mut SystemInfo) {
@@ -77,6 +68,11 @@ impl SyscallRuntime for KernelRuntime {
     }
 
     fn get_char(&mut self) -> i64 {
+        // In a pseudo-terminal, that is where someone types.
+        if let Some((n, false)) = object_id(0).and_then(crate::kernel::kobj::pty) {
+            let mut byte = [0];
+            return if crate::kernel::pty::read(n, false, &mut byte) == 1 { byte[0] as i64 } else { -6 };
+        }
         match crate::kernel::stdin::pop() {
             Some(ch) => ch as i64,
             None     => -6, // EAGAIN
@@ -405,9 +401,7 @@ impl SyscallRuntime for KernelRuntime {
                 found
             };
             let task = &(*sched).tasks[target];
-            // pgid == 0 means same as pid
-            let pgid = if task.pgid == 0 { task.pid } else { task.pgid };
-            pgid as i64
+            task.pgid as i64
         }
     }
 
@@ -427,6 +421,8 @@ impl SyscallRuntime for KernelRuntime {
             -3 // ESRCH
         }
     }
+
+    fn setsid_impl(&mut self) -> i64 { crate::kernel::scheduler::new_session() }
 
     fn getpgrp_impl(&mut self) -> i64 {
         self.getpgid_impl(0)
@@ -955,6 +951,10 @@ impl SyscallRuntime for KernelRuntime {
                     (*out).st_mode = 0o140777; // a socket
                     0
                 }
+                FdBackend::Object if let Some((n, master)) = crate::kernel::kobj::pty(entry.raw_fd) => {
+                    *out = LinuxStat::terminal((!master).then_some(n));
+                    0
+                }
                 FdBackend::Object => {
                     let (mode, size) = crate::kernel::kobj::mode_and_size(entry.raw_fd);
                     *out = LinuxStat::fill_file(size, entry.raw_fd as u64 + 1);
@@ -1133,7 +1133,11 @@ impl SyscallRuntime for KernelRuntime {
     }
 
     fn ioctl_impl(&mut self, fd: i32, request: u64, arg: u64) -> i64 {
-        unsafe { crate::kernel::tty::ioctl(fd, request, arg) }
+        match super::linux::entry(fd) {
+            Ok(e) if e.backend == crate::kernel::fs::ramfs::FdBackend::DevTty => unsafe { crate::kernel::tty::ioctl(fd, request, arg) },
+            Ok(_)  => unsafe { super::linux::ioctl(fd, request as u32, arg) }.unwrap_or(-25),
+            Err(e) => e,
+        }
     }
 
     fn chmod_impl(&mut self, path: &[u8], mode: u16) -> i64 {
@@ -1359,7 +1363,12 @@ impl SyscallRuntime for KernelRuntime {
             }
         }
         let r = self.read_now(fd, buf);
-        if let (EAGAIN, Some(id)) = (r, object_id(fd)) { unsafe { super::linux::wait_for_object(id); } }
+        if let (EAGAIN, Some(id)) = (r, object_id(fd)) {
+            let limit = crate::kernel::kobj::pty(id).and_then(|(n, master)| if master { None } else { crate::kernel::pty::read_timeout(n) });
+            unsafe { super::linux::wait_for_object(id, limit); }
+            // A terminal that was told to wait so long (VTIME) has nothing.
+            if limit.is_some() && !crate::kernel::kobj::is_nonblock(id) { return 0; }
+        }
         r
     }
 
@@ -1370,7 +1379,7 @@ impl SyscallRuntime for KernelRuntime {
             }
         }
         let r = self.write_now(fd, buf);
-        if let (EAGAIN, Some(id)) = (r, object_id(fd)) { unsafe { super::linux::wait_for_object(id); } }
+        if let (EAGAIN, Some(id)) = (r, object_id(fd)) { unsafe { super::linux::wait_for_object(id, None); } }
         r
     }
 
@@ -1639,7 +1648,7 @@ fn descriptor(socket: i64) -> i64 {
 }
 
 /// Do not go back to a process that has just killed itself.
-unsafe fn stop_if_killed() {
+pub(super) unsafe fn stop_if_killed() {
     use crate::kernel::{scheduler, user_mode};
     unsafe {
         if user_mode::is_active() && !scheduler::current_process_alive() {

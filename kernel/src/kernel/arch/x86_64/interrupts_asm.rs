@@ -30,6 +30,10 @@ isr_common_stub:
     push r14
     push r15
 
+    # A program may be copying backwards; the kernel must not. iretq restores
+    # the program's flags.
+    cld
+
     # Set up stack frame for calling convention
     mov rdi, rsp                # Pass pointer to interrupt frame as first argument
     

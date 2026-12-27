@@ -1,5 +1,8 @@
 //! TTY subsystem for OxideOS — POSIX termios interface.
 //!
+//! This is the console's terminal, and the definitions that pseudo-terminals
+//! (`ipc/pty.rs`) share with it. Those have a line discipline; this has not.
+//!
 //! Provides a global TTY state and handles `ioctl` requests for terminal
 //! attribute queries (TCGETS) and updates (TCSETS/TCSETSW/TCSETSF).
 //! Also handles TIOCGWINSZ for terminal window size queries.
@@ -7,7 +10,7 @@
 //! The current implementation supports:
 //! - TCGETS/TCSETS: get/set termios (raw vs canonical mode flag tracking)
 //! - TIOCGWINSZ: return fixed terminal size (80×24 chars, 720×384 pixels)
-//! - TIOCSPGRP/TIOCGPGRP: process-group stubs (return current PID)
+//! - TIOCSPGRP/TIOCGPGRP: process-group stubs (return the caller's group)
 //!
 //! Actual canonical mode line-buffering is not yet implemented; the stdin
 //! ring is still raw. Programs that call TCSETS to set raw mode will find
@@ -25,6 +28,18 @@ pub const TIOCGPGRP: u64 = 0x540F;
 pub const TIOCSPGRP: u64 = 0x5410;
 pub const TIOCGWINSZ:u64 = 0x5413;
 pub const TIOCSWINSZ:u64 = 0x5414;
+// Only for pseudo-terminals:
+pub const TCSBRK:     u64 = 0x5409;
+pub const TCXONC:     u64 = 0x540A;
+pub const TCFLSH:     u64 = 0x540B;
+pub const TIOCSCTTY:  u64 = 0x540E;
+pub const TIOCOUTQ:   u64 = 0x5411;
+pub const FIONREAD:   u64 = 0x541B;
+pub const TIOCNOTTY:  u64 = 0x5422;
+pub const TCSBRKP:    u64 = 0x5425;
+pub const TIOCGSID:   u64 = 0x5429;
+pub const TIOCGPTN:   u64 = 0x8004_5430;
+pub const TIOCSPTLCK: u64 = 0x4004_5431;
 
 // ── termios c_lflag bits ─────────────────────────────────────────────────
 
@@ -35,16 +50,24 @@ pub const ECHOE:  u32 = 0x0010;   // echo erase as BS-SP-BS
 pub const ECHOK:  u32 = 0x0020;   // echo NL after kill char
 pub const ECHONL: u32 = 0x0040;   // echo NL even if ECHO is off
 pub const NOFLSH: u32 = 0x0080;   // don't flush on signal chars
+pub const ECHOCTL: u32 = 0x0200;  // echo control characters as ^X
+pub const ECHOKE: u32 = 0x0800;   // erase the line on the screen when it is killed
+pub const IEXTEN: u32 = 0x8000;   // Ctrl+W and Ctrl+V
 
 // ── termios c_iflag bits ─────────────────────────────────────────────────
 
+pub const ISTRIP: u32 = 0x0020;   // drop the eighth bit
+pub const INLCR:  u32 = 0x0040;   // map NL to CR
+pub const IGNCR:  u32 = 0x0080;   // ignore CR
 pub const ICRNL:  u32 = 0x0100;   // map CR to NL
 pub const IXON:   u32 = 0x0400;   // XON/XOFF flow control
+pub const IUTF8:  u32 = 0x4000;   // Backspace erases whole UTF-8 characters
 
 // ── termios c_oflag bits ─────────────────────────────────────────────────
 
 pub const OPOST:  u32 = 0x0001;   // output processing
 pub const ONLCR:  u32 = 0x0004;   // map NL to CR+NL
+pub const OCRNL:  u32 = 0x0008;   // map CR to NL
 
 // ── c_cc indices ─────────────────────────────────────────────────────────
 
@@ -53,13 +76,20 @@ pub const VQUIT:  usize = 1;    // Ctrl+\ → SIGQUIT
 pub const VERASE: usize = 2;    // Backspace / DEL
 pub const VKILL:  usize = 3;    // Ctrl+U — kill line
 pub const VEOF:   usize = 4;    // Ctrl+D — EOF
+pub const VTIME:  usize = 5;    // read() timeout in 0.1 s units
 pub const VMIN:   usize = 6;    // min bytes for read()
-pub const VTIME:  usize = 7;    // read() timeout in 0.1 s units
+pub const VSTART: usize = 8;    // Ctrl+Q — go on
+pub const VSTOP:  usize = 9;    // Ctrl+S — stop output
+pub const VSUSP:  usize = 10;   // Ctrl+Z → SIGTSTP
+pub const VEOL:   usize = 11;   // another end of line
+pub const VWERASE: usize = 14;  // Ctrl+W — erase a word
+pub const VLNEXT: usize = 15;   // Ctrl+V — take the next character as it is
+pub const VEOL2:  usize = 16;   // one more end of line
 
 // ── On-disk / in-memory struct ────────────────────────────────────────────
 
 /// POSIX termios (matching Linux kernel layout for interoperability).
-/// Size: 4+4+4+4+1+32 = 49 bytes, padded to 52 with `_pad`.
+/// C libraries have a longer one with more `c_cc`, and convert.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Termios {
@@ -68,13 +98,13 @@ pub struct Termios {
     pub c_cflag: u32,
     pub c_lflag: u32,
     pub c_line:  u8,
-    pub c_cc: [u8; 32],
-    _pad: [u8; 3],
+    pub c_cc: [u8; 19],
 }
+const _: () = assert!(size_of::<Termios>() == 36);
 
 /// Window size returned by TIOCGWINSZ.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Winsize {
     pub ws_row:    u16,  // rows in characters
     pub ws_col:    u16,  // columns in characters
@@ -82,25 +112,30 @@ pub struct Winsize {
     pub ws_ypixel: u16,  // height in pixels
 }
 
-/// Default "cooked" (canonical) termios matching a typical Linux terminal.
-fn default_termios() -> Termios {
-    let mut t = Termios {
-        c_iflag: ICRNL | IXON,
-        c_oflag: OPOST | ONLCR,
-        c_cflag: 0x00BF,     // CS8 | CREAD | HUPCL
-        c_lflag: ISIG | ICANON | ECHO | ECHOE | ECHOK,
-        c_line:  0,
-        c_cc: [0u8; 32],
-        _pad: [0u8; 3],
+impl Termios {
+    /// "Cooked" (canonical), as on Linux.
+    pub const DEFAULT: Self = {
+        let mut c_cc = [0u8; 19];
+        c_cc[VINTR]   = 3;    // Ctrl+C
+        c_cc[VQUIT]   = 28;   // Ctrl+\
+        c_cc[VERASE]  = 127;  // DEL
+        c_cc[VKILL]   = 21;   // Ctrl+U
+        c_cc[VEOF]    = 4;    // Ctrl+D
+        c_cc[VMIN]    = 1;
+        c_cc[VSTART]  = 17;   // Ctrl+Q
+        c_cc[VSTOP]   = 19;   // Ctrl+S
+        c_cc[VSUSP]   = 26;   // Ctrl+Z
+        c_cc[VWERASE] = 23;   // Ctrl+W
+        c_cc[VLNEXT]  = 22;   // Ctrl+V
+        Self {
+            c_iflag: ICRNL | IXON,
+            c_oflag: OPOST | ONLCR,
+            c_cflag: 0x00BF,     // 38400 baud, CS8 | CREAD
+            c_lflag: ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | IEXTEN,
+            c_line:  0,
+            c_cc,
+        }
     };
-    t.c_cc[VINTR]  = 3;    // Ctrl+C
-    t.c_cc[VQUIT]  = 28;   // Ctrl+\
-    t.c_cc[VERASE] = 127;  // DEL
-    t.c_cc[VKILL]  = 21;   // Ctrl+U
-    t.c_cc[VEOF]   = 4;    // Ctrl+D
-    t.c_cc[VMIN]   = 1;
-    t.c_cc[VTIME]  = 0;
-    t
 }
 
 /// Default terminal size — 80×24 text, 720×384 pixels.
@@ -115,24 +150,7 @@ struct TtyState {
     winsize: Winsize,
 }
 
-impl TtyState {
-    fn new() -> Self {
-        Self { termios: default_termios(), winsize: DEFAULT_WINSIZE }
-    }
-}
-
-static mut TTY: TtyState = TtyState {
-    termios: Termios {
-        c_iflag: ICRNL | IXON,
-        c_oflag: OPOST | ONLCR,
-        c_cflag: 0x00BF,
-        c_lflag: ISIG | ICANON | ECHO | ECHOE | ECHOK,
-        c_line:  0,
-        c_cc: [0u8; 32],
-        _pad: [0u8; 3],
-    },
-    winsize: DEFAULT_WINSIZE,
-};
+static mut TTY: TtyState = TtyState { termios: Termios::DEFAULT, winsize: DEFAULT_WINSIZE };
 
 // ── Public ioctl handler ──────────────────────────────────────────────────
 
@@ -200,17 +218,14 @@ pub unsafe fn ioctl(fd: i32, request: u64, arg: u64) -> i64 {
             0
         }
 
-        // TIOCGPGRP — get foreground process group (return current PID as stub)
+        // TIOCGPGRP — get foreground process group. Whoever asks is in it: a
+        // shell with job control waits until that is so.
         TIOCGPGRP => {
             if let Err(_) = crate::kernel::syscall_core::validate_user_range(arg, 4) {
                 return -1;
             }
-            let pid = unsafe {
-                let sched = &raw const crate::kernel::scheduler::SCHED;
-                let idx   = crate::kernel::scheduler::CURRENT_PROC_IDX;
-                (*sched).tasks[idx].pid as u32
-            };
-            unsafe { core::ptr::write_unaligned(arg as *mut u32, pid); }
+            let (_, group, _) = crate::kernel::scheduler::current_ids();
+            unsafe { core::ptr::write_unaligned(arg as *mut u32, group as u32); }
             0
         }
 

@@ -1,6 +1,7 @@
 //! Kernel objects that a descriptor can stand for, besides files and pipes:
 //! Unix sockets, event counters (eventfd), timers (timerfd), sets of watched
-//! descriptors (epoll) and files that live in memory only (memfd).
+//! descriptors (epoll), files that live in memory only (memfd), and the ends of
+//! pseudo-terminals (`pty.rs`).
 //!
 //! An object lives as long as something holds it: a slot of a descriptor
 //! table, a message on its way through a socket, or a listener's queue. Nothing
@@ -13,6 +14,7 @@
 extern crate alloc;
 use alloc::{boxed::Box, collections::VecDeque, string::String, vec::Vec};
 
+use super::pty;
 use crate::kernel::fs::ramfs::{FdBackend, FdEntry};
 use crate::kernel::paging_allocator as pa;
 use crate::kernel::scheduler::wake_event_waiters;
@@ -76,6 +78,8 @@ enum Kind {
     Timer(Timer),
     Epoll { watches: Vec<Watch>, next: usize },
     Memory(Memory),
+    /// An end of a pseudo-terminal: its number, and whether this is the master.
+    Pty(usize, bool),
 }
 
 static mut OBJECTS: Vec<Option<Object>> = Vec::new();
@@ -121,6 +125,8 @@ pub fn release(id: Id) {
         match object.kind {
             Kind::Unix(socket) => end_socket(id, *socket, &mut todo),
             Kind::Memory(m) => for frame in m.frames { if frame != 0 { pa::release_frame(frame); } },
+            Kind::Pty(n, true)  => pty::close_master(n),
+            Kind::Pty(n, false) => pty::close_slave(n),
             _ => {}
         }
         wake_event_waiters();
@@ -195,6 +201,7 @@ pub unsafe fn read(id: Id, buf: &mut [u8]) -> i64 {
             m.pos += n as u64;
             n as i64
         }
+        Kind::Pty(n, master) => pty::read(*n, *master, buf),
         Kind::Epoll { .. } => EINVAL,
     }
 }
@@ -217,6 +224,7 @@ pub unsafe fn write(id: Id, buf: &[u8]) -> i64 {
             if r > 0 { m.pos += r as u64; }
             r
         }
+        Kind::Pty(n, master) => pty::write(*n, *master, buf),
         Kind::Timer(_) | Kind::Epoll { .. } => EINVAL,
     }
 }
@@ -668,6 +676,25 @@ fn socket_readiness(s: &Unix) -> u32 {
     bits
 }
 
+// ── Pseudo-terminals ────────────────────────────────────────────────────────
+
+/// A new terminal: its master (`/dev/ptmx`).
+pub fn pty_master() -> Result<Id, i64> {
+    let n = pty::create()?;
+    create(Kind::Pty(n, true)).inspect_err(|_| pty::close_master(n))
+}
+
+/// Open the slave of terminal `n` (`/dev/pts/n`).
+pub fn pty_slave(n: usize) -> Result<Id, i64> {
+    pty::open_slave(n)?;
+    create(Kind::Pty(n, false)).inspect_err(|_| pty::close_slave(n))
+}
+
+/// The terminal's number and whether this is its master, if it is an end of one.
+pub fn pty(id: Id) -> Option<(usize, bool)> {
+    match get(id)?.kind { Kind::Pty(n, master) => Some((n, master)), _ => None }
+}
+
 // ── Event counters ──────────────────────────────────────────────────────────
 
 pub fn event(count: u64, semaphore: bool) -> Result<Id, i64> { create(Kind::Event { count, semaphore }) }
@@ -974,6 +1001,11 @@ pub fn readiness(source: Source) -> Readiness {
             if past > 0 { IN } else { 0 }
         }
         Kind::Memory(_) => IN | OUT,
+        Kind::Pty(n, master) => {
+            let (bits, changes) = pty::readiness(*n, *master);
+            version = version.wrapping_add(changes);
+            bits
+        }
         Kind::Epoll { watches, .. } => {
             let mut any = 0;
             for watch in watches {
