@@ -51,6 +51,7 @@ pub mod scheduler {
         alloc::vec::Vec::new()
     }
 
+    pub unsafe fn spawn_with(code: &[u8], name: &str, _args: &[&[u8]]) -> Result<Pid, &'static str> { unsafe { spawn(code, name) } }
     pub unsafe fn spawn(_code: &[u8], _name: &str) -> Result<Pid, &'static str> {
         Err("processes not ported to aarch64 yet")
     }

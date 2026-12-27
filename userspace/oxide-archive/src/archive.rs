@@ -121,6 +121,8 @@ pub struct Entry {
     pub target: String,
     pub kind: Kind,
     pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
     pub time: u64,
     pub size: u64,
     /// SHA-1 of the contents, if the archive says it.
@@ -221,6 +223,8 @@ impl Tar {
                 target: match target { Some(t) => t, None => field(&h[157..257])? },
                 kind: match kind { 0 | b'0' | b'7' => Kind::File, b'1' => Kind::HardLink, b'2' => Kind::Link, b'5' => Kind::Dir, _ => Kind::Other },
                 mode: numeric(&h[100..108]) as u32 & 0o7777,
+                uid: numeric(&h[108..116]) as u32,
+                gid: numeric(&h[116..124]) as u32,
                 time: numeric(&h[136..148]),
                 size,
                 sha1,

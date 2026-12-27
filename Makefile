@@ -256,6 +256,30 @@ vmware:
 	fi
 	@echo "✓  Open it with:  open $(VMWARE_VM)"
 
+# A VM for VMware Workstation, Player or Fusion on an Intel or AMD computer. This is
+# the build that runs programs: containers, packages, Firefox. Copy the folder there
+# and open oxide_os.vmx. Again: a new build comes in, the VM's 2 GB disk stays.
+VMWARE_X86_VM := oxide_os-x86.vmwarevm
+.PHONY: vmware-x86
+vmware-x86:
+	@if ls $(VMWARE_X86_VM)/*.vmss >/dev/null 2>&1; then \
+		echo "The VM is suspended and would resume the old build. Shut it down, then run this again."; \
+		exit 1; \
+	fi
+	@test -n "$(MKE2FS)" || { echo "mke2fs not found: install e2fsprogs (brew install e2fsprogs)"; exit 1; }
+	$(MAKE) KARCH=x86_64 oxide_os-x86_64.iso
+	mkdir -p $(VMWARE_X86_VM)
+	cp oxide_os-x86_64.iso $(VMWARE_X86_VM)/oxide_os.iso
+	test -f $(VMWARE_X86_VM)/oxide_os.vmx || cp tools/vmware-x86.vmx $(VMWARE_X86_VM)/oxide_os.vmx
+	@if [ ! -f $(VMWARE_X86_VM)/files.vmdk ]; then \
+		set -e; echo "Creating the VM's disk"; \
+		dd if=/dev/zero of=$(VMWARE_X86_VM)/files.tmp bs=1048576 count=0 seek=$(EXT2_SIZE_MB) 2>/dev/null; \
+		$(MKE2FS) -q -F -t ext2 -b 4096 -L OXIDEROOT $(VMWARE_X86_VM)/files.tmp; \
+		qemu-img convert -f raw -O vmdk -o subformat=monolithicSparse,adapter_type=ide $(VMWARE_X86_VM)/files.tmp $(VMWARE_X86_VM)/files.vmdk; \
+		rm $(VMWARE_X86_VM)/files.tmp; \
+	fi
+	@echo "✓  Copy $(VMWARE_X86_VM) to an Intel or AMD computer and open oxide_os.vmx in VMware"
+
 # MODE selects the QEMU launch style for `make run`.
 # Options: gui (default), headless, bios, uefi, kvm, hdd, hdd-bios
 # Example: make run MODE=bios

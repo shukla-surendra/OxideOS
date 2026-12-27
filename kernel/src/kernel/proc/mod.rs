@@ -10,4 +10,7 @@ pub mod mmap;
 pub mod vm;
 pub mod programs;
 pub mod env;
+#[cfg(target_arch = "x86_64")]
+pub mod container;
+pub mod limits;
 pub mod tty;

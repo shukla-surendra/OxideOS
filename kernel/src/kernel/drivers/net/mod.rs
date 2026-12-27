@@ -48,9 +48,8 @@ pub unsafe fn init() {
         crate::kernel::serial::SERIAL_PORT.write_str("[net] No supported NIC found\n");
     }
 
-    if found {
-        unsafe { stack::init() };
-    }
+    // Also without a card: programs on this machine talk to each other.
+    unsafe { stack::init() };
 }
 
 /// Drive the network stack (call every timer tick or GUI frame).

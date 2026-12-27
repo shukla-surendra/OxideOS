@@ -36,8 +36,12 @@ const ELOOP: i64 = -40;
 /// Turn the absolute `path` into one without `.`, `..`, repeated slashes and
 /// symbolic links, except that a link at its very end stays with `last` unset
 /// (to delete or rename the link itself, say). It need not exist.
-pub fn follow(path: &str, last: bool) -> Result<String, i64> {
-    let plain = plain(path);
+pub fn follow(path: &str, last: bool) -> Result<String, i64> { walk(path, last, &|p| p.into()) }
+
+/// The same in a container. `place` says where one of its paths without links
+/// really is, and so does the result.
+pub fn walk(path: &str, last: bool, place: &dyn Fn(&str) -> String) -> Result<String, i64> {
+    let plain = place(&plain(path));
     if !ext2::is_ready() { return Ok(plain); }
     let last = last || path.ends_with('/');
     // `..` after a link means the parent of where the link leads.
@@ -57,8 +61,10 @@ pub fn follow(path: &str, last: bool) -> Result<String, i64> {
         done.push('/');
         done.push_str(&part);
         let at_end = rest.iter().all(|p| p.is_empty() || p == ".");
-        if (at_end && !last) || !on_ext2(&done) { continue; }
-        let Some(target) = (unsafe { ext2::readlink(done.as_bytes()) }) else { continue };
+        if at_end && !last { continue; }
+        let there = place(&done);
+        if !on_ext2(&there) { continue; }
+        let Some(target) = (unsafe { ext2::readlink(there.as_bytes()) }) else { continue };
         links += 1;
         if links > 40 { return Err(ELOOP); }
         let target = String::from_utf8(target).map_err(|_| ENOENT)?;
@@ -66,7 +72,7 @@ pub fn follow(path: &str, last: bool) -> Result<String, i64> {
         rest.extend(target.rsplit('/').map(String::from));
     }
     if done.is_empty() { done.push('/'); }
-    Ok(done)
+    Ok(place(&done))
 }
 
 fn plain(path: &str) -> String {

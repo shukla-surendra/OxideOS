@@ -58,6 +58,7 @@ musl-programs: $(BINDIR)
 	$(MUSL_GCC) -static -O2 -Wall -o $(BINDIR)/disktest.elf hello_musl/disktest.c
 	$(MUSL_GCC) -static -O2 -Wall -o $(BINDIR)/signaltest.elf hello_musl/signaltest.c
 	$(MUSL_GCC) -static -O2 -Wall -o $(BINDIR)/ptytest.elf hello_musl/ptytest.c
+	$(MUSL_GCC) -static -O2 -Wall -o $(BINDIR)/nettest.elf hello_musl/nettest.c
 	$(MUSL_GCC) -static -O2 -Wall -o $(BINDIR)/vmtest.elf hello_musl/vmtest.c
 	$(MUSL_GCC) -static -O2 -Wall -o $(BINDIR)/waylandtest.elf hello_musl/waylandtest.c
 	$(MAKE) -C sharedtest CC=$(MUSL_GCC) OUT=$(abspath $(BINDIR))
@@ -133,7 +134,7 @@ $(CA_ROOTS): oxide-net/certs/update-roots.py
 	python3 $<
 
 rust-programs: $(BINDIR) $(CA_ROOTS)
-	$(CARGO) +nightly build --release -p hello-rust -p sh -p terminal -p coreutils -p wget -p edit -p nc -p filemanager -p install -p sysmon -p ping -p browser -p calculator -p pkg -p wayland 2>&1
+	$(CARGO) +nightly build --release -p hello-rust -p sh -p terminal -p coreutils -p wget -p edit -p nc -p filemanager -p install -p sysmon -p ping -p browser -p calculator -p pkg -p oci -p wayland 2>&1
 	cp target/x86_64-unknown-none/release/hello_rust   $(BINDIR)/hello_rust.elf
 	cp target/x86_64-unknown-none/release/sh           $(BINDIR)/sh.elf
 	cp target/x86_64-unknown-none/release/terminal     $(BINDIR)/terminal.elf
@@ -167,6 +168,7 @@ rust-programs: $(BINDIR) $(CA_ROOTS)
 	cp target/x86_64-unknown-none/release/browser      $(BINDIR)/browser.elf
 	cp target/x86_64-unknown-none/release/calculator   $(BINDIR)/calculator.elf
 	cp target/x86_64-unknown-none/release/pkg          $(BINDIR)/pkg.elf
+	cp target/x86_64-unknown-none/release/oci          $(BINDIR)/oci.elf
 	cp target/x86_64-unknown-none/release/wayland      $(BINDIR)/wayland.elf
 
 clean:

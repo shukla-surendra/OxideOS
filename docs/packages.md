@@ -16,6 +16,22 @@ pkg info <name>        describe a package
 pkg files <name>       list the files of an installed package
 ```
 
+Two browsers have short names, which bring the icons and the font they need:
+
+```
+pkg install firefox    then: firefox
+pkg install netsurf    then: netsurf-gtk3
+```
+
+Type these in a terminal window of the desktop. The first `pkg install` gets the lists
+by itself. `netsurf` alone starts the browser built into the kernel, if it was
+[built](../README.md#web-browser-netsurf).
+
+Setup scripts of packages are not run. `pkg` itself makes the three lists that graphical
+programs can't do without: kinds of files, picture formats and settings. GTK
+reads pictures in a sandbox where it can; here it can't, says so, and goes on
+without one.
+
 These have been installed and run: `jq`, `tree`, `lua5.4`, `sqlite`, `bash`,
 `busybox`, `firefox-esr` (see [firefox.md](firefox.md)), `openssh-client-default`
 and `dropbear` (see [ssh.md](ssh.md)). Of `nano`, only
@@ -51,7 +67,7 @@ Paths and formats are those of Alpine's own `apk`.
 - OxideOS's own commands (`ls`, `wc`, …) are part of the kernel image and not
   files, so programs that search `PATH` themselves, such as `bash`, don't find
   them. Commands of installed packages are found.
-- Large programs (Python, compilers, anything graphical) are untested.
+- Most graphical programs and compilers are untested.
 
 ## Tests
 

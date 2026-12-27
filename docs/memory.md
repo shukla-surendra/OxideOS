@@ -98,3 +98,15 @@ SIGSEGV.
 The linker recognises a library it already has by `st_dev` and `st_ino`, so
 `fstat` must give every file its own pair. `$ORIGIN` in a library path comes
 from `readlink("/proc/self/exe")`.
+
+## When memory runs out
+
+Memory is given out when it is touched, so no call could fail when there is no more.
+`proc/limits.rs` keeps 8 MB for the kernel. When only that is left, and dropping
+cached file pages does not help, the biggest process is ended (SIGKILL, status 137)
+and the serial log has a line that begins with `[memory]`. A container with a limit
+(`oci run -m`) is handled the same way, among its own processes.
+
+What a process uses is counted from its page tables. A page that several share counts
+in part for each. Counting takes time, so a container is counted only when what it was
+given since the last time could bring it over its limit.

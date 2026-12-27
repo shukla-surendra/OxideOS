@@ -194,6 +194,9 @@ fn variable(name: &str) -> String {
 fn exec_words(words: &[String]) -> ! {
     exec_argv(&words[0], &words[1..]);
     for part in ["sh: ", &words[0], ": not found\n"] { write(2, part.as_bytes()); }
+    if let name @ ("firefox" | "netsurf") = &words[0][..] {
+        for part in ["To get it: pkg install ", name, "\n"] { write(2, part.as_bytes()); }
+    }
     exit(127);
 }
 
@@ -284,6 +287,7 @@ fn print_help() {
     print_str("  jobs                 list background jobs\n");
     print_str("  fg [N]               bring job N to foreground\n");
     print_str("  help                 this message\n");
+    print_str("  poweroff, reboot     switch off or start again, after programs have ended\n");
     print_str("  exit [N]             quit the shell, with exit status N\n");
     print_str("\nExternal programs:\n");
     print_str("  ls cat grep wc head tail sort echo sleep kill touch\n");
@@ -464,6 +468,17 @@ fn run_line(text: &str, jobs: &mut JobTable, interactive: bool) {
         "clear" => { for _ in 0..50usize { print_str("\n"); } }
 
         "help" => print_help(),
+
+        // Programs get the time to save their work; again: at once.
+        "poweroff" | "shutdown" | "reboot" => {
+            const RESTART: u64 = 0x0123_4567;
+            const OFF: u64 = 0x4321_FEDC;
+            let how = if cmd == "reboot" { RESTART } else { OFF };
+            if unsafe { oxide_rt::linux_call(169, [0xFEE1_DEAD, 672274793, how, 0, 0, 0]) } < 0 {
+                set_status(1);
+                write(2, b"this cannot switch the system off\n");
+            }
+        }
 
         // jobs — list background jobs
         "jobs" => {

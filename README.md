@@ -140,12 +140,13 @@ Prefer to install manually? See `install_dep.sh` or the [dependency table](#depe
 - **Processes**: copy-on-write `fork` / `exec` / `waitpid` / `exit`, ELF64 loader, argv/envp (SysV ABI)
 - **Shared libraries**: position-independent programs, `.so` files and `dlopen`, through musl's own dynamic linker (test: `sharedtest`)
 - **Links between programs**: Unix sockets with descriptor passing, `epoll`, `eventfd`, `timerfd`, `memfd` and shared memory; see [docs/ipc.md](docs/ipc.md) (test: `ipctest`)
-- **Memory**: Physical frame allocator, `mmap` with pages loaded when touched, a page cache shared between programs, shared file mappings, `mremap`, `brk/sbrk`; see [docs/memory.md](docs/memory.md) (test: `vmtest`)
+- **Memory**: Physical frame allocator, `mmap` with pages loaded when touched, a page cache shared between programs, shared file mappings, `mremap`, `brk/sbrk`; when none is left the biggest program ends, not the system; see [docs/memory.md](docs/memory.md) (test: `vmtest`)
 - **Signals**: handlers, masks, alternate stacks, real-time signals and timers as on Linux; see [docs/scheduler.md](docs/scheduler.md#signals) (test: `signaltest`)
 - **Pseudo-terminals**: `/dev/ptmx`, line editing, sessions and job control, so you can log in with SSH; see [docs/ssh.md](docs/ssh.md) (test: `ptytest`)
 - **Packages**: `pkg` installs programs from Alpine Linux's repositories, signatures checked; see [docs/packages.md](docs/packages.md)
 - **Wayland**: graphical Linux programs open windows on the desktop; see [docs/wayland.md](docs/wayland.md) (test: `waylandtest`)
-- **Firefox**: Alpine Linux's own package installs with `pkg` and runs, slowly; see [docs/firefox.md](docs/firefox.md)
+- **Containers**: `oci run -d -p 8080:80 nginx:alpine` runs images from Docker Hub, without Docker; they reach each other by name, can start at boot and have a memory limit; they are not a security boundary; see [docs/containers.md](docs/containers.md)
+- **Firefox**: `pkg install firefox`, then `firefox`: Alpine Linux's own package, slow; see [docs/firefox.md](docs/firefox.md)
 
 ### Filesystems
 
@@ -167,7 +168,7 @@ Coreutils:    ls cat ps cp mv rm mkdir pwd echo grep wc
 Network:      wget nc (netcat — TCP/UDP), ping
 Editor:       edit (nano-like)
 GUI apps:     terminal filemanager notepad sysmon browser textbrowser
-System:       install (live disk installer), pkg (package installer)
+System:       install (live disk installer), pkg (package installer), oci (containers)
 musl/C:       hello_musl musl_test threadtest sharedtest ipctest
               disktest signaltest ptytest waylandtest vmtest
 Interpreters: lua busybox (embedded), python3 (loaded from /disk at runtime)
@@ -442,6 +443,8 @@ debugfs -w -R "write myfile.txt home/myfile.txt" oxide_ext2.img
 | `make smoke-persist` | Test that files survive a reboot |
 | `make clean-ext2` | Delete the root disk **and the files on it** |
 | `make install-image` | Build 192 MB bootable install image |
+| `make vmware` | VM for VMware Fusion on an Apple Silicon Mac: the ARM build, desktop only, runs no programs yet |
+| `make vmware-x86` | VM for VMware on an Intel or AMD computer: the full system |
 | `make install-vdi` | Convert install image to VirtualBox VDI |
 | `make run-install-x86_64` | Boot install image in QEMU (UEFI, SDL) |
 | `make run-install-bios` | Boot install image in QEMU (BIOS) |
@@ -635,6 +638,7 @@ known limitations for each subsystem:
 - [docs/ssh.md](docs/ssh.md)
 - [docs/wayland.md](docs/wayland.md)
 - [docs/firefox.md](docs/firefox.md)
+- [docs/containers.md](docs/containers.md)
 
 For step-by-step "how it works" walkthroughs instead, see
 [docs/oxide_cocepts/](docs/oxide_cocepts/) and [docs/study/](docs/study/).

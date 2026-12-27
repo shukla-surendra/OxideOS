@@ -110,9 +110,14 @@ pub fn locate(path: &str, last: bool) -> Result<String, i64> {
     locate_from(core::str::from_utf8(&task.cwd[..task.cwd_len]).unwrap_or("/"), path, last)
 }
 
-/// The same, with relative paths starting at `dir`.
+/// The same, with relative paths starting at `dir`, which is as it is outside
+/// of containers. So is the result.
 pub fn locate_from(dir: &str, path: &str, last: bool) -> Result<String, i64> {
     let path = path.trim_end_matches('\0');
+    if let Some(c) = crate::kernel::proc::container::current() {
+        if path.starts_with('/') { return crate::kernel::fs::rootfs::walk(path, last, &|p| c.outside(p)); }
+        return crate::kernel::fs::rootfs::walk(&alloc::format!("{}/{path}", c.inside(dir)), last, &|p| c.outside(p));
+    }
     if path.starts_with('/') { return crate::kernel::fs::rootfs::follow(path, last); }
     crate::kernel::fs::rootfs::follow(&alloc::format!("{dir}/{path}"), last)
 }

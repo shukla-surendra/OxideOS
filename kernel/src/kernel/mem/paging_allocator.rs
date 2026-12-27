@@ -1294,7 +1294,7 @@ pub unsafe fn is_page_present(virt: u64) -> bool {
 unsafe fn user_entry(virt: u64) -> Option<*mut u64> {
     unsafe {
         if let Some(entry) = leaf_entry_current(virt) { return Some(entry); }
-        if !crate::kernel::proc::vm::fault_in(virt) { return None; }
+        if crate::kernel::proc::limits::ending() || !crate::kernel::proc::vm::fault_in(virt) { return None; }
         leaf_entry_current(virt)
     }
 }
@@ -1477,6 +1477,20 @@ const FRAME_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 /// Forget what the CPU knows about a page. Harmless if `cr3` is not in use.
 fn flush(virt: u64) { unsafe { core::arch::asm!("invlpg [{}]", in(reg) virt, options(nostack)); } }
 
+/// The bytes of memory in the range. A page that is held by several, not counting
+/// `others`, counts in part. Of a file's pages (`file`) only changed copies count.
+pub unsafe fn memory_in(cr3: u64, start: u64, end: u64, file: bool, others: u16) -> u64 {
+    let mut bytes = 0;
+    unsafe {
+        for_entries(cr3, start, end, |_, entry| {
+            let flags = PageTableFlags(*entry & ENTRY_FLAGS_MASK);
+            if file && (!flags.is_writable() || flags.0 & PageTableFlags::SHARED != 0) { return; }
+            bytes += 4096 / frame_holds(*entry & FRAME_MASK).saturating_sub(others).max(1) as u64;
+        });
+    }
+    bytes
+}
+
 /// Unmap everything in `[start, end)`, giving up the holds on the frames.
 pub unsafe fn unmap_range(cr3: u64, start: u64, end: u64) {
     unsafe {
@@ -1578,6 +1592,7 @@ pub unsafe fn try_resolve_cow_fault(fault_addr: u64) -> bool {
             // Sole remaining owner — just reclaim write access in place.
             *l1.add(l1i) = frame | (new_flags.0 & ENTRY_FLAGS_MASK);
         } else {
+            crate::kernel::proc::vm::before_copy();
             let new_frame = match fa.allocate_frame() {
                 Some(f) => f,
                 None    => return false, // OOM — surface as SIGSEGV

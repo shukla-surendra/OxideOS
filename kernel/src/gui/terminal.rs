@@ -52,6 +52,15 @@ const COMMANDS: &[&str] = &[
     "terminal", "ticks", "touch", "uptime", "version", "write",
 ];
 
+/// Whether the shell would find a program of this name.
+fn is_program(name: &str) -> bool {
+    if name.is_empty() || crate::kernel::programs::find("sh").is_none() { return false; }
+    let is_file = |path: &str| matches!(crate::kernel::fs::rootfs::stat(path), Some((false, ..)));
+    if name.contains('/') { return name.starts_with('/') && is_file(name); }
+    crate::kernel::programs::find(name).is_some()
+        || ["/bin", "/usr/bin", "/sbin", "/usr/sbin", "/usr/local/bin"].iter().any(|d| is_file(&format!("{d}/{name}")))
+}
+
 // ── Input queue (interrupt-safe ring buffer) ───────────────────────────────
 static mut INPUT_QUEUE: [u16; INPUT_QUEUE_SIZE] = [0; INPUT_QUEUE_SIZE];
 static mut INPUT_HEAD: usize = 0;
@@ -953,6 +962,8 @@ impl TerminalApp {
                 self.push_line("  echo <text>");
                 self.push_line("  clear | cls | history | version | about");
                 self.push_line("Programs:");
+                self.push_line("  pkg install <name> - install a program, such as firefox");
+                self.push_line("  <name> <arguments> - run a program, also installed ones");
                 self.push_line("  run <name>         - spawn (foreground)");
                 self.push_line("  run <name> &       - spawn (background)");
                 self.push_line("  run                - list programs");
@@ -1029,12 +1040,12 @@ impl TerminalApp {
 
             "shutdown" | "poweroff" => {
                 self.push_line("Shutting down...");
-                crate::kernel::shutdown::poweroff();
+                crate::kernel::shutdown::request(false);
             }
 
             "reboot" => {
                 self.push_line("Rebooting...");
-                crate::kernel::shutdown::reboot();
+                crate::kernel::shutdown::request(true);
             }
 
             "run" => {
@@ -1253,9 +1264,22 @@ impl TerminalApp {
                 }
             }
 
+            // A program: the shell runs the line, with its arguments.
+            name if is_program(name) => {
+                let code = crate::kernel::programs::find("sh").unwrap_or(&[]);
+                match unsafe { crate::kernel::scheduler::spawn_with(code, "sh", &[b"-c", command.as_bytes()]) } {
+                    Ok(pid) => self.enter_passthrough(pid),
+                    Err(e)  => self.push_line(&format!("{}: {}", name, e)),
+                }
+            }
+
             _ => {
                 self.push_line(&format!("unknown: {}", command));
-                self.push_line("Try 'help', or 'sh' for the shell, which also runs installed programs.");
+                if let "firefox" | "netsurf" = command.split(' ').next().unwrap_or("") {
+                    self.push_line(&format!("To get it: pkg install {}", command.split(' ').next().unwrap_or("")));
+                    return;
+                }
+                self.push_line("Try 'help', or 'sh' for the shell.");
             }
         }
     }

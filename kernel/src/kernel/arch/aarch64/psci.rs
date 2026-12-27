@@ -26,6 +26,11 @@ fn psci_call(function: u64) {
     }
 }
 
+/// No programs run here that could have something to save.
+pub fn request(restart: bool) { if restart { reboot() } else { poweroff() } }
+pub fn poll() {}
+pub fn is_ending() -> bool { false }
+
 pub fn poweroff() -> ! {
     unsafe { SERIAL_PORT.write_str("PSCI SYSTEM_OFF...\n"); }
     psci_call(PSCI_SYSTEM_OFF);
