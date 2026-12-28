@@ -168,6 +168,8 @@ pub struct Task {
     pub signal_mask: u64,
     /// Saved mask to restore after sigsuspend's signal handler returns.
     pub saved_signal_mask: u64,
+    /// The signals that sigtimedwait waits for now.
+    pub awaits: u64,
     /// Set while a sigsuspend is in progress; cleared by sigreturn.
     pub in_sigsuspend: bool,
     /// Tick at which SIGALRM fires; 0 = no alarm armed.
@@ -232,6 +234,7 @@ impl Task {
             pending_signals: 0,
             signal_mask: 0,
             saved_signal_mask: 0,
+            awaits: 0,
             in_sigsuspend: false,
             alarm_deadline: 0,
             alarm_interval: 0,
@@ -387,6 +390,7 @@ pub unsafe fn spawn_with(code: &[u8], name: &str, args: &[&[u8]]) -> Result<Pid,
     (*task).pending_signals     = 0;
     (*task).signal_mask         = 0;
     (*task).saved_signal_mask   = 0;
+    (*task).awaits              = 0;
     (*task).in_sigsuspend       = false;
     (*task).alarm_deadline      = 0;
     (*task).alarm_interval      = 0;
@@ -764,8 +768,9 @@ pub unsafe fn send_signal(pid: Pid, signum: u8) -> bool {
         return true;
     }
 
-    // Any thread that lets the signal through will do.
-    let open = live_threads(proc).find(|&t| (*sched).tasks[t].signal_mask & bit(signum) == 0);
+    // One that waits for just this, or else any that lets the signal through.
+    let open = live_threads(proc).find(|&t| (*sched).tasks[t].awaits & bit(signum) != 0)
+        .or_else(|| live_threads(proc).find(|&t| (*sched).tasks[t].signal_mask & bit(signum) == 0));
     if let Some(t) = open.or_else(|| live_threads(proc).next()) { queue_signal(t, signum); }
     true
 }
@@ -854,6 +859,7 @@ unsafe fn queue_signal(i: usize, signum: u8) {
     let task  = &raw mut (*sched).tasks[i];
     if (*task).signal_mask & bit(signum) != 0 {
         (*task).pending_signals |= bit(signum);
+        if (*task).awaits & bit(signum) != 0 && matches!((*task).state, TaskState::Event(_)) { (*task).state = TaskState::Ready; }
         return;
     }
     // Only a signal that does something interrupts a wait.
@@ -873,6 +879,7 @@ unsafe fn queue_signal(i: usize, signum: u8) {
                 (*task).ctx.set_result(EINTR);
                 (*task).resume = None;
                 (*task).restarting = false;
+                (*task).awaits = 0;
             }
             (*task).state = TaskState::Ready;
         }
@@ -880,12 +887,14 @@ unsafe fn queue_signal(i: usize, signum: u8) {
     }
 }
 
-/// Fix up every task's open files after `RamFs::remove_file` removed `idx`.
-pub fn on_ramfs_inode_removed(idx: usize) {
+/// Fix up every task's open files after RamFS removed inode `idx`, which had `data` in it.
+pub fn on_ramfs_inode_removed(idx: usize, data: &[u8]) {
+    let mut file = None;
     for task in unsafe { (*(&raw mut SCHED)).tasks.iter_mut() } {
-        task.fd_table.on_inode_removed(idx);
+        task.fd_table.on_inode_removed(idx, data, &mut file);
     }
-    crate::kernel::kobj::on_inode_removed(idx);
+    crate::kernel::kobj::on_inode_removed(idx, data, &mut file);
+    if let Some(id) = file { crate::kernel::kobj::release(id); } // they have their own holds
 }
 
 /// Forcibly terminate the task with the given pid (sends SIGKILL).
@@ -1019,6 +1028,7 @@ pub unsafe fn fork_task(
     (*child).pending_signals   = 0;
     (*child).signal_mask       = mask;
     (*child).saved_signal_mask = 0;
+    (*child).awaits            = 0;
     (*child).in_sigsuspend     = false;
     (*child).alarm_deadline    = 0;
     (*child).alarm_interval    = 0;
@@ -1069,6 +1079,7 @@ pub unsafe fn spawn_thread(ctx: TaskContext, fs_base: u64, clear_tid: u64) -> Op
     (*thread).pending_signals   = 0;
     (*thread).signal_mask       = (*maker).signal_mask;
     (*thread).saved_signal_mask = 0;
+    (*thread).awaits            = 0;
     (*thread).in_sigsuspend     = false;
     (*thread).alarm_deadline    = 0;
     (*thread).alarm_interval    = 0;
@@ -1225,6 +1236,19 @@ pub unsafe fn futex_wake(key: FutexKey, max: u32, bits: u32) -> i64 {
         n += 1;
     }
     n as i64
+}
+
+/// In the value of a lock with an owner (`FUTEX_LOCK_PI`): the owner's thread id, and
+/// that others wait for it.
+pub const FUTEX_TID:     u32 = 0x3FFF_FFFF;
+pub const FUTEX_WAITERS: u32 = 0x8000_0000;
+
+/// The value of such a lock once the longest-waiting task has it. 0: none waits.
+pub unsafe fn futex_next_owner(key: FutexKey) -> u32 {
+    let sched = &raw const SCHED;
+    let Some(next) = first_waiter(key, !0) else { return 0 };
+    let more = (slots()).any(|i| i != next && matches!((*sched).tasks[i].state, TaskState::Futex(k, _) if k == key));
+    (*sched).tasks[next].pid as u32 | if more { FUTEX_WAITERS } else { 0 }
 }
 
 /// Make up to `max` waiters of `from` wait on `to` instead.

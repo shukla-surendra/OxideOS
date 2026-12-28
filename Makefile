@@ -145,6 +145,11 @@ override not_suspended = @if ls $(1)/*.vmss >/dev/null 2>&1; then \
 		echo "The machine in $(1) is suspended (closing its window does that)."; \
 		echo "Open it, choose Activities > Shut Down, then run this again."; exit 1; fi
 
+# One that runs keeps the old build until it is shut down.
+override say_running = @if ls -d $(1)/*.vmx.lck >/dev/null 2>&1; then \
+		echo "!  The machine is running, with the old build. Shut it down in OxideOS, then open it again:"; \
+		echo "   restarting programs, or the window, is not enough."; fi
+
 .PHONY: vm
 vm:
 	$(call not_suspended,$(VM))
@@ -188,6 +193,7 @@ vm-arm:
 		$(call make_root,$(VM_ARM)/files-flat.vmdk); \
 	fi
 	@echo ""
+	$(call say_running,$(VM_ARM))
 	@echo "✓  Open it with:  open $(VM_ARM)"
 
 # ── Image for a USB drive ──────────────────────────────────────────────────

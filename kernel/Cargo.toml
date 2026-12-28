@@ -36,8 +36,11 @@ smoltcp = { version = "0.11", default-features = false, features = [
 [build-dependencies]
 png = "0.17"
 
+# Optimised in development builds too: the kernel draws the desktop, and unoptimised, VLC
+# lost every second picture of a video on a screen of 2560x1600.
 [profile.dev]
 panic = "abort"
+opt-level = 2
 
 # The network stack and the other libraries, optimised in development builds
 # too: unoptimised, they are what limits the speed of downloads.

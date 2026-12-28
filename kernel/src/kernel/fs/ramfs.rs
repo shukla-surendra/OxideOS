@@ -145,6 +145,28 @@ impl FdEntry {
     /// Path of an open directory.
     pub fn dir_path(&self) -> &'static str { self.open_file().map_or("", |f| &f.path) }
 
+    /// The RamFS inode `removed` is gone, and had `data` in it. Those after it move up.
+    /// Whoever has it open keeps it as a file in memory without a name, `file`, which is
+    /// made when the first is found; they then share one position. False: there is no
+    /// memory for that, and this is closed.
+    pub fn after_removal(&mut self, removed: usize, data: &[u8], file: &mut Option<i32>) -> bool {
+        use crate::kernel::kobj;
+        if self.backend != FdBackend::RamFS || self.inode_idx < removed { return true; }
+        if self.inode_idx > removed { self.inode_idx -= 1; return true; }
+        let offset = self.offset();
+        self.release();
+        if file.is_none() && let Ok(id) = kobj::memory_file(false) {
+            if data.is_empty() || unsafe { kobj::write(id, data) } == data.len() as i64 {
+                kobj::seek(id, offset as i64, 0);
+                *file = Some(id);
+            } else { kobj::release(id); }
+        }
+        let Some(id) = *file else { return false };
+        (self.backend, self.raw_fd, self.inode_idx) = (FdBackend::Object, id, 0);
+        self.addref();
+        true
+    }
+
     /// Count another fd-table entry sharing this open file (dup, fork).
     pub fn addref(&self) {
         unsafe {
@@ -443,20 +465,10 @@ impl FdTable {
         }
     }
 
-    /// After `RamFs::remove_file` removes the inode at `removed_idx`, fix up
-    /// all open RamFS FD entries so indices above the gap are decremented.
-    /// FDs pointing directly at the removed inode are closed (set to None).
-    pub fn on_inode_removed(&mut self, removed_idx: usize) {
+    /// See `FdEntry::after_removal`.
+    pub fn on_inode_removed(&mut self, removed_idx: usize, data: &[u8], file: &mut Option<i32>) {
         for slot in &mut self.entries.0 {
-            if let Some(e) = slot {
-                if e.backend != FdBackend::RamFS { continue; }
-                if e.inode_idx == removed_idx {
-                    e.release();
-                    *slot = None;
-                } else if e.inode_idx > removed_idx {
-                    e.inode_idx -= 1;
-                }
-            }
+            if slot.as_mut().is_some_and(|e| !e.after_removal(removed_idx, data, file)) { *slot = None; }
         }
     }
 }
@@ -684,7 +696,8 @@ impl RamFs {
                 inode.parent_idx -= 1;
             }
         }
-        self.inodes.remove(idx);
+        let gone = self.inodes.remove(idx);
+        crate::kernel::scheduler::on_ramfs_inode_removed(idx, &gone.data);
         idx
     }
 

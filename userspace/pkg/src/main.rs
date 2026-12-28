@@ -38,6 +38,8 @@ pkg - install Linux programs from Alpine's repositories
 
   pkg install firefox    the Firefox browser, with fonts and icons
   pkg install netsurf    the NetSurf browser, small and quick
+  pkg install vlc        the VLC media player, for videos and music
+  pkg install libreoffice  documents, spreadsheets, presentations (300 MB)
 
 The repositories are in /etc/apk/repositories.";
 
@@ -49,21 +51,38 @@ struct Bundle {
     packages: &'static [&'static str],
     /// A short name for the command: where the link is, and what it leads to.
     link: Option<(&'static str, &'static str)>,
+    /// Settings to begin with: a file in the home directory, and lines `name=value` for it.
+    settings: Option<(&'static str, &'static str)>,
     /// What to do then.
     then: &'static str,
 }
 
 const BUNDLES: &[Bundle] = &[
     // The long-term release is the one that was tested here.
-    Bundle { name: "firefox", link: Some(("/usr/bin/firefox", "firefox-esr")), then: "Start it from the dock, or from a window of the desktop: firefox",
+    Bundle { name: "firefox", link: Some(("/usr/bin/firefox", "firefox-esr")), settings: None, then: "Start it from the dock, or from a window of the desktop: firefox",
         // Cantarell is for its own menus. Pages ask for Arial, Times and Courier, which
         // Liberation stands in for; Noto has Greek, Cyrillic, symbols and what follows.
         packages: &["firefox-esr", "adwaita-icon-theme", "font-cantarell", "font-liberation", "font-noto", "font-noto-emoji", "font-noto-devanagari"] },
     // `netsurf` is the one built into the kernel, where there is one.
-    Bundle { name: "netsurf", packages: &["netsurf", "adwaita-icon-theme", "font-cantarell", "font-liberation"], link: None,
+    Bundle { name: "netsurf", packages: &["netsurf", "adwaita-icon-theme", "font-cantarell", "font-liberation"], link: None, settings: None,
         then: "Start it from the dock, or from a window of the desktop: netsurf-gtk3" },
+    // Its windows are Qt's, which needs the plugin for Wayland.
+    Bundle { name: "vlc", packages: &["vlc-qt", "qt5-qtwayland", "adwaita-icon-theme", "font-cantarell", "font-liberation"], link: None,
+        // It asks at its first start whether to look up covers and titles on the internet,
+        // in a window behind its main one, which does nothing until then. And when it makes
+        // its window as large as the video, Qt gives the picture a new Wayland surface, but
+        // VLC goes on with the old one and crashes.
+        settings: Some((".config/vlc/vlcrc", "[qt]\nqt-privacy-ask=0\nqt-video-autoresize=0\n[core]\nmetadata-network-access=0\n")),
+        then: "Start it from the dock, or from a window of the desktop: vlc" },
+    // Carlito stands in for Calibri, which documents of Word ask for. Without glycin-image-rs
+    // GTK reads only SVG pictures, and some buttons are empty.
+    Bundle { name: "libreoffice", link: None, then: "Start it from the dock, or from a window of the desktop: libreoffice",
+        packages: &["libreoffice", "libreoffice-gtk", "adwaita-icon-theme", "font-cantarell", "font-liberation", "font-carlito", "hunspell-en-us", "glycin-image-rs"],
+        // Where it opens and saves. It cannot show the home directory at first: that is `/`
+        // here, and it leaves out the last `/` of a directory.
+        settings: Some((".config/user-dirs.dirs", "XDG_DOCUMENTS_DIR=\"/Documents\"\n")) },
     // The scripts most people read that are not in the fonts above.
-    Bundle { name: "fonts", link: None, then: "Programs that are open see them when they are started again.",
+    Bundle { name: "fonts", link: None, settings: None, then: "Programs that are open see them when they are started again.",
         packages: &["font-noto-cjk", "font-noto-arabic", "font-noto-bengali", "font-noto-gujarati", "font-noto-gurmukhi", "font-noto-hebrew",
             "font-noto-kannada", "font-noto-malayalam", "font-noto-oriya", "font-noto-tamil", "font-noto-telugu", "font-noto-thai"] },
 ];
@@ -219,10 +238,22 @@ fn install(names: &[&str], upgrade: bool) -> Result<(), String> {
     for b in &bundles { println!("{} is these packages: {}", b.name, b.packages.join(" ")); }
     let all: Vec<&str> = names.iter().flat_map(|n| match bundle(n) { Some(b) => b.packages.to_vec(), None => alloc::vec![*n] }).collect();
     install_packages(&all, upgrade)?;
+    link_commands();
     tell_desktop();
     for (link, target) in bundles.iter().filter_map(|b| b.link) {
         if !files::exists(link) { files::symlink(target, link)?; }
     }
+    for (name, text) in bundles.iter().filter_map(|b| b.settings) {
+        let path = format!("/{name}"); // where programs of the desktop have their home
+        if let Some((dir, _)) = path.rsplit_once('/') { files::make_dirs(dir)?; }
+        // What is set already stays as it is.
+        let before = files::read_text(&path)?;
+        let missing: String = text.split_inclusive('\n')
+            .filter(|new| new.split_once('=').is_none_or(|(key, _)| !before.lines().any(|l| l.split_once('=').is_some_and(|(k, _)| k == key))))
+            .collect();
+        if missing.contains('=') { files::replace(&path, &format!("{missing}{before}"))?; }
+    }
+    if bundles.iter().any(|b| b.name == "libreoffice") { files::make_dirs("/Documents")?; }
     for b in bundles { println!("{}", b.then); }
     Ok(())
 }
@@ -296,6 +327,21 @@ fn make_caches(changes: &[Change]) {
         };
         if status != 0 { println!("  {program} failed; some programs may lack pictures or settings"); }
     }
+}
+
+/// BusyBox is `ls`, `sed`, `grep` and many more in one file. Its setup script makes links
+/// with these names, which the scripts that start other programs need. It leaves alone what
+/// is there. By way of its shell, because it wants to be called by its full path.
+fn link_commands() {
+    const BUSYBOX: &str = "/bin/busybox";
+    if !files::exists(BUSYBOX) || files::exists("/bin/ls") { return; }
+    let args = ["sh", "-c", "/bin/busybox --install -s"].map(String::from);
+    let status = match rt::fork() {
+        0 => { rt::exec_argv(BUSYBOX, &args); rt::exit(127) }
+        pid if pid > 0 => rt::waitpid(pid as u32),
+        _ => -1,
+    };
+    if status != 0 { println!("  the commands of busybox have no names of their own; some programs may not start"); }
 }
 
 /// Programs may have come or gone.

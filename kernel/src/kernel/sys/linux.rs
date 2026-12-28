@@ -134,7 +134,7 @@ fn deadline(ticks: Option<u64>) -> u64 {
 
 /// Make this call again when something changed, at the tick `look_at` at the
 /// latest. Returns only if the call may wait no longer.
-unsafe fn wait(ticks: Option<u64>, look_at: u64, done: usize) {
+pub unsafe fn wait(ticks: Option<u64>, look_at: u64, done: usize) {
     let deadline = deadline(ticks);
     unsafe {
         if get_ticks() >= deadline { return; }

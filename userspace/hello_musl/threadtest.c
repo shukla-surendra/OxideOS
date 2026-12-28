@@ -120,6 +120,29 @@ static void *fwait(void *arg) {
     long r = syscall(SYS_futex, &word, FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG, 0, NULL, NULL, (long)arg);
     return (void *)(r == 0 ? (long)arg : -1L);
 }
+/* A lock with an owner: priority inheritance, which PulseAudio's library asks for. */
+static pthread_mutex_t owned;
+static long owned_count;
+static void *count_owned(void *arg) {
+    for (int i = 0; i < 200; i++) {
+        if (pthread_mutex_lock(&owned)) return (void *)1L;
+        long was = owned_count;
+        if (i % 20 == 0) usleep(1000); /* so that the others have to wait */
+        owned_count = was + 1;
+        if (pthread_mutex_unlock(&owned)) return (void *)1L;
+    }
+    return arg;
+}
+static uint32_t pair[2];
+static void *wait_pair(void *arg) { return (void *)syscall(SYS_futex, &pair[(long)arg], FUTEX_WAIT_PRIVATE, 0, NULL); }
+static void *try_owned(void *arg) {
+    struct timespec soon;
+    (void)arg;
+    if (pthread_mutex_trylock(&owned) != EBUSY) return (void *)1L;
+    clock_gettime(CLOCK_REALTIME, &soon);
+    if ((soon.tv_nsec += 50000000) >= 1000000000) { soon.tv_nsec -= 1000000000; soon.tv_sec++; }
+    return (void *)(long)(pthread_mutex_timedlock(&owned, &soon) != ETIMEDOUT);
+}
 static void *run_false(void *arg) { usleep(20000); execl("/bin/false", "false", NULL); return arg; }
 static void *overflow(void *arg) { ((volatile char *)arg)[-1] = 1; return NULL; }
 static void *fork_here(void *arg) {
@@ -248,6 +271,35 @@ int main(int argc, char **argv) {
     pthread_create(&u, NULL, fork_here, NULL);
     pthread_join(u, &r);
     CHECK("a thread can fork", r == (void *)33L);
+
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    CHECK("a lock can have priority inheritance", pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT) == 0
+          && pthread_mutex_init(&owned, &attr) == 0);
+    long bad = 0;
+    for (int i = 0; i < N; i++) pthread_create(&t[i], NULL, count_owned, NULL);
+    for (int i = 0; i < N; i++) { pthread_join(t[i], &r); bad += (long)r; }
+    CHECK("such a lock lets in one at a time", bad == 0 && owned_count == N * 200);
+    pthread_mutex_lock(&owned);
+    pthread_create(&u, NULL, try_owned, NULL);
+    pthread_join(u, &r);
+    CHECK("trying it, and waiting for a time", r == NULL && pthread_mutex_unlock(&owned) == 0);
+    word = 0;
+    CHECK("only its owner can unlock it", syscall(SYS_futex, &word, 7 | FUTEX_PRIVATE_FLAG, 0, NULL) == -1 && errno == EPERM);
+
+    /* FUTEX_WAKE_OP, as Qt's semaphores use it: add 5 to the second, wake its waiters
+       too if it was 0. The second time it is 5 and they sleep on. */
+    long op = 1L << 28 | 0L << 24 | 5L << 12 | 0;
+    for (long i = 0; i < 2; i++) pthread_create(&t[i], NULL, wait_pair, (void *)i);
+    usleep(30000);
+    long woken = syscall(SYS_futex, &pair[0], 5 | FUTEX_PRIVATE_FLAG, 1, 9L, &pair[1], op);
+    for (int i = 0; i < 2; i++) { pthread_join(t[i], &r); woken += r == NULL ? 10 : 0; }
+    CHECK("waking the waiters of two futexes", woken == 22 && pair[1] == 5);
+    pthread_create(&u, NULL, wait_pair, (void *)0L);
+    usleep(30000);
+    woken = syscall(SYS_futex, &pair[0], 5 | FUTEX_PRIVATE_FLAG, 1, 9L, &pair[1], op);
+    pthread_join(u, NULL);
+    CHECK("the second only if its value was right", woken == 1 && pair[1] == 10);
 
     /* What ends a process. Each case runs in a child. */
     pid_t p;

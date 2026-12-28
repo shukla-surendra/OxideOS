@@ -46,8 +46,8 @@ impl TaskContext {
     pub fn set_stack(&mut self, sp: u64) { self.rsp = sp; }
     /// The number of the system call it makes. Gone once the result is set.
     pub fn call_number(&self) -> u64 { self.rax }
-    /// Is it poll, select, epoll_wait or a relative of them?
-    pub fn waits_for_many(&self) -> bool { matches!(self.rax, 7 | 23 | 232 | 270 | 271 | 281) }
+    /// Is it poll, select, epoll_wait or a relative of them, or sigtimedwait?
+    pub fn waits_for_many(&self) -> bool { matches!(self.rax, 7 | 23 | 128 | 232 | 270 | 271 | 281) }
     /// What it passes, counted from 0.
     pub fn arg(&self, n: usize) -> u64 { [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9][n] }
     pub fn set_result(&mut self, value: i64) { self.rax = value as u64; }

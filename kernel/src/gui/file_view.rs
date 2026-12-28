@@ -150,7 +150,13 @@ pub fn kind(dir: &str, e: &Entry) -> (&'static str, u32) {
         "txt" | "md" | "log"                                 => ("Text", 0xFF3584E4),
         "rs" | "c" | "h" | "py" | "sh" | "asm" | "js" | "html" | "css" => ("Source code", 0xFF9B59D0),
         "toml" | "conf" | "cfg" | "ini" | "json" | "yaml" | "csv"      => ("Data", 0xFF26A269),
-        "png" | "jpg" | "jpeg" | "bmp" | "gif"               => ("Image", 0xFFE5A50A),
+        "pdf"                                                => ("PDF document", 0xFFC01C28),
+        "odt" | "doc" | "docx" | "rtf"                       => ("Document", 0xFF1C71D8),
+        "ods" | "xls" | "xlsx"                               => ("Spreadsheet", 0xFF26A269),
+        "odp" | "ppt" | "pptx"                               => ("Presentation", 0xFFE66100),
+        "mp4" | "mkv" | "webm" | "avi" | "mov"               => ("Video", 0xFF9141AC),
+        "mp3" | "m4a" | "ogg" | "opus" | "flac" | "wav"      => ("Sound", 0xFF9141AC),
+        "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp"      => ("Image", 0xFFE5A50A),
         "elf" | "bin"                                        => ("Program", 0xFFE66100),
         _ if dir == "/bin"                                   => ("Program", 0xFFE66100),
         _                                                    => ("File", 0xFF77767B),
@@ -281,8 +287,11 @@ pub fn glyph(g: &Graphics, x: u64, y: u64, which: Glyph, c: u32) {
 
 // ── Places and the path bar ──────────────────────────────────────────────────
 
-pub const PLACES: [(&str, &str, Glyph); 4] = [
+pub const PLACES: [(&str, &str, Glyph); 6] = [
     ("Home",      "/home", Glyph::Home),
+    // Where LibreOffice and Firefox save, once they are there.
+    ("Documents", "/Documents", Glyph::Folder),
+    ("Downloads", "/Downloads", Glyph::Folder),
     ("Computer",  "/",     Glyph::Disk),
     ("Temporary", "/tmp",  Glyph::Folder),
     ("FAT disk",  "/disk", Glyph::Disk),
@@ -295,7 +304,7 @@ pub fn draw_places(g: &Graphics, area: Rect, current: &str, hover: Option<usize>
     let mut zones = Vec::new();
     let mut y = area.y + 32;
     for (i, &(label, path, icon)) in PLACES.iter().enumerate() {
-        if path == "/disk" && !fat { continue; }
+        if path == "/disk" && !fat || i > 0 && path != "/disk" && !super::fileops::is_dir(path) { continue; }
         if y + 30 > area.y + area.h { break; }
         let r = Rect::new(area.x + 6, y, area.w.saturating_sub(12), 28);
         let here = current == path;
