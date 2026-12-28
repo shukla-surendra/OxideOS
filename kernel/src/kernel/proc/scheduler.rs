@@ -518,7 +518,9 @@ pub fn has_more_to_run() -> bool {
 /// Close the files of the task in slot `idx`, which has ended.
 unsafe fn close_files(idx: usize) {
     let sched = &raw mut SCHED;
-    (*sched).tasks[idx].fd_table.close_from(0);
+    let pid = (*sched).tasks[idx].pid;
+    (*sched).tasks[idx].fd_table.close_from(pid, 0);
+    crate::kernel::fs::locks::on_exit(pid);
     (*sched).tasks[idx].fd_table = FdTable::new();
 }
 
@@ -853,12 +855,40 @@ pub unsafe fn find_live(pid: Pid) -> Option<usize> {
         && !matches!((*sched).tasks[i].state, TaskState::Empty | TaskState::Dead(_)))
 }
 
+/// Signals that came while they were blocked, counted.
+static mut BLOCKED_COUNT: u32 = 0;
+
+/// The threads whose signals the running one can take: itself, and the first of its
+/// process, which has those sent to the process when all threads block them.
+fn own_signals() -> [usize; 2] { unsafe { [CURRENT_TASK_IDX, CURRENT_PROC_IDX] } }
+
+/// The blocked signals that wait for the running thread, and a number that changes when
+/// there are new ones.
+pub fn blocked_signals() -> (u64, u32) {
+    let tasks = unsafe { &(*(&raw const SCHED)).tasks };
+    (own_signals().iter().fold(0, |all, &i| all | tasks[i].pending_signals & tasks[i].signal_mask), unsafe { BLOCKED_COUNT })
+}
+
+/// Take one of the signals in `set`, so that it does nothing else.
+pub fn take_blocked_signal(set: u64) -> Option<u8> {
+    let tasks = unsafe { &mut (*(&raw mut SCHED)).tasks };
+    own_signals().iter().find_map(|&i| {
+        let found = tasks[i].pending_signals & tasks[i].signal_mask & set;
+        if found == 0 { return None; }
+        let signum = found.trailing_zeros() as u8 + 1;
+        tasks[i].pending_signals &= !bit(signum);
+        Some(signum)
+    })
+}
+
 /// Mark `signum` pending for the task in slot `i` and end its sleep.
 unsafe fn queue_signal(i: usize, signum: u8) {
     let sched = &raw mut SCHED;
     let task  = &raw mut (*sched).tasks[i];
     if (*task).signal_mask & bit(signum) != 0 {
         (*task).pending_signals |= bit(signum);
+        BLOCKED_COUNT = BLOCKED_COUNT.wrapping_add(1);
+        wake_event_waiters(); // one of them may read signals
         if (*task).awaits & bit(signum) != 0 && matches!((*task).state, TaskState::Event(_)) { (*task).state = TaskState::Ready; }
         return;
     }
@@ -894,6 +924,7 @@ pub fn on_ramfs_inode_removed(idx: usize, data: &[u8]) {
         task.fd_table.on_inode_removed(idx, data, &mut file);
     }
     crate::kernel::kobj::on_inode_removed(idx, data, &mut file);
+    crate::kernel::fs::locks::on_inode_removed(idx, file);
     if let Some(id) = file { crate::kernel::kobj::release(id); } // they have their own holds
 }
 

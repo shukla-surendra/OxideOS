@@ -1,8 +1,9 @@
 # Containers
 
-`oci` runs container images ("Docker images") on OxideOS, x86-64 only. It gets
-them from Docker Hub or another registry, without Docker and without a service
-in the background. The images are used as they are.
+`oci` runs container images ("Docker images") on OxideOS, on x86-64 and ARM, each
+with the images made for it. It gets them from Docker Hub or another registry,
+without Docker and without a service in the background. The images are used as they
+are.
 
 ```
 oci run -d --name web -p 8080:80 nginx:alpine
@@ -38,6 +39,25 @@ oci pull <image> | images | rmi <image>...
 
 In QEMU the port must also be let through from your computer: add
 `hostfwd=tcp:127.0.0.1:8080-:8080` to the `-netdev user` option.
+
+## Postgres
+
+```
+oci run -d --restart --name db -p 5432:5432 -e POSTGRES_PASSWORD=example postgres:alpine
+oci logs db
+oci exec db psql -U postgres
+```
+
+Take a password of your own. Wait until the log says "ready to accept connections".
+From another machine, connect to port 5432 at the address of OxideOS, which the menu at
+the top right shows. In VMware Fusion that is your Mac, for example
+`psql -h <address> -U postgres`.
+
+The image needs about 450 MB, which a 2 GB disk with a few large programs on it may not
+have: in VMware on a Mac, `make grow-vm-arm` makes the disk larger.
+
+The database is in the container. It stays when the container stops or the machine
+starts again, but `oci rm db` deletes it.
 
 ## Starting with the system
 

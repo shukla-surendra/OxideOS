@@ -83,6 +83,8 @@ enum Kind {
     Pty(usize, bool),
     /// Something open that plays sound, by its number, or else the sound card itself.
     Sound(Option<usize>),
+    /// `signalfd`: the blocked signals that whoever reads takes from its own.
+    Signals(u64),
 }
 
 static mut OBJECTS: Vec<Option<Object>> = Vec::new();
@@ -119,12 +121,14 @@ pub fn release(id: Id) {
     let mut todo = alloc::vec![FdEntry::new(FdBackend::Object, id, true)];
     while let Some(entry) = todo.pop() {
         if entry.backend != FdBackend::Object { entry.release(); continue; }
+        entry.release_ramfs_file();
         let id = entry.raw_fd;
         let Some(object) = get(id) else { continue };
         object.refs -= 1;
         if object.refs > 0 { continue; }
         let Some(object) = objects()[id as usize].take() else { continue };
         forget(Source::Object(id));
+        crate::kernel::fs::locks::on_last_close(FdBackend::Object, id);
         match object.kind {
             Kind::Unix(socket) => end_socket(id, *socket, &mut todo),
             Kind::Memory(m) => for frame in m.frames { if frame != 0 { pa::release_frame(frame); } },
@@ -204,6 +208,19 @@ pub unsafe fn read(id: Id, buf: &mut [u8]) -> i64 {
         Kind::Pty(n, master) => pty::read(*n, *master, buf),
         Kind::Epoll { .. } => EINVAL,
         Kind::Sound(_) => EAGAIN, // events of the card, which has none
+        Kind::Signals(set) => {
+            // struct signalfd_siginfo: who sent it is not noted.
+            const SIZE: usize = 128;
+            if buf.len() < SIZE { return EINVAL; }
+            let mut done = 0;
+            for to in buf.chunks_exact_mut(SIZE) {
+                let Some(signum) = crate::kernel::scheduler::take_blocked_signal(*set) else { break };
+                to.fill(0);
+                to[..4].copy_from_slice(&(signum as u32).to_ne_bytes());
+                done += SIZE;
+            }
+            if done == 0 { EAGAIN } else { done as i64 }
+        }
     }
 }
 
@@ -226,7 +243,7 @@ pub unsafe fn write(id: Id, buf: &[u8]) -> i64 {
             r
         }
         Kind::Pty(n, master) => pty::write(*n, *master, buf),
-        Kind::Timer(_) | Kind::Epoll { .. } | Kind::Sound(_) => EINVAL,
+        Kind::Timer(_) | Kind::Epoll { .. } | Kind::Sound(_) | Kind::Signals(_) => EINVAL,
     }
 }
 
@@ -711,6 +728,14 @@ pub fn sound_of(id: Id) -> Option<Option<usize>> {
 
 // ── Event counters ──────────────────────────────────────────────────────────
 
+/// `signalfd`: a new one for the signals in `set`, or that `old` is for them now.
+pub fn signals(old: Option<Id>, set: u64) -> Result<Id, i64> {
+    let Some(id) = old else { return create(Kind::Signals(set)) };
+    match get(id).map(|o| &mut o.kind) { Some(Kind::Signals(s)) => *s = set, _ => return Err(EINVAL) }
+    changed(id);
+    Ok(id)
+}
+
 pub fn event(count: u64, semaphore: bool) -> Result<Id, i64> { create(Kind::Event { count, semaphore }) }
 
 // ── Timers ──────────────────────────────────────────────────────────────────
@@ -1021,6 +1046,11 @@ pub fn readiness(source: Source) -> Readiness {
             bits
         }
         Kind::Sound(None) => 0,
+        Kind::Signals(set) => {
+            let (blocked, count) = crate::kernel::scheduler::blocked_signals();
+            version = version.wrapping_add(count);
+            if blocked & set != 0 { IN } else { 0 }
+        }
         Kind::Sound(Some(n)) => {
             let (bits, changes, moving) = pcm::readiness(*n);
             version = version.wrapping_add(changes);

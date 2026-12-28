@@ -12,6 +12,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 use super::syscall::{handle_syscall, realtime_base};
+use crate::kernel::fs::locks;
 use crate::kernel::fs::ramfs::{FdBackend, FdEntry, FdTable, MAX_FD};
 use crate::kernel::kobj::{self, Change, Credentials, Id, SocketType, Source};
 use crate::kernel::kobj::{EAGAIN, EBADF, EINVAL, ENOENT, ENOTCONN, ENOTSOCK, EPERM};
@@ -81,6 +82,7 @@ pub unsafe fn call(c: &Call) -> Option<i64> {
             55 => get_option(fd, b, d, e, f),
             62 => kill(a as i32, b),
             72 => fcntl(fd, b, d),
+            73 => flock(fd, b as u32),
             213 if fd <= 0 => EINVAL,
             213 => install(kobj::epoll(), 0),
             291 => install(kobj::epoll(), a),
@@ -93,6 +95,8 @@ pub unsafe fn call(c: &Call) -> Option<i64> {
             }
             283 if !matches!(a, 0 | 1 | 7 | 8 | 9) => EINVAL,
             283 => install(kobj::timer(a == 0 || a == 8), b),
+            282 => unsafe { signal_fd(fd, b, d, 0) },
+            289 => unsafe { signal_fd(fd, b, d, e) },
             284 => install(kobj::event(a as u32 as u64, false), 0),
             285 => allocate(fd, b, d, e),
             286 => set_timer(fd, b, d, e),
@@ -291,6 +295,8 @@ fn pipe_error(fd: i32, result: i64) -> i64 {
     }
 }
 
+fn close(fd: i32) { table().close(scheduler::current_ids().0, fd); }
+
 fn dup(fd: i32, first: usize, cloexec: bool) -> i64 {
     match entry(fd) {
         Ok(e) => { e.addref(); insert(FdEntry { cloexec, ..e }, first) }
@@ -304,7 +310,7 @@ fn dup_to(fd: i32, new: i32, cloexec: bool) -> i64 {
     if fd == new { return new as i64; }
     e.addref();
     let old = table().entries[new as usize].replace(FdEntry { cloexec, ..e });
-    if let Some(old) = old { old.release(); }
+    if let Some(old) = old { old.close(scheduler::current_ids().0); }
     new as i64
 }
 
@@ -315,7 +321,7 @@ fn close_range(first: u64, last: u64, flags: u64) -> i64 {
     for slot in &mut table().entries[first as usize..=last as usize] {
         if flags & ONLY_ON_EXEC != 0 {
             if let Some(e) = slot { e.cloexec = true; }
-        } else if let Some(e) = slot.take() { e.release(); }
+        } else if let Some(e) = slot.take() { e.close(scheduler::current_ids().0); }
     }
     0
 }
@@ -370,15 +376,118 @@ unsafe fn fcntl(fd: i32, command: u64, arg: u64) -> i64 {
             }
             0
         }
-        // Locks: nobody ever holds one that is in the way.
-        5 | 36 => unsafe { put(arg, 2i16).err().unwrap_or(0) }, // F_UNLCK
-        6 | 7 | 37 | 38 => 0,
+        5..=7 | 36..=38 => unsafe { record_lock(&e, command, arg) }.unwrap_or_else(|e| e),
         // Who gets signals about it: nobody
         8..=11 => 0,
         1033 => object(fd).map_or_else(|e| e, |id| kobj::add_seals(id, arg as u32)),
         1034 => object(fd).ok().and_then(kobj::seals).map_or(EINVAL, |s| s as i64),
         _ => EINVAL,
     }
+}
+
+/// `fcntl` about locks on a range of bytes: for the process, or with the commands from
+/// 36 for the open file. The first asks which lock is in the way, the next two set or
+/// give up one, and the last waits for it.
+unsafe fn record_lock(e: &FdEntry, command: u64, arg: u64) -> Result<i64, i64> {
+    const EOVERFLOW: i64 = -75;
+    const EDEADLK:   i64 = -35;
+    const F_RDLCK: i16 = 0;
+    const F_WRLCK: i16 = 1;
+    const F_UNLCK: i16 = 2;
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Flock { kind: i16, whence: i16, _pad: u32, start: i64, len: i64, pid: i32, _pad2: u32 }
+
+    let for_file = command >= 36;
+    let command = if for_file { command - 31 } else { command };
+    let mut wanted = unsafe { get::<Flock>(arg) }?;
+    if for_file && wanted.pid != 0 { return Err(EINVAL); }
+    let from = match wanted.whence {
+        0 => 0,
+        1 => unsafe { position(e, 1) },
+        2 => unsafe { position(e, 2) },
+        _ => return Err(EINVAL),
+    };
+    let start = from.checked_add(wanted.start).ok_or(EOVERFLOW)?;
+    // A negative length is that of what is before `start`; 0 is up to the end.
+    let (start, end) = match wanted.len {
+        0    => (start, locks::END as i64),
+        1..  => (start, start.checked_add(wanted.len - 1).ok_or(EOVERFLOW)?),
+        ..0  => (start.checked_add(wanted.len).ok_or(EINVAL)?, start - 1),
+    };
+    if start < 0 { return Err(EINVAL); }
+    let (start, end) = (start as u64, end as u64);
+    let write = match wanted.kind {
+        F_RDLCK => Some(false),
+        F_WRLCK => Some(true),
+        F_UNLCK if command != 5 => None,
+        _ => return Err(EINVAL),
+    };
+
+    let owner = if for_file { locks::open_file(e) } else { locks::process() };
+    let other = write.and_then(|w| locks::conflict(e, locks::Kind::Record, owner, start, end, w));
+    if command == 5 {
+        match other {
+            None => wanted.kind = F_UNLCK,
+            Some(l) => wanted = Flock {
+                kind: if l.write { F_WRLCK } else { F_RDLCK }, whence: 0, start: l.start as i64,
+                len: if l.end == locks::END { 0 } else { (l.end - l.start + 1) as i64 },
+                pid: match l.owner {
+                    locks::Owner::Process(pid) => if container::sees(pid) { pid as i32 } else { 0 },
+                    locks::Owner::Open(..) => -1,
+                },
+                ..wanted
+            },
+        }
+        unsafe { put(arg, wanted)?; }
+        return Ok(0);
+    }
+    if write == Some(true) && !e.writable { return Err(EBADF); }
+    if let Some(l) = other {
+        if command != locks::SET_AND_WAIT { return Err(EAGAIN); }
+        let call = unsafe { (*(&raw const CURRENT_SYSCALL_CTX)).as_ref() }.map_or(0, |c| c.call_number());
+        if !for_file && !locks::may_wait_for(l.owner, call) { return Err(EDEADLK); }
+        unsafe { wait(None, u64::MAX, 0); }
+        return Err(EAGAIN);
+    }
+    locks::set(e, locks::Kind::Record, owner, start, end, write);
+    Ok(0)
+}
+
+/// Where a file is read or written next (`whence` 1), or its size (2).
+unsafe fn position(e: &FdEntry, whence: u32) -> i64 {
+    use crate::kernel::{ext2, fs::RAMFS};
+    unsafe {
+        match (e.backend, whence) {
+            (FdBackend::Ext2, 1)   => ext2::seek(e.raw_fd, 0, 1),
+            (FdBackend::Ext2, _)   => ext2::size_of(e.raw_fd) as i64,
+            (FdBackend::RamFS, 1)  => e.offset() as i64,
+            (FdBackend::RamFS, _)  => RAMFS.get().and_then(|fs| fs.inodes.get(e.inode_idx)).map_or(0, |n| n.data.len() as i64),
+            (FdBackend::Object, 1) => kobj::seek(e.raw_fd, 0, 1).max(0),
+            (FdBackend::Object, _) => kobj::mode_and_size(e.raw_fd).1 as i64,
+            _ => 0,
+        }
+    }
+}
+
+/// `flock`: a lock on the whole file, for the open file.
+pub(super) unsafe fn flock(fd: i32, op: u32) -> i64 {
+    const NOT_WAIT: u32 = 4;
+    let write = match op & !NOT_WAIT { 1 => Some(false), 2 => Some(true), 8 => None, _ => return EINVAL };
+    let e = match entry(fd) { Ok(e) => e, Err(e) => return e };
+    let (kind, owner) = (locks::Kind::Whole, locks::open_file(&e));
+    let has = locks::whole(&e, owner);
+    if has == write { return 0; }
+    // As on Linux, it gives up what it has before it asks for another: two that both
+    // want to write after reading would else wait for each other.
+    if has.is_some() { locks::set(&e, kind, owner, 0, locks::END, None); }
+    let Some(write) = write else { return 0 };
+    if locks::conflict(&e, kind, owner, 0, locks::END, write).is_some() {
+        if op & NOT_WAIT == 0 { unsafe { wait(None, u64::MAX, 0); } }
+        return EAGAIN;
+    }
+    locks::set(&e, kind, owner, 0, locks::END, Some(write));
+    0
 }
 
 /// `kill`: a process, a group (negative, or 0 for the caller's own), or with
@@ -515,7 +624,7 @@ unsafe fn socket_pair(family: u64, kind: u64, protocol: u64, out: u64) -> i64 {
     let first = install(Ok(a), kind);
     if first < 0 { kobj::release(b); return first; }
     let second = install(Ok(b), kind);
-    if second < 0 { table().close(first as i32); return second; }
+    if second < 0 { close(first as i32); return second; }
     unsafe { put(out, [first as i32, second as i32]).err().unwrap_or(0) }
 }
 
@@ -574,7 +683,7 @@ unsafe fn bind(fd: i32, address: u64, len: u64) -> i64 {
     // The file is empty and only there to be seen, and removed.
     let file = unsafe { crate::kernel::vfs::vfs_open(path, crate::kernel::fs::O_CREAT | crate::kernel::fs::O_WRONLY) };
     if file < 0 { return file; }
-    table().close(file as i32);
+    close(file as i32);
     kobj::bind(id, &name, key)
 }
 
@@ -1180,6 +1289,14 @@ unsafe fn memory_file(name: u64, flags: u64) -> i64 {
     if name.len() > 249 { return EINVAL; }
     // The flag 8 (no execution) seals that, so it allows seals.
     install(kobj::memory_file(flags & (SEALABLE | 8) != 0), if flags & ON_EXEC != 0 { CLOEXEC } else { 0 })
+}
+
+/// `signalfd`: signals to read, as 128 bytes each. `fd` is -1 for a new descriptor.
+unsafe fn signal_fd(fd: i32, set: u64, size: u64, flags: u64) -> i64 {
+    if size != 8 || flags & !(CLOEXEC | NONBLOCK) != 0 { return EINVAL; }
+    let set = match unsafe { get::<u64>(set) } { Ok(s) => s & !(1 << 8 | 1 << 18), Err(e) => return e }; // SIGKILL, SIGSTOP
+    if fd == -1 { return install(kobj::signals(None, set), flags); }
+    match object(fd).and_then(|id| kobj::signals(Some(id), set)) { Ok(_) => fd as i64, Err(e) => e }
 }
 
 /// `fallocate`, for files in memory: only making room.

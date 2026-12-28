@@ -18,6 +18,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 
+use crate::kernel::scheduler::Pid;
 use super::{
     O_WRONLY, O_RDWR, O_CREAT, O_TRUNC, O_APPEND,
     ENOENT, EEXIST, EISDIR, ENOTDIR, EBADF, EINVAL, EMFILE, EACCES,
@@ -110,7 +111,8 @@ fn new_open_file(offset: usize, path: String) -> i32 {
 #[derive(Clone, Copy)]
 pub struct FdEntry {
     pub backend:   FdBackend,
-    /// RamFS: inode index.
+    /// RamFS: inode index. A file in memory that was in RamFS: 1 + the number of the
+    /// `OpenFile` it still has, because its locks belong to that.
     pub inode_idx: usize,
     /// Which open file of the backend this is.
     pub raw_fd:    i32,
@@ -130,6 +132,15 @@ impl FdEntry {
         if !matches!(self.backend, FdBackend::RamFS | FdBackend::Dir) { return None; }
         let files = unsafe { &mut *(&raw mut OPEN_FILES) };
         files.get_mut(self.raw_fd as usize)
+    }
+
+    /// The number of the `OpenFile` of a file that is or was in RamFS.
+    pub fn ramfs_file(&self) -> Option<i32> {
+        match self.backend {
+            FdBackend::RamFS  => Some(self.raw_fd),
+            FdBackend::Object => self.inode_idx.checked_sub(1).map(|n| n as i32),
+            _ => None,
+        }
     }
 
     /// Position in a RamFS file or directory listing.
@@ -154,16 +165,15 @@ impl FdEntry {
         if self.backend != FdBackend::RamFS || self.inode_idx < removed { return true; }
         if self.inode_idx > removed { self.inode_idx -= 1; return true; }
         let offset = self.offset();
-        self.release();
         if file.is_none() && let Ok(id) = kobj::memory_file(false) {
             if data.is_empty() || unsafe { kobj::write(id, data) } == data.len() as i64 {
                 kobj::seek(id, offset as i64, 0);
                 *file = Some(id);
             } else { kobj::release(id); }
         }
-        let Some(id) = *file else { return false };
-        (self.backend, self.raw_fd, self.inode_idx) = (FdBackend::Object, id, 0);
-        self.addref();
+        let Some(id) = *file else { self.release(); return false };
+        (self.backend, self.raw_fd, self.inode_idx) = (FdBackend::Object, id, self.raw_fd as usize + 1);
+        kobj::addref(id);
         true
     }
 
@@ -174,7 +184,10 @@ impl FdEntry {
                 FdBackend::Pipe  => crate::kernel::pipe::addref(self.raw_fd),
                 FdBackend::Fat16 => crate::kernel::fat::addref(self.raw_fd),
                 FdBackend::Ext2  => crate::kernel::ext2::addref(self.raw_fd),
-                FdBackend::Object => crate::kernel::kobj::addref(self.raw_fd),
+                FdBackend::Object => {
+                    crate::kernel::kobj::addref(self.raw_fd);
+                    if let Some(n) = self.ramfs_file() { (&mut *(&raw mut OPEN_FILES))[n as usize].refs += 1; }
+                }
                 FdBackend::Internet => crate::kernel::net::socket::addref(self.raw_fd as i64),
                 FdBackend::RamFS | FdBackend::Dir => {
                     if let Some(f) = self.open_file() { f.refs += 1; }
@@ -184,6 +197,12 @@ impl FdEntry {
         }
     }
 
+    /// `release`, for a descriptor of the process `pid`.
+    pub fn close(&self, pid: Pid) {
+        super::locks::on_close(pid, self);
+        self.release();
+    }
+
     /// Drop this entry's hold on the open file; the last holder closes it.
     pub fn release(&self) {
         unsafe {
@@ -191,17 +210,32 @@ impl FdEntry {
                 FdBackend::Pipe  => { crate::kernel::pipe::close(self.raw_fd); }
                 FdBackend::Fat16 => { crate::kernel::fat::close(self.raw_fd); }
                 FdBackend::Ext2  => { crate::kernel::ext2::close(self.raw_fd); }
-                FdBackend::Object => crate::kernel::kobj::release(self.raw_fd),
-                FdBackend::Internet => crate::kernel::net::socket::release(self.raw_fd as i64),
-                FdBackend::RamFS | FdBackend::Dir => {
-                    if let Some(f) = self.open_file() {
-                        f.refs = f.refs.saturating_sub(1);
-                        if f.refs == 0 { f.path = String::new(); f.list = Vec::new(); }
-                    }
+                FdBackend::Object => {
+                    self.release_ramfs_file();
+                    crate::kernel::kobj::release(self.raw_fd);
                 }
+                FdBackend::Internet => crate::kernel::net::socket::release(self.raw_fd as i64),
+                FdBackend::RamFS | FdBackend::Dir => release_open_file(self.backend, self.raw_fd),
                 FdBackend::DevNull | FdBackend::DevZero | FdBackend::DevRandom | FdBackend::DevTty => {}
             }
         }
+    }
+}
+
+impl FdEntry {
+    /// The part of `release` for the `OpenFile` of a file that was in RamFS.
+    pub fn release_ramfs_file(&self) {
+        if let Some(n) = self.ramfs_file() { release_open_file(FdBackend::RamFS, n); }
+    }
+}
+
+fn release_open_file(backend: FdBackend, number: i32) {
+    let files = unsafe { &mut *(&raw mut OPEN_FILES) };
+    let Some(f) = files.get_mut(number as usize) else { return };
+    f.refs = f.refs.saturating_sub(1);
+    if f.refs == 0 {
+        (f.path, f.list) = (String::new(), Vec::new());
+        super::locks::on_last_close(backend, number);
     }
 }
 
@@ -324,32 +358,32 @@ impl FdTable {
         fd as i64
     }
 
-    /// Close `fd`.  Runs backend-specific cleanup.
-    pub fn close(&mut self, fd: i32) -> i64 {
+    /// Close `fd` of the process `pid`.  Runs backend-specific cleanup.
+    pub fn close(&mut self, pid: Pid, fd: i32) -> i64 {
         if fd < 0 || fd as usize >= MAX_FD { return EBADF; }
         match self.entries[fd as usize].take() {
             // The first three are the terminal when nothing else is there.
             None if fd < 3 => 0,
             None    => EBADF,
             Some(e) => {
-                e.release();
+                e.close(pid);
                 0
             }
         }
     }
 
     /// Close every fd from `first` up.  Used when a task exits or execs.
-    pub fn close_from(&mut self, first: usize) {
+    pub fn close_from(&mut self, pid: Pid, first: usize) {
         if self.entries.0.is_empty() { return; }
         for slot in &mut self.entries[first..] {
-            if let Some(e) = slot.take() { e.release(); }
+            if let Some(e) = slot.take() { e.close(pid); }
         }
     }
 
     /// Close every fd that is marked close-on-exec.
-    pub fn close_on_exec(&mut self) {
+    pub fn close_on_exec(&mut self, pid: Pid) {
         for slot in &mut self.entries.0 {
-            if slot.is_some_and(|e| e.cloexec) { slot.take().unwrap().release(); }
+            if slot.is_some_and(|e| e.cloexec) { slot.take().unwrap().close(pid); }
         }
     }
 
@@ -449,17 +483,18 @@ impl FdTable {
 
     /// Duplicate `old_fd` to `new_fd`.  Returns `new_fd` or negative error.
     /// `new_fd` 0–2 are allowed so that stdout/stdin can be redirected.
-    pub fn dup2(&mut self, old_fd: i32, new_fd: i32) -> i64 {
+    pub fn dup2(&mut self, pid: Pid, old_fd: i32, new_fd: i32) -> i64 {
         if old_fd < 0 || old_fd as usize >= MAX_FD { return -5; }
         if new_fd < 0 || new_fd as usize >= MAX_FD { return -5; }
         match self.entries[old_fd as usize] {
             None    => -5,
             Some(e) => {
-                // Addref first: old_fd and new_fd may be the same file.
+                // Addref below comes first: both may be the same open file.
+                if old_fd == new_fd { return new_fd as i64; }
                 e.addref();
-                if let Some(old) = self.entries[new_fd as usize] { old.release(); }
+                if let Some(old) = self.entries[new_fd as usize] { old.close(pid); }
                 // The copy stays open across exec unless told otherwise.
-                self.entries[new_fd as usize] = Some(FdEntry { cloexec: e.cloexec && old_fd == new_fd, ..e });
+                self.entries[new_fd as usize] = Some(FdEntry { cloexec: false, ..e });
                 new_fd as i64
             }
         }

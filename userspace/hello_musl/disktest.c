@@ -10,8 +10,10 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <pwd.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -269,6 +271,216 @@ static void nameless(void)
     unlink("/tmp/disktest.c");
 }
 
+/* fcntl about the bytes from start; no length is up to the end. */
+static int record(int f, int command, int type, off_t start, off_t len)
+{
+    struct flock l = { .l_type = type, .l_whence = SEEK_SET, .l_start = start, .l_len = len };
+    return fcntl(f, command, &l);
+}
+
+/* What another process sees in the way of a lock for writing: "start+len type", or "free". */
+static const char *in_the_way(const char *path, off_t start, off_t len, pid_t holder)
+{
+    static char *seen;
+    int status;
+    if (!seen) seen = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    pid_t child = fork();
+    if (child == 0) {
+        struct flock l = { .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = start, .l_len = len };
+        int f = open(path, O_RDWR);
+        if (fcntl(f, F_GETLK, &l)) sprintf(seen, "errno %d", errno);
+        else if (l.l_type == F_UNLCK) strcpy(seen, "free");
+        else if (l.l_pid != holder) sprintf(seen, "held by %d", l.l_pid);
+        else sprintf(seen, "%ld+%ld %c", (long)l.l_start, (long)l.l_len, l.l_type == F_WRLCK ? 'w' : 'r');
+        _exit(0);
+    }
+    waitpid(child, &status, 0);
+    return seen;
+}
+#define SEES(start, len, what) do { const char *s_ = in_the_way(path, start, len, holder); \
+    if (strcmp(s_, what)) { failures++; printf("  line %d: %s from %d+%d: %s, not %s\n", __LINE__, path, start, len, s_, what); } } while (0)
+
+/* Ends well if the child does within some seconds. */
+static int ends_well(pid_t child)
+{
+    int status;
+    for (int i = 0; i < 500; i++) {
+        if (waitpid(child, &status, WNOHANG) == child) return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        usleep(10000);
+    }
+    kill(child, SIGKILL);
+    waitpid(child, &status, 0);
+    return 0;
+}
+
+/* Has the other process come to where it waits? It wrote a byte just before. */
+static void until_it_waits(int from)
+{
+    char c;
+    CHECK(read(from, &c, 1) == 1);
+    usleep(100000);
+}
+
+static void nothing(int s) { (void)s; }
+
+static void locks(const char *path)
+{
+    pid_t holder = getpid(), child, other;
+    int p[2], f, g;
+    CHECK(put(path, "0123456789"));
+    f = open(path, O_RDWR);
+    CHECK(pipe(p) == 0);
+
+    /* parts of a file: split, joined, and changed between reading and writing */
+    SEES(0, 0, "free");
+    CHECK(record(f, F_SETLK, F_WRLCK, 10, 90) == 0);
+    SEES(0, 0, "10+90 w");
+    SEES(0, 10, "free");
+    SEES(100, 0, "free");
+    CHECK(record(f, F_SETLK, F_UNLCK, 40, 20) == 0);
+    SEES(0, 0, "10+30 w");
+    SEES(40, 20, "free");
+    SEES(40, 0, "60+40 w");
+    CHECK(record(f, F_SETLK, F_RDLCK, 20, 10) == 0);
+    SEES(20, 5, "20+10 r");
+    SEES(30, 5, "30+10 w");
+    CHECK(record(f, F_SETLK, F_WRLCK, 20, 10) == 0 && record(f, F_SETLK, F_WRLCK, 40, 20) == 0);
+    SEES(0, 0, "10+90 w");
+    CHECK(record(f, F_SETLK, F_WRLCK, 100, 0) == 0);
+    SEES(200, 1, "10+0 w");
+    CHECK(record(f, F_SETLK, F_UNLCK, 0, 0) == 0);
+    SEES(0, 0, "free");
+
+    /* from the position, from the end, and backwards */
+    struct flock l = { .l_type = F_WRLCK, .l_whence = SEEK_END, .l_start = -2, .l_len = -3 };
+    CHECK(fcntl(f, F_SETLK, &l) == 0);
+    SEES(0, 0, "5+3 w");
+    l = (struct flock){ .l_type = F_UNLCK, .l_whence = SEEK_CUR, .l_start = 1, .l_len = 1 };
+    CHECK(lseek(f, 5, SEEK_SET) == 5 && fcntl(f, F_SETLK, &l) == 0);
+    SEES(6, 0, "7+1 w");
+    l = (struct flock){ .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 1, .l_len = -2 };
+    FAILS(fcntl(f, F_SETLK, &l), EINVAL);
+    FAILS(record(f, F_SETLK, 9, 0, 0), EINVAL);
+    FAILS(record(999, F_SETLK, F_WRLCK, 0, 0), EBADF);
+    g = open(path, O_RDONLY);
+    FAILS(record(g, F_SETLK, F_WRLCK, 0, 0), EBADF);
+    /* Closing any descriptor of the file ends them all. */
+    close(g);
+    SEES(0, 0, "free");
+
+    /* Another process: reading goes together, writing does not. A child has none of them. */
+    CHECK(record(f, F_SETLK, F_RDLCK, 0, 0) == 0);
+    if ((child = fork()) == 0) {
+        failures = 0;
+        CHECK(record(f, F_SETLK, F_RDLCK, 0, 0) == 0);
+        FAILS(record(f, F_SETLK, F_WRLCK, 5, 1), EAGAIN);
+        _exit(failures);
+    }
+    CHECK(ends_well(child));
+    SEES(0, 0, "0+0 r"); /* and not the child's, which ended */
+
+    /* Waiting, until the holder gives it up */
+    CHECK(record(f, F_SETLK, F_WRLCK, 0, 0) == 0);
+    if ((child = fork()) == 0) {
+        write(p[1], "", 1);
+        _exit(record(f, F_SETLKW, F_WRLCK, 3, 1) != 0);
+    }
+    until_it_waits(p[0]);
+    CHECK(waitpid(child, NULL, WNOHANG) == 0);
+    CHECK(record(f, F_SETLK, F_UNLCK, 3, 1) == 0 && ends_well(child));
+    record(f, F_SETLK, F_UNLCK, 0, 0);
+
+    /* or is killed; meanwhile a signal ends the waiting, or not with SA_RESTART */
+    if ((other = fork()) == 0) {
+        record(f, F_SETLK, F_WRLCK, 0, 0);
+        g = open(path, O_RDWR);
+        flock(g, LOCK_EX);
+        write(p[1], "", 1);
+        for (;;) pause();
+    }
+    until_it_waits(p[0]);
+    for (int restart = 0; restart < 2; restart++) {
+        struct sigaction act = { .sa_handler = nothing, .sa_flags = restart ? SA_RESTART : 0 };
+        for (int whole = 0; whole < 2; whole++) {
+            if ((child = fork()) == 0) {
+                sigaction(SIGUSR1, &act, NULL);
+                g = open(path, O_RDWR);
+                write(p[1], "", 1);
+                int r = whole ? flock(g, LOCK_SH) : record(g, F_SETLKW, F_RDLCK, 0, 0);
+                _exit(restart ? r != 0 : r != -1 || errno != EINTR);
+            }
+            until_it_waits(p[0]);
+            kill(child, SIGUSR1);
+            if (restart) {
+                usleep(50000);
+                CHECK(waitpid(child, NULL, WNOHANG) == 0);
+                if (whole) { kill(other, SIGKILL); waitpid(other, NULL, 0); }
+                else { kill(child, SIGKILL); waitpid(child, NULL, 0); continue; }
+            }
+            CHECK(ends_well(child));
+        }
+    }
+
+    /* Two that wait for each other: the second is told. */
+    CHECK(record(f, F_SETLK, F_WRLCK, 0, 1) == 0);
+    if ((child = fork()) == 0) {
+        CHECK(record(f, F_SETLK, F_WRLCK, 1, 1) == 0);
+        write(p[1], "", 1);
+        _exit(record(f, F_SETLKW, F_WRLCK, 0, 1) != 0);
+    }
+    until_it_waits(p[0]);
+    FAILS(record(f, F_SETLKW, F_WRLCK, 1, 1), EDEADLK);
+    CHECK(record(f, F_SETLK, F_UNLCK, 0, 1) == 0 && ends_well(child));
+
+    /* Those of an open file, also of one process with two. Shared by dup and fork. */
+    holder = -1;
+    g = open(path, O_RDWR);
+    CHECK(record(f, F_OFD_SETLK, F_WRLCK, 0, 5) == 0 && record(g, F_OFD_SETLK, F_WRLCK, 5, 5) == 0);
+    FAILS(record(g, F_OFD_SETLK, F_RDLCK, 4, 1), EAGAIN);
+    FAILS(record(g, F_SETLK, F_RDLCK, 4, 1), EAGAIN);
+    SEES(0, 0, "0+5 w");
+    int copy = dup(f);
+    close(f);
+    SEES(0, 0, "0+5 w");
+    if ((child = fork()) == 0) _exit(record(copy, F_OFD_SETLK, F_UNLCK, 0, 2) != 0);
+    CHECK(ends_well(child));
+    SEES(0, 0, "2+3 w");
+    close(copy);
+    SEES(0, 0, "5+5 w");
+    close(g);
+    SEES(0, 0, "free");
+
+    /* flock: whole files, and nothing to do with the others */
+    f = open(path, O_RDONLY);
+    g = open(path, O_RDWR);
+    CHECK(flock(f, LOCK_EX) == 0 && record(g, F_SETLK, F_WRLCK, 0, 0) == 0);
+    FAILS(flock(g, LOCK_SH | LOCK_NB), EWOULDBLOCK);
+    CHECK(flock(f, LOCK_SH) == 0 && flock(g, LOCK_SH | LOCK_NB) == 0);
+    FAILS(flock(f, LOCK_EX | LOCK_NB), EWOULDBLOCK);
+    CHECK(flock(g, LOCK_EX | LOCK_NB) == 0); /* f has lost its own by trying */
+    FAILS(flock(f, 77), EINVAL);
+    if ((child = fork()) == 0) {
+        close(g); /* the parent still has it */
+        FAILS(flock(f, LOCK_SH | LOCK_NB), EWOULDBLOCK);
+        write(p[1], "", 1);
+        _exit(flock(f, LOCK_EX) != 0 || failures);
+    }
+    until_it_waits(p[0]);
+    /* The file stays the same one without its name. */
+    CHECK(unlink(path) == 0);
+    usleep(50000);
+    CHECK(waitpid(child, NULL, WNOHANG) == 0);
+    FAILS(flock(f, LOCK_SH | LOCK_NB), EWOULDBLOCK);
+    CHECK(put(path, "another") && (copy = open(path, O_RDWR)) >= 0 && flock(copy, LOCK_EX | LOCK_NB) == 0);
+    close(g);
+    CHECK(ends_well(child));
+    close(copy);
+    close(f);
+    CHECK(unlink(path) == 0);
+    close(p[0]);
+    close(p[1]);
+}
+
 static void space(void)
 {
     struct statvfs before, during, after;
@@ -377,7 +589,9 @@ int main(int argc, char **argv)
         RUN(user());
         RUN(big_files());
         RUN(space());
-    RUN(nameless());
+        RUN(nameless());
+        RUN(locks("locked"));
+        RUN(locks("/tmp/disktest.lock"));
         RUN(scripts("/bin/disktest"));
         RUN(devices());
         CHECK(symlink("hard", "chain2") == 0);

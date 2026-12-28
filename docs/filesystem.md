@@ -107,7 +107,9 @@ ext2 filesystem, corrupting it.
 
 ## Current limitations
 
-- No file locking on ext2.
+- File locks (`fcntl`, `flock`; `kernel/src/kernel/fs/locks.rs`) cover ext2, RamFS and
+  files in memory. On FAT, and for native programs' `fcntl`, asking for one succeeds
+  without an effect.
 - A file can have 64 MB on a disk with 1 KB blocks, 4 GB with 4 KB blocks.
 - ext2 has no journal. Writes are ordered so that losing power mid-operation
   should leak space rather than cross-link files in the common cases, but run

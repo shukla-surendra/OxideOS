@@ -1,6 +1,7 @@
 /* Tests of signals: handlers, masks, stacks, interrupted calls, crashes. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -8,7 +9,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/mman.h>
+#include <sys/signalfd.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -282,7 +287,14 @@ static int child(void)
     struct sigaction a, b;
     sigaction(SIGUSR1, NULL, &a);
     sigaction(SIGUSR2, NULL, &b);
-    return !(a.sa_handler == SIG_DFL && b.sa_handler == SIG_IGN);
+    /* The program that runs, by the name that every program can use for itself, is what
+       its path leads to. Those built into the kernel have no file: neither is found. */
+    struct stat st, named;
+    char path[256] = "";
+    CHECK(readlink("/proc/self/exe", path, sizeof path - 1) > 0);
+    int found = stat("/proc/self/exe", &st);
+    CHECK(found == stat(path, &named) && (found < 0 || (st.st_ino == named.st_ino && st.st_size == named.st_size)));
+    return failures || !(a.sa_handler == SIG_DFL && b.sa_handler == SIG_IGN);
 }
 
 static volatile int stop;
@@ -366,12 +378,65 @@ static void many_children(void)
     for (int i = 0; i < 60; i++) CHECK(waitpid(by[i], &status, 0) == by[i] && status == 0);
 }
 
+/* Signals to read, with poll and epoll: how Postgres waits. */
+static void read_signals(void)
+{
+    struct signalfd_siginfo info[2];
+    struct epoll_event event = { .events = EPOLLIN | EPOLLET };
+    sigset_t set, old, left;
+    pid_t child;
+    int status;
+    sigemptyset(&set);
+    sigaddset(&set, SIGURG);
+    sigprocmask(SIG_BLOCK, &set, &old);
+    int fd = signalfd(-1, &set, SFD_NONBLOCK | SFD_CLOEXEC), all = epoll_create1(0);
+    struct pollfd p = { .fd = fd, .events = POLLIN };
+    CHECK(fd >= 0 && epoll_ctl(all, EPOLL_CTL_ADD, fd, &event) == 0);
+    CHECK(poll(&p, 1, 0) == 0 && read(fd, info, sizeof info) == -1 && errno == EAGAIN);
+    for (int i = 0; i < 2; i++) { /* sent by another, while we wait */
+        if ((child = fork()) == 0) { usleep(50000); kill(getppid(), SIGURG); _exit(0); }
+        CHECK(epoll_wait(all, &event, 1, 3000) == 1 && poll(&p, 1, 0) == 1);
+        CHECK(read(fd, info, sizeof info) == sizeof info[0] && info[0].ssi_signo == SIGURG);
+        CHECK(poll(&p, 1, 0) == 0 && sigpending(&left) == 0 && !sigismember(&left, SIGURG));
+        waitpid(child, &status, 0);
+    }
+    /* other signals; and one that waits in read */
+    sigaddset(&set, SIGUSR2);
+    sigprocmask(SIG_BLOCK, &set, NULL);
+    CHECK(signalfd(fd, &set, 0) == fd && raise(SIGUSR2) == 0 && read(fd, info, sizeof info) == sizeof info[0] && info[0].ssi_signo == SIGUSR2);
+    int slow = signalfd(-1, &set, 0);
+    if ((child = fork()) == 0) { usleep(50000); kill(getppid(), SIGUSR2); _exit(0); }
+    CHECK(read(slow, info, sizeof info[0]) == sizeof info[0] && info[0].ssi_signo == SIGUSR2);
+    waitpid(child, &status, 0);
+    CHECK(read(fd, info, 100) == -1 && errno == EINVAL);
+    CHECK(signalfd(all, &set, 0) == -1 && errno == EINVAL);
+    close(slow);
+    close(fd);
+    close(all);
+    sigprocmask(SIG_SETMASK, &old, NULL);
+}
+
+/* Several pieces at a place of a file. */
+static void pieces(void)
+{
+    char a[4] = "", b[4] = "", name[] = "/tmp/signaltest.XXXXXX";
+    struct iovec out[2] = { { "abc", 3 }, { "defg", 4 } }, in[2] = { { a, 3 }, { b, 3 } };
+    int f = mkstemp(name);
+    unlink(name);
+    CHECK(write(f, "0123456789", 10) == 10 && pwritev(f, out, 2, 2) == 7 && lseek(f, 0, SEEK_CUR) == 10);
+    CHECK(preadv(f, in, 2, 1) == 6 && !strcmp(a, "1ab") && !strcmp(b, "cde") && lseek(f, 0, SEEK_CUR) == 10);
+    CHECK(preadv(f, in, 2, 8) == 2 && preadv(f, in, 2, -1) == -1 && errno == EINVAL);
+    close(f);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1) return child();
     RUN(handlers());
     RUN(masks());
     RUN(waited_for());
+    RUN(read_signals());
+    RUN(pieces());
     RUN(on_other_stack());
     RUN(crashes());
     RUN(interrupted());
