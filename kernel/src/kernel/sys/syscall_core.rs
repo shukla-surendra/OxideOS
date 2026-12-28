@@ -41,7 +41,7 @@ pub enum Syscall {
     Setitimer     = 38,  // setitimer — stub
     Sendfile      = 40,  // sendfile — stub
     Vfork         = 58,  // vfork — alias to fork
-    Flock         = 73,  // flock — stub
+    Flock         = 73,  // flock
     Fsync         = 74,  // fsync — stub
     Fdatasync     = 75,  // fdatasync — stub
     Sync          = 162, // sync — flush all dirty filesystem buffers to disk
@@ -707,8 +707,8 @@ pub trait SyscallRuntime {
     /// vfork — call fork (no copy-on-write distinction yet).
     fn vfork_impl(&mut self) -> i64 { self.fork_child() }
 
-    /// flock — file locking stub. Returns 0.
-    fn flock_impl(&mut self, _fd: i32, _op: u32) -> i64 { 0 }
+    /// flock — lock a whole file, or give the lock up.
+    fn flock_impl(&mut self, _fd: i32, _op: u32) -> i64 { ENOSYS }
 
     /// fsync — flush file to disk. Stub returns 0.
     fn fsync_impl(&mut self, _fd: i32) -> i64 { 0 }

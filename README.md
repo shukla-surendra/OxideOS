@@ -64,7 +64,7 @@ design docs: **[docs/arm/](docs/arm/README.md)**.
 
 ## Screenshots
 
-All captured in QEMU at 1920×1080.
+Captured in QEMU at 1920×1080, and the last two in VMware Fusion at 2560×1600.
 
 | | |
 |:---:|:---:|
@@ -76,6 +76,8 @@ All captured in QEMU at 1920×1080.
 | **Files** — the file manager, with a preview | **Terminal** and the **System Monitor** app |
 | ![Settings, showing the network card and its addresses](./docs/screenshots/settings-network.png) | ![Browser refusing a site whose certificate expired](./docs/screenshots/certificate-error.png) |
 | **Settings → Network → Network card** | **Text browser** refusing an expired certificate |
+| ![LibreOffice Writer with a Word document](./docs/screenshots/libreoffice.png) | ![Firefox showing the Wikipedia article on Rust](./docs/screenshots/firefox-vmware.png) |
+| **LibreOffice** — `pkg install libreoffice` | **Firefox** — `pkg install firefox` |
 
 ---
 
@@ -165,6 +167,9 @@ open oxide_os.vmwarevm
 
 To update it later, choose **Activities → Shut Down** in OxideOS and run `make vm-arm`
 again. Closing the window only suspends the machine; the command tells you if that is so.
+
+The machine's disk has 2 GB. `make grow-vm-arm` makes it 8 GB, or `DISK_GB=20` and so on,
+and keeps your files. Shut the machine down first.
 
 ### Options
 

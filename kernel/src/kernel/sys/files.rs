@@ -113,9 +113,27 @@ pub unsafe fn call(c: &Call) -> Option<i64> {
             Err(e) => e,
         },
         306 => KernelRuntime.sync_impl(),
+        295 | 296 => vector_at(a as i32, b, d, e as i64, c.call_number() == 296),
+        // With flags: those about waiting until it is on the disk change nothing here.
+        327 | 328 if c.arg(5) & !0b111 != 0 => kobj::EOPNOTSUPP,
+        327 if e as i64 == -1 => KernelRuntime.readv_impl(a as i32, b, d as u32),
+        328 if e as i64 == -1 => KernelRuntime.writev_impl(a as i32, b, d as u32),
+        327 | 328 => vector_at(a as i32, b, d, e as i64, c.call_number() == 328),
         _ => return None,
     };
     Some(result)
+}
+
+/// `preadv` and `pwritev`: several pieces, at `offset`. The file's own position stays.
+fn vector_at(fd: i32, pieces: u64, count: u64, offset: i64, write: bool) -> i64 {
+    if offset < 0 || count > 1024 { return EINVAL; }
+    let saved = KernelRuntime.lseek_impl(fd, 0, 1);
+    if saved < 0 { return saved; }
+    let moved = KernelRuntime.lseek_impl(fd, offset, 0);
+    if moved < 0 { return moved; }
+    let done = if write { KernelRuntime.writev_impl(fd, pieces, count as u32) } else { KernelRuntime.readv_impl(fd, pieces, count as u32) };
+    KernelRuntime.lseek_impl(fd, saved, 0);
+    done
 }
 
 // ── Paths ───────────────────────────────────────────────────────────────────
@@ -130,6 +148,12 @@ pub fn directory(fd: i32) -> Result<String, i64> {
 fn locate(from: Dir, path: &[u8], last: bool) -> Result<String, i64> {
     let path = core::str::from_utf8(path).map_err(|_| ENOENT)?;
     if path.is_empty() { return Err(ENOENT); }
+    // The program that is running. `gosu`, which changes the user in many images, looks at it.
+    if last && path == "/proc/self/exe" {
+        use crate::kernel::scheduler::{CURRENT_PROC_IDX, SCHED};
+        let exe = container::seen(unsafe { (*(&raw const SCHED)).tasks[CURRENT_PROC_IDX].exe() });
+        return vfs::locate(core::str::from_utf8(&exe).map_err(|_| ENOENT)?, true);
+    }
     match from {
         Some(fd) if !path.starts_with('/') => vfs::locate_from(&directory(fd)?, path, last),
         _ => vfs::locate(path, last),

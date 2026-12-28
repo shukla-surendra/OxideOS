@@ -196,6 +196,23 @@ vm-arm:
 	$(call say_running,$(VM_ARM))
 	@echo "✓  Open it with:  open $(VM_ARM)"
 
+# `make grow-vm-arm` makes the disk of the ARM machine larger and keeps the files on it:
+# 8 GB, or DISK_GB=... The file takes only what is in use. The machine must be shut down.
+DISK_GB ?= 8
+.PHONY: grow-vm-arm
+grow-vm-arm:
+	$(call not_suspended,$(VM_ARM))
+	@if ls -d $(VM_ARM)/*.vmx.lck >/dev/null 2>&1; then echo "The machine is running. Shut it down in OxideOS, then run this again."; exit 1; fi
+	$(need_mke2fs)
+	@set -e; disk=$(VM_ARM)/files-flat.vmdk; tools=$$(dirname "$(MKE2FS)"); \
+	test -f $$disk || { echo "There is no $$disk; make vm-arm creates it."; exit 1; }; \
+	old=$$(wc -c < $$disk); new=$$(($(DISK_GB) * 1024 * 1024 * 1024)); \
+	if [ $$new -le $$old ]; then echo "The disk has $$((old / 1024 / 1024 / 1024)) GB already."; exit 0; fi; \
+	$$tools/e2fsck -fp $$disk || [ $$? -le 1 ] || { echo "The disk has errors; it was not made larger."; exit 1; }; \
+	$$tools/resize2fs $$disk $(DISK_GB)G; \
+	sed -i.old -E "s/^RW [0-9]+ /RW $$((new / 512)) /; s/(cylinders = )\"[0-9]+\"/\1\"$$((new / 512 / 255 / 63))\"/" $(VM_ARM)/files.vmdk; \
+	$$tools/e2fsck -fn $$disk >/dev/null && echo "✓  The disk has $(DISK_GB) GB now."
+
 # ── Image for a USB drive ──────────────────────────────────────────────────
 # `make oxide_install.img`, then install.sh writes it to a drive. x86-64 only.
 # Installable single-disk image (MBR, BIOS+UEFI bootable).

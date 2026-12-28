@@ -96,8 +96,10 @@ install and remove. Until then, `pkg install` without a name lists the short nam
 
 ## For all steps
 
-- **File locks** (`fcntl`, `flock`) always succeed, so two Firefoxes can use the same
-  bookmarks and history at a time and damage them. They need to be real.
+- **File locks** (`fcntl`, `flock`) are real since 28 December 2026, for files on the disk
+  and in memory. A second Firefox with the same bookmarks and history says that it is
+  already running, and ends. It does not open a window of the first one: for that the two
+  would have to talk by D-Bus, which is missing. Files on the FAT disk (`/disk`) have no locks yet.
 - **Tests**: each step adds its kernel calls to the C test programs, which run on x86 and
   ARM. Each program is tried by hand in VMware, and this table is brought up to date.
 - **CI on ARM** has been red since before this plan: it builds the kernel without

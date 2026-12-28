@@ -561,6 +561,8 @@ impl SyscallRuntime for KernelRuntime {
         0
     }
 
+    fn flock_impl(&mut self, fd: i32, op: u32) -> i64 { unsafe { super::linux::flock(fd, op) } }
+
     fn fcntl_impl(&mut self, fd: i32, cmd: u64, arg: u64) -> i64 {
         // F_GETFL=3 → return O_RDWR (2); F_SETFL=4 → return 0; others → 0.
         match cmd {
@@ -1229,7 +1231,7 @@ impl SyscallRuntime for KernelRuntime {
         unsafe {
             let sched = &raw mut crate::kernel::scheduler::SCHED;
             let idx   = crate::kernel::scheduler::CURRENT_PROC_IDX;
-            (*sched).tasks[idx].fd_table.dup2(old_fd, new_fd)
+            (*sched).tasks[idx].fd_table.dup2((*sched).tasks[idx].pid, old_fd, new_fd)
         }
     }
 
@@ -1395,7 +1397,7 @@ impl SyscallRuntime for KernelRuntime {
         unsafe {
             let sched = &raw mut crate::kernel::scheduler::SCHED;
             let idx   = crate::kernel::scheduler::CURRENT_PROC_IDX;
-            (*sched).tasks[idx].fd_table.close(fd)
+            (*sched).tasks[idx].fd_table.close((*sched).tasks[idx].pid, fd)
         }
     }
 
@@ -2030,8 +2032,8 @@ impl KernelRuntime {
             (*task).guest       = false;
             (*task).first_run   = true;
             (*task).initial_rsp = image.rsp;
-            (*task).fd_table.close_on_exec();
-            if !keep_files { (*task).fd_table.close_from(3); }
+            (*task).fd_table.close_on_exec((*task).pid);
+            if !keep_files { (*task).fd_table.close_from((*task).pid, 3); }
             // The new image has none of the old one's memory or registers.
             (*task).heap_end    = 0;
             (*task).fs_base     = 0;

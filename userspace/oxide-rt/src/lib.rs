@@ -727,9 +727,10 @@ pub fn rmdir(path: &str) -> i64 {
 /// The kind and permission bits of `path` as in Linux's `st_mode`, without
 /// following a link at its end. `None` if there is nothing.
 pub fn lstat_mode(path: &str) -> Option<u32> {
-    let mut st = [0u32; 36]; // struct stat: 144 bytes, st_mode at 24
+    let mut st = [0u32; 36]; // struct stat: at most 144 bytes
+    let mode = if cfg!(target_arch = "aarch64") { 4 } else { 6 };
     let r = with_c_path(path, |p| unsafe { linux(6, p, st.as_mut_ptr() as u64, 0, 0) });
-    (r >= 0).then_some(st[6])
+    (r >= 0).then_some(st[mode])
 }
 
 /// Set the permission bits of an open file.

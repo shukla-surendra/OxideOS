@@ -12,6 +12,7 @@ pub mod ext2;
 pub mod mkfs_ext2;
 pub mod mbr;
 pub mod vfs;
+pub mod locks;
 pub mod rootfs;
 pub mod procfs;
 pub mod diskfs;

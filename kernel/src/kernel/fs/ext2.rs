@@ -1300,6 +1300,7 @@ pub unsafe fn close(fd: i32) -> i64 {
     let Some(idx) = slot_of(state, fd) else { return EBADF };
     state.fds[idx].refs -= 1;
     let ino = state.fds[idx].inode_no;
+    if state.fds[idx].refs == 0 { super::locks::on_last_close(super::ramfs::FdBackend::Ext2, fd); }
     if !is_open(state, ino) {
         // Deleted while open: this was the last user, so free it now.
         let mut inode = Inode::zero();
