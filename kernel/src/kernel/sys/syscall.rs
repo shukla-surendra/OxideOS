@@ -187,27 +187,30 @@ impl SyscallRuntime for KernelRuntime {
             let val3 = ctx.map_or(0, |c| c.arg(5) as u32); // the sixth argument
             let Some(now_val) = get_user_u32(addr) else { return -14 }; // EFAULT
             let key = sched::futex_key(addr);
-            match op & !(REALTIME | PRIVATE) {
+            let now = crate::kernel::timer::get_ticks();
+            let cmd = op & !(REALTIME | PRIVATE);
+            // The tick until which to wait, from the time at `arg4`.
+            let until = || -> Result<u64, i64> {
+                if arg4 == 0 { return Ok(u64::MAX); }
+                if crate::kernel::syscall_core::validate_user_range(arg4, 16).is_err()
+                    || !crate::kernel::paging_allocator::is_page_mapped_current(arg4)
+                    || !crate::kernel::paging_allocator::is_page_mapped_current(arg4 + 15) { return Err(-14); }
+                let [sec, nsec] = core::ptr::read_unaligned(arg4 as *const [i64; 2]);
+                if sec < 0 || !(0..1_000_000_000).contains(&nsec) { return Err(-22); }
+                let ticks = (sec as u64).saturating_mul(100).saturating_add((nsec as u64).div_ceil(10_000_000));
+                Ok(if cmd == 0 {
+                    // Part of the current tick is over already.
+                    now.saturating_add(ticks).saturating_add((ticks > 0) as u64)
+                } else if op & REALTIME != 0 || cmd == 6 {
+                    ticks.saturating_sub(realtime_base(now) * 100)
+                } else { ticks })
+            };
+            match cmd {
                 // WAIT, with a time to wait, and WAIT_BITSET, with a time of day
-                cmd @ (0 | 9) => {
+                0 | 9 => {
                     let bits = if cmd == 9 { val3 } else { !0 };
                     if bits == 0 { return -22; }
-                    let now = crate::kernel::timer::get_ticks();
-                    let mut until = u64::MAX;
-                    if arg4 != 0 {
-                        if crate::kernel::syscall_core::validate_user_range(arg4, 16).is_err()
-                            || !crate::kernel::paging_allocator::is_page_mapped_current(arg4)
-                            || !crate::kernel::paging_allocator::is_page_mapped_current(arg4 + 15) { return -14; }
-                        let [sec, nsec] = core::ptr::read_unaligned(arg4 as *const [i64; 2]);
-                        if sec < 0 || !(0..1_000_000_000).contains(&nsec) { return -22; }
-                        let ticks = (sec as u64).saturating_mul(100).saturating_add((nsec as u64).div_ceil(10_000_000));
-                        until = if cmd == 0 {
-                            // Part of the current tick is over already.
-                            now.saturating_add(ticks).saturating_add((ticks > 0) as u64)
-                        } else if op & REALTIME != 0 {
-                            ticks.saturating_sub(realtime_base(now) * 100)
-                        } else { ticks };
-                    }
+                    let until = match until() { Ok(t) => t, Err(e) => return e };
                     if now_val != val { return -11; } // EAGAIN
                     if until <= now { return -110; }  // ETIMEDOUT
                     let Some(ctx) = ctx else { return -11 };
@@ -223,6 +226,64 @@ impl SyscallRuntime for KernelRuntime {
                     if cmd == 4 && now_val != val3 { return -11; }
                     let woken = sched::futex_wake(key, val, !0);
                     woken + sched::futex_requeue(key, sched::futex_key(addr2), arg4 as u32)
+                }
+                // WAKE_OP: change the second value, wake waiters of the first, and those of
+                // the second if it was as `val3` asks. Qt's semaphores use it.
+                5 => {
+                    if addr2 % 4 != 0 { return -22; }
+                    let Some(old) = get_user_u32(addr2) else { return -14 };
+                    // Two numbers of 12 bits, with sign
+                    let (mut by, than) = ((val3 << 8) as i32 >> 20, (val3 << 20) as i32 >> 20);
+                    if val3 >> 31 != 0 { by = 1i32.wrapping_shl(by as u32); }
+                    let new = match val3 >> 28 & 7 {
+                        0 => by as u32,
+                        1 => old.wrapping_add(by as u32),
+                        2 => old | by as u32,
+                        3 => old & !(by as u32),
+                        4 => old ^ by as u32,
+                        _ => return -38,
+                    };
+                    let was = old as i32;
+                    let both = match val3 >> 24 & 15 {
+                        0 => was == than,
+                        1 => was != than,
+                        2 => was < than,
+                        3 => was <= than,
+                        4 => was > than,
+                        5 => was >= than,
+                        _ => return -38,
+                    };
+                    if !crate::kernel::paging_allocator::put_user_u32(addr2, new) { return -14; }
+                    let woken = sched::futex_wake(key, val, !0);
+                    woken + if both { sched::futex_wake(sched::futex_key(addr2), arg4 as u32, !0) } else { 0 }
+                }
+                // LOCK_PI, TRYLOCK_PI and LOCK_PI2: a lock whose value is the thread that
+                // has it. Threads have no priorities here, so there is none to inherit.
+                6 | 8 | 13 => {
+                    let me = self.gettid_impl() as u32;
+                    let owner = now_val & sched::FUTEX_TID;
+                    if owner == me { return -35; } // EDEADLK
+                    if owner == 0 {
+                        // Free, perhaps because its owner died, which the new one is told.
+                        let set = crate::kernel::paging_allocator::put_user_u32(addr, now_val | me);
+                        return if set { 0 } else { -14 };
+                    }
+                    if cmd == 8 { return -11; }
+                    if sched::find_live(owner as sched::Pid).is_none() { return -3; } // ESRCH
+                    let until = match until() { Ok(t) => t, Err(e) => return e };
+                    if until <= now { return -110; }
+                    let Some(ctx) = ctx else { return -11 };
+                    // Now its owner has to call UNLOCK_PI.
+                    if !crate::kernel::paging_allocator::put_user_u32(addr, now_val | sched::FUTEX_WAITERS) { return -14; }
+                    sched::futex_wait(key, !0, until, ctx)
+                }
+                // UNLOCK_PI
+                7 => {
+                    if now_val & sched::FUTEX_TID != self.gettid_impl() as u32 { return -1; } // EPERM
+                    let next = sched::futex_next_owner(key);
+                    if !crate::kernel::paging_allocator::put_user_u32(addr, next) { return -14; }
+                    if next != 0 { sched::futex_wake(key, 1, !0); }
+                    0
                 }
                 _ => -38, // ENOSYS
             }
@@ -1765,11 +1826,7 @@ impl KernelRuntime {
             None => -2,
             Some(fs) => {
                 match fs.remove_file(path_str) {
-                    Ok(removed_idx) => {
-                        // Fix up open FD tables in all tasks.
-                        crate::kernel::scheduler::on_ramfs_inode_removed(removed_idx);
-                        0
-                    }
+                    Ok(_) => 0,
                     Err(e) => e,
                 }
             }

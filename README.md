@@ -207,6 +207,9 @@ Working on OxideOS itself? Tests and the rest are in the
 - **Wayland**: graphical Linux programs open windows on the desktop; see [docs/wayland.md](docs/wayland.md) (test: `waylandtest`)
 - **Containers**: `oci run -d -p 8080:80 nginx:alpine` runs images from Docker Hub, without Docker; they reach each other by name, can start at boot and have a memory limit; they are not a security boundary; see [docs/containers.md](docs/containers.md)
 - **Firefox**: `pkg install firefox`, then `firefox`: Alpine Linux's own package, slow; see [docs/firefox.md](docs/firefox.md)
+- **VLC**: `pkg install vlc`: videos and music, with sound
+- **LibreOffice**: `pkg install libreoffice`: also opens and saves Word and Excel files
+- **PDF**: a double click in Files opens it in Firefox; Office files, videos and music open in LibreOffice and VLC
 
 ### Filesystems
 

@@ -12,6 +12,7 @@
 #include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -237,6 +238,37 @@ static void big_files(void)
     close(f);
 }
 
+/* A file in /tmp, which is in memory, that loses its name while it is open: it can still
+   be used, made larger and shared. The pictures of programs go to the desktop like this. */
+static void nameless(void)
+{
+    char buf[8] = "", name[] = "/tmp/disktest.XXXXXX";
+    struct stat a;
+    int f = mkstemp(name), other;
+    CHECK(f >= 0 && write(f, "before", 6) == 6 && unlink(name) == 0 && stat(name, &a) == -1 && errno == ENOENT);
+    CHECK(write(f, "+", 1) == 1 && pread(f, buf, 7, 0) == 7 && !strcmp(buf, "before+"));
+    CHECK(ftruncate(f, 100000) == 0 && fstat(f, &a) == 0 && a.st_size == 100000);
+    char *m = mmap(NULL, 100000, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0);
+    CHECK(m != MAP_FAILED);
+    if (m != MAP_FAILED) {
+        m[99999] = 'z';
+        CHECK(!memcmp(m, "before+", 7) && pread(f, buf, 1, 99999) == 1 && buf[0] == 'z');
+        munmap(m, 100000);
+    }
+    close(f);
+    /* the same when another takes its name; and those after it stay what they are */
+    CHECK(put("/tmp/disktest.a", "old") && put("/tmp/disktest.b", "new") && put("/tmp/disktest.c", "third"));
+    f = open("/tmp/disktest.a", O_RDONLY);
+    other = open("/tmp/disktest.c", O_RDONLY);
+    CHECK(rename("/tmp/disktest.b", "/tmp/disktest.a") == 0 && holds("/tmp/disktest.a", "new"));
+    memset(buf, 0, sizeof buf);
+    CHECK(read(f, buf, 7) == 3 && !strcmp(buf, "old") && read(other, buf, 7) == 5 && !memcmp(buf, "third", 5));
+    close(f);
+    close(other);
+    unlink("/tmp/disktest.a");
+    unlink("/tmp/disktest.c");
+}
+
 static void space(void)
 {
     struct statvfs before, during, after;
@@ -345,6 +377,7 @@ int main(int argc, char **argv)
         RUN(user());
         RUN(big_files());
         RUN(space());
+    RUN(nameless());
         RUN(scripts("/bin/disktest"));
         RUN(devices());
         CHECK(symlink("hard", "chain2") == 0);

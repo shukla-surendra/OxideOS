@@ -214,6 +214,7 @@ pub unsafe fn call(c: &Call) -> Option<i64> {
             }
             34 => suspend(&c.ctx, (*task).signal_mask),
             127 => done(put(c.arg(0), (*task).pending_signals & (*task).signal_mask)),
+            128 => Some(timed_wait(c).unwrap_or_else(|e| e)),
             130 => match get(c.arg(0)) { Ok(mask) => suspend(&c.ctx, mask), Err(e) => Some(e) },
             131 => done((|| {
                 let mut old = (*task).alt_stack;
@@ -271,6 +272,37 @@ pub unsafe fn change_mask(how: u64, new: u64, old: u64) -> Result<(), i64> {
             } & !UNSTOPPABLE;
         }
         put(old, before)
+    }
+}
+
+/// rt_sigtimedwait: take one of the blocked signals at `arg(0)`, or wait for one. Its
+/// handler does not run.
+unsafe fn timed_wait(c: &Call) -> Result<i64, i64> {
+    unsafe {
+        let task = &raw mut (*(&raw mut SCHED)).tasks[CURRENT_TASK_IDX];
+        (*task).awaits = 0;
+        if c.arg(3) != 8 { return Err(EINVAL); }
+        let set = get::<u64>(c.arg(0))? & !UNSTOPPABLE;
+        let ticks = if c.arg(2) != 0 {
+            let [s, ns]: [i64; 2] = get(c.arg(2))?;
+            if s < 0 || !(0..1_000_000_000).contains(&ns) { return Err(EINVAL); }
+            let ticks = (s as u64).saturating_mul(100).saturating_add((ns as u64).div_ceil(10_000_000));
+            Some(ticks.saturating_add((ticks > 0) as u64)) // part of this tick is over
+        } else { None };
+        let found = (*task).pending_signals & set;
+        if found != 0 {
+            let signum = found.trailing_zeros() as u8 + 1;
+            // struct siginfo_t: who sent it is not noted.
+            let mut info = [0u32; 32];
+            info[0] = signum as u32;
+            put(c.arg(1), info)?;
+            (*task).pending_signals &= !bit(signum);
+            return Ok(signum as i64);
+        }
+        (*task).awaits = set;
+        crate::kernel::sys::linux::wait(ticks, u64::MAX, 0);
+        (*task).awaits = 0;
+        Err(-11) // EAGAIN: the time is over
     }
 }
 

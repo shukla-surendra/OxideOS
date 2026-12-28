@@ -16,12 +16,14 @@ pkg info <name>        describe a package
 pkg files <name>       list the files of an installed package
 ```
 
-Two browsers have short names, which bring the icons and the fonts they need. `fonts`
+Two browsers, VLC and LibreOffice have short names, which bring all that they need. `fonts`
 stands for fonts for more scripts, among them Chinese, Japanese, Korean and Arabic:
 
 ```
 pkg install firefox    then: firefox
 pkg install netsurf    then: netsurf-gtk3
+pkg install vlc
+pkg install libreoffice
 pkg install fonts
 ```
 
@@ -65,7 +67,7 @@ Paths and formats are those of Alpine's own `apk`.
 ## Not done
 
 - **Setup scripts of packages are not run.** Packages that need them are
-  incomplete; `busybox`, for one, does not get the links for its commands.
+  incomplete. `busybox` is an exception: `pkg` makes the links for its commands.
 - OxideOS's own commands (`ls`, `wc`, …) are part of the kernel image and not
   files, so programs that search `PATH` themselves, such as `bash`, don't find
   them. Commands of installed packages are found.

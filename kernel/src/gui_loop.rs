@@ -599,6 +599,11 @@ impl Desktop<'_> {
 
     fn open_file(&mut self, path: &str) {
         self.redraw = true;
+        match apps::opener(path) {
+            Some(Ok((name, command))) => return self.start(name, &command),
+            Some(Err(missing)) => return self.toasts.push(fileops::file_name(path), missing, true),
+            None => {}
+        }
         // Check first, so a file Notepad can't edit doesn't leave an empty window.
         let from = wm().get_focused();
         let opened = fileops::read(path).ok_or("The file can't be read")
@@ -627,14 +632,18 @@ impl Desktop<'_> {
         let app = &apps::APPS[i];
         if app.id == "settings" { return self.show_settings(Page::System); }
         if let Some(command) = app.command {
-            // It takes a while until there is a window.
-            self.toasts.push(app.name, "Starting", false);
-            let started = programs::find("sh").ok_or("there is no shell")
-                .and_then(|sh| unsafe { scheduler::spawn_with(sh, "sh", &[b"-c", command.as_bytes()]) });
-            if let Err(e) = started { self.toasts.push(app.name, &format!("Could not start: {e}"), true); }
-            return;
+            return self.start(app.name, command);
         }
         if let Err(e) = self.launch(app.id) { self.toasts.push(app.name, &format!("Could not start: {e}"), true); }
+    }
+
+    /// Start a program of a package.
+    fn start(&mut self, name: &str, command: &str) {
+        // It takes a while until there is a window.
+        self.toasts.push(name, "Starting", false);
+        let started = programs::find("sh").ok_or("there is no shell")
+            .and_then(|sh| unsafe { scheduler::spawn_with(sh, "sh", &[b"-c", command.as_bytes()]) });
+        if let Err(e) = started { self.toasts.push(name, &format!("Could not start: {e}"), true); }
     }
 
     fn launch(&mut self, name: &'static str) -> Result<(), &'static str> {

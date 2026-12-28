@@ -66,6 +66,11 @@ pub struct Client {
     buttons: u8,
 }
 
+const TITLE_BAR: i32 = 34;
+
+/// The size of the picture in a window that fills the screen, below the bar of the desktop.
+fn room(sh: &Shared) -> (i32, i32) { (sh.screen.0 as i32, sh.screen.1 as i32 - 32 - TITLE_BAR) }
+
 impl Client {
     pub fn new(uid: u32, socket: Fd) -> Self {
         Self {
@@ -876,8 +881,12 @@ impl Client {
 
     fn open_window(&mut self, sh: &mut Shared, id: u32, g: Rect) {
         let t = self.surfaces.get_mut(&id).unwrap().toplevel().unwrap();
-        const TITLE_BAR: u32 = 34;
-        let Some(w) = rt::gui_create(&t.title, g.w as u32, g.h as u32 + TITLE_BAR) else {
+        // LibreOffice's window to save files is higher than some screens, and its buttons
+        // are at the bottom. `fit` asks for what there is room for, and if the program
+        // cannot do with that, makes the window as large as it wants after all.
+        let room = room(sh);
+        let (width, height) = (g.w.min(room.0), g.h.min(room.1));
+        let Some(w) = rt::gui_create(&t.title, width as u32, (height + TITLE_BAR) as u32) else {
             // No room for another window: as if the user had closed it at once.
             let toplevel = t.id;
             rt::println!("wayland: there is no room for another window");
@@ -886,7 +895,7 @@ impl Client {
         };
         t.window = Some(w.id);
         t.size = (w.width as i32, w.height as i32);
-        t.asked = t.size;
+        t.asked = if (width, height) == (g.w, g.h) { t.size } else { (g.w, g.h) };
         t.dirty = Rect::ALL;
         rt::gui_control(w.id, GuiControl::Events(sh.events.0));
         rt::gui_control(w.id, GuiControl::Fine);
@@ -927,7 +936,7 @@ impl Client {
         if t.active { states.push(4); }
         let (toplevel, surface, size, version) = (t.id, xdg.id, t.size, self.objects[&t.id].1);
         // Before the first picture (0, 0) lets the program choose.
-        let room = (sh.screen.0 as i32, sh.screen.1 as i32 - 32 - 34);
+        let room = room(sh);
         let size = if t.window.is_none() && t.state == 1 { room } else { size };
         if first {
             if version >= 4 { self.event(toplevel, 2).int(room.0).int(room.1); }

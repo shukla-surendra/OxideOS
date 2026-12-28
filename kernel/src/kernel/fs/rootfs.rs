@@ -216,8 +216,7 @@ pub fn remove(path: &str) -> Result<(), i64> {
     let path = &itself(path)[..];
     if !use_ext2(path) {
         if is_dir(path) { return Err(crate::kernel::fs::EISDIR); }
-        let idx = unsafe { RAMFS.get() }.ok_or(ENOENT)?.remove_file(path)?;
-        crate::kernel::scheduler::on_ramfs_inode_removed(idx);
+        unsafe { RAMFS.get() }.ok_or(ENOENT)?.remove_file(path)?;
         return Ok(());
     }
     if unsafe { ext2::is_dir(path.as_bytes()) } { return Err(crate::kernel::fs::EISDIR); }
@@ -228,8 +227,7 @@ pub fn remove(path: &str) -> Result<(), i64> {
 pub fn remove_dir(path: &str) -> Result<(), i64> {
     let path = &itself(path)[..];
     if !use_ext2(path) {
-        let idx = unsafe { RAMFS.get() }.ok_or(ENOENT)?.remove_dir(path)?;
-        crate::kernel::scheduler::on_ramfs_inode_removed(idx);
+        unsafe { RAMFS.get() }.ok_or(ENOENT)?.remove_dir(path)?;
         return Ok(());
     }
     match unsafe { ext2::stat(path.as_bytes()) } {

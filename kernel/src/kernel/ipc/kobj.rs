@@ -151,16 +151,11 @@ pub fn set_nonblock(id: Id, on: bool) {
 
 /// The RamFS inode at `removed` is gone: descriptors on their way through
 /// sockets are treated like those in tables (`FdTable::on_inode_removed`).
-pub fn on_inode_removed(removed: usize) {
+pub fn on_inode_removed(removed: usize, data: &[u8], file: &mut Option<Id>) {
     for object in objects().iter_mut().flatten() {
         let Kind::Unix(socket) = &mut object.kind else { continue };
         for packet in &mut socket.inbox {
-            packet.fds.retain_mut(|e| {
-                if e.backend != FdBackend::RamFS { return true; }
-                if e.inode_idx == removed { e.release(); return false; }
-                if e.inode_idx > removed { e.inode_idx -= 1; }
-                true
-            });
+            packet.fds.retain_mut(|e| e.after_removal(removed, data, file));
         }
     }
 }

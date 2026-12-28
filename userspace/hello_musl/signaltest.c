@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -99,6 +100,38 @@ static void masks(void)
     raise(SIGUSR1);
     CHECK(nested == 4 && last == 1);
     CHECK(sigprocmask(SIG_SETMASK, NULL, &set) == 0 && !sigismember(&set, SIGUSR1));
+}
+
+/* sigwait, sigtimedwait: a blocked signal is taken, and its handler does not run */
+static void waited_for(void)
+{
+    sigset_t set, old, pending;
+    siginfo_t info;
+    struct timespec soon = { .tv_nsec = 40000000 }, none = { 0 }, long_time = { .tv_sec = 5 };
+    int sig = 0, status;
+    on(SIGUSR1, counter, 0);
+    on(SIGUSR2, counter, 0);
+    count = 0;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &set, &old);
+    raise(SIGUSR1);
+    CHECK(sigwait(&set, &sig) == 0 && sig == SIGUSR1 && count == 0);
+    CHECK(sigpending(&pending) == 0 && !sigismember(&pending, SIGUSR1));
+    errno = 0;
+    CHECK(sigtimedwait(&set, &info, &none) == -1 && errno == EAGAIN);
+    CHECK(sigtimedwait(&set, &info, &soon) == -1 && errno == EAGAIN);
+    /* one that comes while it waits */
+    pid_t me = getpid(), p = fork();
+    if (!p) { usleep(30000); kill(me, SIGUSR1); _exit(0); }
+    CHECK(sigtimedwait(&set, &info, &long_time) == SIGUSR1 && info.si_signo == SIGUSR1 && count == 0);
+    waitpid(p, &status, 0);
+    /* another, with a handler, ends the wait */
+    if (!(p = fork())) { usleep(30000); kill(me, SIGUSR2); _exit(0); }
+    errno = 0;
+    CHECK(syscall(SYS_rt_sigtimedwait, &set, NULL, &long_time, 8) == -1 && errno == EINTR && count == 1 && last == SIGUSR2);
+    waitpid(p, &status, 0);
+    sigprocmask(SIG_SETMASK, &old, NULL);
 }
 
 static void on_other_stack(void)
@@ -338,6 +371,7 @@ int main(int argc, char **argv)
     if (argc > 1) return child();
     RUN(handlers());
     RUN(masks());
+    RUN(waited_for());
     RUN(on_other_stack());
     RUN(crashes());
     RUN(interrupted());

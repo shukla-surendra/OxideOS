@@ -112,6 +112,48 @@ pub fn of_window(name: &str) -> Option<&'static str> {
     installed().iter().flatten().find(|a| a.windows == name).or_else(|| installed().iter().flatten().find(|a| a.id.eq_ignore_ascii_case(name))).map(|a| a.id)
 }
 
+/// What opens files that are not text: their endings, a part of the program's id, what
+/// follows its command, and what to say when it is not there.
+const OPENERS: [(&[&str], &str, &str, &str); 3] = [
+    (&["pdf", "png", "jpg", "jpeg", "gif", "webp"], "firefox", VIEWER, "Firefox shows these files. In the Terminal: pkg install firefox"),
+    (&["odt", "ods", "odp", "odg", "doc", "docx", "rtf", "xls", "xlsx", "ppt", "pptx"], "libreoffice-startcenter", "",
+        "LibreOffice opens these files. In the Terminal: pkg install libreoffice"),
+    (&["mp4", "mkv", "webm", "avi", "mov", "mp3", "m4a", "ogg", "opus", "flac", "wav"], "vlc", "", "VLC plays these files. In the Terminal: pkg install vlc"),
+];
+
+/// As a viewer Firefox has settings of its own. Two of them must not share the user's
+/// bookmarks and history at a time, and one may be open already. Not in /.mozilla: where
+/// that exists, Firefox looks there for the user's, too.
+const VIEWER: &str = "--no-remote --profile /.config/viewer";
+const VIEWER_SETTINGS: (&str, &str) = ("/.config/viewer", r#"user_pref("browser.aboutwelcome.enabled", false);
+user_pref("browser.startup.homepage_override.mstone", "ignore");
+user_pref("browser.startup.page", 0);
+user_pref("browser.sessionstore.resume_from_crash", false);
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("datareporting.policy.dataSubmissionEnabled", false);
+user_pref("termsofuse.bypassNotification", true);
+"#);
+
+/// The program for a file, and the command for the shell. None: it may be text. The error
+/// says what is missing.
+pub fn opener(path: &str) -> Option<Result<(&'static str, String), &'static str>> {
+    let ending = fileops::file_name(path).rsplit_once('.')?.1.to_ascii_lowercase();
+    let (_, id, options, missing) = OPENERS.iter().find(|o| o.0.contains(&ending.as_str()))?;
+    let Some((name, command)) = installed().iter().flatten().find(|a| a.id.contains(id)).and_then(|a| Some((a.name, a.command?))) else {
+        return Some(Err(missing));
+    };
+    if *options == VIEWER {
+        let (dir, text) = VIEWER_SETTINGS;
+        let file = format!("{dir}/user.js");
+        if rootfs::stat(&file).is_none() {
+            let _ = rootfs::mkdir("/.config");
+            let _ = rootfs::mkdir(dir);
+            let _ = fileops::write(&file, text.as_bytes());
+        }
+    }
+    Some(Ok((name, format!("{command} {options} '{}'", path.replace('\'', "'\\''")))))
+}
+
 /// In the dock to begin with: the first seven.
 pub const PINNED: i32 = 0b111_1111;
 
