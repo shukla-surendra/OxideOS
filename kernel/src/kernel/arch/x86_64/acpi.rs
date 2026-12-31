@@ -50,7 +50,8 @@ unsafe fn table(at: u64) -> Option<&'static [u8]> {
     unsafe { firmware(at, len) }
 }
 
-unsafe fn find(signature: &[u8]) -> Option<&'static [u8]> {
+/// All tables that the root lists. The DSDT is not one of them.
+unsafe fn tables() -> Option<impl Iterator<Item = &'static [u8]>> {
     // Depending on the boot loader's version this is an address in the direct map.
     let at = crate::RSDP_REQUEST.get_response()?.address() as u64;
     let root = unsafe { firmware(if at >= DIRECT_MAP { at - DIRECT_MAP } else { at }, 36) }?;
@@ -60,33 +61,41 @@ unsafe fn find(signature: &[u8]) -> Option<&'static [u8]> {
         _ => (number(root, 16, 4), 4),
     };
     let list = unsafe { table(list) }?;
-    list[36..].chunks_exact(size).filter_map(|entry| unsafe { table(number(entry, 0, size)) }).find(|t| t.starts_with(signature))
+    Some(list[36..].chunks_exact(size).filter_map(move |entry| unsafe { table(number(entry, 0, size)) }))
 }
 
 /// The two values that mean "off", from `Name (_S5, Package () {a, b, ...})`.
 fn off_values(code: &[u8]) -> Option<[u16; 2]> {
-    const PACKAGE: u8 = 0x12;
-    let at = code.windows(5).position(|w| w == [b'_', b'S', b'5', b'_', PACKAGE])? + 5;
-    // The length of the package takes one byte, and more if its top bits say so; then
-    // comes the number of its elements.
-    let mut rest = code.get(at + (code.get(at)? >> 6) as usize + 2..)?;
-    let mut value = || {
-        let (v, len) = match *rest.first()? { n @ 0..=1 => (n, 1), 0x0A => (*rest.get(1)?, 2), _ => return None };
-        rest = &rest[len..];
-        Some((v as u16 & 7) << 10 | 1 << 13)
-    };
-    Some([value()?, value()?])
+    // The last byte begins a package.
+    code.windows(5).enumerate().filter(|(_, w)| w == b"_S5_\x12").find_map(|(at, w)| {
+        let at = at + w.len();
+        // The length of the package takes one byte, and more if its top bits say so; then
+        // comes the number of its elements.
+        let mut rest = code.get(at + (code.get(at)? >> 6) as usize + 2..)?;
+        let mut value = || {
+            // Zero, One, or a number of 1, 2, 4 or 8 bytes; only the lowest matters.
+            let (v, len) = match *rest.first()? { n @ 0..=1 => (n, 1), 0x0A => (*rest.get(1)?, 2), 0x0B => (*rest.get(1)?, 3), 0x0C => (*rest.get(1)?, 5), 0x0E => (*rest.get(1)?, 9), _ => return None };
+            rest = rest.get(len..)?;
+            Some(sleep(v))
+        };
+        Some([value()?, value()?])
+    })
 }
+
+/// What makes the machine sleep in one of its eight ways.
+fn sleep(way: u8) -> u16 { (way as u16 & 7) << 10 | 1 << 13 }
 
 /// Read the tables, and take over the power button. Needs the heap.
 pub unsafe fn init() {
     unsafe {
-        let Some(facts) = find(b"FACP") else { SERIAL_PORT.write_str("[acpi] no tables\n"); return };
+        let Some(facts) = tables().and_then(|mut all| all.find(|t| t.starts_with(b"FACP"))) else { SERIAL_PORT.write_str("[acpi] no tables\n"); return };
         let port = |at| number(facts, at, 4) as u16;
         let code = match number(facts, 140, 8) { 0 => number(facts, 40, 4), wide => wide };
+        // Usually there, but any of the further tables with code may have it.
+        let code = || table(code).into_iter().chain(tables().into_iter().flatten().filter(|t| t.starts_with(b"SSDT")));
         let power = Power {
             events: [port(56), port(60)], enabled: number(facts, 88, 1) as u16 / 2, control: [port(64), port(68)],
-            off: table(code).and_then(off_values), clock: port(76),
+            off: code().find_map(off_values), clock: port(76),
         };
         if power.events[0] == 0 || power.control[0] == 0 { SERIAL_PORT.write_str("[acpi] no power button\n"); return; }
 
@@ -102,6 +111,14 @@ pub unsafe fn init() {
             outw(block + power.enabled, POWER_BUTTON);
         }
         SERIAL_PORT.write_fmt(format_args!("[acpi] power button at {:#x}, off {}\n", power.events[0], if power.off.is_some() { "known" } else { "unknown" }));
+        if power.off.is_none() {
+            // For whoever has to find out why.
+            for t in code() {
+                SERIAL_PORT.write_fmt(format_args!("[acpi] {} of {} bytes", core::str::from_utf8(&t[..4]).unwrap_or("?"), t.len()));
+                for at in (0..t.len() - 4).filter(|&at| t[at..].starts_with(b"_S5")) { SERIAL_PORT.write_fmt(format_args!(", {:02x?}", &t[at.saturating_sub(4)..(at + 20).min(t.len())])); }
+                SERIAL_PORT.write_str("\n");
+            }
+        }
         POWER = Some(power);
     }
 }
@@ -116,11 +133,14 @@ pub fn power_button() -> bool {
     })
 }
 
-/// Switch off, if the tables said how.
+/// Switch off as the tables say, or else in the ways that are common.
 pub unsafe fn off() {
-    let Some(Power { control, off: Some(values), .. }) = (unsafe { POWER }) else { return };
-    for (port, value) in control.into_iter().zip(values).filter(|c| c.0 != 0) { unsafe { outw(port, value) } }
-    for _ in 0..1_000_000 { cpu::spin_hint(); }
+    let Some(Power { control, off, .. }) = (unsafe { POWER }) else { return };
+    let ways = match off { Some(values) => [Some(values), None, None], None => [0, 5, 7].map(|way| Some([sleep(way); 2])) };
+    for values in ways.into_iter().flatten() {
+        for (port, value) in control.into_iter().zip(values).filter(|c| c.0 != 0) { unsafe { outw(port, value) } }
+        unsafe { wait_ms(100); }
+    }
 }
 
 /// Whether `ticks_passed` has a clock that runs.
