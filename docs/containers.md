@@ -135,7 +135,7 @@ A container keeps programs *tidy*, not *locked in*. Only run images you trust.
 ## Other limits
 
 - **Network**: no IPv6. All containers are in one network; there are no separate ones.
-- One processor core runs everything.
+- Programs use all processor cores, but only one at a time can be in the kernel.
 - Private images need `oci login <registry> -u <user>`, which keeps the password in
   `/var/lib/oci/logins`, readable for you, and so for all programs that you start. Layers packed with zstd are refused.
 - No `build`, no compose files, no Kubernetes interface.

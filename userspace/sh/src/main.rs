@@ -69,6 +69,8 @@ fn next_byte() -> Option<u8> {
 
 /// Read a line from the terminal, which has the settings `cooked`, and show
 /// what is typed. `None`: the end.
+///
+/// Who sees the prompt may type at once, so our settings come before it.
 fn edit_line(buf: &mut [u8], cooked: Termios) -> Option<usize> {
     const ISIG_ICANON_ECHO_IEXTEN: u32 = 0x1 | 0x2 | 0x8 | 0x8000;
     const VTIME: usize = 5;
@@ -78,6 +80,8 @@ fn edit_line(buf: &mut [u8], cooked: Termios) -> Option<usize> {
     raw.c_cc[VMIN]  = 1;
     raw.c_cc[VTIME] = 0;
     ioctl(0, TCSETS, &raw const raw as u64);
+    print_str(&working_directory()); // which `cd` changes
+    print_str(" $ ");
     let line = edit(buf);
     ioctl(0, TCSETS, &raw const cooked as u64); // for the programs
     line
@@ -374,11 +378,6 @@ pub extern "C" fn oxide_main() {
 
     let mut line_buf = [0u8; 1024];
     loop {
-        // Prompt: the working directory, which `cd` changes.
-        if interactive {
-            print_str(&working_directory());
-            print_str(" $ ");
-        }
         // A program may have changed the settings for good.
         let line = match terminal() {
             Some(settings) if interactive => edit_line(&mut line_buf, settings),

@@ -6,6 +6,7 @@ pub mod mem;      // paging_allocator
 pub mod fs;       // ramfs, fat, ext2, mbr, vfs, procfs
 pub mod proc;     // scheduler, elf_loader, user_mode, programs, env, tty
 pub mod ipc;      // ipc, pipe, shm, stdin
+pub mod smp;      // the processor's cores, and the kernel's lock
 pub mod random;   // getrandom
 pub mod sys;      // syscall_core, syscall, syscall_handler
 #[cfg(feature = "gui")]

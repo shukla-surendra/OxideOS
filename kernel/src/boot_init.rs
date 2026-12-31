@@ -22,6 +22,7 @@ pub unsafe fn init_interrupt_system() {
 
     SERIAL_PORT.write_str("Step 2: Installing x86_64 GDT/TSS...\n");
     gdt::init();
+    crate::kernel::smp::init_first(); // loading GS cleared it
     SERIAL_PORT.write_str("  ✓ GDT/TSS initialized\n");
     check_system_tables_64bit();
 
@@ -51,12 +52,7 @@ pub unsafe fn init_interrupt_system() {
     SERIAL_PORT.write_str("  ✓ SYSCALL/SYSRET enabled\n");
 
     SERIAL_PORT.write_str("Step 9: Enabling SMEP + SSE...\n");
-    unsafe {
-        let mut cr4: u64;
-        asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
-        cr4 |= 1 << 20; // CR4.SMEP — kernel cannot execute user pages
-        asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack, preserves_flags));
-    }
+    unsafe { crate::kernel::arch::fpu::keep_kernel_out(); }
     unsafe { crate::kernel::arch::fpu::init(); }
     SERIAL_PORT.write_str(if crate::kernel::arch::fpu::has_avx() { "  ✓ SMEP + SSE + AVX enabled\n" } else { "  ✓ SMEP + SSE enabled\n" });
 }

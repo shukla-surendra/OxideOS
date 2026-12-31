@@ -7,10 +7,12 @@
 //! address leads to `rt_sigreturn`, which puts the registers back.
 
 use crate::kernel::arch::signal_frame::{self, enter};
-use super::scheduler::{CURRENT_PROC_IDX, CURRENT_TASK_IDX, EXIT_SLEEPING, NSIG, SCHED, TaskState, USER_SIGTRAMP};
+use super::scheduler::{EXIT_SLEEPING, NSIG, SCHED, TaskState, USER_SIGTRAMP};
+use crate::kernel::smp::{current_proc, current_task};
 use crate::kernel::paging_allocator as pa;
 use crate::kernel::sys::linux_entry::Call;
-use crate::kernel::user_mode::{CURRENT_SYSCALL_CTX, TaskContext, exit_to_kernel};
+use crate::kernel::user_mode::{TaskContext, exit_to_kernel};
+use crate::kernel::smp::syscall_ctx;
 
 pub const SIG_DFL: u64 = 0;
 pub const SIG_IGN: u64 = 1;
@@ -126,7 +128,7 @@ pub unsafe fn deliver(idx: usize) -> Option<u8> {
 /// its turn, after acting on its signals.
 unsafe fn yield_with(ctx: TaskContext, state: TaskState) -> ! {
     unsafe {
-        let task = &raw mut (*(&raw mut SCHED)).tasks[CURRENT_TASK_IDX];
+        let task = &raw mut (*(&raw mut SCHED)).tasks[current_task()];
         (*task).ctx = ctx;
         (*task).restarting = false;
         // It is no longer running if it was killed meanwhile.
@@ -139,7 +141,7 @@ unsafe fn yield_with(ctx: TaskContext, state: TaskState) -> ! {
 /// from the program itself, is acted on before the program goes on.
 pub unsafe fn after_call(ctx: &TaskContext, result: i64) {
     unsafe {
-        let task = &raw const (*(&raw const SCHED)).tasks[CURRENT_TASK_IDX];
+        let task = &raw const (*(&raw const SCHED)).tasks[current_task()];
         if (*task).pending_signals & !(*task).signal_mask != 0 && (*task).state == TaskState::Running {
             yield_with({ let mut c = *ctx; c.set_result(result); c }, TaskState::Ready);
         }
@@ -152,8 +154,8 @@ pub unsafe fn on_fault(ctx: TaskContext, fault: Fault) {
     let signum = fault.signum;
     unsafe {
         let sched = &raw mut SCHED;
-        let task  = &raw mut (*sched).tasks[CURRENT_TASK_IDX];
-        let action = (*sched).tasks[CURRENT_PROC_IDX].signal_actions[signum as usize];
+        let task  = &raw mut (*sched).tasks[current_task()];
+        let action = (*sched).tasks[current_proc()].signal_actions[signum as usize];
         if action.handler <= SIG_IGN || (*task).signal_mask & bit(signum) != 0 { return; }
         (*task).fault = Some(fault);
         (*task).pending_signals |= bit(signum);
@@ -164,7 +166,7 @@ pub unsafe fn on_fault(ctx: TaskContext, fault: Fault) {
 pub unsafe fn set_action(signum: u64, action: Action) -> Result<Action, i64> {
     if signum == 0 || signum as usize >= NSIG { return Err(EINVAL); }
     unsafe {
-        let slot = &raw mut (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX].signal_actions[signum as usize];
+        let slot = &raw mut (*(&raw mut SCHED)).tasks[current_proc()].signal_actions[signum as usize];
         if bit(signum as u8) & UNSTOPPABLE != 0 { return Err(EINVAL); }
         Ok(core::ptr::replace(slot, action))
     }
@@ -191,13 +193,13 @@ unsafe fn put<T: Copy>(ptr: u64, value: T) -> Result<(), i64> {
 pub unsafe fn call(c: &Call) -> Option<i64> {
     let done = |r: Result<(), i64>| Some(r.err().unwrap_or(0));
     unsafe {
-        let task = &raw mut (*(&raw mut SCHED)).tasks[CURRENT_TASK_IDX];
+        let task = &raw mut (*(&raw mut SCHED)).tasks[current_task()];
         match c.call_number() {
             13 => done((|| {
                 let signum = c.arg(0);
                 if signum == 0 || signum as usize >= NSIG || c.arg(3) != 8 { return Err(EINVAL); }
                 let new = if c.arg(1) != 0 { Some(get::<Action>(c.arg(1))?) } else { None };
-                let old = (*(&raw const SCHED)).tasks[CURRENT_PROC_IDX].signal_actions[signum as usize];
+                let old = (*(&raw const SCHED)).tasks[current_proc()].signal_actions[signum as usize];
                 if let Some(new) = new { set_action(signum, new)?; }
                 put(c.arg(2), old)
             })()),
@@ -208,8 +210,8 @@ pub unsafe fn call(c: &Call) -> Option<i64> {
                     yield_with(ctx, TaskState::Ready);
                 }
                 // The frame is damaged.
-                (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX].killed_by = SIGSEGV;
-                CURRENT_SYSCALL_CTX = None;
+                (*(&raw mut SCHED)).tasks[current_proc()].killed_by = SIGSEGV;
+                *syscall_ctx() = None;
                 exit_to_kernel(-(SIGSEGV as i64))
             }
             34 => suspend(&c.ctx, (*task).signal_mask),
@@ -236,7 +238,7 @@ pub unsafe fn call(c: &Call) -> Option<i64> {
                 let [every_s, every_us, first_s, first_us] = if c.arg(1) != 0 { get::<[u64; 4]>(c.arg(1))? } else { [0; 4] };
                 if every_us >= 1_000_000 || first_us >= 1_000_000 { return Err(EINVAL); }
                 let ticks = |s: u64, us: u64| s.saturating_mul(100).saturating_add(us.div_ceil(10_000));
-                let proc = &raw mut (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX];
+                let proc = &raw mut (*(&raw mut SCHED)).tasks[current_proc()];
                 let first = ticks(first_s, first_us);
                 (*proc).alarm_deadline = if first == 0 { 0 } else { crate::kernel::timer::get_ticks().saturating_add(first) };
                 (*proc).alarm_interval = ticks(every_s, every_us);
@@ -250,7 +252,7 @@ pub unsafe fn call(c: &Call) -> Option<i64> {
 /// `struct itimerval` of the process: interval and time left.
 unsafe fn timer() -> [u64; 4] {
     unsafe {
-        let proc = &raw const (*(&raw const SCHED)).tasks[CURRENT_PROC_IDX];
+        let proc = &raw const (*(&raw const SCHED)).tasks[current_proc()];
         let left = match (*proc).alarm_deadline { 0 => 0, t => t.saturating_sub(crate::kernel::timer::get_ticks()).max(1) };
         let every = (*proc).alarm_interval;
         [every / 100, every % 100 * 10_000, left / 100, left % 100 * 10_000]
@@ -260,7 +262,7 @@ unsafe fn timer() -> [u64; 4] {
 /// Block, unblock or set the signals at `new`, and store what was blocked at `old`.
 pub unsafe fn change_mask(how: u64, new: u64, old: u64) -> Result<(), i64> {
     unsafe {
-        let mask = &raw mut (*(&raw mut SCHED)).tasks[CURRENT_TASK_IDX].signal_mask;
+        let mask = &raw mut (*(&raw mut SCHED)).tasks[current_task()].signal_mask;
         let before = *mask;
         if new != 0 {
             let set: u64 = get(new)?;
@@ -279,7 +281,7 @@ pub unsafe fn change_mask(how: u64, new: u64, old: u64) -> Result<(), i64> {
 /// handler does not run.
 unsafe fn timed_wait(c: &Call) -> Result<i64, i64> {
     unsafe {
-        let task = &raw mut (*(&raw mut SCHED)).tasks[CURRENT_TASK_IDX];
+        let task = &raw mut (*(&raw mut SCHED)).tasks[current_task()];
         (*task).awaits = 0;
         if c.arg(3) != 8 { return Err(EINVAL); }
         let set = get::<u64>(c.arg(0))? & !UNSTOPPABLE;
@@ -309,7 +311,7 @@ unsafe fn timed_wait(c: &Call) -> Result<i64, i64> {
 /// Wait for a signal with only `mask` blocked. The call always "fails".
 unsafe fn suspend(c: &TaskContext, mask: u64) -> Option<i64> {
     unsafe {
-        let task = &raw mut (*(&raw mut SCHED)).tasks[CURRENT_TASK_IDX];
+        let task = &raw mut (*(&raw mut SCHED)).tasks[current_task()];
         (*task).saved_signal_mask = (*task).signal_mask;
         (*task).in_sigsuspend = true;
         (*task).signal_mask = mask & !UNSTOPPABLE;

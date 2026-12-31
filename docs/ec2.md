@@ -41,8 +41,8 @@ aws ec2 run-instances --region us-east-1 --image-id ami-... --instance-type t3.m
 ```
 
 - **Type**: one with an Intel or AMD processor on Nitro: `t3`, `t3a`, `m5`, `c6i`, `m7a` and
-  so on. Not Graviton (`t4g`, `m7g`), and nothing older (`t2`). OxideOS uses one core, so
-  larger types only bring memory. 512 MB is enough for a small website.
+  so on. Not Graviton (`t4g`, `m7g`), and nothing older (`t2`). OxideOS uses up to
+  16 cores (tested in QEMU, not yet on EC2). 512 MB is enough for a small website.
 - **Security group**: let in port 22 from your address, and the ports of your containers.
 - **Internet**: the instance needs it on its first boot, to install the SSH server,
   and to get images: a public address, or a NAT gateway.
@@ -105,7 +105,7 @@ started from that gets a new SSH host key and runs its own user data.
   the last two seconds can be lost, unless they waited for the disk, as databases do. Still
   keep backups of a database somewhere else, for example with `pg_dump`. Images made before
   31 December 2026 have no journal.
-- One processor core, one network card, IPv4 only. Further EBS volumes are found, but not mounted.
+- One network card, IPv4 only. Further EBS volumes are found, but not mounted.
 - AVX and AVX2 work, AVX-512 is off. The clock is that of the instance's hardware; there is no NTP.
 - Containers can't reach the metadata service (`169.254.169.254`), as is usual with Docker, so
   programs in them don't get the rights of the instance's IAM role.

@@ -116,6 +116,9 @@ unsafe extern "C" {
     unsafe fn isr45();  // IRQ13
     unsafe fn isr46();  // IRQ14
     unsafe fn isr47();  // IRQ15
+    unsafe fn isr48();  // the timer of a core but the first
+    unsafe fn isr49();  // from another core
+    unsafe fn isr63();  // spurious
     unsafe fn isr128(); // int 0x80 syscall entry
 }
 
@@ -193,6 +196,9 @@ pub fn init() {
                 IDT[i].set_handler(default_isr, kernel_selector, 0x8E);
             }
         }
+        IDT[48].set_handler(isr48, kernel_selector, 0x8E);
+        IDT[49].set_handler(isr49, kernel_selector, 0x8E);
+        IDT[63].set_handler(isr63, kernel_selector, 0x8E);
 
         // Set up IDT descriptor
         let idt_limit = (size_of::<[IdtEntry; 256]>() - 1) as u16;
@@ -209,8 +215,7 @@ pub fn init() {
 
         // Load IDT — use in(reg) to get a full 64-bit address; `sym` produces a
         // R_X86_64_32S relocation which breaks in higher-half kernels.
-        let idt_desc_ptr = core::ptr::addr_of!(IDT_DESCRIPTOR);
-        core::arch::asm!("lidt [{}]", in(reg) idt_desc_ptr, options(nostack, preserves_flags));
+        load();
 
         // Verify IDT was loaded
         let mut readback: [u8; 10] = [0u8; 10]; // 64-bit needs 10 bytes (2 + 8)
@@ -230,4 +235,10 @@ pub fn init() {
 
         SERIAL_PORT.write_str("64-bit IDT loaded successfully\n");
     }
+}
+
+/// Use the table, which is the same for all cores.
+pub unsafe fn load() {
+    let idt_desc_ptr = core::ptr::addr_of!(IDT_DESCRIPTOR);
+    core::arch::asm!("lidt [{}]", in(reg) idt_desc_ptr, options(nostack, preserves_flags));
 }

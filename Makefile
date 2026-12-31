@@ -128,12 +128,14 @@ $(call USER_VARIABLE,DISPLAY_BACKEND,$(if $(filter Darwin,$(UNAME_S)),cocoa,sdl)
 override SCREEN := -display $(DISPLAY_BACKEND) -serial stdio
 endif
 
+# Processor cores of the machine in QEMU.
+$(call USER_VARIABLE,CORES,4)
 # More options for QEMU, for example QEMUFLAGS="-m 4G"
 $(call USER_VARIABLE,QEMUFLAGS,)
 
 .PHONY: run run-arm
 run: root-disk $(FIRMWARE) $(IMAGE_NAME).iso
-	qemu-system-$(KARCH) $(MACHINE) -m 2G $(SCREEN) \
+	qemu-system-$(KARCH) $(MACHINE) -m 2G -smp $(CORES) $(SCREEN) \
 		-cdrom $(IMAGE_NAME).iso -boot d $(DISKS) $(NETWORK) $(SOUND) $(QEMUFLAGS)
 
 # 1024x768 is the largest screen that firmware offers in QEMU.
@@ -313,7 +315,7 @@ $(SERVER_IMAGE): limine/limine kernel
 .PHONY: run-server
 run-server:
 	test -f $(SERVER_IMAGE) || $(MAKE) server
-	qemu-system-x86_64 $(MACHINE) -m 2G -display none -serial mon:stdio \
+	qemu-system-x86_64 $(MACHINE) -m 2G -smp $(CORES) -display none -serial mon:stdio \
 		-drive if=none,file=$(SERVER_IMAGE),format=raw,id=root -device nvme,drive=root,serial=root,bootindex=1 \
 		$(NETWORK) $(QEMUFLAGS)
 

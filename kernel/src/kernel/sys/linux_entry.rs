@@ -8,7 +8,8 @@ use super::syscall_core::{Syscall, SyscallResult};
 use crate::kernel::paging_allocator::user_can_access;
 use crate::kernel::proc::{container, signals, vm};
 use crate::kernel::serial::SERIAL_PORT;
-use crate::kernel::user_mode::{TaskContext, CURRENT_SYSCALL_CTX};
+use crate::kernel::user_mode::TaskContext;
+use crate::kernel::smp::syscall_ctx;
 
 /// A system call, and the registers of the program that makes it.
 pub struct Call {
@@ -42,9 +43,9 @@ pub unsafe fn enter(mut c: Call) -> i64 {
                 (c.number, c.args[1], c.args[2]) = (17 + write, ptr, len);
             }
         }
-        CURRENT_SYSCALL_CTX = Some(c.ctx);
+        *syscall_ctx() = Some(c.ctx);
         let result = dispatch(&c);
-        CURRENT_SYSCALL_CTX = None;
+        *syscall_ctx() = None;
         signals::after_call(&c.ctx, result);
         result
     }
@@ -68,7 +69,7 @@ unsafe fn dispatch(c: &Call) -> i64 {
             }
             1900 => {
                 let text = if b != 0 && user_can_access(b, d) {
-                    core::str::from_utf8(core::slice::from_raw_parts(b as *const u8, d as usize)).ok()
+                    core::str::from_utf8(super::syscall_core::user_bytes(b, d as usize)).ok()
                 } else { None };
                 SyscallResult::ok(text.map_or(-14, |t| container::call(a, t, e)))
             }
@@ -82,9 +83,9 @@ unsafe fn dispatch(c: &Call) -> i64 {
             },
             61 => SyscallResult::ok(super::syscall::linux_wait4(a as i32, b, d)),
             // membarrier(command): make every thread see memory the same way.
-            // With one processor a task switch does that. 0 asks what there
+            // Going through the kernel does that. 0 asks what there
             // is: the global, private and register-private commands.
-            324 => SyscallResult::ok(if a == 0 { 0x19 } else { 0 }),
+            324 => { crate::kernel::smp::barrier(); SyscallResult::ok(if a == 0 { 0x19 } else { 0 }) }
             59 => SyscallResult::err(super::syscall::linux_execve(a, b, d)),
             35 => handle_syscall(NANOSLEEP, a, 0, 0, 0, 0),
             // clock_nanosleep(clock, flags, request, _), relative times only

@@ -100,16 +100,30 @@ impl Entry {
     }
 }
 
+static KERNEL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The table that was in use at boot.
+pub fn kernel_table() -> u64 { KERNEL.load(Ordering::Relaxed) }
+
 /// Prepare the CPU. Limine normally switched NXE on already.
 pub unsafe fn init() {
     use core::arch::x86_64::__cpuid;
-    const IA32_EFER: u32 = 0xC000_0080;
-    const EFER_NXE:  u64 = 1 << 11;
-
+    KERNEL.store(current(), Ordering::Relaxed);
     if __cpuid(0x8000_0000).eax < 0x8000_0001 || __cpuid(0x8000_0001).edx & (1 << 20) == 0 {
         unsafe { SERIAL_PORT.write_str("[paging] NX not supported; pages stay executable\n") };
         return;
     }
+    NX_ENABLED.store(true, Ordering::Relaxed);
+    unsafe {
+        allow_no_execute();
+        SERIAL_PORT.write_str("[paging] EFER.NXE enabled\n");
+    }
+}
+
+/// Let this core know the bit that forbids to execute a page.
+pub unsafe fn allow_no_execute() {
+    const IA32_EFER: u32 = 0xC000_0080;
+    const EFER_NXE:  u64 = 1 << 11;
+    if !NX_ENABLED.load(Ordering::Relaxed) { return; }
     unsafe {
         let (lo, hi): (u32, u32);
         asm!("rdmsr", in("ecx") IA32_EFER, out("eax") lo, out("edx") hi,
@@ -118,8 +132,6 @@ pub unsafe fn init() {
         asm!("wrmsr", in("ecx") IA32_EFER, in("eax") efer as u32, in("edx") (efer >> 32) as u32,
              options(nomem, nostack, preserves_flags));
     }
-    NX_ENABLED.store(true, Ordering::Relaxed);
-    unsafe { SERIAL_PORT.write_str("[paging] EFER.NXE enabled\n") };
 }
 
 /// The table in use for the kernel's addresses. Call it at boot, when the only

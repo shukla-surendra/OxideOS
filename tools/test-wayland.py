@@ -21,7 +21,7 @@ tmp = tempfile.mkdtemp(prefix="wayland")
 log = args.log or os.path.join(tmp, "serial.log")
 open(log, "w").close()
 monitor = os.path.join(tmp, "m")
-guest = subprocess.Popen([args.qemu, "-M", "pc", "-cpu", "max", "-m", "1G", "-display", "none", "-no-reboot",
+guest = subprocess.Popen([args.qemu, "-M", "pc", "-cpu", "max", "-m", "1G", "-smp", os.environ.get("CORES", "4"), "-display", "none", "-no-reboot",
                           "-cdrom", args.iso, "-boot", "d", "-serial", "file:" + log,
                           "-monitor", f"unix:{monitor},server,nowait"])
 failed = []

@@ -139,6 +139,7 @@ pub static mut KERNEL_BINARY_LEN: usize      = 0;
 #[cfg(target_arch = "x86_64")]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn kmain() -> ! {
+    unsafe { kernel::smp::init_first(); }
     // ── Stage 1: Serial console ────────────────────────────────────────────
     unsafe { SERIAL_PORT.init(); }
     unsafe { SERIAL_PORT.write_str("\n=== OXIDEOS 64-BIT KERNEL BOOT ===\n"); }
@@ -158,6 +159,8 @@ unsafe extern "C" fn kmain() -> ! {
     // ── Stage 3: Memory + filesystems ─────────────────────────────────────
     unsafe { boot_init::init_memory_and_fs(&MEMORY_MAP_REQUEST); }
     unsafe { boot_init::test_paging_allocation(); }
+
+    unsafe { kernel::smp::start(); }
 
     // ── Stage 4: Graphics + GUI ────────────────────────────────────────────
     #[cfg(feature = "gui")]
@@ -247,6 +250,7 @@ unsafe fn storage_boot_test() {
 #[cfg(target_arch = "aarch64")]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn kmain() -> ! {
+    unsafe { kernel::smp::init_first(); }
     use kernel::arch::aarch64::exceptions;
 
     // ── Stage 1: Serial console (PL011 via Limine HHDM) ───────────────────
@@ -340,6 +344,8 @@ unsafe extern "C" fn kmain() -> ! {
     if STORAGE_BOOT_TEST {
         unsafe { storage_boot_test(); }
     }
+
+    unsafe { kernel::smp::start(); }
 
     // ── Stage 5: Graphics + GUI desktop ────────────────────────────────────
     #[cfg(feature = "gui")]

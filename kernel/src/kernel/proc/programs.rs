@@ -212,6 +212,10 @@ pub static SIGNALTEST: &[u8] =
 pub static NETTEST: &[u8] =
     include_bytes!("../../../../userspace/bin/nettest.elf");
 
+/// coretest — tests what goes on at the same time on several processor cores.
+pub static CORETEST: &[u8] =
+    include_bytes!("../../../../userspace/bin/coretest.elf");
+
 /// ptytest — tests pseudo-terminals, and the shell in one.
 pub static PTYTEST: &[u8] =
     include_bytes!("../../../../userspace/bin/ptytest.elf");
@@ -341,6 +345,7 @@ pub fn find(name: &str) -> Option<&'static [u8]> {
         "signaltest" => Some(SIGNALTEST),
         "nettest" => Some(NETTEST),
         "ptytest" => Some(PTYTEST),
+        "coretest" => Some(CORETEST),
         "vmtest"     => Some(VMTEST),
         "pkg"        => Some(PKG),
         "oci"        => Some(OCI),
@@ -385,6 +390,7 @@ pub const NAMES: &[&str] = &[
     "signaltest",
     "nettest",
     "ptytest",
+    "coretest",
     "vmtest",
     "pkg",
     "oci",

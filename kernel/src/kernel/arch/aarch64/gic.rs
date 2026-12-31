@@ -39,6 +39,7 @@ const GICD_ICENABLER: u64 = 0x180; // 1 bit per INTID  — clear-enable
 const GICD_ICPENDR: u64 = 0x280; // 1 bit per INTID  — clear-pending
 const GICD_IPRIORITYR: u64 = 0x400; // 1 byte per INTID — priority
 const GICD_ITARGETSR: u64 = 0x800; // 1 byte per INTID — CPU target mask
+const GICD_SGIR: u64 = 0xF00; // send an SGI
 
 // ── CPU interface register offsets ──────────────────────────────────────────
 const GICC_CTLR: u64 = 0x00; // control
@@ -51,6 +52,8 @@ const GICC_EOIR: u64 = 0x10; // end of interrupt
 /// be EOI'd — writing it back to `GICC_EOIR` is a protocol violation.
 pub const INTID_SPURIOUS: u32 = 1023;
 
+/// An SGI from another core, which is to look what there is.
+pub const INTID_MESSAGE: u32 = 0;
 /// EL1 physical timer — PPI 14, so INTID 16 + 14.
 pub const INTID_TIMER: u32 = 30;
 /// PL011 UART0 — SPI 1, so INTID 32 + 1.
@@ -144,6 +147,13 @@ unsafe fn init_v2() {
 
         gicd(GICD_CTLR).write_volatile(1); // distributor on
 
+        init_interface();
+    }
+}
+
+/// The part that each core has: `init` does it for the first one.
+unsafe fn init_interface() {
+    unsafe {
         // CPU interface.  PMR first and deliberately: it resets to 0, which
         // masks *every* priority — leaving it there is the classic "the GIC
         // is fully configured and no interrupt ever fires" bug.  0xFF admits
@@ -154,6 +164,32 @@ unsafe fn init_v2() {
 
         // Make every write above visible before any caller unmasks DAIF.I.
         asm!("dsb sy", "isb", options(nostack, preserves_flags));
+    }
+}
+
+/// On each core but the first: no interrupt is enabled then. Returns what `interrupt`
+/// is to be given for it. `affinity` is its number.
+pub unsafe fn init_core(affinity: u64) -> u64 {
+    if gicv3::is_active() {
+        unsafe { gicv3::init_core(); }
+        return affinity;
+    }
+    unsafe {
+        // The distributor shows each core its own registers for INTIDs 0-31.
+        gicd(GICD_ICENABLER).write_volatile(!0);
+        gicd(GICD_ICPENDR).write_volatile(!0);
+        for i in 0..8 { gicd(GICD_IPRIORITYR + i * 4).write_volatile(DEFAULT_PRIORITY as u32 * 0x0101_0101); }
+        init_interface();
+        gicd(GICD_ITARGETSR).cast::<u8>().read_volatile() as u64
+    }
+}
+
+/// Send a core INTID_MESSAGE.
+pub unsafe fn interrupt(core: u64) {
+    unsafe {
+        asm!("dsb sy", options(nostack, preserves_flags));
+        if gicv3::is_active() { return gicv3::interrupt(core, INTID_MESSAGE); }
+        gicd(GICD_SGIR).write_volatile((core as u32) << 16 | INTID_MESSAGE);
     }
 }
 

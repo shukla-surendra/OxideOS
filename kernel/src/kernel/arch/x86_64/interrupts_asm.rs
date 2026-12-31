@@ -13,6 +13,12 @@ r#"
 
 .globl isr_common_stub
 isr_common_stub:
+    # From a program? Then GS is its own (see cores.rs). On the stack are the
+    # number, the error code, rip and cs.
+    test byte ptr [rsp + 24], 3
+    jz isr_gs_is_ours
+    swapgs
+isr_gs_is_ours:
     # Save all general-purpose registers (64-bit)
     push rax
     push rbx
@@ -66,6 +72,10 @@ isr_common_stub:
     
     # Remove interrupt number and error code from stack
     add rsp, 16
+    test byte ptr [rsp + 8], 3
+    jz isr_leave_gs
+    swapgs
+isr_leave_gs:
     
     # Return from interrupt
     iretq
@@ -361,6 +371,25 @@ isr46:
 isr47:
     push 0
     push 47
+    jmp isr_common_stub
+
+# From the processors' own interrupt controllers
+.globl isr48
+isr48:
+    push 0
+    push 48
+    jmp isr_common_stub
+
+.globl isr49
+isr49:
+    push 0
+    push 49
+    jmp isr_common_stub
+
+.globl isr63
+isr63:
+    push 0
+    push 63
     jmp isr_common_stub
 
 # ============================================================================

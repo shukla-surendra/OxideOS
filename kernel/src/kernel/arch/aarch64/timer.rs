@@ -16,6 +16,8 @@
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use crate::kernel::smp::{self, MAX_CORES};
+
 /// Tick rate shared code assumes (x86 PIT is programmed to the same rate).
 pub const TIMER_HZ: u64 = 100;
 
@@ -104,11 +106,11 @@ fn interval_ticks() -> u64 {
     if frq == 0 { 0 } else { (frq / TIMER_HZ).max(1) }
 }
 
-/// Absolute counter value the next tick is due at.
-static NEXT_DEADLINE: AtomicU64 = AtomicU64::new(0);
+/// Absolute counter value the next tick is due at, on each core.
+static NEXT_DEADLINE: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_CORES];
 
 unsafe fn set_deadline(at: u64) {
-    NEXT_DEADLINE.store(at, Ordering::Relaxed);
+    NEXT_DEADLINE[smp::this().id].store(at, Ordering::Relaxed);
     unsafe {
         asm!(
             "msr cntp_cval_el0, {}",
@@ -142,7 +144,7 @@ pub unsafe fn handle_irq() {
     IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
 
     let interval = interval_ticks();
-    let mut next = NEXT_DEADLINE.load(Ordering::Relaxed).wrapping_add(interval);
+    let mut next = NEXT_DEADLINE[smp::this().id].load(Ordering::Relaxed).wrapping_add(interval);
     let now = counter();
     // If we fell more than a whole period behind (a long handler, or a halted
     // guest under a debugger), resync instead of replaying a backlog of

@@ -27,8 +27,7 @@ and PostgreSQL from their usual images, Bash and Python, and on the desktop even
 oci run -d --restart --name web -p 80:80 nginx:alpine
 ```
 
-> **Before you rely on it:** nobody has reviewed its security yet, and it uses one processor
-> core. Use it for small servers of your own, and keep copies of data that matters.
+> **Before you rely on it:** nobody has reviewed its security yet. Use it for small servers of your own, and keep copies of data that matters.
 
 ## Highlights
 
@@ -176,7 +175,7 @@ built it elsewhere. Needs `qemu-img`, which comes with QEMU.
 **VirtualBox** uses two files of the same folder:
 
 1. **New**: type *Other*, version *Other/Unknown (64-bit)*, and as ISO image `oxide_os.iso`.
-2. **Hardware**: 2048 MB of memory, one processor, EFI off.
+2. **Hardware**: 2048 MB of memory, EFI off. Several processors should work, but were not tried there.
 3. **Hard disk**: *Use an existing virtual hard disk file*, `files.vmdk`.
 4. **Settings → Storage**: both must be on the **IDE** controller.
 5. **Settings → Network → Advanced**: adapter type *Intel PRO/1000 MT Desktop*.
@@ -226,6 +225,7 @@ Working on OxideOS itself? Tests and the rest are in the
 - **Boot**: Limine v9 (BIOS + UEFI), GDT/TSS, IDT, PIC, PIT at 100 Hz
 - **CPU**: `int 0x80` legacy gate + `SYSCALL/SYSRET` fast path, Ring 3
 - **Scheduler**: Preemptive round-robin, up to 1000 programs and threads, per-process CR3
+- **Several processor cores**: programs and threads run on up to 16 at the same time; the kernel itself on one at a time; see [docs/scheduler.md](docs/scheduler.md#several-cores) (test: `coretest`)
 - **Threads**: Linux-compatible `clone` and `futex`, so pthreads from musl work (test: `threadtest`)
 - **Processes**: copy-on-write `fork` / `exec` / `waitpid` / `exit`, ELF64 loader, argv/envp (SysV ABI)
 - **Shared libraries**: position-independent programs, `.so` files and `dlopen`, through musl's own dynamic linker (test: `sharedtest`)
@@ -264,7 +264,7 @@ Editor:       edit (nano-like)
 GUI apps:     terminal filemanager notepad sysmon browser textbrowser
 System:       install (live disk installer), pkg (package installer), oci (containers)
 musl/C:       hello_musl musl_test threadtest sharedtest ipctest
-              disktest signaltest ptytest waylandtest vmtest
+              disktest signaltest ptytest waylandtest vmtest coretest
 Interpreters: lua busybox (embedded), python3 (loaded from /disk at runtime)
 ```
 
@@ -641,7 +641,8 @@ See [docs/plan.md](docs/plan.md) for the full feature roadmap. Key upcoming mile
 - [x] Package installer
 - [x] Wayland display support for Linux programs (drawn by the processor; no OpenGL)
 - [x] Accounts and passwords, on the console and on the desktop
-- [ ] SMP (multi-core)
+- [x] SMP (multi-core): programs on up to 16 cores
+- [ ] The kernel on several cores at the same time
 
 ---
 

@@ -4,7 +4,7 @@
 computer, in a virtual machine or on EC2, logs in, keeps files, uses the network, installs
 programs and runs containers, without reading source code to see what works.
 
-Checked against the code on 31 December 2026. An item counts as done when a user can see
+Checked against the code on 1 January 2027. An item counts as done when a user can see
 it work, not when there is code for it. Everything holds for x86-64 and ARM64, unless it
 says otherwise. Which desktop programs come next is in [software-plan.md](software-plan.md).
 
@@ -53,25 +53,11 @@ from Alpine's packages; OxideOS has to give them what they need. One step at a t
 VS Code comes last, if at all: it is made for glibc and needs most of what Chromium does.
 Its server part, used from a browser on another computer, may be the shorter way.
 
-Building is slow on one core, so the next item helps here too.
-
 **Done when** somebody clones a project from GitHub, changes it in an editor, builds and
 debugs it and pushes the change, for one project each in C, Python, Node.js and Rust; and
 OxideOS builds one of its own programs on itself.
 
-### 4. Use all processor cores
-
-One core does everything. This is the largest item, and what Firefox and busy servers need most:
-
-- find and start the other cores: from the ACPI tables and with the local APIC on x86-64, with PSCI on ARM64
-- data for each core, and a timer interrupt on each
-- locks for the scheduler, files, memory, network and window manager, which now rely on
-  being alone; one lock for the whole kernel is a good first step
-
-**Done when** `nproc` tells the truth, two busy programs take as long as one, and the
-24-hour load test passes on four cores.
-
-### 5. More real computers (x86-64)
+### 4. More real computers (x86-64)
 
 - SATA disks (AHCI) and USB keyboards and mice (xHCI). Both drivers exist for ARM64
   only; they have to move to the shared part. x86-64 has IDE, NVMe and PS/2.
@@ -81,13 +67,23 @@ One core does everything. This is the largest item, and what Firefox and busy se
 **Done when** a laptop made after 2015 starts from a USB drive, and keyboard, touchpad or
 mouse, and disk work.
 
-### 6. Harder to attack
+### 5. Harder to attack
 
 - programs, libraries and stacks at another address each time (ASLR)
 - containers as a boundary: today they separate, but are not a protection against an attacker
 
+### Several cores, what is left
+
+Programs run on all cores ([scheduler.md](scheduler.md#several-cores)). Still to do:
+
+- the load test for 24 hours on four cores
+- tries on EC2, in VMware (whose machines are set to one core until then), and on a computer without the old timer chip (PIT)
+- locks for each part of the kernel in place of the one for all of it, first so that
+  drawing the desktop does not hold up programs
+
 ### Smaller things
 
+- memory of a program that is set to read-only (`mprotect`) can still be written
 - `/proc`: names of mapped files in `maps`, `environ`, and descriptors 0 to 2 of programs in the console
 - System V shared memory
 - letters other than Latin in the desktop's font (Linux programs bring their own)
@@ -99,6 +95,7 @@ mouse, and disk work.
 | What | How it is now |
 |---|---|
 | Log in as yourself | Passwords (SHA-512, `/etc/shadow`), `login`, a login and a lock screen, Settings > Accounts; Alice can't read what is Bob's ([users.md](users.md)) |
+| All processor cores | Programs and threads run on up to 16 cores, on both; `coretest` ([scheduler.md](scheduler.md#several-cores)) |
 | System calls refuse bad addresses | `calltest` makes every call with addresses that are not the program's; the kernel goes on ([users.md](users.md)) |
 | Files survive a restart | `/` is ext2 with a journal, a cache, symbolic and hard links; tested with thousands of simulated power cuts ([filesystem.md](filesystem.md)) |
 | Honest `ps`, `top` and `htop` | `/proc/PID` with state, arguments, memory, processor time, threads and open files, `/proc/stat`, `/proc/loadavg`. A container sees its own programs only |

@@ -7,6 +7,7 @@
 
 use core::arch::asm;
 use crate::kernel::serial::SERIAL_PORT;
+use crate::kernel::smp::MAX_CORES;
 
 pub const KERNEL_CODE_SELECTOR: u16 = 0x08;
 pub const KERNEL_DATA_SELECTOR: u16 = 0x10;
@@ -50,8 +51,9 @@ impl TaskStateSegment {
     }
 }
 
-static mut TSS: TaskStateSegment = TaskStateSegment::new();
-static mut GDT: [u64; GDT_ENTRY_COUNT] = [0; GDT_ENTRY_COUNT];
+// Each core has its own: the TSS names its stack.
+static mut TSS: [TaskStateSegment; MAX_CORES] = [TaskStateSegment::new(); MAX_CORES];
+static mut GDT: [[u64; GDT_ENTRY_COUNT]; MAX_CORES] = [[0; GDT_ENTRY_COUNT]; MAX_CORES];
 static mut PRIVILEGE_STACK: [u8; TSS_STACK_SIZE] = [0; TSS_STACK_SIZE];
 
 const fn segment_descriptor(access: u8, flags: u8) -> u64 {
@@ -95,28 +97,32 @@ unsafe fn load_segments() {
 pub unsafe fn init() {
     let privilege_stack_top =
         core::ptr::addr_of!(PRIVILEGE_STACK) as u64 + TSS_STACK_SIZE as u64;
-    TSS.rsp[0] = privilege_stack_top;
+    init_core(0, privilege_stack_top);
+    SERIAL_PORT.write_str("x86_64 GDT/TSS initialized\n");
+}
 
-    GDT[0] = 0;
-    GDT[1] = segment_descriptor(0x9A, 0xA);
-    GDT[2] = segment_descriptor(0x92, 0xC);
-    GDT[3] = segment_descriptor(0xF2, 0xC);
-    GDT[4] = segment_descriptor(0xFA, 0xA);
+/// Clears GS. `stack_top` is where interrupts of programs begin.
+pub unsafe fn init_core(id: usize, stack_top: u64) {
+    TSS[id].rsp[0] = stack_top;
 
-    let tss_base = core::ptr::addr_of!(TSS) as u64;
+    let gdt = &mut *(&raw mut GDT[id]);
+    gdt[1] = segment_descriptor(0x9A, 0xA);
+    gdt[2] = segment_descriptor(0x92, 0xC);
+    gdt[3] = segment_descriptor(0xF2, 0xC);
+    gdt[4] = segment_descriptor(0xFA, 0xA);
+
+    let tss_base = &raw const TSS[id] as u64;
     let tss_limit = (core::mem::size_of::<TaskStateSegment>() - 1) as u32;
     let (tss_low, tss_high) = tss_descriptors(tss_base, tss_limit);
-    GDT[5] = tss_low;
-    GDT[6] = tss_high;
+    gdt[5] = tss_low;
+    gdt[6] = tss_high;
 
     let gdtr = DescriptorTablePointer {
         limit: (core::mem::size_of::<[u64; GDT_ENTRY_COUNT]>() - 1) as u16,
-        base: core::ptr::addr_of!(GDT) as u64,
+        base: gdt.as_ptr() as u64,
     };
 
     asm!("lgdt [{}]", in(reg) &gdtr, options(readonly, nostack, preserves_flags));
     load_segments();
     asm!("ltr {0:x}", in(reg) TSS_SELECTOR, options(nostack, preserves_flags));
-
-    SERIAL_PORT.write_str("x86_64 GDT/TSS initialized\n");
 }

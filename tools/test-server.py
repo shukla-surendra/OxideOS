@@ -69,7 +69,7 @@ class Machine:
         self.monitor = os.path.join(work, "monitor")
         self.out = open(self.log, "ab")
         self.proc = subprocess.Popen(
-            [args.qemu, "-M", "pc", "-cpu", "max", "-m", "2G", "-display", "none", "-serial", "stdio", "-no-reboot",
+            [args.qemu, "-M", "pc", "-cpu", "max", "-m", "2G", "-smp", os.environ.get("CORES", "4"), "-display", "none", "-serial", "stdio", "-no-reboot",
              "-monitor", "unix:%s,server,nowait" % self.monitor, "-drive", "if=none,id=root,format=qcow2,file=" + disk,
              "-device", "nvme,drive=root,serial=root,bootindex=1", "-netdev", net, "-device", "e1000,netdev=net0"] + firmware,
             stdin=subprocess.PIPE, stdout=self.out, stderr=self.out)

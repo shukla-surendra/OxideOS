@@ -37,15 +37,17 @@ const AT_EMPTY_PATH:       u64 = 0x1000;
 
 /// The permissions a file gets that the calling process makes with `mode`.
 fn masked(mode: u32) -> u16 {
-    use crate::kernel::scheduler::{CURRENT_PROC_IDX, SCHED};
-    let umask = unsafe { (*(&raw const SCHED)).tasks[CURRENT_PROC_IDX].umask };
+    use crate::kernel::scheduler::SCHED;
+    use crate::kernel::smp::current_proc;
+    let umask = unsafe { (*(&raw const SCHED)).tasks[current_proc()].umask };
     (mode & !umask & 0o7777) as u16
 }
 
 /// umask: set the mask, and return the one before.
 fn set_umask(mask: u32) -> i64 {
-    use crate::kernel::scheduler::{CURRENT_PROC_IDX, SCHED};
-    let task = unsafe { &mut (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX] };
+    use crate::kernel::scheduler::SCHED;
+    use crate::kernel::smp::current_proc;
+    let task = unsafe { &mut (*(&raw mut SCHED)).tasks[current_proc()] };
     core::mem::replace(&mut task.umask, mask & 0o777) as i64
 }
 
@@ -407,11 +409,12 @@ fn open_terminal(path: &[u8]) -> Option<(usize, bool)> {
 }
 
 pub fn read_link(from: Dir, path: &[u8], out: u64, size: u64) -> i64 {
-    use crate::kernel::scheduler::{CURRENT_PROC_IDX, SCHED};
+    use crate::kernel::scheduler::SCHED;
+    use crate::kernel::smp::current_proc;
     let target = if path == b"/proc/self/exe" {
         // Tells a program where it is. The dynamic linker needs that to find
         // libraries in the same directory.
-        crate::kernel::proc::container::seen(unsafe { (*(&raw const SCHED)).tasks[CURRENT_PROC_IDX].exe() })
+        crate::kernel::proc::container::seen(unsafe { (*(&raw const SCHED)).tasks[current_proc()].exe() })
     } else if let Some((n, master)) = open_terminal(path) {
         // This is how `ttyname` finds the name.
         if master { b"/dev/ptmx".to_vec() } else { alloc::format!("/dev/pts/{n}").into_bytes() }

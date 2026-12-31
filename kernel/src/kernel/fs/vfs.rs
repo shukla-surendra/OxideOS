@@ -112,8 +112,9 @@ pub fn resolve<'a>(path: &'a str) -> Resolved<'a> {
 /// start at the current task's working directory. Trailing NULs, left by the
 /// C-string ABI, are dropped.
 pub fn locate(path: &str, last: bool) -> Result<String, i64> {
-    use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
-    let task = unsafe { &(*(&raw const SCHED)).tasks[CURRENT_PROC_IDX] };
+    use crate::kernel::scheduler::SCHED;
+    use crate::kernel::smp::current_proc;
+    let task = unsafe { &(*(&raw const SCHED)).tasks[current_proc()] };
     locate_from(core::str::from_utf8(&task.cwd[..task.cwd_len]).unwrap_or("/"), path, last)
 }
 
@@ -180,9 +181,10 @@ fn in_memory(path: &str) -> Option<&'static mut crate::kernel::fs::ramfs::INode>
 }
 
 unsafe fn open(path: &str, flags: u32) -> i64 {
-    use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
+    use crate::kernel::scheduler::SCHED;
+    use crate::kernel::smp::current_proc;
     let sched = &raw mut SCHED;
-    let idx   = CURRENT_PROC_IDX;
+    let idx   = current_proc();
     let fdt   = &raw mut (*sched).tasks[idx].fd_table;
 
     match resolve(path) {
@@ -423,7 +425,8 @@ unsafe fn mkdir(path: &str) -> i64 {
 // ── vfs_chdir ─────────────────────────────────────────────────────────────
 
 pub unsafe fn vfs_chdir(path: &str) -> i64 {
-    use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX, CWD_MAX};
+    use crate::kernel::scheduler::{SCHED, CWD_MAX};
+    use crate::kernel::smp::current_proc;
 
     let exists = match resolve(path) {
         Resolved::Fat16 { fat_path } => {
@@ -465,7 +468,7 @@ pub unsafe fn vfs_chdir(path: &str) -> i64 {
 
     unsafe {
         let sched = &raw mut SCHED;
-        let idx   = CURRENT_PROC_IDX;
+        let idx   = current_proc();
         let task  = &raw mut (*sched).tasks[idx];
         core::ptr::copy_nonoverlapping(path.as_ptr(), (*task).cwd.as_mut_ptr(), path.len());
         (*task).cwd_len = path.len();

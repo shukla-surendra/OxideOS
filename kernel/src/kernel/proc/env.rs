@@ -6,7 +6,8 @@ extern crate alloc;
 use alloc::{format, string::String, vec::Vec};
 
 use super::accounts::Account;
-use crate::kernel::scheduler::{CURRENT_PROC_IDX, SCHED};
+use crate::kernel::scheduler::SCHED;
+use crate::kernel::smp::current_proc;
 
 /// What a process may keep.
 const MAX: usize = 64 * 1024;
@@ -23,7 +24,7 @@ pub fn defaults(who: &Account) -> Vec<u8> {
 
 pub fn list(env: &[u8]) -> Vec<&[u8]> { env.split(|&b| b == 0).filter(|s| !s.is_empty()).collect() }
 
-pub fn mine() -> &'static mut Vec<u8> { unsafe { &mut (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX].env } }
+pub fn mine() -> &'static mut Vec<u8> { unsafe { &mut (*(&raw mut SCHED)).tasks[current_proc()].env } }
 
 fn is(entry: &[u8], key: &[u8]) -> bool { entry.strip_prefix(key).is_some_and(|rest| rest.first() == Some(&b'=')) }
 

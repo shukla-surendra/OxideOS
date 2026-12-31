@@ -4,7 +4,8 @@
 
 use super::linux::{bytes, put};
 use crate::kernel::fs::EINVAL;
-use crate::kernel::scheduler::{CURRENT_TASK_IDX, SCHED};
+use crate::kernel::scheduler::SCHED;
+use crate::kernel::smp::{self, current_task};
 use crate::kernel::proc::{container, ids};
 use super::linux_entry::Call;
 
@@ -54,12 +55,12 @@ pub unsafe fn call(c: &Call) -> Option<i64> {
         // sched_get_priority_max and _min; real-time policies have a range
         146 => if matches!(a, 1 | 2) { 99 } else { 0 },
         147 => if matches!(a, 1 | 2) { 1 } else { 0 },
-        // sched_setaffinity, sched_getaffinity: the first processor
+        // sched_setaffinity, sched_getaffinity: all processors
         203 => 0,
         204 if b < 8 || b % 8 != 0 => EINVAL,
-        204 => put(d, 1u64).err().unwrap_or(8),
+        204 => put(d, (1u64 << smp::count()) - 1).err().unwrap_or(8),
         // getcpu
-        309 => store([a, b].into_iter().filter(|&p| p != 0).try_for_each(|p| put(p, 0u32))),
+        309 => store([a, b].into_iter().zip([smp::this().id as u32, 0]).try_for_each(|(p, n)| if p == 0 { Ok(()) } else { put(p, n) })),
         _ => return None,
     } })
 }
@@ -67,7 +68,7 @@ pub unsafe fn call(c: &Call) -> Option<i64> {
 /// `prctl`.
 unsafe fn control(option: u64, arg: u64) -> i64 {
     unsafe {
-        let task = &raw mut (*(&raw mut SCHED)).tasks[CURRENT_TASK_IDX];
+        let task = &raw mut (*(&raw mut SCHED)).tasks[current_task()];
         match option {
             // Signal when the parent ends (not sent), dumpable, timer slack,
             // no new privileges, may be traced by

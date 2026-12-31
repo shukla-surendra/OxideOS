@@ -1004,9 +1004,15 @@ pub fn validate_user_range(ptr_addr: u64, len: u64) -> Result<(), i64> {
     Ok(())
 }
 
-/// Bytes that `validate_user_range` allows. If there are none, the address can be
-/// anything, also null, which Rust's slices must not have.
+/// A copy of the bytes, for whatever is looked at: a path, a name.
 pub(super) unsafe fn user_bytes(ptr: u64, len: usize) -> &'static [u8] {
+    crate::kernel::smp::keep(unsafe { user_data(ptr, len) })
+}
+
+/// Bytes that `validate_user_range` allows, which are only passed on: another thread may
+/// change them meanwhile. If there are none, the address can be anything, also null,
+/// which Rust's slices must not have.
+pub(super) unsafe fn user_data(ptr: u64, len: usize) -> &'static [u8] {
     if len == 0 { return &[]; }
     unsafe { slice::from_raw_parts(ptr as *const u8, len) }
 }
@@ -1563,7 +1569,7 @@ unsafe fn sys_write<R: SyscallRuntime>(
     if let Err(code) = validate_user_range(buf_ptr, count) {
         return SyscallResult::err(code);
     }
-    let buf = unsafe { user_bytes(buf_ptr, count as usize) };
+    let buf = unsafe { user_data(buf_ptr, count as usize) };
     if fd == 1 || fd == 2 {
         // Try FD-table first (supports dup2-redirected stdout/stderr to a pipe).
         // write_fd returns fs::EBADF (-9) when fd=1/2 has no FdTable entry.
@@ -1816,7 +1822,7 @@ unsafe fn sys_msgsnd<R: SyscallRuntime>(
     runtime: &mut R, id: u32, type_id: u32, data_ptr: u64, data_len: u64,
 ) -> SyscallResult {
     if let Err(e) = validate_user_range(data_ptr, data_len) { return SyscallResult::err(e); }
-    let data = unsafe { user_bytes(data_ptr, data_len as usize) };
+    let data = unsafe { user_data(data_ptr, data_len as usize) };
     let r = runtime.msgsnd(id, type_id, data);
     if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
 }

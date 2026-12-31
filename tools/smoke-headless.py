@@ -104,10 +104,14 @@ class Serial:
         self.log.close()
 
 
+# How many processor cores the machine has, for all tests that start one.
+CORES = os.environ.get("CORES", "4")
+
+
 def qemu_cmd(args):
     cmd = [
         args.qemu,
-        "-M", "pc", "-cpu", "max", "-m", "2G",
+        "-M", "pc", "-cpu", "max", "-m", "2G", "-smp", CORES,
         "-serial", "stdio", "-display", "none", "-no-reboot",
         "-cdrom", args.iso, "-boot", "d",
         # Pin the NIC so the DHCP check below tests a known driver.
@@ -230,6 +234,10 @@ def run(args):
         s.send(b"threadtest\r")
         s.expect(b"threadtest: ALL OK", 60, "threadtest to pass")
         s.expect(PROMPT, 10, "prompt after threadtest")
+        step("several cores: coretest passes")
+        s.send(b"coretest\r")
+        s.expect(b"coretest: ALL OK", 60, "coretest to pass")
+        s.expect(PROMPT, 10, "prompt after coretest")
         s.send(b"threadtest spin\r")
         s.expect(b"threadtest spin", 10, "the shell echoing the command")
         time.sleep(1)

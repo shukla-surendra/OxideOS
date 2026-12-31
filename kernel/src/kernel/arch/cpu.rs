@@ -76,22 +76,10 @@ pub fn irq_restore(was_enabled: bool) {
 
 /// Sleep the CPU until the next interrupt.
 ///
-/// `hlt` on x86, `wfi` on aarch64. If the aarch64 timer interrupt never arrived
+/// Other cores may use the kernel in that time. If the aarch64 timer interrupt never arrived
 /// at boot (an interrupt controller we can't drive), nothing would end a `wfi`,
 /// so it spins until the next tick instead (docs/arm/05-gic-timer-psci.md).
-#[inline(always)]
-pub fn wait_for_interrupt() {
-    unsafe {
-        #[cfg(target_arch = "x86_64")]
-        asm!("hlt", options(nostack, nomem, preserves_flags));
-        #[cfg(target_arch = "aarch64")]
-        if super::aarch64::timer::irqs_arrive() {
-            asm!("wfi", options(nostack, nomem, preserves_flags));
-        } else {
-            super::aarch64::timer::spin_until_next_tick();
-        }
-    }
-}
+pub fn wait_for_interrupt() { crate::kernel::smp::rest() }
 
 /// Politeness hint inside a busy-wait loop (x86 `pause`, ARM `yield`).
 #[inline(always)]
@@ -129,10 +117,15 @@ pub fn cycles() -> u64 {
 }
 
 /// Mask interrupts and halt forever.  Terminal state for panics and
-/// unrecoverable errors.
+/// unrecoverable errors. The other cores stop at the kernel's lock, which stays taken.
 pub fn halt_forever() -> ! {
     irq_disable();
     loop {
-        wait_for_interrupt();
+        unsafe {
+            #[cfg(target_arch = "x86_64")]
+            asm!("hlt", options(nostack, nomem, preserves_flags));
+            #[cfg(target_arch = "aarch64")]
+            asm!("wfi", options(nostack, nomem, preserves_flags));
+        }
     }
 }

@@ -52,6 +52,7 @@ Files can be made by name, too: `make oxide_os-x86_64.iso`, `make oxide_os-aarch
 |--------------------|-----|
 | Kernel logic, syscalls, shell | `make run GUI=0`: a shell in the terminal, quick to start |
 | Desktop, windows, mouse | `make run` |
+| On fewer or more processor cores than 4 | `make run CORES=1`; the tests take it as `CORES=1 python3 tools/...` |
 | With other QEMU options | `make run QEMUFLAGS="-m 4G"` |
 | Installer (`/bin/install`) | See [Testing the Installer](#testing-the-installer) below |
 

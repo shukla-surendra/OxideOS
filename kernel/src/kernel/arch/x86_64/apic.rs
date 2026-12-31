@@ -6,7 +6,7 @@
 //! the processor's timer takes over, with the same vector.
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use super::acpi;
 use crate::kernel::arch::cpu;
@@ -19,8 +19,10 @@ const ENABLED: u64 = 1 << 11;
 const X2APIC: u64 = 1 << 10;
 
 // Registers, as offsets in memory. In x2APIC mode they are MSRs instead.
+const ID: usize = 0x20;
 const EOI: usize = 0xB0;
 const SPURIOUS: usize = 0xF0;
+const COMMAND: usize = 0x300;
 const LVT_TIMER: usize = 0x320;
 const LVT_LINT0: usize = 0x350;
 const INITIAL: usize = 0x380;
@@ -28,6 +30,10 @@ const CURRENT: usize = 0x390;
 const DIVIDE: usize = 0x3E0;
 
 const TIMER_VECTOR: u32 = 32;
+/// Of the cores but the first, whose tick is the kernel's clock; and from core to core.
+const CORE_TIMER_VECTOR: u32 = 48;
+const MESSAGE_VECTOR: u32 = 49;
+const SPURIOUS_VECTOR: u32 = 63;
 const PERIODIC: u32 = 1 << 17;
 const MASKED: u32 = 1 << 16;
 /// The vector comes from the PIC.
@@ -86,16 +92,22 @@ pub unsafe fn ensure_timer() {
     }
 }
 
+/// Switch this core's controller on, and say where its registers are.
+unsafe fn find() -> Option<usize> {
+    unsafe {
+        let base = read_msr(BASE_MSR);
+        write_msr(BASE_MSR, base | ENABLED);
+        if base & X2APIC != 0 { return Some(BY_MSR); }
+        map_mmio(base & 0xF_FFFF_F000, 4096).inspect_err(|why| SERIAL_PORT.write_str(why)).ok()
+    }
+}
+
 unsafe fn find_timer() {
     unsafe {
         if ticks_come() { return; }
         SERIAL_PORT.write_str("[timer] the PIT's interrupt does not arrive\n");
-        let base = read_msr(BASE_MSR);
-        write_msr(BASE_MSR, base | ENABLED);
-        let regs = if base & X2APIC != 0 { BY_MSR } else {
-            match map_mmio(base & 0xF_FFFF_F000, 4096) { Ok(at) => at, Err(why) => { SERIAL_PORT.write_str(why); return } }
-        };
-        set(regs, SPURIOUS, 1 << 8 | 47);
+        let Some(regs) = find() else { return };
+        set(regs, SPURIOUS, 1 << 8 | SPURIOUS_VECTOR);
         // Perhaps only the way from the PIC was closed.
         set(regs, LVT_LINT0, FROM_PIC);
         if ticks_come() { SERIAL_PORT.write_str("[timer] ✓ it does now\n"); return; }
@@ -107,9 +119,84 @@ unsafe fn find_timer() {
         set(regs, INITIAL, !0);
         if !acpi::wait_ms(50) { SERIAL_PORT.write_str("[timer] ✗ and there is no clock to set another by\n"); return; }
         let per_tick = (!0 - get(regs, CURRENT)) / 5;
+        PER_TICK.store(per_tick.max(1), Ordering::Relaxed);
         REGS.store(regs, Ordering::Relaxed);
         set(regs, LVT_TIMER, PERIODIC | TIMER_VECTOR);
         set(regs, INITIAL, per_tick.max(1));
         SERIAL_PORT.write_str(if ticks_come() { "[timer] ✓ using the processor's timer\n" } else { "[timer] ✗ no timer works\n" });
+    }
+}
+
+// ── Several cores ───────────────────────────────────────────────────────────
+
+/// Like `REGS`, once cores send each other interrupts. The address is the same for all,
+/// and each finds its own registers there.
+static CORES: AtomicUsize = AtomicUsize::new(0);
+/// How far the timer counts in a tick.
+static PER_TICK: AtomicU32 = AtomicU32::new(0);
+
+/// On the first core, before the others are started. False if it can't be done.
+pub unsafe fn prepare() -> bool {
+    unsafe {
+        let Some(regs) = find() else { return false };
+        if REGS.load(Ordering::Relaxed) == 0 {
+            // The kernel's timer is the PIC's, which must still get through.
+            set(regs, LVT_LINT0, FROM_PIC);
+            set(regs, DIVIDE, 0b0011);
+            set(regs, LVT_TIMER, MASKED);
+            set(regs, SPURIOUS, 1 << 8 | SPURIOUS_VECTOR);
+            set(regs, LVT_LINT0, FROM_PIC); // off, it does not remember this
+            if !ticks_come() { return false; }
+            set(regs, INITIAL, !0);
+            if !acpi::wait_ms(50) {
+                let begun = timer::get_ticks();
+                while timer::get_ticks() < begun + 5 { cpu::spin_hint(); }
+            }
+            PER_TICK.store(((!0 - get(regs, CURRENT)) / 5).max(1), Ordering::Relaxed);
+            set(regs, INITIAL, 0);
+        }
+        CORES.store(regs, Ordering::Relaxed);
+        true
+    }
+}
+
+/// The number of this core, after `prepare`.
+pub fn id() -> u32 {
+    let regs = CORES.load(Ordering::Relaxed);
+    let id = unsafe { get(regs, ID) };
+    if regs == BY_MSR { id } else { id >> 24 }
+}
+
+/// On each of the others.
+pub unsafe fn init_core() {
+    unsafe {
+        let regs = CORES.load(Ordering::Relaxed);
+        write_msr(BASE_MSR, read_msr(BASE_MSR) | ENABLED | if regs == BY_MSR { X2APIC } else { 0 });
+        set(regs, SPURIOUS, 1 << 8 | SPURIOUS_VECTOR);
+        set(regs, LVT_LINT0, MASKED);
+        set(regs, DIVIDE, 0b0011);
+        set(regs, LVT_TIMER, PERIODIC | CORE_TIMER_VECTOR);
+        set(regs, INITIAL, PER_TICK.load(Ordering::Relaxed));
+    }
+}
+
+/// An interrupt that came through here is dealt with.
+pub fn end_of_interrupt() { unsafe { set(CORES.load(Ordering::Relaxed), EOI, 0) } }
+
+/// Send another core an interrupt, which only makes it look what there is.
+pub unsafe fn interrupt(core: u32) {
+    const ASSERT: u32 = 1 << 14;
+    const BUSY: u32 = 1 << 12;
+    let regs = CORES.load(Ordering::Relaxed);
+    unsafe {
+        if regs == BY_MSR {
+            asm!("mfence", "lfence", options(nostack, preserves_flags));
+            return write_msr(0x830, (core as u64) << 32 | (ASSERT | MESSAGE_VECTOR) as u64);
+        }
+        let on = cpu::irq_save();
+        while get(regs, COMMAND) & BUSY != 0 { cpu::spin_hint(); }
+        set(regs, COMMAND + 0x10, core << 24);
+        set(regs, COMMAND, ASSERT | MESSAGE_VECTOR);
+        cpu::irq_restore(on);
     }
 }

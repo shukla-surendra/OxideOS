@@ -12,12 +12,12 @@ remapping IRQ0–15 to vectors 32–47, rather than the Local/IO APIC.
 
 - The PIC is simpler to program correctly (a handful of I/O-port writes vs.
   parsing ACPI's MADT table to discover LAPIC/IOAPIC addresses) and is
-  sufficient for a single-core kernel.
+  sufficient for the devices, whose interrupts all go to the first core.
 - The real cost is architectural, not implementation effort: PIC is
   inherently single-CPU-target — there's no way to route an interrupt to a
-  specific core. Moving to SMP (Phase 17 in `docs/plan.md`) requires
-  switching to APIC first; this is a known, deliberate piece of debt taken
-  on to get interrupts working at all before tackling multi-core.
+  specific core. The other cores therefore use their local APIC
+  (`arch/x86_64/apic.rs`): for a timer of their own, and to interrupt
+  each other. There is no IO APIC driver.
 
 ## Dual syscall ABI: `int 0x80` *and* `SYSCALL`/`SYSRET`
 
@@ -50,18 +50,10 @@ fault-isolation stack.
   the BSOD crash-dump cleanly. Wiring `IST[0]` for the double-fault handler
   is cheap and is the most likely first thing to add here.
 
-## No locks — interrupts-disabled is the concurrency model
+## One lock for the whole kernel
 
-There are no spinlocks anywhere in the scheduler or interrupt path. Shared
-kernel state is protected by disabling interrupts (`cli`) around the
-critical section, which is sufficient *only* because the kernel is
-single-core with cooperative-ish preemption (a task can't be interrupted by
-another core, only by an IRQ on the same core, and IRQs are masked during
-the section).
-
-- This is the single biggest reason SMP is a separate, later phase rather
-  than an incremental add-on: every "protect with `cli`" pattern in the
-  current codebase becomes a real data race the moment a second core can
-  run kernel code concurrently. Adding SMP means auditing and replacing
-  every one of these sections with actual locks, not just starting
-  additional cores.
+One lock surrounds the whole kernel (`kernel/smp.rs`). Every system call,
+interrupt and fault takes it first, with interrupts masked, and it is given
+back when a program goes on or the core has nothing to do. Inside, masking
+interrupts (`cli`) is enough to protect shared state, as on a single core.
+See [scheduler.md](scheduler.md#several-cores).

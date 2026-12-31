@@ -15,7 +15,8 @@ use alloc::vec::Vec;
 
 use super::ramfs::{FdBackend, FdEntry, RAMFS};
 use crate::kernel::kobj;
-use crate::kernel::scheduler::{self, Pid, TaskState, CURRENT_PROC_IDX, CURRENT_TASK_IDX, SCHED};
+use crate::kernel::scheduler::{self, Pid, TaskState, SCHED};
+use crate::kernel::smp::{current_proc, current_task};
 use crate::kernel::{ext2, vfs};
 
 /// The last byte a lock can cover, which also stands for "to the end, however long
@@ -186,7 +187,7 @@ pub const SET_AND_WAIT: u64 = 7;
 pub fn may_wait_for(holder: Owner, call: u64) -> bool {
     let waits = unsafe { &mut *(&raw mut WAITS) };
     let tasks = unsafe { &(*(&raw const SCHED)).tasks };
-    let (me, task) = unsafe { (CURRENT_PROC_IDX, CURRENT_TASK_IDX) };
+    let (me, task) = unsafe { (current_proc(), current_task()) };
     waits.retain(|w| {
         let t = &tasks[w.task];
         w.task != task && matches!(t.state, TaskState::Event(_)) && t.ctx.call_number() == w.call && t.ctx.arg(1) == SET_AND_WAIT

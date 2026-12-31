@@ -20,6 +20,11 @@ pub struct FpuState([u8; 512 + 64 + 256]);
 const PARTS: u32 = 0b111;
 static AVX: AtomicBool = AtomicBool::new(false);
 
+/// The kernel must not execute what belongs to a program (SMEP).
+pub unsafe fn keep_kernel_out() {
+    unsafe { asm!("mov {r}, cr4", "or {r}, {smep}", "mov cr4, {r}", r = out(reg) _, smep = const 1 << 20, options(nomem, nostack)); }
+}
+
 /// Let programs use SSE, and AVX if there is any.
 pub unsafe fn init() {
     const OSFXSR: u64 = 1 << 9;

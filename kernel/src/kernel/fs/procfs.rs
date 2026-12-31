@@ -10,7 +10,8 @@ use alloc::{format, string::String, vec::Vec};
 use core::fmt::Write;
 
 use crate::kernel::proc::{container, ids, limits, mmap::Backing};
-use crate::kernel::scheduler::{self, Pid, Task, TaskState, CURRENT_PROC_IDX, NSIG, SCHED};
+use crate::kernel::scheduler::{self, Pid, Task, TaskState, NSIG, SCHED};
+use crate::kernel::smp::{self, current_proc};
 use crate::kernel::fs::ramfs::FdBackend;
 
 // ── tiny write-to-vec helpers ─────────────────────────────────────────────────
@@ -41,16 +42,7 @@ pub fn populate() {
         crate::version::PROC_VERSION.as_bytes(),
     );
 
-    // /proc/cpuinfo — static (single CPU)
-    let _ = fs.write_file(
-        "/proc/cpuinfo",
-        if cfg!(target_arch = "aarch64") {
-            &b"processor\t: 0\nmodel name\t: OxideOS Virtual CPU @ 100Hz\narch\t\t: aarch64\n"[..]
-        } else {
-            b"processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\n\
-model name\t: OxideOS Virtual CPU @ 100Hz\narch\t\t: x86_64\n"
-        },
-    );
+    let _ = fs.write_file("/proc/cpuinfo", cpuinfo().as_bytes());
 
     let _ = fs.create_dir("/proc/net");
     let _ = fs.write_file("/proc/net/pnp", b"\n");
@@ -67,12 +59,21 @@ model name\t: OxideOS Virtual CPU @ 100Hz\narch\t\t: x86_64\n"
     let _ = fs.write_file("/proc/sys/kernel/overflowgid", b"65534\n");
 }
 
+fn cpuinfo() -> String {
+    (0..smp::count()).map(|i| if cfg!(target_arch = "aarch64") {
+        format!("processor\t: {i}\nmodel name\t: OxideOS Virtual CPU @ 100Hz\narch\t\t: aarch64\n\n")
+    } else {
+        format!("processor\t: {i}\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel name\t: OxideOS Virtual CPU @ 100Hz\narch\t\t: x86_64\n\n")
+    }).collect()
+}
+
 // ── refresh (called on every vfs_open for /proc/* dynamic files) ─────────────
 
 pub fn refresh(path: &str) {
     match path {
         "/proc/uptime"  => refresh_uptime(),
         "/proc/meminfo" => refresh_meminfo(),
+        "/proc/cpuinfo" => write_proc_file(path, cpuinfo().as_bytes()),
         "/proc/net/pnp" => refresh_name_server(),
         "/proc/net/hosts" => write_proc_file(path, crate::kernel::proc::container::hosts().as_bytes()),
         _ => {}
@@ -89,7 +90,7 @@ fn refresh_name_server() {
 fn refresh_uptime() {
     let ticks  = unsafe { crate::kernel::timer::get_ticks() };
     let secs   = ticks / 100;
-    let idle   = ticks - busy(ticks);
+    let idle   = busy(ticks).map(|b| ticks - b).sum::<u64>();
     write_proc_file("/proc/uptime", format!("{secs}.{:02} {}.{:02}\n", ticks % 100, idle / 100, idle % 100).as_bytes());
 }
 
@@ -146,7 +147,7 @@ pub fn node(path: &str) -> Option<Node> {
         "stat" => return Some(Node::File(system_stat())),
         "loadavg" => return Some(Node::File(load())),
         "mounts" => return Some(Node::File(mounts())),
-        "self" => unsafe { CURRENT_PROC_IDX },
+        "self" => unsafe { current_proc() },
         pid => { let pid = pid.parse::<Pid>().ok()?; processes().find(|&i| task(i).pid == pid)? }
     };
     let t = task(slot);
@@ -204,7 +205,7 @@ pub fn made_names() -> Vec<u8> {
 /// The user and group of the process that `path` tells of.
 pub fn owner(path: &str) -> Option<(u32, u32)> {
     let slot = match path.strip_prefix("/proc/")?.split('/').next()? {
-        "self" => unsafe { CURRENT_PROC_IDX },
+        "self" => unsafe { current_proc() },
         "stat" | "loadavg" | "mounts" => return Some((0, 0)),
         pid => { let pid = pid.parse::<Pid>().ok()?; processes().find(|&i| task(i).pid == pid)? }
     };
@@ -357,12 +358,12 @@ fn load() -> String {
     for l in unsafe { LOAD } { let _ = write!(s, "{}.{:02} ", l / 2048, l % 2048 * 100 / 2048); }
     let all = processes().count();
     let running = processes().filter(|&i| state(i).0 == 'R').count();
-    let _ = writeln!(s, "{running}/{all} {}", task(unsafe { CURRENT_PROC_IDX }).pid);
+    let _ = writeln!(s, "{running}/{all} {}", task(unsafe { current_proc() }).pid);
     s
 }
 
-/// How many of the `ticks` since the start programs were running.
-fn busy(ticks: u64) -> u64 { in_ticks(unsafe { scheduler::BUSY_CYCLES }).min(ticks) }
+/// How many of the `ticks` since the start programs were running, on each core.
+fn busy(ticks: u64) -> impl Iterator<Item = u64> { smp::cycles().map(move |c| in_ticks(c).min(ticks)) }
 
 /// What is mounted where. A container sees its own folders, not where they really are.
 fn mounts() -> String {
@@ -380,9 +381,14 @@ fn mounts() -> String {
 
 fn system_stat() -> String {
     let ticks = unsafe { crate::kernel::timer::get_ticks() };
-    let busy = busy(ticks);
-    let idle = ticks - busy;
+    let mut lines = String::new();
+    let mut total = (0, 0);
+    for (i, busy) in busy(ticks).enumerate() {
+        let idle = ticks - busy;
+        total = (total.0 + busy, total.1 + idle);
+        let _ = writeln!(lines, "cpu{i} {busy} 0 0 {idle} 0 0 0 0 0 0");
+    }
     let began = (crate::kernel::ext2::current_time() as u64).saturating_sub(ticks / 100);
     let running = processes().filter(|&i| state(i).0 == 'R').count();
-    format!("cpu  {busy} 0 0 {idle} 0 0 0 0 0 0\ncpu0 {busy} 0 0 {idle} 0 0 0 0 0 0\nintr 0\nctxt 0\nbtime {began}\nprocesses {}\nprocs_running {running}\nprocs_blocked 0\n", processes().count())
+    format!("cpu  {} 0 0 {} 0 0 0 0 0 0\n{lines}intr 0\nctxt 0\nbtime {began}\nprocesses {}\nprocs_running {running}\nprocs_blocked 0\n", total.0, total.1, processes().count())
 }

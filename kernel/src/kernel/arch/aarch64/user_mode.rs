@@ -6,7 +6,6 @@
 //! kernel's stack below their caller, which `exit_to_kernel` gives up at once.
 
 use core::arch::{asm, global_asm};
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::exceptions::Frame;
 use super::page_table;
@@ -14,7 +13,9 @@ use super::serial::SERIAL_PORT;
 use super::signal_frame;
 use crate::kernel::paging_allocator;
 use crate::kernel::proc::{container, limits, signals::{self, Fault}, vm};
-use crate::kernel::scheduler::{CURRENT_PROC_IDX, SCHED, SIGKILL};
+use crate::kernel::scheduler::{SCHED, SIGKILL};
+use crate::kernel::arch::cpu;
+use crate::kernel::smp::{self, current_proc};
 use crate::kernel::sys::linux_entry::{self, Call};
 use crate::kernel::syscall::handle_syscall;
 
@@ -54,17 +55,9 @@ impl TaskContext {
     pub fn skip_call(&mut self) { self.pc += 4; }
 }
 
-/// The state at the system call that is being handled, for calls that wait.
-pub static mut CURRENT_SYSCALL_CTX: Option<TaskContext> = None;
-static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 global_asm!(
     r#"
-    .section .bss
-    .balign 8
-program_return_sp:
-    .skip 8
-
     .section .text
     // x0: the TaskContext. Returns what aarch64_leave_program is given.
 aarch64_enter_program:
@@ -77,9 +70,9 @@ aarch64_enter_program:
         mrs     x1, daif
         str     x1, [sp, #96]
         msr     daifset, #0xf       // an interrupt would overwrite elr and spsr
-        adrp    x1, program_return_sp
+        mrs     x1, tpidr_el1       // what this core has for itself, see smp.rs
         mov     x2, sp
-        str     x2, [x1, :lo12:program_return_sp]
+        str     x2, [x1, #{saved}]
 
         ldr     x1, [x0, #248]
         msr     sp_el0, x1
@@ -106,8 +99,8 @@ aarch64_enter_program:
 
 aarch64_leave_program:
         msr     daifset, #0xf
-        adrp    x1, program_return_sp
-        ldr     x2, [x1, :lo12:program_return_sp]
+        mrs     x1, tpidr_el1
+        ldr     x2, [x1, #{saved}]
         mov     sp, x2
         ldr     x1, [sp, #96]
         msr     daif, x1
@@ -119,7 +112,8 @@ aarch64_leave_program:
         ldp     x29, x30, [sp], #112
         ret
 
-    "#
+    "#,
+    saved = const core::mem::offset_of!(smp::Core, saved),
 );
 
 unsafe extern "C" {
@@ -140,8 +134,8 @@ pub fn thread_base(_known: u64) -> u64 {
     tls
 }
 
-/// Is a program running?
-pub fn is_active() -> bool { ACTIVE.load(Ordering::Relaxed) }
+/// Is a program running on this core?
+pub fn is_active() -> bool { smp::this().active }
 
 /// Start a program at `entry`, with the page table `root`. All registers are 0 but
 /// for those that the scheduler loads.
@@ -155,19 +149,23 @@ pub unsafe fn launch_at(entry: u64, stack_top: u64, root: u64) -> i64 {
 pub unsafe fn resume_user_context(ctx: &TaskContext, root: u64) -> i64 {
     // It may come from the program, by way of a signal handler, say.
     let ctx = TaskContext { pstate: ctx.pstate & FLAGS, ..*ctx };
-    ACTIVE.store(true, Ordering::Relaxed);
+    let on = cpu::irq_save();
+    smp::this().active = true;
     unsafe {
         page_table::switch(root);
-        aarch64_enter_program(&ctx)
+        smp::leave_for(root);
+        let code = aarch64_enter_program(&ctx);
+        cpu::irq_restore(on);
+        code
     }
 }
 
-/// Stop the running program. Only while one is running.
+/// Stop the running program. Only while one is running, and with the kernel's lock.
 pub unsafe fn exit_to_kernel(code: i64) -> ! {
-    ACTIVE.store(false, Ordering::Relaxed);
+    smp::this().active = false;
     unsafe {
         page_table::switch(page_table::no_program());
-        CURRENT_SYSCALL_CTX = None;
+        *crate::kernel::smp::syscall_ctx() = None;
         aarch64_leave_program(code)
     }
 }
@@ -194,7 +192,7 @@ pub unsafe fn give_page(frame: &Frame) -> bool {
 unsafe fn end_if_told() {
     if !limits::ending() { return; }
     unsafe {
-        (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX].killed_by = SIGKILL;
+        (*(&raw mut SCHED)).tasks[current_proc()].killed_by = SIGKILL;
         exit_to_kernel(128 + SIGKILL as i64);
     }
 }
@@ -211,6 +209,7 @@ pub unsafe fn on_program_exception(frame: &mut Frame, vector: u64) {
         return unsafe { end_if_told() };
     }
     if vector == SYNCHRONOUS && frame.esr >> 26 == SVC {
+        unsafe { crate::kernel::scheduler::signals_first(frame.context()); }
         // The number in the instruction tells whose call it is.
         let result = match frame.esr as u16 {
             0 => Some(unsafe { super::linux_calls::enter(frame.context()) }),
@@ -231,7 +230,7 @@ pub unsafe fn on_program_exception(frame: &mut Frame, vector: u64) {
         SERIAL_PORT.write_fmt(format_args!(
             "[program] ended by signal {}: vector {vector}, class {:#x}, at {:#x}, address {:#x}\n",
             fault.signum, frame.esr >> 26, frame.elr, frame.far));
-        (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX].killed_by = fault.signum;
+        (*(&raw mut SCHED)).tasks[current_proc()].killed_by = fault.signum;
         exit_to_kernel(-(fault.signum as i64))
     }
 }
@@ -240,9 +239,9 @@ unsafe fn own_call(ctx: TaskContext) -> i64 {
     // These calls know nothing of containers.
     if container::confined(ctx.call_number()) { return -38; } // ENOSYS
     unsafe {
-        CURRENT_SYSCALL_CTX = Some(ctx);
+        *crate::kernel::smp::syscall_ctx() = Some(ctx);
         let r = handle_syscall(ctx.call_number(), ctx.arg(0), ctx.arg(1), ctx.arg(2), ctx.arg(3), ctx.arg(4));
-        CURRENT_SYSCALL_CTX = None;
+        *crate::kernel::smp::syscall_ctx() = None;
         signals::after_call(&ctx, r.value);
         r.value
     }

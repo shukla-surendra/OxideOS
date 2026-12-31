@@ -264,10 +264,11 @@ impl Credentials {
     pub fn to_bytes(self) -> [u8; 12] { unsafe { core::mem::transmute(self) } }
 
     pub fn current() -> Self {
-        use crate::kernel::scheduler::{CURRENT_PROC_IDX, SCHED};
+        use crate::kernel::scheduler::SCHED;
+        use crate::kernel::smp::current_proc;
         let (uid, gid) = crate::kernel::proc::ids::effective();
         Self {
-            pid: unsafe { (*(&raw const SCHED)).tasks[CURRENT_PROC_IDX].pid as u32 },
+            pid: unsafe { (*(&raw const SCHED)).tasks[current_proc()].pid as u32 },
             uid,
             gid,
         }

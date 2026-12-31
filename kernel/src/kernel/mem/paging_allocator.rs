@@ -15,6 +15,7 @@ use core::cell::UnsafeCell;
 use limine::memory_map::EntryType;
 use limine::request::MemoryMapRequest;
 use linked_list_allocator::Heap;
+use crate::kernel::smp;
 use crate::kernel::arch::page_table::{self, Entry, DIRECT_MAP, DMA_FRAMES};
 use crate::kernel::serial::SERIAL_PORT;
 
@@ -532,6 +533,7 @@ unsafe impl GlobalAlloc for PagingAllocator {
                 inner.frame_allocator.free_frame(frame);
             }
         }
+        smp::kernel_unmapped();
         if inner.free_list_len < FREE_LIST_CAPACITY {
             inner.free_list[inner.free_list_len] = (virt_start, num_pages);
             inner.free_list_len += 1;
@@ -704,6 +706,7 @@ unsafe fn free_table(frame: u64, level: u32, frames: &mut PhysicalFrameAllocator
 ///
 /// `None` if there is no memory.
 pub unsafe fn cow_fork_user_page_table(src_cr3: u64) -> Option<u64> {
+    smp::step_out(src_cr3);
     let dst = unsafe { create_user_page_table() }?;
     let mut complete = true;
     unsafe {
@@ -991,6 +994,7 @@ pub unsafe fn memory_in(cr3: u64, start: u64, end: u64, file: bool, others: u16)
 pub unsafe fn unmap_range(cr3: u64, start: u64, end: u64) {
     unsafe {
         for_entries(cr3, start, end, |virt, entry| {
+            smp::step_out(cr3);
             let frame = entry.frame();
             *entry = Entry::EMPTY;
             page_table::flush(virt);
@@ -1004,6 +1008,7 @@ pub unsafe fn unmap_range(cr3: u64, start: u64, end: u64) {
 pub unsafe fn set_access(cr3: u64, start: u64, end: u64, access: bool, execute: bool) {
     unsafe {
         for_entries(cr3, start, end, |virt, entry| {
+            smp::step_out(cr3);
             if access && execute { page_table::code_written(entry.frame() + DIRECT_MAP, 4096); }
             entry.set_access(access, execute);
             page_table::flush(virt);
@@ -1016,7 +1021,9 @@ pub unsafe fn set_access(cr3: u64, start: u64, end: u64, access: bool, execute: 
 pub unsafe fn take_dirty_pages(cr3: u64, start: u64, end: u64, mut f: impl FnMut(u64, u64)) {
     unsafe {
         for_entries(cr3, start, end, |virt, entry| {
-            if !entry.is_shared() || !entry.take_dirty() { return; }
+            if !entry.is_shared() { return; }
+            smp::step_out(cr3);
+            if !entry.take_dirty() { return; }
             page_table::flush(virt);
             f(virt, entry.frame());
         });
@@ -1026,6 +1033,7 @@ pub unsafe fn take_dirty_pages(cr3: u64, start: u64, end: u64, mut f: impl FnMut
 /// Map the pages in `[start, end)` at `to` instead. Stops when there is no
 /// memory for tables; what is left stays where it is.
 pub unsafe fn move_pages(cr3: u64, start: u64, end: u64, to: u64) {
+    smp::step_out(cr3);
     unsafe {
         for_entries(cr3, start, end, |virt, entry| {
             if set_leaf(cr3, to + (virt - start), *entry) {
@@ -1047,7 +1055,12 @@ pub unsafe fn try_resolve_cow_fault(fault_addr: u64) -> bool {
         page_table::flush(fault_addr);
         return true;
     }
-    if !entry.is_cow() { return false; }
+    if !entry.is_cow() {
+        // Another thread on another core may have been first, and this one did not know yet.
+        let allowed = entry.is_user() && entry.is_writable();
+        if allowed { page_table::flush(fault_addr); }
+        return allowed;
+    }
 
     let frame  = entry.frame();
     let frames = unsafe { &mut (*ALLOCATOR.inner.get()).frame_allocator };
@@ -1058,6 +1071,7 @@ pub unsafe fn try_resolve_cow_fault(fault_addr: u64) -> bool {
     } else {
         unsafe { crate::kernel::proc::vm::before_copy(); }
         let Some(copy) = frames.allocate_frame() else { return false };
+        smp::step_out(page_table::current()); // they still read the old one
         unsafe {
             core::ptr::copy_nonoverlapping(
                 (frame + DIRECT_MAP) as *const u8, (copy + DIRECT_MAP) as *mut u8, 4096);

@@ -19,10 +19,11 @@ use crate::kernel::kobj::{EAGAIN, EBADF, EINVAL, ENOENT, ENOTCONN, ENOTSOCK, EPE
 use crate::kernel::net::socket as internet;
 use crate::kernel::paging_allocator as pa;
 use crate::kernel::proc::container;
-use crate::kernel::scheduler::{self, Resume, CURRENT_PROC_IDX, CURRENT_TASK_IDX, SCHED};
+use crate::kernel::scheduler::{self, Resume, SCHED};
+use crate::kernel::smp::{current_proc, current_task};
 use crate::kernel::timer::get_ticks;
 use super::linux_entry::Call;
-use crate::kernel::user_mode::CURRENT_SYSCALL_CTX;
+use crate::kernel::smp::syscall_ctx;
 
 const EFAULT:       i64 = -14;
 const EMFILE:       i64 = -24;
@@ -42,7 +43,7 @@ const CLOEXEC:  u64 = 0x8_0000;
 /// Must run in the calling program's address space.
 pub unsafe fn call(c: &Call) -> Option<i64> {
     unsafe {
-        RESUME = (*(&raw mut SCHED)).tasks[CURRENT_TASK_IDX].resume.take();
+        RESUME = (*(&raw mut SCHED)).tasks[current_task()].resume.take();
         let (a, b, d, e, f) = (c.arg(0), c.arg(1), c.arg(2), c.arg(3), c.arg(4));
         let fd = a as i32;
         let forward = || handle_syscall(c.call_number(), a, b, d, e, f).value;
@@ -122,7 +123,7 @@ static mut RESUME: Option<Resume> = None;
 
 fn resumed() -> Option<Resume> {
     unsafe {
-        let c = (*(&raw const CURRENT_SYSCALL_CTX)).as_ref()?;
+        let c = (*(syscall_ctx())).as_ref()?;
         (*(&raw const RESUME)).filter(|r| r.rip == c.pc() && r.rsp == c.stack())
     }
 }
@@ -143,7 +144,7 @@ pub unsafe fn wait(ticks: Option<u64>, look_at: u64, done: usize) {
     unsafe {
         if get_ticks() >= deadline { return; }
         RESUME = None;
-        if let Some(ctx) = core::ptr::replace(&raw mut CURRENT_SYSCALL_CTX, None) {
+        if let Some(ctx) = core::ptr::replace(syscall_ctx(), None) {
             scheduler::wait_for_event(look_at.min(deadline), deadline, done, ctx);
         }
     }
@@ -236,7 +237,7 @@ impl Buffers {
 // ── Descriptors ─────────────────────────────────────────────────────────────
 
 fn table() -> &'static mut FdTable {
-    unsafe { &mut (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX].fd_table }
+    unsafe { &mut (*(&raw mut SCHED)).tasks[current_proc()].fd_table }
 }
 
 /// What `fd` stands for. The first three are the terminal if nothing else.
@@ -445,7 +446,7 @@ unsafe fn record_lock(e: &FdEntry, command: u64, arg: u64) -> Result<i64, i64> {
     if write == Some(true) && !e.writable { return Err(EBADF); }
     if let Some(l) = other {
         if command != locks::SET_AND_WAIT { return Err(EAGAIN); }
-        let call = unsafe { (*(&raw const CURRENT_SYSCALL_CTX)).as_ref() }.map_or(0, |c| c.call_number());
+        let call = unsafe { (*(syscall_ctx())).as_ref() }.map_or(0, |c| c.call_number());
         if !for_file && !locks::may_wait_for(l.owner, call) { return Err(EDEADLK); }
         unsafe { wait(None, u64::MAX, 0); }
         return Err(EAGAIN);
@@ -637,7 +638,7 @@ unsafe fn socket_pair(family: u64, kind: u64, protocol: u64, out: u64) -> i64 {
 /// socket is found. An empty address is no name at all.
 unsafe fn unix_address(ptr: u64, len: u64) -> Result<(Vec<u8>, Vec<u8>), i64> {
     if !(2..=110).contains(&len) { return Err(EINVAL); }
-    let raw = unsafe { bytes(ptr, len)? };
+    let raw = crate::kernel::smp::keep(unsafe { bytes(ptr, len)? });
     if u16::from_ne_bytes([raw[0], raw[1]]) as u64 != AF_UNIX { return Err(EINVAL); }
     let name = &raw[2..];
     if name.first().is_none_or(|&b| b == 0) { return Ok((name.into(), name.into())); }
@@ -815,7 +816,7 @@ const HEADER: usize = 16;
 /// Go through the control messages of a `sendmsg`.
 unsafe fn read_control(ptr: u64, len: u64, fds: &mut Vec<FdEntry>, by: &mut Credentials) -> Result<(), i64> {
     if len > 64 * 1024 { return Err(-105); } // ENOBUFS
-    let control = unsafe { bytes(ptr, len)? };
+    let control = crate::kernel::smp::keep(unsafe { bytes(ptr, len)? });
     let mut at = 0;
     while at + HEADER <= control.len() {
         let size = u64::from_ne_bytes(control[at..at + 8].try_into().unwrap()) as usize;

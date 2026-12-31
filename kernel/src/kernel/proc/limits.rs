@@ -10,7 +10,8 @@
 
 use super::container;
 use super::mmap::{Backing, BASE, LIMIT};
-use super::scheduler::{self, slots, Task, TaskState, CURRENT_PROC_IDX, SCHED};
+use super::scheduler::{self, slots, Task, TaskState, SCHED};
+use crate::kernel::smp::current_proc;
 use crate::kernel::{page_cache, paging_allocator as pa, serial::SERIAL_PORT};
 
 const PAGE: u64 = 4096;
@@ -56,7 +57,7 @@ pub fn seen() -> (u64, u64) {
 }
 
 /// The running process was told to end, because memory ran out.
-pub fn ending() -> bool { task(unsafe { CURRENT_PROC_IDX }).out_of_memory }
+pub fn ending() -> bool { task(unsafe { current_proc() }).out_of_memory }
 
 /// End the biggest process, unless one is ending already.
 fn end_biggest(id: u16) {

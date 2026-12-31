@@ -88,7 +88,7 @@ def test(name, tmp, results):
     open(log, "w").close()
     begin = time.monotonic()
     guest = subprocess.Popen(
-        [args.qemu, *MACHINES[name], "-m", "2G", "-display", "none", "-no-reboot", "-serial", "file:" + log,
+        [args.qemu, *MACHINES[name], "-m", "2G", "-smp", os.environ.get("CORES", "4"), "-display", "none", "-no-reboot", "-serial", "file:" + log,
          "-device", "ramfb", "-device", "virtio-keyboard-device", "-device", "virtio-mouse-device",
          "-drive", "if=pflash,unit=0,format=raw,readonly=on,file=" + FIRMWARE % "code",
          "-drive", "if=pflash,unit=1,format=raw,file=" + variables,

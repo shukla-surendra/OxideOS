@@ -8,6 +8,8 @@ use crate::kernel::syscall;
 use crate::kernel::paging_allocator;
 use crate::kernel::drivers::mouse::{PS2Mouse, MouseCursor};
 use crate::kernel::keyboard::handle_keyboard_interrupt;
+use crate::kernel::scheduler;
+use crate::kernel::smp::{self, Entered};
 use crate::kernel::user_mode::TaskContext;
 
 // ============================================================================
@@ -72,6 +74,20 @@ pub extern "C" fn isr_common_handler(frame: *mut InterruptFrame) {
             halt_system();
         }
 
+        let from_program = (*frame).cs & 3 == 3;
+        let entered = smp::enter();
+        if entered == Entered::Evicted {
+            // The program is gone, but the interrupt controller still has to be told.
+            if (32..64).contains(&(*frame).int_no) { handle(frame); }
+            smp::give_up();
+        }
+        handle(frame);
+        smp::leave(entered, from_program);
+    }
+}
+
+unsafe fn handle(frame: *mut InterruptFrame) {
+    unsafe {
         let int_no = (*frame).int_no;
         let err_code = (*frame).err_code;
 
@@ -148,7 +164,14 @@ pub extern "C" fn isr_common_handler(frame: *mut InterruptFrame) {
                 handle_hardware_irq(int_no);
                 pic::send_eoi((int_no - 32) as u8);
             },
-            48..=127 => {
+            48 | 49 => {
+                super::apic::end_of_interrupt();
+                if (*frame).cs & 3 == 3 && (int_no == 48 && scheduler::slice_is_over() || scheduler::is_wanted()) {
+                    scheduler::preempt(frame_to_ctx(&*frame));
+                }
+            },
+            63 => {} // spurious: it must not be answered
+            50..=127 => {
                 // Reserved/unused
                 SERIAL_PORT.write_str("WARN: Reserved interrupt ");
                 SERIAL_PORT.write_decimal(int_no as u32);
@@ -182,10 +205,11 @@ pub extern "C" fn isr_common_handler(frame: *mut InterruptFrame) {
 /// There was no memory for the page that a program touched, and it is this one
 /// that has to go.
 unsafe fn end_if_told(frame: *const InterruptFrame) {
-    use crate::kernel::scheduler::{CURRENT_PROC_IDX, SCHED, SIGKILL};
+    use crate::kernel::scheduler::{SCHED, SIGKILL};
+    use crate::kernel::smp::current_proc;
     if (*frame).cs & 3 != 3 || !crate::kernel::proc::limits::ending() { return; }
-    (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX].killed_by = SIGKILL;
-    crate::kernel::user_mode::CURRENT_SYSCALL_CTX = None;
+    (*(&raw mut SCHED)).tasks[current_proc()].killed_by = SIGKILL;
+    *crate::kernel::smp::syscall_ctx() = None;
     crate::kernel::user_mode::exit_to_kernel(128 + SIGKILL as i64);
 }
 
@@ -348,9 +372,10 @@ unsafe fn handle_hardware_irq(int_no: u64) {
 
 /// Handle system call (int 0x80).
 unsafe fn handle_system_call(frame: *mut InterruptFrame) {
+    scheduler::signals_first(frame_to_ctx(&*frame));
     // Make the caller's full register state available to syscalls that need
     // to yield (e.g. sleep). Cleared by exit_to_kernel or after dispatch.
-    crate::kernel::user_mode::CURRENT_SYSCALL_CTX = Some(frame_to_ctx(&*frame));
+    *crate::kernel::smp::syscall_ctx() = Some(frame_to_ctx(&*frame));
 
     // The calls of native programs know nothing of containers.
     if crate::kernel::proc::container::confined((*frame).rax) {
@@ -368,7 +393,7 @@ unsafe fn handle_system_call(frame: *mut InterruptFrame) {
     );
 
     // Clear context after normal (non-yielding) dispatch.
-    crate::kernel::user_mode::CURRENT_SYSCALL_CTX = None;
+    *crate::kernel::smp::syscall_ctx() = None;
     (*frame).rax = result.value as u64;
     if crate::kernel::user_mode::is_active() {
         crate::kernel::proc::signals::after_call(&frame_to_ctx(&*frame), result.value);
@@ -418,7 +443,8 @@ fn handle_cpu_exception_64(int_no: u64, err_code: u64, frame: *mut InterruptFram
     unsafe {
         // ── User-space exception: kill the offending task, resume scheduler ──
         if (*frame).cs & 3 == 3 && crate::kernel::user_mode::is_active() {
-            use crate::kernel::scheduler::{SCHED, CURRENT_TASK_IDX};
+            use crate::kernel::scheduler::SCHED;
+            use crate::kernel::smp::current_task;
 
             let fault_addr: u64 = if int_no == 14 {
                 let a; asm!("mov {}, cr2", out(reg) a, options(nomem, nostack)); a
@@ -428,7 +454,7 @@ fn handle_cpu_exception_64(int_no: u64, err_code: u64, frame: *mut InterruptFram
             crate::kernel::proc::signals::on_fault(frame_to_ctx(&*frame), signal_frame::fault(int_no, err_code, fault_addr));
 
             let sched = &raw mut SCHED;
-            let idx   = CURRENT_TASK_IDX;
+            let idx   = current_task();
             let pid   = (*sched).tasks[idx].pid;
 
             SERIAL_PORT.write_str("user fault #");
@@ -480,24 +506,26 @@ fn handle_cpu_exception_64(int_no: u64, err_code: u64, frame: *mut InterruptFram
                 _           => -11, // SIGSEGV (default)
             };
             {
-                use crate::kernel::scheduler::{CURRENT_PROC_IDX, SCHED};
-                (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX].killed_by = -sig as u8;
+                use crate::kernel::scheduler::SCHED;
+                use crate::kernel::smp::current_proc;
+                (*(&raw mut SCHED)).tasks[current_proc()].killed_by = -sig as u8;
             }
-            crate::kernel::user_mode::CURRENT_SYSCALL_CTX = None;
+            *crate::kernel::smp::syscall_ctx() = None;
             crate::kernel::user_mode::exit_to_kernel(sig);
         }
 
         // The kernel used an address of the program that it can't use. System calls
         // check addresses, so this is a mistake there, but no reason to stop all.
         if int_no == 14 && crate::kernel::user_mode::is_active() {
-            use crate::kernel::{proc::signals::SIGSEGV, scheduler::{CURRENT_PROC_IDX, SCHED}};
+            use crate::kernel::{proc::signals::SIGSEGV, scheduler::{SCHED}};
+            use crate::kernel::smp::current_proc;
             let address: u64;
             asm!("mov {}, cr2", out(reg) address, options(nomem, nostack));
             if address < paging_allocator::USER_END {
                 SERIAL_PORT.write_fmt(format_args!(
                     "[program] ended: the kernel used its bad address {address:#x} at {:#x}\n", (*frame).rip));
-                (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX].killed_by = SIGSEGV;
-                crate::kernel::user_mode::CURRENT_SYSCALL_CTX = None;
+                (*(&raw mut SCHED)).tasks[current_proc()].killed_by = SIGSEGV;
+                *crate::kernel::smp::syscall_ctx() = None;
                 crate::kernel::user_mode::exit_to_kernel(-(SIGSEGV as i64));
             }
         }

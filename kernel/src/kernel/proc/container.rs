@@ -16,7 +16,8 @@ extern crate alloc;
 use alloc::{format, string::String, vec::Vec};
 
 use crate::kernel::fs::{rootfs, EINVAL, ENOENT, ENOTDIR};
-use crate::kernel::scheduler::{self, Pid, Task, TaskState, CURRENT_PROC_IDX, SCHED, SIGKILL};
+use crate::kernel::scheduler::{self, Pid, Task, TaskState, SCHED, SIGKILL};
+use crate::kernel::smp::current_proc;
 
 const EPERM: i64 = -1;
 const ESRCH: i64 = -3;
@@ -54,7 +55,7 @@ static mut LIST: Vec<Option<Container>> = Vec::new();
 
 fn list() -> &'static mut Vec<Option<Container>> { unsafe { &mut *(&raw mut LIST) } }
 fn task(slot: usize) -> &'static mut Task { unsafe { &mut (*(&raw mut SCHED)).tasks[slot] } }
-fn me() -> &'static mut Task { task(unsafe { CURRENT_PROC_IDX }) }
+fn me() -> &'static mut Task { task(unsafe { current_proc() }) }
 
 /// What of `path` is below `dir`: empty or beginning with a slash.
 fn below<'a>(path: &'a str, dir: &str) -> Option<&'a str> {
@@ -252,7 +253,7 @@ fn join(id: u16) -> Result<i64, i64> {
 }
 
 fn enter(text: &str) -> Result<i64, i64> {
-    let mut c = Container { name: String::new(), root: String::new(), mounts: Vec::new(), ports: Vec::new(), first: unsafe { CURRENT_PROC_IDX }, memory: 0, counted: 0, cycles: 0 };
+    let mut c = Container { name: String::new(), root: String::new(), mounts: Vec::new(), ports: Vec::new(), first: unsafe { current_proc() }, memory: 0, counted: 0, cycles: 0 };
     let mut mounts = Vec::new();
     for line in text.lines() {
         let mut words = line.split('\t');

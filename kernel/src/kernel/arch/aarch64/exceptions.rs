@@ -18,6 +18,7 @@ use super::serial::SERIAL_PORT;
 use super::user_mode::{self, TaskContext};
 use crate::kernel::arch::cpu;
 use crate::kernel::scheduler;
+use crate::kernel::smp::{self, Entered};
 
 /// The registers at an exception. The entry code knows this layout.
 #[repr(C)]
@@ -218,6 +219,19 @@ static UNHANDLED_COUNT: AtomicU64 = AtomicU64::new(0);
 #[unsafe(no_mangle)]
 extern "C" fn aarch64_exception(frame: &mut Frame, vector: u64) {
     const IRQ: u64 = 1;
+    let entered = smp::enter();
+    if entered == Entered::Evicted {
+        // The program is gone, but the interrupt controller still has to be told.
+        if vector & 3 == IRQ { irq(frame, false); }
+        unsafe { smp::give_up(); }
+    }
+    super::cores::check_stack();
+    handle(frame, vector);
+    smp::leave(entered, vector >= 8);
+}
+
+fn handle(frame: &mut Frame, vector: u64) {
+    const IRQ: u64 = 1;
     const CLASS_BRK: u64 = 0x3C;
     const CLASS_DATA: u64 = 0x25;
     if vector & 3 == IRQ { return irq(frame, vector >= 8); }
@@ -271,8 +285,9 @@ fn irq(frame: &Frame, in_program: bool) {
         match intid {
             gic::INTID_TIMER => {
                 super::timer::handle_irq();
-                crate::kernel::drivers::sound::tick();
+                if smp::this().id == 0 { crate::kernel::drivers::sound::tick(); }
             }
+            gic::INTID_MESSAGE => {}
             _ => {
                 UNHANDLED_COUNT.fetch_add(1, Ordering::Relaxed);
             }
@@ -280,7 +295,7 @@ fn irq(frame: &Frame, in_program: bool) {
 
         gic::end_of_interrupt(iar);
 
-        if in_program && intid == gic::INTID_TIMER && scheduler::slice_is_over() {
+        if in_program && (intid == gic::INTID_TIMER && scheduler::slice_is_over() || scheduler::is_wanted()) {
             scheduler::preempt(frame.context());
         }
     }

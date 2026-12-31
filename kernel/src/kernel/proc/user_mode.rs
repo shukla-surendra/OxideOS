@@ -4,10 +4,9 @@
 //! capturing their stdout output so it can be displayed in the GUI terminal.
 
 use core::arch::{asm, global_asm};
-use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
-use crate::kernel::paging_allocator;
-use crate::kernel::serial::SERIAL_PORT;
+use crate::kernel::arch::{cpu, page_table};
+use crate::kernel::smp;
 
 // ── TaskContext ────────────────────────────────────────────────────────────
 // Saved register state for a user task. Offsets must match the assembly in
@@ -57,9 +56,10 @@ impl TaskContext {
     pub fn skip_call(&mut self) { self.rip += 2; }
 }
 
-/// Load the bases of FS (the thread-local storage) and GS of a task.
+/// Load the bases of FS (the thread-local storage) and GS of a task. That of GS waits where
+/// `swapgs` finds it: until then GS is the kernel's.
 pub unsafe fn set_segment_bases(fs: u64, gs: u64) {
-    for (msr, base) in [(0xC000_0100u32, fs), (0xC000_0101, gs)] {
+    for (msr, base) in [(0xC000_0100u32, fs), (0xC000_0102, gs)] {
         unsafe {
             asm!("wrmsr", in("ecx") msr, in("eax") base as u32, in("edx") (base >> 32) as u32,
                 options(nostack, nomem));
@@ -71,14 +71,7 @@ pub unsafe fn set_segment_bases(fs: u64, gs: u64) {
 /// told us. Here it can only change it by a system call; on ARM by itself.
 pub fn thread_base(known: u64) -> u64 { known }
 
-/// Saved syscall-entry context for the currently executing syscall.
-/// Set by handle_system_call() before dispatching; used by sleep to yield.
-pub static mut CURRENT_SYSCALL_CTX: Option<TaskContext> = None;
 
-const PAGE_SIZE: usize = 4096;
-const USER_CODE_ADDR: u64 = 0x0040_0000;
-const USER_STACK_TOP: u64 = 0x0080_0000;
-const USER_STACK_PAGES: usize = 64;
 
 // ── Output capture ─────────────────────────────────────────────────────────
 
@@ -95,73 +88,11 @@ pub fn console_write(bytes: &[u8]) {
     if is_active() { output_write(bytes); }
 }
 
-const USER_PROGRAM: [u8; 23] = [
-    0x48, 0xC7, 0xC0, 0x28, 0x00, 0x00, 0x00,
-    0xCD, 0x80,
-    0x48, 0x89, 0xC7,
-    0x48, 0xC7, 0xC0, 0x00, 0x00, 0x00, 0x00,
-    0xCD, 0x80,
-    0xEB, 0xFE,
-];
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct SavedKernelContext {
-    rsp: u64,
-    rbx: u64,
-    rbp: u64,
-    r12: u64,
-    r13: u64,
-    r14: u64,
-    r15: u64,
-    rflags: u64,
-}
-
-static USER_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
-static USER_EXIT_CODE: AtomicI64 = AtomicI64::new(-1);
-/// The kernel CR3 saved immediately before we switch to a user page table.
-/// Restored by exit_to_kernel() before returning to the scheduler.
-static mut KERNEL_CR3: u64 = 0;
-#[unsafe(no_mangle)]
-static mut RETURN_CONTEXT: SavedKernelContext = SavedKernelContext {
-    rsp: 0,
-    rbx: 0,
-    rbp: 0,
-    r12: 0,
-    r13: 0,
-    r14: 0,
-    r15: 0,
-    rflags: 0,
-};
-
 global_asm!(
     r#"
 .intel_syntax noprefix
 
 .section .text.enter_user_mode, "ax", @progbits
-.global enter_user_mode_trampoline
-enter_user_mode_trampoline:
-    mov [rip + RETURN_CONTEXT + 0],  rsp
-    mov [rip + RETURN_CONTEXT + 8],  rbx
-    mov [rip + RETURN_CONTEXT + 16], rbp
-    mov [rip + RETURN_CONTEXT + 24], r12
-    mov [rip + RETURN_CONTEXT + 32], r13
-    mov [rip + RETURN_CONTEXT + 40], r14
-    mov [rip + RETURN_CONTEXT + 48], r15
-    pushfq
-    pop rax
-    mov [rip + RETURN_CONTEXT + 56], rax
-
-    push 0x1b        /* ss  (user data selector) */
-    push rsi         /* rsp (user stack top)     */
-    pushfq
-    pop rax
-    or rax, 0x200    /* enable IF in rflags      */
-    push rax
-    push 0x23        /* cs  (user code selector) */
-    push rdi         /* rip (entry point)        */
-    iretq
-
 /* ── resume_user_context_trampoline ──────────────────────────────────────
  * Resumes a previously saved TaskContext (e.g. after preemption or sleep).
  * rdi = *const TaskContext
@@ -174,16 +105,16 @@ enter_user_mode_trampoline:
 .global resume_user_context_trampoline
 resume_user_context_trampoline:
     /* Save kernel callee-saved state so exit_to_kernel can return here. */
-    mov [rip + RETURN_CONTEXT + 0],  rsp
-    mov [rip + RETURN_CONTEXT + 8],  rbx
-    mov [rip + RETURN_CONTEXT + 16], rbp
-    mov [rip + RETURN_CONTEXT + 24], r12
-    mov [rip + RETURN_CONTEXT + 32], r13
-    mov [rip + RETURN_CONTEXT + 40], r14
-    mov [rip + RETURN_CONTEXT + 48], r15
+    mov gs:[{saved} + 0], rsp
+    mov gs:[{saved} + 8], rbx
+    mov gs:[{saved} + 16], rbp
+    mov gs:[{saved} + 24], r12
+    mov gs:[{saved} + 32], r13
+    mov gs:[{saved} + 40], r14
+    mov gs:[{saved} + 48], r15
     pushfq
     pop rax
-    mov [rip + RETURN_CONTEXT + 56], rax
+    mov gs:[{saved} + 56], rax
 
     /* Push iretq frame: ss rsp rflags cs rip (pushed high→low). */
     push QWORD PTR [rdi + 152]   /* ss     */
@@ -208,127 +139,63 @@ resume_user_context_trampoline:
     mov rbx, [rdi + 104]
     mov rax, [rdi + 112]
     mov rdi, [rdi + 64]   /* must be last */
+    swapgs
     iretq
 
 .att_syntax prefix
-"#
+"#,
+    saved = const core::mem::offset_of!(smp::Core, saved),
 );
 
 unsafe extern "C" {
-    fn enter_user_mode_trampoline(entry: u64, stack_top: u64) -> i64;
     fn resume_user_context_trampoline(ctx: *const TaskContext) -> i64;
 }
 
-pub fn is_active() -> bool {
-    USER_MODE_ACTIVE.load(Ordering::Relaxed)
-}
-
-/// Set USER_MODE_ACTIVE flag (called by scheduler before each task slice).
-pub fn set_active(v: bool) {
-    USER_MODE_ACTIVE.store(v, Ordering::Relaxed);
-}
+/// Is a program running on this core?
+pub fn is_active() -> bool { smp::this().active }
 
 /// Run a user task for the first time, entering at `entry` with `stack_top`.
-/// Switches to `cr3` (per-process page table) before entering ring 3.
 pub unsafe fn launch_at(entry: u64, stack_top: u64, cr3: u64) -> i64 {
-    unsafe {
-        // Save kernel CR3 so exit_to_kernel can restore it.
-        core::arch::asm!("mov {}, cr3", out(reg) KERNEL_CR3, options(nostack, nomem));
-        core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nostack, nomem));
-    }
-    enter_user_mode(entry, stack_top)
+    const INTERRUPTS_ON: u64 = 0x202;
+    let ctx = TaskContext { rip: entry, cs: 0x23, rflags: INTERRUPTS_ON, rsp: stack_top, ss: 0x1b, ..TaskContext::zeroed() };
+    unsafe { resume_user_context(&ctx, cr3) }
 }
 
-/// Resume a previously saved task context (e.g. after preemption or sleep).
-/// Switches to `cr3` before returning to ring 3.
+/// Let a program go on, with the page table `cr3`. Returns what `exit_to_kernel` is given.
 pub unsafe fn resume_user_context(ctx: &TaskContext, cr3: u64) -> i64 {
+    let ctx = *ctx; // without the lock, what others can reach is not ours
+    let on = cpu::irq_save();
+    smp::this().active = true;
     unsafe {
-        // Save kernel CR3 so exit_to_kernel can restore it.
-        core::arch::asm!("mov {}, cr3", out(reg) KERNEL_CR3, options(nostack, nomem));
-        core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nostack, nomem));
+        page_table::switch(cr3);
+        smp::leave_for(cr3);
+        let code = resume_user_context_trampoline(&ctx);
+        cpu::irq_restore(on);
+        code
     }
-    USER_MODE_ACTIVE.store(true, Ordering::Relaxed);
-    resume_user_context_trampoline(ctx as *const TaskContext)
 }
 
+/// Stop the running program. Only while one is running, and with the kernel's lock.
 pub unsafe fn exit_to_kernel(code: i64) -> ! {
-    // Restore the kernel page table FIRST so that all subsequent kernel code
-    // (including free_user_page_table) runs with a valid, stable CR3.
-    let kcr3 = unsafe { KERNEL_CR3 };
-    if kcr3 != 0 {
-        unsafe { core::arch::asm!("mov cr3, {}", in(reg) kcr3, options(nostack, nomem)); }
-    }
+    // The kernel's page table first: the program's may be freed next.
+    page_table::switch(page_table::kernel_table());
 
-    CURRENT_SYSCALL_CTX = None;
-    USER_EXIT_CODE.store(code, Ordering::Relaxed);
-    USER_MODE_ACTIVE.store(false, Ordering::Relaxed);
-
-    let ctx = RETURN_CONTEXT;
+    let core = smp::this();
+    core.syscall_ctx = None;
+    core.active = false;
     asm!(
-        "mov rsp, {saved_rsp}",
-        "mov rbx, {saved_rbx}",
-        "mov rbp, {saved_rbp}",
-        "mov r12, {saved_r12}",
-        "mov r13, {saved_r13}",
-        "mov r14, {saved_r14}",
-        "mov r15, {saved_r15}",
-        "push {saved_rflags}",
+        "mov rsp, [rcx]",
+        "mov rbx, [rcx + 8]",
+        "mov rbp, [rcx + 16]",
+        "mov r12, [rcx + 24]",
+        "mov r13, [rcx + 32]",
+        "mov r14, [rcx + 40]",
+        "mov r15, [rcx + 48]",
+        "push qword ptr [rcx + 56]",
         "popfq",
-        "mov rax, {exit_code}",
         "ret",
-        saved_rsp = in(reg) ctx.rsp,
-        saved_rbx = in(reg) ctx.rbx,
-        saved_rbp = in(reg) ctx.rbp,
-        saved_r12 = in(reg) ctx.r12,
-        saved_r13 = in(reg) ctx.r13,
-        saved_r14 = in(reg) ctx.r14,
-        saved_r15 = in(reg) ctx.r15,
-        saved_rflags = in(reg) ctx.rflags,
-        exit_code = in(reg) code,
+        in("rcx") &core.saved,
+        in("rax") code,
         options(noreturn)
     );
-}
-
-unsafe fn enter_user_mode(entry: u64, stack_top: u64) -> i64 {
-    USER_EXIT_CODE.store(-1, Ordering::Relaxed);
-    USER_MODE_ACTIVE.store(true, Ordering::Relaxed);
-    enter_user_mode_trampoline(entry, stack_top)
-}
-
-/// Load a flat binary into the user code region and execute it in ring 3.
-/// Pages are mapped on the first call; subsequent calls reuse the mapping and
-/// overwrite the code in place (safe because there is only one user task).
-pub unsafe fn load_and_run(code: &[u8]) -> i64 {
-    let program_pages = code.len().div_ceil(PAGE_SIZE);
-    let stack_base    = USER_STACK_TOP - (USER_STACK_PAGES * PAGE_SIZE) as u64;
-
-    // Map regions — silently ignore "already mapped" on re-runs.
-    let _ = paging_allocator::map_user_region(USER_CODE_ADDR, program_pages, true, true);
-    let _ = paging_allocator::map_user_region(stack_base, USER_STACK_PAGES, true, false);
-
-    // Overwrite the code region with the new program.
-    paging_allocator::copy_to_region(USER_CODE_ADDR, code);
-
-    SERIAL_PORT.write_str("Launching user program (ring 3)...\n");
-    enter_user_mode(USER_CODE_ADDR, USER_STACK_TOP - 16)
-}
-
-pub unsafe fn run_demo() -> i64 {
-    let program = &USER_PROGRAM;
-    let program_pages = program.len().div_ceil(PAGE_SIZE);
-    let stack_base = USER_STACK_TOP - (USER_STACK_PAGES * PAGE_SIZE) as u64;
-
-    SERIAL_PORT.write_str("Preparing ring-3 demo program...\n");
-    // Step 2 aims to prove the ring-3 transition path first. We keep the code
-    // mapping writable during load for now and can split load-vs-exec
-    // permissions in the next milestone.
-    paging_allocator::map_user_region(USER_CODE_ADDR, program_pages, true, true)
-        .expect("failed to map user code");
-    paging_allocator::copy_to_region(USER_CODE_ADDR, program);
-
-    paging_allocator::map_user_region(stack_base, USER_STACK_PAGES, true, false)
-        .expect("failed to map user stack");
-
-    SERIAL_PORT.write_str("Entering ring 3 demo...\n");
-    enter_user_mode(USER_CODE_ADDR, USER_STACK_TOP - 16)
 }

@@ -18,8 +18,10 @@
 //! its own slot. The slot is kept until the last thread is gone. A thread id
 //! is the task's `pid`, and the process id is the `pid` of the leader.
 
+use alloc::collections::VecDeque;
 use crate::kernel::paging_allocator;
 use crate::kernel::serial::SERIAL_PORT;
+use crate::kernel::smp::{self, current_proc, current_task};
 use crate::kernel::user_mode::{TaskContext, set_segment_bases, thread_base};
 use crate::kernel::fs::ramfs::FdTable;
 use crate::kernel::arch::{cpu, fpu::FpuState};
@@ -47,6 +49,8 @@ pub const TICKS_PER_SLICE: u64 = 2;
 pub const EXIT_PREEMPTED: i64 = i64::MIN;
 /// Sentinel: task called the Sleep syscall.
 pub const EXIT_SLEEPING:  i64 = i64::MIN + 1;
+/// Sentinel: another core took the task away. It must not be touched any more.
+pub const EXIT_EVICTED:   i64 = i64::MIN + 2;
 
 // ── Task state ─────────────────────────────────────────────────────────────
 
@@ -67,6 +71,9 @@ pub enum TaskState {
     ThreadDone(i64),
     Dead(i64),               // exit code (pages already freed)
 }
+
+/// The state of a task that can run now, which a core that is idle should hear of.
+fn ready() -> TaskState { smp::more_to_run(); TaskState::Ready }
 
 /// What a futex address stands for: a process (its slot) and an address in it,
 /// or a shared memory segment and an offset, equal in every process. Memory
@@ -271,8 +278,8 @@ impl Task {
 
 pub struct Scheduler {
     pub tasks:           [Task; MAX_TASKS],
+    /// The task that began to run last, on any core.
     pub current:         usize,
-    pub slice_remaining: u64,
 }
 
 impl Scheduler {
@@ -280,19 +287,11 @@ impl Scheduler {
         Self {
             tasks:           [const { Task::empty() }; MAX_TASKS],
             current:         0,
-            slice_remaining: 0,
         }
     }
 }
 
 pub static mut SCHED: Scheduler = Scheduler::new();
-
-/// Index of the task currently executing (set before every launch/resume).
-/// Read by the timer ISR.
-pub static mut CURRENT_TASK_IDX: usize = 0;
-
-/// Slot holding what the threads of the current task's process share.
-pub static mut CURRENT_PROC_IDX: usize = 0;
 
 // ── Output capture ─────────────────────────────────────────────────────────
 
@@ -386,7 +385,7 @@ pub unsafe fn spawn_with(code: &[u8], name: &str, args: &[&[u8]]) -> Result<Pid,
     let pid  = (slot + 1) as Pid;
     let task = &raw mut (*sched).tasks[slot];
 
-    (*task).state           = TaskState::Ready;
+    (*task).state           = ready();
     (*task).first_run       = true;
     (*task).ctx             = TaskContext::zeroed();
     (*task).entry           = image.entry;
@@ -470,8 +469,8 @@ fn slot_is_free(task: &Task) -> bool {
 unsafe fn free_slot() -> Option<usize> {
     let sched = &raw const SCHED;
     // The pid comes with the slot. It must not be that of a group or session
-    // whose first process ended before the others.
-    let unused = |i: usize| !slots().any(|j| {
+    // whose first process ended before the others, nor of one whose end is still to be told.
+    let unused = |i: usize| !(*(&raw const ENDED)).iter().any(|e| e.0 as usize == i + 1) && !slots().any(|j| {
         let t = &(*sched).tasks[j];
         t.state != TaskState::Empty && j != i && (t.pgid as usize == i + 1 || t.sid as usize == i + 1)
     });
@@ -515,6 +514,7 @@ unsafe fn drop_threads(proc: usize) {
 unsafe fn end_process(proc: usize, code: i64) -> (Pid, i64) {
     let sched = &raw mut SCHED;
     let task  = &raw mut (*sched).tasks[proc];
+    smp::evict(proc);
     (*task).state = TaskState::Dead(code);
     LOOK_AT_ALL = true;
     drop_threads(proc);
@@ -563,6 +563,20 @@ unsafe fn close_files(idx: usize) {
 /// to each other must not wait for a frame every time.
 /// Returns `Some((pid, exit_code))` when a process ends, else `None`.
 pub unsafe fn tick() -> Option<(Pid, i64)> {
+    if let Some(ended) = (*(&raw mut ENDED)).pop_front() { return Some(ended); }
+    turns()
+}
+
+/// Processes that ended on other cores than the first, which tells the console or the
+/// desktop of them.
+static mut ENDED: VecDeque<(Pid, i64)> = VecDeque::new();
+
+/// The same for the other cores.
+pub unsafe fn take_turns() {
+    if let Some(ended) = turns() { (*(&raw mut ENDED)).push_back(ended); smp::wake_first(); }
+}
+
+unsafe fn turns() -> Option<(Pid, i64)> {
     let start = crate::kernel::timer::get_ticks();
     crate::kernel::procfs::count_load(start);
     loop {
@@ -570,9 +584,6 @@ pub unsafe fn tick() -> Option<(Pid, i64)> {
         if ended.is_some() || !ran || crate::kernel::timer::get_ticks() != start { return ended; }
     }
 }
-
-/// The cycles that all programs had together.
-pub static mut BUSY_CYCLES: u64 = 0;
 
 /// Something happened that a waiting task may have to be told: a process
 /// ended or was killed, or a message queue is being waited for.
@@ -587,7 +598,7 @@ unsafe fn look_at(i: usize, now: u64) -> Option<(Pid, i64)> {
     let task  = &raw mut (*sched).tasks[i];
     match (*task).state {
         TaskState::Dead(code) if (*task).cr3 != 0 => return Some(end_process(i, code)),
-        TaskState::Sleeping(wake) | TaskState::Event(wake) if now >= wake => (*task).state = TaskState::Ready,
+        TaskState::Sleeping(wake) | TaskState::Event(wake) if now >= wake => (*task).state = ready(),
         TaskState::Futex(_, until) if now >= until => wake_futex_task(i, ETIMEDOUT),
         // A message in the queue it waits for?
         TaskState::WaitingForMsg(queue_id, msg_ptr) => {
@@ -602,7 +613,7 @@ unsafe fn look_at(i: usize, now: u64) -> Option<(Pid, i64)> {
                     ok
                 });
                 (*task).ctx.set_result(if taken { 0 } else { -14 }); // EFAULT
-                (*task).state   = TaskState::Ready;
+                (*task).state   = ready();
             }
         }
         // Has the child died? Then this is the end of it.
@@ -620,7 +631,7 @@ unsafe fn look_at(i: usize, now: u64) -> Option<(Pid, i64)> {
                 (*child).parent_pid = 0;
             }
             (*task).ctx.set_result(result);
-            (*task).state   = TaskState::Ready;
+            (*task).state   = ready();
         }
         _ => {}
     }
@@ -650,7 +661,7 @@ unsafe fn run_next() -> (bool, Option<(Pid, i64)>) {
         }
         LOOKED_AT = now;
     } else {
-        look_at(CURRENT_TASK_IDX, now);
+        look_at(current_task(), now);
     }
 
     // Round-robin: find the next Ready task starting after `current`.
@@ -666,22 +677,21 @@ unsafe fn run_next() -> (bool, Option<(Pid, i64)>) {
 /// process if it ended.
 unsafe fn run(idx: usize) -> Option<(Pid, i64)> {
     let sched = &raw mut SCHED;
-    (*sched).current     = idx;
-    CURRENT_TASK_IDX     = idx;
+    (*sched).current = idx;
     let proc = (*sched).tasks[idx].leader;
-    CURRENT_PROC_IDX     = proc;
+    smp::begin(idx, proc);
 
     // Deliver any pending signals before the task runs.
     if (*sched).tasks[idx].pending_signals != 0 {
         if let Some(signum) = signals::deliver(idx) {
             (*sched).tasks[proc].killed_by = signum;
+            smp::end();
             return Some(end_process(proc, 128 + signum as i64));
         }
     }
     (*sched).tasks[idx].restarting = false;
 
     (*sched).tasks[idx].state = TaskState::Running;
-    (*sched).slice_remaining  = TICKS_PER_SLICE;
 
     let first  = (*sched).tasks[idx].first_run;
     let entry  = (*sched).tasks[idx].entry;
@@ -694,6 +704,7 @@ unsafe fn run(idx: usize) -> Option<(Pid, i64)> {
     let fpu = &raw mut (*sched).tasks[idx].fpu;
     FpuState::load(fpu);
 
+    if smp::any_idle() && has_more_to_run() { smp::more_to_run(); }
     let (begun, container) = (cpu::cycles(), (*sched).tasks[proc].container);
     let exit_code = if first {
         (*sched).tasks[idx].first_run = false;
@@ -703,14 +714,16 @@ unsafe fn run(idx: usize) -> Option<(Pid, i64)> {
         crate::kernel::user_mode::resume_user_context(&*ctx_ptr, cr3)
     };
 
-    let had = cpu::cycles() - begun;
+    smp::end();
+    let had = cpu::cycles().saturating_sub(begun);
+    smp::this().cycles += had;
+    if exit_code == EXIT_EVICTED { return None; }
     super::container::ran(container, had);
     (*sched).tasks[proc].cycles += had;
     if idx != proc { (*sched).tasks[idx].cycles += had; }
-    BUSY_CYCLES += had;
 
     // A thread that exec'd has taken over the slot of the first one.
-    let idx = CURRENT_TASK_IDX;
+    let idx = current_task();
     // A task that exec'd starts over with the clean state exec gave it.
     if !(*sched).tasks[idx].first_run {
         FpuState::save(&raw mut (*sched).tasks[idx].fpu);
@@ -721,7 +734,7 @@ unsafe fn run(idx: usize) -> Option<(Pid, i64)> {
         EXIT_PREEMPTED => {
             // Unless it was killed meanwhile.
             if (*sched).tasks[idx].state == TaskState::Running {
-                (*sched).tasks[idx].state = TaskState::Ready;
+                (*sched).tasks[idx].state = ready();
             }
             None
         }
@@ -751,25 +764,42 @@ unsafe fn run(idx: usize) -> Option<(Pid, i64)> {
 
 /// A tick has passed while a program was running. Is its time up?
 pub unsafe fn slice_is_over() -> bool {
-    let sched = &raw mut SCHED;
-    (*sched).slice_remaining = (*sched).slice_remaining.saturating_sub(1);
-    (*sched).slice_remaining == 0 && (*sched).tasks[(*sched).current].state == TaskState::Running
+    let core = smp::this();
+    core.slice = core.slice.saturating_sub(1);
+    core.slice == 0 && smp::is_running() && (*(&raw const SCHED)).tasks[core.task].state == TaskState::Running
+}
+
+/// A signal came for the running program, from another core. It is told before it goes on.
+pub fn is_wanted() -> bool {
+    let task = unsafe { &(*(&raw const SCHED)).tasks[current_task()] };
+    smp::is_running() && task.state == TaskState::Running && task.pending_signals & !task.signal_mask != 0
 }
 
 /// Let the next program run, after `slice_is_over`. The interrupt controller must
 /// have been told that the interrupt is dealt with: this does not return.
 pub unsafe fn preempt(ctx: TaskContext) -> ! {
     let sched = &raw mut SCHED;
-    let cur   = (*sched).current;
+    let cur   = current_task();
     (*sched).tasks[cur].ctx = ctx;
     crate::kernel::user_mode::exit_to_kernel(EXIT_PREEMPTED)
+}
+
+/// At the start of a system call. A signal may have come from another core just before it:
+/// the program is told first and makes the call again, which could wait for ever otherwise.
+pub unsafe fn signals_first(mut ctx: TaskContext) {
+    if !is_wanted() { return; }
+    // Was it waiting already, and only woke up to look again?
+    let task = &raw mut (*(&raw mut SCHED)).tasks[current_task()];
+    (*task).restarting = (*task).resume.is_some_and(|r| (r.rip, r.rsp) == (ctx.pc(), ctx.stack()));
+    ctx.repeat_call();
+    preempt(ctx)
 }
 
 /// Called by the Sleep syscall.  Yields until `wake_tick`.
 pub unsafe fn sleep_task(wake_tick: u64, mut ctx: TaskContext) -> ! {
     ctx.set_result(0);
     let sched = &raw mut SCHED;
-    let cur   = (*sched).current;
+    let cur   = current_task();
     (*sched).tasks[cur].ctx   = ctx;
     (*sched).tasks[cur].state = TaskState::Sleeping(wake_tick);
     crate::kernel::user_mode::exit_to_kernel(EXIT_SLEEPING)
@@ -782,7 +812,7 @@ pub unsafe fn sleep_task(wake_tick: u64, mut ctx: TaskContext) -> ! {
 pub unsafe fn sleep_and_restart_syscall(wake_tick: u64, mut ctx: TaskContext) -> ! {
     ctx.repeat_call();
     let sched = &raw mut SCHED;
-    let cur   = (*sched).current;
+    let cur   = current_task();
     (*sched).tasks[cur].restarting = true;
     (*sched).tasks[cur].ctx   = ctx;
     (*sched).tasks[cur].state = TaskState::Sleeping(wake_tick);
@@ -802,6 +832,7 @@ pub unsafe fn send_signal(pid: Pid, signum: u8) -> bool {
     if signum == SIGKILL {
         // SIGKILL cannot be caught or ignored — kill immediately. The memory
         // is still in use if the process did it to itself; `look_at` frees it.
+        smp::evict(proc);
         (*sched).tasks[proc].state = TaskState::Dead(128 + signum as i64);
         LOOK_AT_ALL = true;
         (*sched).tasks[proc].killed_by = signum;
@@ -858,7 +889,7 @@ pub fn group_exists(group: Pid, session: Pid) -> bool {
 
 /// Process id, group and session of the running process.
 pub fn current_ids() -> (Pid, Pid, Pid) {
-    let task = unsafe { &(*(&raw const SCHED)).tasks[CURRENT_PROC_IDX] };
+    let task = unsafe { &(*(&raw const SCHED)).tasks[current_proc()] };
     (task.pid, task.pgid, task.sid)
 }
 
@@ -873,7 +904,7 @@ pub fn session_of(pid: i32) -> Option<Pid> {
 /// `setsid`: the running process becomes the first of a new session, which has
 /// no terminal yet. Not for one that leads a group already.
 pub fn new_session() -> i64 {
-    let task = unsafe { &mut (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX] };
+    let task = unsafe { &mut (*(&raw mut SCHED)).tasks[current_proc()] };
     if group_exists_for(task.pid) { return -1; } // EPERM
     task.seat = false;
     task.sid  = task.pid;
@@ -901,7 +932,7 @@ static mut BLOCKED_COUNT: u32 = 0;
 
 /// The threads whose signals the running one can take: itself, and the first of its
 /// process, which has those sent to the process when all threads block them.
-fn own_signals() -> [usize; 2] { unsafe { [CURRENT_TASK_IDX, CURRENT_PROC_IDX] } }
+fn own_signals() -> [usize; 2] { unsafe { [current_task(), current_proc()] } }
 
 /// The blocked signals that wait for the running thread, and a number that changes when
 /// there are new ones.
@@ -930,16 +961,17 @@ unsafe fn queue_signal(i: usize, signum: u8) {
         (*task).pending_signals |= bit(signum);
         BLOCKED_COUNT = BLOCKED_COUNT.wrapping_add(1);
         wake_event_waiters(); // one of them may read signals
-        if (*task).awaits & bit(signum) != 0 && matches!((*task).state, TaskState::Event(_)) { (*task).state = TaskState::Ready; }
+        if (*task).awaits & bit(signum) != 0 && matches!((*task).state, TaskState::Event(_)) { (*task).state = ready(); }
         return;
     }
     // Only a signal that does something interrupts a wait.
     if (*sched).tasks[(*task).leader].signal_actions[signum as usize].ignores(signum) { return; }
     (*task).pending_signals |= bit(signum);
     match (*task).state {
+        TaskState::Running => smp::nudge(i),
         TaskState::Sleeping(_) => {
             if !(*task).restarting { (*task).ctx.set_result(EINTR); }
-            (*task).state = TaskState::Ready;
+            (*task).state = ready();
         }
         TaskState::Futex(..) => wake_futex_task(i, EINTR),
         TaskState::Event(_) => {
@@ -952,7 +984,7 @@ unsafe fn queue_signal(i: usize, signum: u8) {
                 (*task).restarting = false;
                 (*task).awaits = 0;
             }
-            (*task).state = TaskState::Ready;
+            (*task).state = ready();
         }
         _ => {}
     }
@@ -986,7 +1018,7 @@ pub struct Resume { pub rip: u64, pub rsp: u64, pub deadline: u64, pub done: usi
 /// `deadline` is when the whole call gives up, and `done` what it has sent, for
 /// the next attempt to know.
 pub unsafe fn wait_for_event(until: u64, deadline: u64, done: usize, mut ctx: TaskContext) -> ! {
-    let task = &raw mut (*(&raw mut SCHED)).tasks[CURRENT_TASK_IDX];
+    let task = &raw mut (*(&raw mut SCHED)).tasks[current_task()];
     (*task).resume = Some(Resume { rip: ctx.pc(), rsp: ctx.stack(), deadline, done });
     ctx.repeat_call();
     (*task).restarting = true;
@@ -1062,7 +1094,7 @@ pub fn any_left() -> bool {
 /// there are few, and it saves keeping track of who waits for what.
 pub fn wake_event_waiters() {
     for task in unsafe { (*(&raw mut SCHED)).tasks.iter_mut() } {
-        if let TaskState::Event(_) = task.state { task.state = TaskState::Ready; }
+        if let TaskState::Event(_) = task.state { task.state = ready(); }
     }
 }
 
@@ -1105,7 +1137,7 @@ pub unsafe fn fork_task(
     let parent_actions = (*sched).tasks[parent_idx].signal_actions;
 
     let child = &raw mut (*sched).tasks[child_slot];
-    (*child).state      = TaskState::Ready;
+    (*child).state      = ready();
     (*child).ctx        = child_ctx;
     (*child).first_run  = false;   // resume via context restore
     (*child).entry      = parent_entry;
@@ -1175,14 +1207,14 @@ pub unsafe fn fork_task(
 pub unsafe fn spawn_thread(ctx: TaskContext, fs_base: u64, clear_tid: u64) -> Option<Pid> {
     let sched  = &raw mut SCHED;
     let slot   = free_slot()?;
-    let maker  = &raw const (*sched).tasks[CURRENT_TASK_IDX];
+    let maker  = &raw const (*sched).tasks[current_task()];
     let thread = &raw mut (*sched).tasks[slot];
-    (*thread).state             = TaskState::Ready;
+    (*thread).state             = ready();
     (*thread).ctx               = ctx;
     (*thread).first_run         = false; // resume via context restore
     (*thread).cr3               = 0;     // the leader's is used
     (*thread).pid               = (slot + 1) as Pid;
-    (*thread).leader            = CURRENT_PROC_IDX;
+    (*thread).leader            = current_proc();
     (*thread).killed_by         = 0;
     (*thread).clear_tid         = clear_tid;
     (*thread).container         = 0; // the leader's counts
@@ -1214,8 +1246,8 @@ pub unsafe fn spawn_thread(ctx: TaskContext, fs_base: u64, clear_tid: u64) -> Op
 pub unsafe fn exit_thread(code: i64) -> ! {
     use crate::kernel::user_mode::exit_to_kernel;
     let sched = &raw mut SCHED;
-    let idx   = CURRENT_TASK_IDX;
-    let proc  = CURRENT_PROC_IDX;
+    let idx   = current_task();
+    let proc  = current_proc();
     let task  = &raw mut (*sched).tasks[idx];
 
     if live_threads(proc).all(|t| t == idx) {
@@ -1242,15 +1274,15 @@ pub unsafe fn exit_thread(code: i64) -> ! {
 /// the first thread's slot so that the process keeps its id.
 pub unsafe fn become_only_thread() {
     let sched = &raw mut SCHED;
-    let idx   = CURRENT_TASK_IDX;
-    let proc  = CURRENT_PROC_IDX;
+    let idx   = current_task();
+    let proc  = current_proc();
     let first = &raw mut (*sched).tasks[proc];
+    smp::evict(proc);
     if idx != proc {
         (*first).state           = TaskState::Running;
         (*first).signal_mask     = (*sched).tasks[idx].signal_mask;
         (*first).pending_signals |= (*sched).tasks[idx].pending_signals;
-        (*sched).current = proc;
-        CURRENT_TASK_IDX = proc;
+        smp::this().task = proc;
     }
     (*first).clear_tid = 0;
     drop_threads(proc);
@@ -1280,7 +1312,7 @@ impl Task {
 
 /// True while the process of the running task has not been killed.
 pub unsafe fn current_process_alive() -> bool {
-    !matches!((*(&raw const SCHED)).tasks[CURRENT_PROC_IDX].state,
+    !matches!((*(&raw const SCHED)).tasks[current_proc()].state,
         TaskState::Empty | TaskState::Dead(_))
 }
 
@@ -1289,9 +1321,9 @@ pub unsafe fn yield_now(mut ctx: TaskContext) {
     if !has_more_to_run() { return; }
     ctx.set_result(0);
     let sched = &raw mut SCHED;
-    let cur   = (*sched).current;
+    let cur   = current_task();
     (*sched).tasks[cur].ctx   = ctx;
-    (*sched).tasks[cur].state = TaskState::Ready;
+    (*sched).tasks[cur].state = ready();
     crate::kernel::user_mode::exit_to_kernel(EXIT_SLEEPING)
 }
 
@@ -1304,14 +1336,14 @@ const ETIMEDOUT: i64 = -110;
 
 /// What the futex at `addr` in the running process is waited for by.
 pub unsafe fn futex_key(addr: u64) -> FutexKey {
-    for a in &(*(&raw const SCHED)).tasks[CURRENT_PROC_IDX].shm_attaches {
+    for a in &(*(&raw const SCHED)).tasks[current_proc()].shm_attaches {
         if !a.active || addr < a.vaddr { continue; }
         let len = (crate::kernel::shm::segment_pages(a.shmid) * PAGE_SIZE) as u64;
         if addr - a.vaddr < len { return FutexKey::Shared(a.shmid as u32, addr - a.vaddr); }
     }
     match paging_allocator::shared_frame_at(addr) {
         Some(frame) => FutexKey::Physical(frame + addr % PAGE_SIZE as u64),
-        None => FutexKey::Private(CURRENT_PROC_IDX, addr),
+        None => FutexKey::Private(current_proc(), addr),
     }
 }
 
@@ -1321,7 +1353,7 @@ pub unsafe fn futex_wait(key: FutexKey, bits: u32, until: u64, mut ctx: TaskCont
     static mut ARRIVALS: u64 = 0;
     ARRIVALS += 1;
     ctx.set_result(0);
-    let task = &raw mut (*(&raw mut SCHED)).tasks[CURRENT_TASK_IDX];
+    let task = &raw mut (*(&raw mut SCHED)).tasks[current_task()];
     (*task).ctx        = ctx;
     (*task).futex_seq  = ARRIVALS;
     (*task).futex_bits = bits;
@@ -1332,7 +1364,7 @@ pub unsafe fn futex_wait(key: FutexKey, bits: u32, until: u64, mut ctx: TaskCont
 unsafe fn wake_futex_task(i: usize, result: i64) {
     let task = &raw mut (*(&raw mut SCHED)).tasks[i];
     (*task).ctx.set_result(result);
-    (*task).state   = TaskState::Ready;
+    (*task).state   = ready();
 }
 
 /// The task that has waited longest on `key` for one of `bits`.
@@ -1411,7 +1443,7 @@ pub unsafe fn wait_for_msg(
 ) -> ! {
     ctx.set_result(0);
     let sched = &raw mut SCHED;
-    let cur   = (*sched).current;
+    let cur   = current_task();
     (*sched).tasks[cur].ctx   = ctx;
     (*sched).tasks[cur].state = TaskState::WaitingForMsg(queue_id, msg_ptr);
     unsafe { crate::kernel::user_mode::exit_to_kernel(EXIT_SLEEPING) }

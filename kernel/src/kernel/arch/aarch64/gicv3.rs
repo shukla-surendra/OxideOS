@@ -13,6 +13,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::pci::{find_table, mmio};
 use super::timer;
+use crate::kernel::smp::{self, MAX_CORES};
 
 // Distributor.
 const GICD_CTLR: u64 = 0x000;
@@ -38,8 +39,8 @@ const GICR_STRIDE_V4: u64 = 0x4_0000;
 
 const DEFAULT_PRIORITY: u32 = 0xA0A0_A0A0;
 
-/// This CPU's redistributor; 0 until [`init`] succeeds.
-static REDIST: AtomicU64 = AtomicU64::new(0);
+/// Each core's redistributor; 0 until [`init`] or [`init_core`] succeeds there.
+static REDIST: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_CORES];
 
 unsafe fn read(addr: u64) -> u32 { unsafe { (addr as *const u32).read_volatile() } }
 unsafe fn write(addr: u64, v: u32) { unsafe { (addr as *mut u32).write_volatile(v) } }
@@ -84,8 +85,9 @@ unsafe fn locate() -> Option<(u64, u64)> {
                     if let Some(base) = mmio(u64_at(at + 4), size) {
                         let mut r = base;
                         while r + GICR_STRIDE_V3 <= base + size {
-                            let typer = read(r + GICR_TYPER);
-                            if read(r + GICR_TYPER + 4) as u64 == affinity { redist = Some(r); break; }
+                            // In one piece: the controller of a Mac's virtual machines says 0 to half of it.
+                            let typer = ((r + GICR_TYPER) as *const u64).read_volatile();
+                            if typer >> 32 == affinity { redist = Some(r); break; }
                             if typer & 1 << 4 != 0 { break; } // last one
                             r += if typer & 1 << 1 != 0 { GICR_STRIDE_V4 } else { GICR_STRIDE_V3 };
                         }
@@ -104,17 +106,7 @@ unsafe fn locate() -> Option<(u64, u64)> {
 pub unsafe fn init() -> Option<u32> {
     unsafe {
         let (dist, redist) = locate()?;
-
-        // System-register access must be on before touching the CPU interface.
-        let sre: u64;
-        asm!(
-            "msr S3_0_C12_C12_5, {on}", // ICC_SRE_EL1
-            "isb",
-            "mrs {sre}, S3_0_C12_C12_5",
-            on = in(reg) 0b111u64, sre = out(reg) sre,
-            options(nostack, preserves_flags),
-        );
-        if sre & 1 == 0 { return None; }
+        if !use_registers() { return None; }
 
         // Distributor: disable whatever the firmware left enabled.
         let blocks = (read(dist + GICD_TYPER) & 0x1F) + 1;
@@ -124,9 +116,36 @@ pub unsafe fn init() -> Option<u32> {
         write(dist + GICD_CTLR, GICD_CTLR_ON);
         settle(|| read(dist + GICD_CTLR) & GICD_CTLR_BUSY == 0);
 
+        init_private(redist).then_some((32 * blocks).min(1020))
+    }
+}
+
+/// The same for another core, once the first has done its part.
+pub unsafe fn init_core() -> bool {
+    unsafe { locate().is_some_and(|(_, redist)| use_registers() && init_private(redist)) }
+}
+
+/// System-register access must be on before touching the CPU interface.
+unsafe fn use_registers() -> bool {
+    unsafe {
+        let sre: u64;
+        asm!(
+            "msr S3_0_C12_C12_5, {on}", // ICC_SRE_EL1
+            "isb",
+            "mrs {sre}, S3_0_C12_C12_5",
+            on = in(reg) 0b111u64, sre = out(reg) sre,
+            options(nostack, preserves_flags),
+        );
+        sre & 1 != 0
+    }
+}
+
+/// What a core has for itself: its redistributor, and its interface.
+unsafe fn init_private(redist: u64) -> bool {
+    unsafe {
         // Redistributor: wake it, then the private interrupts, all in group 1.
         write(redist + GICR_WAKER, read(redist + GICR_WAKER) & !WAKER_SLEEP);
-        if !settle(|| read(redist + GICR_WAKER) & WAKER_ASLEEP == 0) { return None; }
+        if !settle(|| read(redist + GICR_WAKER) & WAKER_ASLEEP == 0) { return false; }
         write(redist + GICR_ICENABLER0, !0);
         write(redist + GICR_ICPENDR0, !0);
         write(redist + GICR_IGROUPR0, !0);
@@ -143,21 +162,28 @@ pub unsafe fn init() -> Option<u32> {
             pmr = in(reg) 0xFFu64, bpr = in(reg) 7u64, on = in(reg) 1u64,
             options(nostack, preserves_flags),
         );
-        REDIST.store(redist, Ordering::Relaxed);
-        Some((32 * blocks).min(1020))
+        REDIST[smp::this().id].store(redist, Ordering::Relaxed);
+        true
     }
+}
+
+/// Send interrupt `intid` (below 16) to the core with this affinity.
+pub unsafe fn interrupt(affinity: u64, intid: u32) {
+    let [a0, a1, a2, a3] = [0, 8, 16, 32].map(|at| affinity >> at & 0xFF);
+    let to = a3 << 48 | a0 >> 4 << 44 | a2 << 32 | (intid as u64) << 24 | a1 << 16 | 1 << (a0 & 0xF);
+    unsafe { asm!("msr S3_0_C12_C11_5, {}", "isb", in(reg) to, options(nostack, preserves_flags)); } // ICC_SGI1R_EL1
 }
 
 /// True once [`init`] has succeeded.
 pub fn is_active() -> bool {
-    REDIST.load(Ordering::Relaxed) != 0
+    REDIST[0].load(Ordering::Relaxed) != 0
 }
 
 /// Let private interrupt `intid` (below 32) reach this CPU.
 pub unsafe fn enable(intid: u32) {
     assert!(intid < 32, "GICv3: shared interrupts are not supported");
     unsafe {
-        write(REDIST.load(Ordering::Relaxed) + GICR_ISENABLER0, 1 << intid);
+        write(REDIST[smp::this().id].load(Ordering::Relaxed) + GICR_ISENABLER0, 1 << intid);
         asm!("dsb sy", options(nostack, preserves_flags));
     }
 }

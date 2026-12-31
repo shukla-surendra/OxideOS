@@ -54,7 +54,7 @@ signs at the right of the bar, or in Settings > Sound.
 
 ## What does not
 
-- **Speed.** All of it runs on one processor core. On an Apple Silicon Mac the window
+- **Speed.** These times are from before OxideOS used several processor cores. On an Apple Silicon Mac the window
   is there after about 15 seconds, a page a few seconds later, and YouTube plays.
   Emulated on another kind of processor, the first page takes about 40 seconds, and a
   video shows single pictures until the site gives up. It has not been measured on a

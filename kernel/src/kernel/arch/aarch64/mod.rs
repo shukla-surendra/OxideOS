@@ -22,6 +22,7 @@
 //! See docs/arm/ for the full porting plan and design notes.
 
 pub mod ahci;
+pub mod cores;
 pub mod cpu_setup;
 pub mod disks;
 pub mod exceptions;

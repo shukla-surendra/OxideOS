@@ -23,6 +23,7 @@
 use core::arch::asm;
 use core::arch::naked_asm;
 use crate::kernel::serial::SERIAL_PORT;
+use crate::kernel::smp;
 use crate::kernel::user_mode::TaskContext;
 use super::linux_entry::{self, Call};
 
@@ -44,18 +45,22 @@ struct SyscallStack([u8; SYSCALL_STACK_SIZE]);
 /// Kept at the low end of the stack; gone means that the stack overflowed.
 const STACK_GUARD: u64 = 0x5AFE_57AC_5AFE_57AC;
 
-// Top-of-stack pointer, set at init() time.
-static mut SYSCALL_STACK_TOP_ADDR: u64 = 0;
-
-// Scratch slot to save the user RSP across the stack switch.
-static mut USER_RSP_SAVE: u64 = 0;
-
 pub unsafe fn init() {
-    // Compute and store the real stack top address.
-    SYSCALL_STACK_TOP_ADDR =
-        core::ptr::addr_of!(SYSCALL_STACK) as u64 + SYSCALL_STACK_SIZE as u64;
-    (&raw mut SYSCALL_STACK as *mut u64).write_volatile(STACK_GUARD);
+    let stack = core::slice::from_raw_parts_mut(&raw mut SYSCALL_STACK as *mut u8, SYSCALL_STACK_SIZE);
+    smp::this().kernel_sp = guard_stack(stack);
+    init_core();
+    SERIAL_PORT.write_str("syscall/sysret enabled (STAR=0x10/0x08)\n");
+}
 
+/// Prepare a stack for system calls. Returns its upper end.
+pub unsafe fn guard_stack(stack: &mut [u8]) -> u64 {
+    assert!(stack.len() == SYSCALL_STACK_SIZE);
+    (stack.as_mut_ptr() as *mut u64).write_volatile(STACK_GUARD);
+    stack.as_ptr_range().end as u64
+}
+
+/// Let programs on this core make system calls. It must have its `kernel_sp`.
+pub unsafe fn init_core() {
     // Enable SYSCALL/SYSRET in EFER.
     let mut efer = rdmsr(IA32_EFER);
     efer |= EFER_SCE;
@@ -75,8 +80,6 @@ pub unsafe fn init() {
     // FMASK: flags cleared on syscall entry: IF (disable interrupts), DF (the
     // kernel's copies run forwards) and TF (no single steps in the kernel).
     wrmsr(IA32_FMASK, 0x700);
-
-    SERIAL_PORT.write_str("syscall/sysret enabled (STAR=0x10/0x08)\n");
 }
 
 #[inline]
@@ -109,11 +112,12 @@ unsafe fn wrmsr(msr: u32, value: u64) {
 unsafe extern "C" fn syscall_entry() {
     naked_asm!(
         // Save user RSP; switch to mapped kernel stack.
-        "mov [rip + {user_rsp}], rsp",
-        "mov rsp, [rip + {stk_top}]",
+        "swapgs",
+        "mov gs:[{user_rsp}], rsp",
+        "mov rsp, gs:[{stk_top}]",
 
         "push 0x1b",                       // ss
-        "push qword ptr [rip + {user_rsp}]", // rsp
+        "push qword ptr gs:[{user_rsp}]", // rsp
         "push r11",                        // rflags
         "push 0x23",                       // cs
         "push rcx",                        // rip
@@ -153,10 +157,11 @@ unsafe extern "C" fn syscall_entry() {
         "pop rcx",              // user RIP
         "pop rbx",
         "mov rsp, [rsp + 32]",  // user RSP (above rax, rip, cs, rflags)
+        "swapgs",
         "sysretq",
 
-        user_rsp = sym USER_RSP_SAVE,
-        stk_top  = sym SYSCALL_STACK_TOP_ADDR,
+        user_rsp = const core::mem::offset_of!(smp::Core, user_sp),
+        stk_top  = const core::mem::offset_of!(smp::Core, kernel_sp),
         handler  = sym syscall_handler_wrapper,
     );
 }
@@ -164,9 +169,14 @@ unsafe extern "C" fn syscall_entry() {
 unsafe extern "C" fn syscall_handler_wrapper(ctx: *const TaskContext) -> i64 {
     unsafe {
         // Not every call returns here (sleep, exit), so check on the way in.
-        if (&raw const SYSCALL_STACK as *const u64).read_volatile() != STACK_GUARD {
+        if ((smp::this().kernel_sp - SYSCALL_STACK_SIZE as u64) as *const u64).read_volatile() != STACK_GUARD {
             panic!("system call stack overflow");
         }
-        linux_entry::enter(Call::with_x86_numbers(*ctx))
+        let entered = smp::enter();
+        if entered == smp::Entered::Evicted { smp::give_up(); }
+        crate::kernel::scheduler::signals_first(*ctx);
+        let result = linux_entry::enter(Call::with_x86_numbers(*ctx));
+        smp::leave(entered, true);
+        result
     }
 }

@@ -11,7 +11,8 @@
 
 use super::mmap::{Access, Backing, MmapTable, Region, BASE, LIMIT};
 use super::limits;
-use super::scheduler::{CURRENT_PROC_IDX, SCHED, slots, Task};
+use super::scheduler::{SCHED, slots, Task};
+use crate::kernel::smp::current_proc;
 use crate::kernel::{ext2, kobj, page_cache};
 use crate::kernel::fs::{EACCES, EBADF, EEXIST, EINVAL, EIO, ramfs::{FdBackend, FdEntry}};
 use crate::kernel::paging_allocator::{self as pa, PageKind};
@@ -42,7 +43,7 @@ fn new_frame(slot: usize) -> Option<u64> {
 }
 
 /// The running program is about to get its own copy of a page.
-pub fn before_copy() { unsafe { limits::take_page(CURRENT_PROC_IDX) } }
+pub fn before_copy() { unsafe { limits::take_page(current_proc()) } }
 
 /// The process whose memory is active now. Not always the running one: `clone`
 /// and signals write to others.
@@ -51,17 +52,19 @@ unsafe fn active() -> Option<(usize, *mut Task)> {
     unsafe {
         let tasks = &raw mut (*(&raw mut SCHED)).tasks;
         let owns = |i: usize| (*tasks)[i].cr3 == cr3;
-        let slot = if owns(CURRENT_PROC_IDX) { CURRENT_PROC_IDX } else { slots().find(|&i| owns(i))? };
+        let slot = if owns(current_proc()) { current_proc() } else { slots().find(|&i| owns(i))? };
         Some((slot, &raw mut (*tasks)[slot]))
     }
 }
 
-unsafe fn current() -> *mut Task { unsafe { &raw mut (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX] } }
+unsafe fn current() -> *mut Task { unsafe { &raw mut (*(&raw mut SCHED)).tasks[current_proc()] } }
 
 /// Give the page at `addr` its memory, if it is one that the program may use
 /// and has not touched yet.
 pub unsafe fn fault_in(addr: u64) -> bool {
     if !(BASE..LIMIT).contains(&addr) { return false; }
+    // Another thread on another core was first.
+    if unsafe { pa::is_page_present(addr) } { return true; }
     unsafe {
         let Some((slot, task)) = active() else { return false };
         let Some(region) = (*task).mmap.find(addr).filter(|r| r.access.any) else { return false };

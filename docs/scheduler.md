@@ -51,16 +51,31 @@ into the scheduler rather than spinning.
   the CPU over immediately instead of wasting up to 20 ms per blocking
   call.
 
-## Single-core only — no per-CPU state
+## Several cores
 
-There's exactly one `CURRENT_TASK_IDX` global and no per-CPU scheduler
-state of any kind. This isn't an optimization left on the table; it's a
-direct consequence of the PIC-based interrupt model (see
-[interrupts.md](interrupts.md)) — APIC is the prerequisite for routing
-interrupts to multiple cores at all, and SMP (Phase 17) is scoped as its
-own phase precisely because moving the scheduler to per-CPU run queues
-and locking the shared task table properly is a substantial change, not
-an incremental one on top of today's single global index.
+Programs and threads run on up to 16 processor cores at the same time. The
+kernel does not: whoever enters it takes one lock (`kernel/smp.rs`), and waits if
+another core has it. So the rest of the kernel can go on as if there was one core.
+
+- **What each core has for itself** is in `smp::Core`: the running task, its time
+  slice, the stack for system calls. `GS` (x86-64) or `TPIDR_EL1` (ARM64) points to it.
+- **There is one list of tasks.** A core that has nothing to do takes the next one that
+  is ready. If there is more to do and a core sleeps, it gets an interrupt.
+- **Memory that is taken away.** A core remembers page table entries. Before one is
+  changed that another core may be using (`munmap`, `mprotect`, `fork`, a copy at the first
+  write), `smp::step_out` makes that core leave the page table and wait for the lock.
+- **Programs that end** (`kill`, `exec`, `exit_group`) are taken off the other cores by
+  `smp::evict` before their memory is freed.
+- **What a program passes** to a system call can be changed by its other threads while the
+  kernel looks at it. So paths and names are copied first (`smp::keep`).
+- **The first core** also has the devices, the clock, and the console or the desktop.
+  It is told of processes that end elsewhere, and their number is not used again before.
+
+The limits of this: programs that are in the kernel most of the time gain little, and
+nobody gets into the kernel while the desktop is drawn. Finer locks are the next step.
+
+`coretest` checks all this, and `coretest speed` whether several busy programs take as long
+as one. In QEMU, a program took 780 ms alone, and four of them 1100 ms on four cores.
 
 ## Threads
 
@@ -68,8 +83,8 @@ A thread is a task of its own (registers, TLS pointer, FPU state, signal mask,
 kernel id) that shares everything else with the other threads of its process:
 page table, open files, working directory, heap and mmap bookkeeping, signal
 handlers, output. The shared part lives in the slot of the process's first
-thread. `Task::leader` names that slot; `CURRENT_PROC_IDX` is the running task's
-leader, `CURRENT_TASK_IDX` the running task itself. Code that touches shared
+thread. `Task::leader` names that slot; `current_proc()` is the running task's
+leader, `current_task()` the running task itself, both on this core. Code that touches shared
 state must use the first.
 
 | Call | What it does here |
@@ -91,8 +106,6 @@ threads that hand work to each other would wait for a screen frame every time.
 `mmap` with `PROT_NONE` and `mprotect` make pages inaccessible, which is how
 thread libraries guard the end of each stack. Other protection changes are
 accepted and ignored.
-
-Not done: running threads on more than one processor core.
 
 ## Signals
 

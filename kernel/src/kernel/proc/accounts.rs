@@ -12,7 +12,8 @@ use alloc::{format, string::String, vec::Vec};
 
 use super::{env, ids, sha512};
 use crate::kernel::fs::{permissions, rootfs, EACCES, EEXIST, EINVAL, ENOENT, ENOTEMPTY};
-use crate::kernel::scheduler::{CURRENT_PROC_IDX, SCHED, USER};
+use crate::kernel::scheduler::{SCHED, USER};
+use crate::kernel::smp::current_proc;
 use crate::kernel::{random, timer, vfs};
 
 const EPERM: i64 = -1;
@@ -238,7 +239,7 @@ pub fn at_desktop() -> bool { session().is_some_and(|s| s.user == ids::effective
 
 /// Make the running process one of `who`, with their home and environment.
 fn become_user(who: &Account) {
-    let task = unsafe { &mut (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX] };
+    let task = unsafe { &mut (*(&raw mut SCHED)).tasks[current_proc()] };
     task.ids = who.ids();
     let term = env::get(b"TERM").map(Vec::from);
     task.env = env::defaults(who);

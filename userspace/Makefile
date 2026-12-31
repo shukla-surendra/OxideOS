@@ -72,7 +72,7 @@ ARM_TESTS := $(patsubst arm-tests/%.c,$(ARM_TEST_DIR)/%.elf,$(wildcard arm-tests
 # And those of x86 that use musl, if there is a compiler for that.
 ARM_MUSL_GCC := aarch64-linux-musl-gcc
 ifneq ($(shell command -v $(ARM_MUSL_GCC) 2>/dev/null),)
-ARM_MUSL_TESTS := $(patsubst %,$(ARM_TEST_DIR)/musl/%.elf,musl_test threadtest ipctest disktest signaltest ptytest nettest vmtest)
+ARM_MUSL_TESTS := $(patsubst %,$(ARM_TEST_DIR)/musl/%.elf,musl_test threadtest ipctest disktest signaltest ptytest nettest vmtest coretest)
 ARM_TESTS += $(ARM_MUSL_TESTS)
 endif
 
@@ -102,6 +102,7 @@ musl-programs: $(BINDIR)
 	$(MUSL_GCC) -static -O2 -Wall -o $(BINDIR)/ptytest.elf hello_musl/ptytest.c
 	$(MUSL_GCC) -static -O2 -Wall -o $(BINDIR)/nettest.elf hello_musl/nettest.c
 	$(MUSL_GCC) -static -O2 -Wall -o $(BINDIR)/vmtest.elf hello_musl/vmtest.c
+	$(MUSL_GCC) -static -O2 -Wall -o $(BINDIR)/coretest.elf hello_musl/coretest.c
 	$(MUSL_GCC) -static -O2 -Wall -o $(BINDIR)/waylandtest.elf hello_musl/waylandtest.c
 	$(MAKE) -C sharedtest CC=$(MUSL_GCC) OUT=$(abspath $(BINDIR))
 	cp $(or $(MUSL_LIBC),$(error musl's libc.so not found next to $(MUSL_GCC))) $(BINDIR)/musl-libc.so

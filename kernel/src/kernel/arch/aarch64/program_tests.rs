@@ -13,7 +13,8 @@ use crate::kernel::{ext2, page_cache};
 use crate::kernel::fs::{ramfs::{FdBackend, FdEntry}, rootfs};
 use crate::kernel::paging_allocator as pa;
 use crate::kernel::proc::vm;
-use crate::kernel::scheduler::{self, Pid, CURRENT_PROC_IDX, SCHED, SIGKILL};
+use crate::kernel::scheduler::{self, Pid, SCHED, SIGKILL};
+use crate::kernel::smp::current_proc;
 use crate::kernel::timer::get_ticks;
 
 const CODE: u64 = 0x40_0000;
@@ -357,9 +358,9 @@ unsafe fn map_file(slot: usize, private: bool) -> Result<u64, &'static str> {
         if file < 0 { return Err("cannot open the file"); }
         let task = &mut (*(&raw mut SCHED)).tasks[slot];
         task.fd_table.entries[3] = Some(FdEntry::new(FdBackend::Ext2, file as i32, true));
-        let before = core::mem::replace(&mut *(&raw mut CURRENT_PROC_IDX), slot);
+        let before = core::mem::replace(&mut crate::kernel::smp::this().proc, slot);
         let at = vm::map(0, 3 * 4096, if private { 7 } else { 3 }, if private { 2 } else { 1 }, 3, 0);
-        CURRENT_PROC_IDX = before;
+        crate::kernel::smp::this().proc = before;
         if at > 0 { Ok(at as u64) } else { Err("cannot map the file") }
     }
 }

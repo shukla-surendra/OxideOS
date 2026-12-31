@@ -5,7 +5,8 @@
 //! to the permissions of files; see `fs/permissions.rs`. Who there is: `accounts.rs`.
 
 use crate::kernel::fs::EINVAL;
-use crate::kernel::scheduler::{CURRENT_PROC_IDX, SCHED, USER};
+use crate::kernel::scheduler::{SCHED, USER};
+use crate::kernel::smp::{self, current_proc};
 use crate::kernel::sys::linux::{bytes, put};
 
 const EPERM: i64 = -1;
@@ -51,12 +52,12 @@ impl Ids {
 static mut ACTING: Option<Ids> = None;
 
 /// The desktop does something for the user with these ids, or (None) no longer. Returns
-/// how it was before. While programs run it must be None.
+/// how it was before. While programs run it must be None; other cores don't heed it.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub fn act_as(ids: Option<Ids>) -> Option<Ids> { unsafe { core::mem::replace(&mut *(&raw mut ACTING), ids) } }
 
 /// Whether it does now. Otherwise the kernel's own use of files is not checked.
-pub fn acting() -> bool { unsafe { (*(&raw const ACTING)).is_some() } }
+pub fn acting() -> bool { smp::this().id == 0 && unsafe { (*(&raw const ACTING)).is_some() } }
 
 /// Do something for the system itself, whoever is at the desktop.
 pub fn as_system<T>(f: impl FnOnce() -> T) -> T {
@@ -68,8 +69,8 @@ pub fn as_system<T>(f: impl FnOnce() -> T) -> T {
 
 fn mine() -> &'static mut Ids {
     unsafe {
-        if let Some(ids) = &mut *(&raw mut ACTING) { return ids; }
-        &mut (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX].ids
+        if smp::this().id == 0 && let Some(ids) = &mut *(&raw mut ACTING) { return ids; }
+        &mut (*(&raw mut SCHED)).tasks[current_proc()].ids
     }
 }
 

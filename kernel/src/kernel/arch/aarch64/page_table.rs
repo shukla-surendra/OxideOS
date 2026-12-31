@@ -160,6 +160,19 @@ pub unsafe fn init() {
     let kernel = unsafe { &mut *((kernel_root() + DIRECT_MAP) as *mut [Entry; 512]) };
     for entry in kernel.iter_mut().filter(|e| e.is_present()) { entry.0 |= CLOSED; }
 
+    TCR.store(tcr & !TCR_CLEAR | TCR_SET, Ordering::Relaxed);
+    unsafe {
+        init_core();
+        SERIAL_PORT.write_fmt(format_args!(
+            "[paging] MAIR {mair:#x}: memory {memory}, device {device}; TCR {:#x}\n", read!("tcr_el1")));
+    }
+}
+
+/// How the first core uses page tables, which the others do in the same way.
+static TCR: AtomicU64 = AtomicU64::new(0);
+
+/// Each core does this for itself.
+pub unsafe fn init_core() {
     unsafe {
         asm!(
             "dsb ishst",
@@ -170,11 +183,9 @@ pub unsafe fn init() {
             "tlbi vmalle1",
             "dsb nsh",
             "isb",
-            none = in(reg) no_program(), tcr = in(reg) tcr & !TCR_CLEAR | TCR_SET,
+            none = in(reg) no_program(), tcr = in(reg) TCR.load(Ordering::Relaxed),
             options(nostack, preserves_flags),
         );
-        SERIAL_PORT.write_fmt(format_args!(
-            "[paging] MAIR {mair:#x}: memory {memory}, device {device}; TCR {:#x}\n", read!("tcr_el1")));
     }
 }
 
