@@ -34,18 +34,26 @@ pub fn resolve(hostname: &[u8]) -> i64 {
 
 // ── Global DNS query state ─────────────────────────────────────────────────────
 //
-// Only one DNS query can be in flight at a time.  A new hostname cancels any
-// previous query automatically.
+// Only one DNS query can be in flight at a time. Whoever wants another name waits
+// for its end, unless nobody asks for the result any more.
 
 const DNS_PORT: u16 = 53;
-const MAX_POLLS: u32 = 300; // ~3 s at 10 ms per poll cycle in userspace
+/// Milliseconds: until the question is asked again, until it is given up, and until
+/// a question that nobody polls for makes room for another.
+const AGAIN: i64 = 1000;
+const GIVE_UP: i64 = 5000;
+const FORGOTTEN: i64 = 500;
 
 struct GlobalDns {
     active:       bool,
     handle:       Option<SocketHandle>,
     hostname:     [u8; 253],
     hostname_len: usize,
-    polls:        u32,
+    begun:        i64,
+    sent:         i64,
+    polled:       i64,
+    /// Number of the question, so that nobody else can answer it easily.
+    id:           u16,
 }
 
 // SAFETY: single-CPU kernel, no concurrent access.
@@ -54,7 +62,7 @@ static mut GDNS: GlobalDns = GlobalDns {
     handle:       None,
     hostname:     [0u8; 253],
     hostname_len: 0,
-    polls:        0,
+    begun: 0, sent: 0, polled: 0, id: 0,
 };
 
 unsafe fn poll_once(hostname: &[u8], dns_ip: [u8; 4]) -> i64 {
@@ -74,6 +82,11 @@ unsafe fn poll_once(hostname: &[u8], dns_ip: [u8; 4]) -> i64 {
                 stored == hostname
             };
 
+        let time = stack::timestamp().millis();
+        if !same_host && (*gdns).active && time - (*gdns).polled < FORGOTTEN { return -6; }
+        (*gdns).polled = time;
+        let dst = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address(dns_ip)), DNS_PORT);
+
         if !same_host {
             // Drop any previous socket.
             if let Some(h) = (*gdns).handle.take() {
@@ -91,8 +104,10 @@ unsafe fn poll_once(hostname: &[u8], dns_ip: [u8; 4]) -> i64 {
             );
             let mut sock = UdpSocket::new(rx, tx);
 
-            // Ephemeral source port derived from timestamp to avoid rebind races.
-            let local_port = 49152 + (stack::timestamp().millis() as u16 & 0x3FFF);
+            // The low bits of the cycles are as good as random here.
+            let chance = crate::kernel::cpu::cycles().wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+            (*gdns).id = chance as u16;
+            let local_port = 49152 + ((chance >> 16) as u16 & 0x3FFF);
             // Bind the port only. Binding `0.0.0.0:port` makes smoltcp use
             // 0.0.0.0 as the *source address*: the ARP request for the DNS
             // server then says "tell 0.0.0.0", smoltcp ignores the reply
@@ -103,8 +118,7 @@ unsafe fn poll_once(hostname: &[u8], dns_ip: [u8; 4]) -> i64 {
 
             // Build and enqueue the DNS query packet.
             let mut pkt = [0u8; 512];
-            let qlen = build_query(hostname, &mut pkt);
-            let dst  = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address(dns_ip)), DNS_PORT);
+            let qlen = build_query(hostname, (*gdns).id, &mut pkt);
             let sock2 = state.sockets.get_mut::<UdpSocket>(handle);
             if sock2.send_slice(&pkt[..qlen], dst).is_err() {
                 state.sockets.remove(handle);
@@ -120,15 +134,19 @@ unsafe fn poll_once(hostname: &[u8], dns_ip: [u8; 4]) -> i64 {
             (*gdns).hostname_len = n;
             (*gdns).handle       = Some(handle);
             (*gdns).active       = true;
-            (*gdns).polls        = 0;
+            ((*gdns).begun, (*gdns).sent) = (time, time);
+        } else if time - (*gdns).sent >= AGAIN && let Some(handle) = (*gdns).handle {
+            // The question or its answer got lost.
+            (*gdns).sent = time;
+            let mut pkt = [0u8; 512];
+            let qlen = build_query(hostname, (*gdns).id, &mut pkt);
+            let _ = state.sockets.get_mut::<UdpSocket>(handle).send_slice(&pkt[..qlen], dst);
         }
 
         // ── One smoltcp poll ───────────────────────────────────────────────────
         let now = stack::timestamp();
         let mut nic = stack::NicDevice;
         state.iface.poll(now, &mut nic, &mut state.sockets);
-
-        (*gdns).polls += 1;
 
         let handle = match (*gdns).handle {
             Some(h) => h,
@@ -137,17 +155,19 @@ unsafe fn poll_once(hostname: &[u8], dns_ip: [u8; 4]) -> i64 {
 
         // Check for DNS reply in socket receive buffer.
         let sock3 = state.sockets.get_mut::<UdpSocket>(handle);
-        if let Ok((data, _ep)) = sock3.recv() {
+        let mut missing = false;
+        if let Ok((data, from)) = sock3.recv() && from.endpoint == dst && data.len() >= 12 && data[..2] == (*gdns).id.to_be_bytes() {
             if let Some(ip) = parse_response(data) {
                 state.sockets.remove(handle);
                 (*gdns).active = false;
                 (*gdns).handle = None;
                 return i64::from(u32::from_le_bytes(ip));
             }
+            // There is no such name. Any other error may be gone the next time.
+            missing = data[3] & 0xF == 3;
         }
 
-        // Time out after MAX_POLLS attempts.
-        if (*gdns).polls >= MAX_POLLS {
+        if missing || time - (*gdns).begun >= GIVE_UP {
             if let Some(h) = (*gdns).handle.take() {
                 state.sockets.remove(h);
             }
@@ -161,9 +181,8 @@ unsafe fn poll_once(hostname: &[u8], dns_ip: [u8; 4]) -> i64 {
 
 // ── DNS packet encoder ─────────────────────────────────────────────────────────
 
-fn build_query(hostname: &[u8], buf: &mut [u8; 512]) -> usize {
-    // Fixed query ID — we only ever have one query in flight.
-    buf[0] = 0xAB; buf[1] = 0xCD;
+fn build_query(hostname: &[u8], id: u16, buf: &mut [u8; 512]) -> usize {
+    buf[..2].copy_from_slice(&id.to_be_bytes());
     buf[2] = 0x01; buf[3] = 0x00; // flags: recursion desired
     buf[4] = 0x00; buf[5] = 0x01; // QDCOUNT = 1
     buf[6] = 0x00; buf[7] = 0x00; // ANCOUNT = 0

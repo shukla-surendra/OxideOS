@@ -67,6 +67,7 @@ The user is always `oxide`. The key and the host key stay on the disk, but `drop
 has to be started again after each boot.
 
 - The shell is OxideOS's own `sh`: no `;`, `&&` or `if`, and Ctrl+Z does nothing.
+  `sh FILE` runs a script of such commands.
 - `pkg install bash` or `busybox` also installs busybox's `/bin/sh`, and logins get that
   one from then on. It has the full language, but neither it nor `bash` finds
   OxideOS's own commands, such as `ls` (see [packages.md](packages.md#not-done)).
@@ -75,6 +76,8 @@ has to be started again after each boot.
 - `cat` needs a file name, so `ssh host 'cat > file' < file` does not work.
 - `scp` and `sftp` have not been tried.
 - Native programs that show what you type themselves (such as `nc`) show it twice.
+
+On EC2 all this happens by itself: see [ec2.md](ec2.md).
 
 ## What it needed
 

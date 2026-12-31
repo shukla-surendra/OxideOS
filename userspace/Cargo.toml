@@ -19,6 +19,7 @@ members = [
     "calculator",
     "pkg",
     "oci",
+    "cloud",
     "wayland",
 ]
 resolver = "2"

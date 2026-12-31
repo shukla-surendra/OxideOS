@@ -1,0 +1,14 @@
+[package]
+name = "cloud"
+version = "0.1.0"
+edition = "2024"
+description = "Sets up a server on EC2 at boot: SSH key and user data"
+
+[[bin]]
+name = "cloud"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+oxide-rt  = { path = "../oxide-rt" }
+oxide-net = { path = "../oxide-net" }

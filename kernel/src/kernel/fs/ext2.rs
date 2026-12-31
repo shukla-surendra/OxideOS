@@ -48,6 +48,9 @@ const ROOT_INO: u32 = 2;
 
 // Superblock feature flags this driver understands
 const INCOMPAT_FILETYPE:      u32 = 0x2;
+/// The group table is not in one piece, but in the groups that it describes. So there
+/// is always room for more of it.
+const INCOMPAT_META_BG:       u32 = 0x10;
 const RO_COMPAT_SPARSE_SUPER: u32 = 0x1;
 const RO_COMPAT_LARGE_FILE:   u32 = 0x2;
 
@@ -170,7 +173,7 @@ struct Ext2State {
     groups_count:      u32,
     blocks_count:      u32,
     bgdt:              Vec<BlockGroupDesc>,
-    bgdt_block:        u32,   // block number of the BGDT (for write-back)
+    meta_bg:           bool,  // see INCOMPAT_META_BG
     sb_free_blocks:    u32,   // superblock free-block count (cached, write-through)
     sb_free_inodes:    u32,   // superblock free-inode count
     fds:               [Ext2Fd; EXT2_FD_COUNT],
@@ -191,7 +194,7 @@ impl Ext2State {
             groups_count: 0,
             blocks_count: 0,
             bgdt: Vec::new(),
-            bgdt_block: 0,
+            meta_bg: false,
             sb_free_blocks: 0,
             sb_free_inodes: 0,
             fds: [const { Ext2Fd::empty() }; EXT2_FD_COUNT],
@@ -455,10 +458,27 @@ fn inode_to_group_bit(state: &Ext2State, ino: u32) -> (usize, u32) {
     ((idx / state.inodes_per_group) as usize, idx % state.inodes_per_group)
 }
 
+/// Whether `group` begins with a copy of the superblock (RO_COMPAT_SPARSE_SUPER).
+fn has_super(group: u32) -> bool {
+    group <= 1 || [3, 5, 7].iter().any(|&p| {
+        let mut n = p;
+        while n < group { n *= p; }
+        n == group
+    })
+}
+
+/// The block with the descriptor of `group`.
+fn table_block(state: &Ext2State, group: u32) -> u32 {
+    let per_block = state.block_size / 32;
+    if !state.meta_bg { return state.first_data_block + 1 + group / per_block; }
+    let first = group / per_block * per_block;
+    group_bit_to_block(state, first as usize, 0) + has_super(first) as u32
+}
+
 /// Store group `group`'s free counts in its 32-byte descriptor.
 unsafe fn write_bgdt_entry(state: &Ext2State, group: usize) -> bool {
     let at = group as u32 * 32;
-    let Some(b) = (unsafe { block_mut(state, state.bgdt_block + at / state.block_size) }) else { return false };
+    let Some(b) = (unsafe { block_mut(state, table_block(state, group as u32)) }) else { return false };
     let at = (at % state.block_size) as usize;
     let desc = &state.bgdt[group];
     b[at + 12..at + 14].copy_from_slice(&desc.free_blocks_count.to_le_bytes());
@@ -1136,7 +1156,9 @@ pub unsafe fn init(disk: usize, partition_lba: u32) -> bool {
 
     // Refuse anything we would corrupt by writing to it, such as an ext4
     // filesystem's extents or a dirty ext3 journal.
-    if incompat & !INCOMPAT_FILETYPE != 0
+    let meta_bg = incompat & INCOMPAT_META_BG != 0;
+    if incompat & !(INCOMPAT_FILETYPE | INCOMPAT_META_BG) != 0
+        || meta_bg && (ro_compat & RO_COMPAT_SPARSE_SUPER == 0 || r32(260) != 0)
         || ro_compat & !(RO_COMPAT_SPARSE_SUPER | RO_COMPAT_LARGE_FILE) != 0
     {
         return fail("unsupported features (ext3/ext4?), not mounting");
@@ -1168,11 +1190,11 @@ pub unsafe fn init(disk: usize, partition_lba: u32) -> bool {
     state.blocks_count     = blocks_count;
     state.sb_free_blocks   = r32(12);
     state.sb_free_inodes   = r32(16);
-    state.bgdt_block       = first_data_block + 1; // right after the superblock's block
+    state.meta_bg          = meta_bg;
 
     state.bgdt = Vec::with_capacity(groups_count as usize);
     for g in 0..groups_count {
-        let Some(b) = (unsafe { block(state, state.bgdt_block + g * 32 / block_size) }) else {
+        let Some(b) = (unsafe { block(state, table_block(state, g)) }) else {
             return fail("failed to read group table");
         };
         let base = (g * 32 % block_size) as usize;
@@ -1201,6 +1223,107 @@ pub unsafe fn init(disk: usize, partition_lba: u32) -> bool {
         SERIAL_PORT.write_str(" (rw)\n");
     }
     true
+}
+
+/// Whether `grow` can do its work.
+pub fn can_grow() -> bool { unsafe { EXT2.ready && EXT2.meta_bg } }
+
+/// Make the filesystem as large as its partition with `sectors` now is.
+pub unsafe fn grow(sectors: u32) {
+    unsafe {
+        let Some(state) = mounted() else { return };
+        let old = (state.blocks_count, state.bgdt.len(), state.bgdt[state.bgdt.len() - 1]);
+        let mut total = (sectors / state.sects_per_block).min(group_bit_to_block(state, MAX_GROUPS, 0));
+        // A new group at the end must have some room besides its own administration.
+        let rest = (total - state.first_data_block) % state.blocks_per_group;
+        if total - rest >= old.0 && rest < 54 + inode_blocks(state) { total -= rest; }
+        if total <= old.0 { return; }
+        SERIAL_PORT.write_fmt(format_args!("ext2: the disk is larger now; growing to {} MB\n", total as u64 * state.block_size as u64 >> 20));
+        if grow_to(state, total).is_none() {
+            state.bgdt.truncate(old.1);
+            state.bgdt[old.1 - 1] = old.2;
+            SERIAL_PORT.write_str("ext2: that failed; it stays as it was\n");
+        }
+    }
+}
+
+fn inode_blocks(state: &Ext2State) -> u32 { (state.inodes_per_group * state.inode_size).div_ceil(state.block_size) }
+
+/// The superblock is written last: until then the disk has a whole filesystem of the
+/// old size, and the next boot can do all this again.
+unsafe fn grow_to(state: &mut Ext2State, total: u32) -> Option<()> {
+    unsafe {
+        let (bits, per_block) = (state.block_size * 8, state.block_size / 32);
+        let set = |b: &mut [u8], range: core::ops::Range<u32>| for i in range { b[i as usize / 8] |= 1 << (i % 8); };
+        let size = |state: &Ext2State, g: u32| (total - group_bit_to_block(state, g as usize, 0)).min(state.blocks_per_group);
+        let groups = (total - state.first_data_block).div_ceil(state.blocks_per_group);
+
+        // The last group may have been cut short.
+        let last = state.groups_count - 1;
+        let b = block_mut(state, state.bgdt[last as usize].block_bitmap)?;
+        for i in blocks_in(state, last as usize)..size(state, last) { b[i as usize / 8] &= !(1 << (i % 8)); }
+        let free = (0..size(state, last)).filter(|&i| b[i as usize / 8] >> (i % 8) & 1 == 0).count();
+        state.bgdt[last as usize].free_blocks_count = free as u16;
+        if !write_bgdt_entry(state, last as usize) { return None; }
+
+        // The new ones: superblock and table for some, bitmaps, inodes.
+        let inodes = inode_blocks(state);
+        let zeros = vec![0u8; RUN_BYTES];
+        for g in state.groups_count..groups {
+            let start = group_bit_to_block(state, g as usize, 0);
+            let has_table = matches!(g % per_block, 0 | 1) || g % per_block == per_block - 1;
+            let bitmap = start + has_super(g) as u32 + has_table as u32;
+            let used = bitmap + 2 + inodes - start;
+            let desc = BlockGroupDesc {
+                block_bitmap: bitmap, inode_bitmap: bitmap + 1, inode_table: bitmap + 2,
+                free_blocks_count: (size(state, g) - used) as u16, free_inodes_count: state.inodes_per_group as u16, used_dirs_count: 0,
+            };
+            let run = RUN_BYTES as u32 / state.block_size;
+            for i in (0..inodes).step_by(run as usize) {
+                let n = run.min(inodes - i) * state.sects_per_block;
+                if !ata::write_sectors(state.disk, lba_of(state, desc.inode_table + i), n, &zeros[..n as usize * 512]) { return None; }
+            }
+            let b = block_new(state, desc.block_bitmap)?;
+            set(b, 0..used);
+            set(b, size(state, g)..bits);
+            set(block_new(state, desc.inode_bitmap)?, state.inodes_per_group..bits);
+            let at = (g % per_block * 32) as usize;
+            let table = table_block(state, g);
+            let b = if at == 0 { block_new(state, table)? } else { block_mut(state, table)? };
+            for (i, v) in [desc.block_bitmap, desc.inode_bitmap, desc.inode_table].into_iter().enumerate() {
+                b[at + 4 * i..][..4].copy_from_slice(&v.to_le_bytes());
+            }
+            state.bgdt.push(desc);
+            if !write_bgdt_entry(state, g as usize) || !commit(state) { return None; }
+        }
+        // Each part of the table has two copies.
+        for first in (last / per_block * per_block..groups).step_by(per_block as usize) {
+            if !read_block_into_scratch(state, table_block(state, first)) { return None; }
+            for g in [first + 1, first + per_block - 1].into_iter().filter(|&g| g < groups) {
+                if !write_block_from_scratch(state, group_bit_to_block(state, g as usize, 0) + has_super(g) as u32) { return None; }
+            }
+        }
+        if !commit(state) || !ata::flush(state.disk) { return None; }
+
+        let free_blocks: u32 = state.bgdt.iter().map(|d| d.free_blocks_count as u32).sum();
+        let free_inodes: u32 = state.bgdt.iter().map(|d| d.free_inodes_count as u32).sum();
+        let (home, at) = (1024 / state.block_size, 1024 % state.block_size as usize);
+        let mut sb = [0u8; 1024];
+        let b = block_mut(state, home)?;
+        for (field, v) in [(0, groups * state.inodes_per_group), (4, total), (12, free_blocks), (16, free_inodes)] {
+            b[at + field..][..4].copy_from_slice(&v.to_le_bytes());
+        }
+        sb.copy_from_slice(&b[at..at + 1024]);
+        if !commit(state) || !ata::flush(state.disk) { return None; }
+        (state.groups_count, state.blocks_count) = (groups, total);
+        (state.sb_free_blocks, state.sb_free_inodes) = (free_blocks, free_inodes);
+        for g in (1..groups).filter(|&g| has_super(g)) {
+            sb[90..92].copy_from_slice(&(g as u16).to_le_bytes());
+            block_new(state, group_bit_to_block(state, g as usize, 0))?[..1024].copy_from_slice(&sb);
+        }
+        commit(state);
+        Some(())
+    }
 }
 
 pub fn is_ready() -> bool { unsafe { EXT2.ready } }

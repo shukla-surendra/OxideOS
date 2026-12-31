@@ -55,11 +55,10 @@ pub unsafe fn init_interrupt_system() {
         let mut cr4: u64;
         asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
         cr4 |= 1 << 20; // CR4.SMEP — kernel cannot execute user pages
-        cr4 |= 1 << 9;  // CR4.OSFXSR — enables SSE
-        cr4 |= 1 << 10; // CR4.OSXMMEXCPT — enables #XF for unmasked SSE FP exceptions
         asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack, preserves_flags));
     }
-    SERIAL_PORT.write_str("  ✓ SMEP + SSE enabled\n");
+    unsafe { crate::kernel::arch::fpu::init(); }
+    SERIAL_PORT.write_str(if crate::kernel::arch::fpu::has_avx() { "  ✓ SMEP + SSE + AVX enabled\n" } else { "  ✓ SMEP + SSE enabled\n" });
 }
 
 // ── Memory and filesystem ─────────────────────────────────────────────────────
@@ -81,9 +80,14 @@ pub unsafe fn init_memory_and_fs(
     env::init_defaults();
     SERIAL_PORT.write_str("✓ Environment initialized\n");
 
+    crate::kernel::arch::x86_64::acpi::init();
+    crate::kernel::arch::x86_64::apic::ensure_timer();
+
     ata::init_all();
-    if ata::is_present()     { unsafe { disk_store::mount(0); } }
-    if ata::is_present_sec() { unsafe { disk_store::mount(3); } }
+    // Not on NVMe: a volume that is attached to a server is not ours to format.
+    for disk in [0, 3] {
+        if ata::is_present_at(disk) && !ata::is_nvme(disk) { unsafe { disk_store::mount(disk); } }
+    }
 
     mbr::init();
     fat::init();

@@ -59,7 +59,8 @@ pub unsafe fn init(freq_hz: u32) {
 }
 
 pub unsafe fn get_ticks() -> u64 {
-    TIMER_TICKS
+    // The interrupt changes it, also while a loop here waits for that.
+    unsafe { (&raw const TIMER_TICKS).read_volatile() }
 }
 
 /// Nanoseconds since the start, as exact as the ticks are.

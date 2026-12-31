@@ -287,6 +287,55 @@ static void internet_sockets(void)
     close(fd);
 }
 
+#ifdef __x86_64__
+#include <cpuid.h>
+/* Fill all AVX registers with a number, and count those that have another one. */
+__attribute__((target("avx"), noinline)) static void ymm_fill(uint64_t n) {
+    uint64_t v[4] = { n, n + 1, n + 2, n + 3 };
+#define EACH(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(9) X(10) X(11) X(12) X(13) X(14) X(15)
+#define FILL(r) "vmovdqu (%0), %%ymm" #r "\n"
+    __asm__ volatile(EACH(FILL) :: "r"(v) : "memory");
+}
+/* Only this, so that the compiler has no use for the registers before they are stored. */
+__attribute__((target("avx"), noinline)) static void ymm_show(uint64_t (*v)[4]) {
+#define SHOW(r) "vmovdqu %%ymm" #r ", 32*" #r "(%0)\n"
+    __asm__ volatile(EACH(SHOW) :: "r"(v) : "memory");
+}
+static uint64_t shown[16][4];
+static int ymm_wrong(uint64_t n) {
+    int wrong = 0;
+    ymm_show(shown);
+    for (int r = 0; r < 16; r++) for (int i = 0; i < 4; i++) wrong += shown[r][i] != n + i;
+    return wrong;
+}
+static void ymm_handler(int s) { (void)s; ymm_fill(7); }
+/* Several processes at once, each with values of its own, and signals. */
+static void avx(void)
+{
+    unsigned a, b, c, d, low = 0, high;
+    __cpuid(1, a, b, c, d);
+    if (c >> 27 & 1) __asm__ volatile("xgetbv" : "=a"(low), "=d"(high) : "c"(0));
+    if (!(c >> 28 & 1) || (low & 6) != 6) { puts("  no AVX here"); return; }
+    signal(SIGUSR1, ymm_handler);
+    for (int p = 1; p <= 4; p++) if (!fork()) {
+        int wrong = 0;
+        for (int round = 0; round < 60; round++) {
+            uint64_t n = p * 1000000ull + round * 10;
+            ymm_fill(n);
+            /* Longer than a time slice, now and then. No library calls: they may use the registers. */
+            for (volatile int i = 0; i < 400000; i++) {}
+            if (round % 8 == 0) { long r; __asm__ volatile("syscall" : "=a"(r) : "0"(62L), "D"((long)getpid()), "S"((long)SIGUSR1) : "rcx", "r11", "memory"); }
+            wrong += ymm_wrong(n);
+        }
+        _exit(wrong != 0);
+    }
+    for (int p = 0; p < 4; p++) { int status = -1; wait(&status); CHECK(status == 0); }
+    signal(SIGUSR1, SIG_DFL);
+}
+#else
+static void avx(void) {}
+#endif
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -302,6 +351,7 @@ int main(void)
     RUN(stack());
     RUN(threads());
     RUN(internet_sockets());
+    RUN(avx());
     puts(failures ? "vmtest: FAILED" : "vmtest: ALL OK");
     return failures != 0;
 }

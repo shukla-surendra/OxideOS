@@ -17,6 +17,7 @@
 //!             VMware IDE adapter (set controller to IDE in VM settings).
 
 use core::arch::asm;
+use super::nvme;
 use crate::kernel::serial::SERIAL_PORT;
 
 // ── Status / command bits ─────────────────────────────────────────────────
@@ -78,6 +79,10 @@ pub struct AtaDisk {
 // ── Global disk table ─────────────────────────────────────────────────────
 
 pub static mut DISKS: [Option<AtaDisk>; 4] = [None, None, None, None];
+/// NVMe disks take the positions that no ATA disk has.
+static mut NVME: [Option<nvme::Disk>; 4] = [None, None, None, None];
+
+fn nvme_at(idx: usize) -> Option<&'static mut nvme::Disk> { unsafe { (*(&raw mut NVME)).get_mut(idx)?.as_mut() } }
 
 // ── Port helpers ──────────────────────────────────────────────────────────
 
@@ -258,6 +263,26 @@ pub unsafe fn init_all() {
         probe_disk(1, PRIMARY_IO,   PRIMARY_CTRL,   true);  // primary slave
         probe_disk(2, SECONDARY_IO, SECONDARY_CTRL, false); // secondary master
         probe_disk(3, SECONDARY_IO, SECONDARY_CTRL, true);  // secondary slave
+        find_nvme();
+    }
+}
+
+/// The first is the one that `tools/write-mbr.py` signed, because `mbr` and `rootfs`
+/// look there: with more than one volume, EC2 does not promise an order.
+unsafe fn find_nvme() {
+    unsafe {
+        nvme::find(|mut disk| {
+            let mut first = [0u8; 512];
+            let ours = disk.read(0, &mut first) && &first[440..444] == b"OXDE";
+            let free = |&i: &usize| DISKS[i].is_none() && nvme_at(i).is_none();
+            let Some(mut slot) = [0, 3, 1, 2].into_iter().find(free) else { return };
+            if ours && slot != 0 && DISKS[0].is_none() {
+                (*(&raw mut NVME)).swap(0, slot);
+                slot = 0;
+            }
+            SERIAL_PORT.write_fmt(format_args!("[nvme] disk{slot}: {} MB{}\n", disk.sectors / 2048, if ours { ", OxideOS" } else { "" }));
+            NVME[slot] = Some(disk);
+        });
     }
 }
 
@@ -272,14 +297,14 @@ pub unsafe fn init_secondary() {
     unsafe { probe_disk(2, SECONDARY_IO, SECONDARY_CTRL, false); }
 }
 
-pub fn is_present()     -> bool { unsafe { DISKS[0].is_some() } }
+pub fn is_present()     -> bool { is_present_at(0) }
 // Secondary SLAVE (DISKS[3]), not secondary master (DISKS[2]): when booting
 // from `-cdrom` (the normal QEMU boot path), the CD-ROM auto-attaches at
 // secondary master, so a real secondary-bus disk for ext2/installer use
 // must live at the slave position instead.
-pub fn is_present_sec() -> bool { unsafe { DISKS[3].is_some() } }
-pub fn sector_count()   -> u32  { unsafe { DISKS[0].as_ref().map(|d| d.sectors as u32).unwrap_or(0) } }
-pub fn sector_count_sec() -> u32 { unsafe { DISKS[3].as_ref().map(|d| d.sectors as u32).unwrap_or(0) } }
+pub fn is_present_sec() -> bool { is_present_at(3) }
+pub fn sector_count()   -> u32  { disk_info(0).map_or(0, |d| d.0 as u32) }
+pub fn sector_count_sec() -> u32 { disk_info(3).map_or(0, |d| d.0 as u32) }
 
 // ── Unified read / write ──────────────────────────────────────────────────
 
@@ -297,6 +322,9 @@ pub unsafe fn write_sector(idx: usize, lba: u32, buf: &[u8; 512]) -> bool {
 /// Read `count` consecutive sectors from disk `idx` into `buf`.
 /// `buf` must be at least `count * 512` bytes.
 pub unsafe fn read_sectors(idx: usize, lba: u32, count: u32, buf: &mut [u8]) -> bool {
+    if let Some(disk) = nvme_at(idx) {
+        return lba as u64 + count as u64 <= disk.sectors && unsafe { disk.read(lba as u64, &mut buf[..count as usize * 512]) };
+    }
     let Some(disk) = (unsafe { disk_for(idx, lba, count) }) else { return false };
     let buf = &mut buf[..count as usize * 512];
     buf.chunks_mut(MAX_SECTORS * 512).zip((lba as u64..).step_by(MAX_SECTORS))
@@ -306,6 +334,9 @@ pub unsafe fn read_sectors(idx: usize, lba: u32, count: u32, buf: &mut [u8]) -> 
 /// Write `count` consecutive sectors to disk `idx` from `buf`. They are safe
 /// from a power cut only after a `flush`.
 pub unsafe fn write_sectors(idx: usize, lba: u32, count: u32, buf: &[u8]) -> bool {
+    if let Some(disk) = nvme_at(idx) {
+        return lba as u64 + count as u64 <= disk.sectors && unsafe { disk.write(lba as u64, &buf[..count as usize * 512]) };
+    }
     let Some(disk) = (unsafe { disk_for(idx, lba, count) }) else { return false };
     disk.unflushed = true;
     let buf = &buf[..count as usize * 512];
@@ -315,6 +346,7 @@ pub unsafe fn write_sectors(idx: usize, lba: u32, count: u32, buf: &[u8]) -> boo
 
 /// Make the drive store what it has only in its cache so far.
 pub unsafe fn flush(idx: usize) -> bool {
+    if let Some(disk) = nvme_at(idx) { return unsafe { disk.flush() }; }
     let Some(disk) = (unsafe { (*(&raw mut DISKS)).get_mut(idx).and_then(|d| d.as_mut()) }) else { return false };
     if !disk.unflushed { return true; }
     let ok = unsafe {
@@ -517,15 +549,18 @@ impl AtaDisk {
 /// Returns `true` if disk `idx` (0-3) was detected.
 pub fn is_present_at(idx: usize) -> bool {
     if idx >= 4 { return false; }
-    unsafe { DISKS[idx].is_some() }
+    unsafe { DISKS[idx].is_some() || is_nvme(idx) }
 }
+
+pub fn is_nvme(idx: usize) -> bool { nvme_at(idx).is_some() }
 
 /// Returns how many disks were detected across all four positions.
 pub fn disk_count() -> usize {
-    unsafe { (*core::ptr::addr_of!(DISKS)).iter().filter(|d| d.is_some()).count() }
+    (0..4).filter(|&idx| is_present_at(idx)).count()
 }
 
 /// Returns a human-readable description of disk `idx`.
 pub fn disk_info(idx: usize) -> Option<(u64, bool, bool)> {
+    if let Some(disk) = nvme_at(idx) { return Some((disk.sectors, false, true)); }
     unsafe { DISKS[idx].as_ref().map(|d| (d.sectors, d.slave, d.lba48)) }
 }

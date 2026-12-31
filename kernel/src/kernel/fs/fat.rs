@@ -375,6 +375,9 @@ pub unsafe fn init() {
         return;
     }
 
+    // The partition table itself would pass for a file system below.
+    if unsafe { crate::kernel::mbr::lacks_fat16() } { return; }
+
     // Whole-disk FAT16 → part_offset = 0; partitioned disk → MBR entry start LBA.
     let part_offset = unsafe { crate::kernel::mbr::fat16_lba_offset() };
 

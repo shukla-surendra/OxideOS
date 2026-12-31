@@ -1,11 +1,11 @@
 //! Getting images from registries: the "distribution" protocol of the OCI,
 //! which Docker Hub and the others speak. Everything is asked for without an
-//! account, so only public images can be had.
+//! account, except from registries that `oci login` was used for.
 
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use oxide_archive::files::{CREATE, File};
+use oxide_archive::files::{self, CREATE, File};
 use oxide_net::Response;
 use oxide_rt::{self as rt, print, println};
 use serde_json::Value;
@@ -57,6 +57,72 @@ impl Reference {
     }
 }
 
+const LOGINS: &str = "/var/lib/oci/logins";
+
+/// The header line with the account for a registry, if there is one.
+fn account(registry: &str) -> Option<String> {
+    files::read_text(&format!("{LOGINS}/{registry}")).ok().filter(|a| !a.is_empty()).map(|a| format!("Authorization: Basic {}\r\n", a.trim()))
+}
+
+/// The name of a registry as `oci login` gets it, and whether to ask it without encryption.
+fn registry_name(text: &str) -> Result<(&str, bool), String> {
+    let (plain, rest) = match text.strip_prefix("http://") { Some(r) => (true, r), None => (false, text.strip_prefix("https://").unwrap_or(text)) };
+    let name = rest.trim_end_matches('/');
+    let ok = !name.is_empty() && !name.contains("..") && name.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b));
+    if ok { Ok((name, plain)) } else { Err(format!("{text} is not the name of a registry")) }
+}
+
+/// Keep an account for a registry, if that accepts it.
+pub fn login(registry: &str, user: &str, password: &str) -> Result<(), String> {
+    let (name, plain) = registry_name(registry)?;
+    let host = if name == "docker.io" { "registry-1.docker.io" } else { name };
+    let url = format!("{}://{host}/v2/", if plain { "http" } else { "https" });
+    let account = base64(format!("{user}:{password}").as_bytes());
+    let header = format!("Authorization: Basic {account}\r\n");
+    let answer = oxide_net::fetch(&url)?;
+    let wrong = || format!("{name} does not accept this name and password");
+    match answer.status {
+        200 => return Err(format!("{name} lets everybody in; there is no need for an account")),
+        401 if is_basic(&answer.authenticate) => if oxide_net::fetch_with(&url, &header)?.status != 200 { return Err(wrong()) },
+        401 => { token(&answer.authenticate, "", &header, plain)?.ok_or_else(wrong)?; }
+        s => return Err(format!("{name} answered with error {s}")),
+    }
+    files::make_dirs(LOGINS)?;
+    let path = format!("{LOGINS}/{name}");
+    files::replace(&path, &account)?;
+    rt::chmod(&path, 0o600);
+    Ok(())
+}
+
+pub fn logout(registry: &str) -> Result<(), String> {
+    let (name, _) = registry_name(registry)?;
+    if rt::unlink(&format!("{LOGINS}/{name}")) < 0 { return Err(format!("there is no account for {name}")); }
+    Ok(())
+}
+
+fn is_basic(wanted: &str) -> bool { wanted.to_ascii_lowercase().starts_with("basic") }
+
+/// Get a pass from where the registry sends us, with `header` or without an account.
+/// `None` if we don't get one.
+fn token(wanted: &str, scope: &str, header: &str, plain: bool) -> Result<Option<String>, String> {
+    let Some(realm) = quoted(wanted, "realm").filter(|r| wanted.to_ascii_lowercase().starts_with("bearer") && (plain || r.starts_with("https://"))) else { return Ok(None) };
+    let sign = if realm.contains('?') { '&' } else { '?' };
+    let answer = oxide_net::fetch_with(&format!("{realm}{sign}service={}{scope}", quoted(wanted, "service").unwrap_or("")), header)?;
+    if answer.status != 200 { return Ok(None); }
+    let json = parse(&answer.body)?;
+    Ok(json["token"].as_str().or(json["access_token"].as_str()).filter(|t| !t.contains(['\r', '\n'])).map(Into::into))
+}
+
+fn base64(data: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 { out.push(if i <= c.len() { DIGITS[(n >> (18 - 6 * i)) as usize & 63] as char } else { '=' }); }
+    }
+    out
+}
+
 /// The digits of `sha256:<digits>`.
 pub fn hex_of(digest: &str) -> Option<&str> {
     digest.strip_prefix("sha256:").filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
@@ -87,16 +153,14 @@ impl<'a> Registry<'a> {
 
     /// Get a pass as the registry says in its answer to a request without one.
     fn sign_in(&mut self, wanted: &str) -> Result<(), String> {
-        let refused = || format!("{} does not let us have {}: it is private, or there is no such image", self.image.registry, self.image.short());
-        let realm = quoted(wanted, "realm").filter(|_| wanted.to_ascii_lowercase().starts_with("bearer")).ok_or_else(refused)?;
-        if !self.image.plain && !realm.starts_with("https://") { return Err(refused()); }
-        let url = format!("{realm}?service={}&scope=repository:{}:pull", quoted(wanted, "service").unwrap_or(""), self.image.repository);
-        let answer = oxide_net::fetch(&url)?;
-        if answer.status != 200 { return Err(refused()); }
-        let json = parse(&answer.body)?;
-        let token = json["token"].as_str().or(json["access_token"].as_str()).ok_or_else(refused)?;
-        if token.contains(['\r', '\n']) { return Err(refused()); }
-        self.pass = format!("Authorization: Bearer {token}\r\n");
+        let refused = || format!("{} does not let us have {}: it is private, or there is no such image. If it is private: oci login", self.image.registry, self.image.short());
+        let account = account(&self.image.registry);
+        // Amazon's ECR takes the account itself; others give a pass for it.
+        self.pass = if is_basic(wanted) { account.ok_or_else(refused)? } else {
+            let scope = format!("&scope=repository:{}:pull", self.image.repository);
+            let token = token(wanted, &scope, account.as_deref().unwrap_or(""), self.image.plain)?.ok_or_else(refused)?;
+            format!("Authorization: Bearer {token}\r\n")
+        };
         self.since = now();
         Ok(())
     }
@@ -110,7 +174,7 @@ impl<'a> Registry<'a> {
         }
         match answer.status {
             200 => Ok(answer),
-            401 | 403 | 404 => Err(format!("{} has no public image {}", self.image.registry, self.image.short())),
+            401 | 403 | 404 => Err(format!("{} has no image {}, or it is not for us; if it is private: oci login", self.image.registry, self.image.short())),
             429 => Err(format!("{} says that this address got too many images lately; try again later", self.image.registry)),
             s => Err(format!("{} answered with error {s}", self.image.registry)),
         }

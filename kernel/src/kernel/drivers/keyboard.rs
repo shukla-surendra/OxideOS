@@ -213,6 +213,7 @@ pub unsafe fn handle_keyboard_interrupt() {
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn poll() {
     unsafe {
+        if ABSENT { return; }
         for _ in 0..8u8 {
             let irq = cpu::irq_save();
             let status: u8;
@@ -475,6 +476,11 @@ pub unsafe fn is_caps_lock_on() -> bool {
 // 8042 CONTROLLER HELPERS  (x86 only — PS/2 port I/O)
 // ============================================================================
 
+/// There is no such controller, as on some servers: all its ports read as 0xFF,
+/// which would look like keys without an end.
+#[cfg(target_arch = "x86_64")]
+static mut ABSENT: bool = false;
+
 #[cfg(target_arch = "x86_64")]
 unsafe fn wait_write_ready() {
     unsafe {
@@ -575,6 +581,13 @@ pub unsafe fn init() {
 
         #[cfg(target_arch = "x86_64")]
         {
+            let status: u8;
+            asm!("in al, 0x64", out("al") status, options(nostack, nomem));
+            if status == 0xFF {
+                ABSENT = true;
+                SERIAL_PORT.write_str("There is no keyboard controller\n");
+                return;
+            }
             // 1. Drain any stale data.
             flush_output_buffer();
 

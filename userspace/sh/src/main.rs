@@ -7,8 +7,9 @@
 //!   - Pipelines: cmd1 | cmd2 | ... | cmdN (up to 8 stages)
 //!   - Environment variables: $VAR expansion, export VAR=val
 //!   - Job control: cmd &, jobs, fg N
-//!   - sh -c COMMAND, and commands from a pipe: no prompt, and the exit status
-//!     is that of the last command
+//!   - sh -c COMMAND, sh FILE, and commands from a pipe: no prompt, and the exit
+//!     status is that of the last command
+//!   - Lines that begin with # are comments
 #![no_std]
 #![no_main]
 
@@ -353,6 +354,16 @@ pub extern "C" fn oxide_main() {
         exit(unsafe { STATUS });
     }
 
+    // sh FILE. What it runs gets our input, not the rest of the file.
+    if let Some(path) = arg(options + 1) {
+        let Some(text) = read_file(path) else {
+            for part in ["sh: cannot read ", path, "\n"] { write(2, part.as_bytes()); }
+            exit(127);
+        };
+        for line in text.replace("\\\n", "").lines() { run_line(line, &mut jobs, false); }
+        exit(unsafe { STATUS });
+    }
+
     let interactive = terminal().is_some();
     if interactive {
         // Ctrl+C is for the programs. They get the usual again in `join_job`.
@@ -379,8 +390,22 @@ pub extern "C" fn oxide_main() {
     }
 }
 
+fn read_file(path: &str) -> Option<String> {
+    let fd = open(path, 0);
+    if fd < 0 { return None; }
+    let (mut all, mut part) = (Vec::new(), [0u8; 4096]);
+    let end = loop {
+        let n = read(fd, &mut part);
+        if n <= 0 { break n; }
+        all.extend_from_slice(&part[..n as usize]);
+    };
+    close(fd);
+    (end == 0).then(|| String::from_utf8_lossy(&all).into_owned())
+}
+
 /// Run one line of commands and note its exit status.
 fn run_line(text: &str, jobs: &mut JobTable, interactive: bool) {
+    if text.trim_start().starts_with('#') { return; }
     let line = match parse::parse(text, &variable) {
         Ok(line) => line,
         Err(e) => { for part in ["sh: ", e, "\n"] { write(2, part.as_bytes()); } set_status(2); return; }

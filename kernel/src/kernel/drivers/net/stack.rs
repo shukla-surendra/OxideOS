@@ -216,7 +216,14 @@ pub unsafe fn init() {
         for _ in 0..50_000u32 { core::hint::spin_loop(); }
     }
 
-    if !got_config {
+    // A guess would only be wrong on a server; `poll` goes on asking.
+    #[cfg(target_arch = "x86_64")]
+    let on_server = super::ena::PRESENT.load(core::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(target_arch = "x86_64"))]
+    let on_server = false;
+    if !got_config && on_server {
+        unsafe { crate::kernel::serial::SERIAL_PORT.write_str("[net] no address from DHCP yet; still asking\n"); }
+    } else if !got_config {
         // Static fallback — works fine for QEMU user-mode networking.
         let ip   = Ipv4Address::new(10, 0, 2, 15);
         let cidr = IpCidr::new(IpAddress::Ipv4(ip), 24);

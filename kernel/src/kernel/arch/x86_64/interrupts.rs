@@ -126,7 +126,7 @@ pub extern "C" fn isr_common_handler(frame: *mut InterruptFrame) {
                 // If the task's time is up, this tells the PIC itself and does not
                 // return.
                 handle_timer_interrupt(frame);
-                pic::send_eoi(0);
+                end_of_timer_interrupt();
             },
             33 => {
                 // Keyboard interrupt (IRQ1)
@@ -195,7 +195,7 @@ unsafe fn end_if_told(frame: *const InterruptFrame) {
 /// has expired, saves context and calls scheduler::preempt() which never
 /// returns, so the PIC is told before.
 unsafe fn handle_timer_interrupt(frame: *mut InterruptFrame) {
-    TIMER_TICKS += 1;
+    TIMER_TICKS += super::acpi::ticks_passed();
 
     // Minimal early-boot logging; suppress noisy per-tick serial spam.
     if TIMER_TICKS <= 5 {
@@ -209,11 +209,16 @@ unsafe fn handle_timer_interrupt(frame: *mut InterruptFrame) {
     // Preempt user-mode task when the slice runs out.
     if ((*frame).cs & 3) == 3 {
         if crate::kernel::scheduler::slice_is_over() {
-            pic::send_eoi(0);
+            end_of_timer_interrupt();
             crate::kernel::scheduler::preempt(frame_to_ctx(&*frame));
             // ^^^ noreturn — jumps back to scheduler::tick() via RETURN_CONTEXT
         }
     }
+}
+
+unsafe fn end_of_timer_interrupt() {
+    unsafe { pic::send_eoi(0); }
+    super::apic::end_of_timer_interrupt();
 }
 
 /// Convert an interrupt frame to a TaskContext for the scheduler.
