@@ -239,6 +239,7 @@ Working on OxideOS itself? Tests and the rest are in the
 - **Firefox**: `pkg install firefox`, then `firefox`: Alpine Linux's own package, slow; see [docs/firefox.md](docs/firefox.md)
 - **VLC**: `pkg install vlc`: videos and music, with sound
 - **LibreOffice**: `pkg install libreoffice`: also opens and saves Word and Excel files
+- **Geany, Neovim, htop and more**: [all programs that were tried, with their commands](docs/software.md)
 - **PDF**: a double click in Files opens it in Firefox; Office files, videos and music open in LibreOffice and VLC
 
 ### Filesystems
@@ -656,6 +657,8 @@ known limitations for each subsystem:
 - [docs/filesystem.md](docs/filesystem.md)
 - [docs/ipc.md](docs/ipc.md)
 - [docs/packages.md](docs/packages.md)
+- [docs/software.md](docs/software.md): programs that were tried, and how to install them
+- [docs/users.md](docs/users.md)
 - [docs/ssh.md](docs/ssh.md)
 - [docs/wayland.md](docs/wayland.md)
 - [docs/firefox.md](docs/firefox.md)

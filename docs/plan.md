@@ -35,7 +35,7 @@ from Alpine's packages; OxideOS has to give them what they need. One step at a t
 
 1. **Terminal and editor.** The desktop's Terminal learns the codes for moving the cursor
    (or `foot` takes its place), and vim starts, which waits for `timer_create`. Geany,
-   Mousepad, neovim, helix, micro and nano work ([packages.md](packages.md)).
+   Mousepad, neovim, helix, micro and nano work ([software.md](software.md)).
 2. **Git.** `git clone`, `commit` and `push`, over HTTPS and SSH. When last tried, `git`
    did not find github.com.
 3. **C and C++.** `pkg install build-base`: gcc, make, headers. Then cmake and ninja.

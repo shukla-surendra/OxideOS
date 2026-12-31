@@ -2,7 +2,7 @@
 
 `pkg` installs ready-made Linux programs from the repositories of
 [Alpine Linux](https://alpinelinux.org/), whose programs use musl, the C library
-OxideOS already runs. x86-64 only. It needs the network and an ext2 root disk.
+OxideOS already runs, on x86-64 and ARM64. It needs the network and an ext2 root disk.
 Run it from `sh`:
 
 ```
@@ -36,19 +36,8 @@ programs need: kinds of files, picture formats, settings and fonts. GTK
 reads pictures in a sandbox where it can; here it can't, says so, and goes on
 without one.
 
-These have been installed and run: `jq`, `tree`, `lua5.4`, `sqlite`, `bash`,
-`busybox`, `firefox-esr` (see [firefox.md](firefox.md)), `openssh-client-default`
-and `dropbear` (see [ssh.md](ssh.md)).
-
-Text editors that were tried, by writing and saving a file or typing in the window:
-
-| Where | Works | Does not |
-|---|---|---|
-| In a terminal | `nano`, `micro`, `neovim` (`nvim`), `helix` (`hx`), `busybox` (`busybox vi`) | `vim`: stops at its start |
-| On the desktop | `mousepad` (small), `geany` (for code) | |
-
-The terminal ones were tried on the serial console, not in the desktop's Terminal, which
-does not know the codes for moving the cursor yet.
+**[software.md](software.md) lists the programs that were tried, each with its command**: browsers,
+office, editors, tools and servers, and those that don't work yet.
 
 With GTK programs `pkg` also installs fonts, icons and what reads pictures.
 
@@ -82,7 +71,7 @@ Paths and formats are those of Alpine's own `apk`.
 - OxideOS's own commands (`ls`, `wc`, …) are part of the kernel image and not
   files, so programs that search `PATH` themselves, such as `bash`, don't find
   them. Commands of installed packages are found.
-- Most graphical programs and compilers are untested.
+- Most graphical programs and compilers are untested ([software.md](software.md)).
 
 ## Tests
 

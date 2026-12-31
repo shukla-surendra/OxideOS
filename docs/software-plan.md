@@ -8,6 +8,8 @@ OxideOS still lacks, short names in `pkg`, and a test of each program.
 
 ## What happens today
 
+The full list, with the commands to install them, is in [software.md](software.md).
+
 Tried on 28 December 2026 in VMware Fusion on ARM. Sizes are downloads, on top of Firefox.
 
 | Program | For | Size | Result |

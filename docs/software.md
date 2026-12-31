@@ -1,0 +1,102 @@
+# Software that was tried
+
+Programs that were installed and used on OxideOS, with the commands for it. All are Alpine
+Linux's own packages; [packages.md](packages.md) explains `pkg`. State of 31 December 2026.
+
+You need the network and a root disk (ext2). Type the commands in the desktop's Terminal
+or on the console. The first `pkg install` gets the lists of packages by itself. Desktop
+programs then have an icon in the dock, or start by the name in the column "Start".
+
+Something else? `pkg search <words>` finds it. Most of Alpine's packages have never been
+tried here: they may work or not.
+
+## On the desktop
+
+| Program | For | Install | Start | Result |
+|---|---|---|---|---|
+| Firefox | Web | `pkg install firefox` | `firefox` | Works, slowly; YouTube often stops ([firefox.md](firefox.md)) |
+| NetSurf | Web, small and light | `pkg install netsurf` | `netsurf-gtk3` | Opens pages |
+| LibreOffice | Documents, tables, slides | `pkg install libreoffice` | `libreoffice` | Works, also with Word and Excel files |
+| VLC | Video, music | `pkg install vlc` | `vlc` | MP4 and MP3 play, with sound |
+| Geany | Code | `pkg install geany` | `geany` | Opens, takes text |
+| Mousepad | Text | `pkg install mousepad` | `mousepad` | Opens, takes text |
+| AbiWord | Letters | `pkg install abiword` | `abiword` | Opens; pictures on its buttons were missing when tried |
+| Galculator | Calculator | `pkg install galculator` | `galculator` | Opens |
+| foot | Full terminal | `pkg install foot` | `foot` | Works, also with nano in it |
+| wev | Shows keys and mouse events | `pkg install wev` | `wev` | Works |
+
+`pkg install fonts` adds Chinese, Japanese, Korean, Arabic, Hebrew, Thai and more scripts
+of India, about 130 MB.
+
+Large ones: Firefox is a download of about 190 MB, VLC 150 MB, LibreOffice 270 MB. The
+three together nearly fill a 2 GB disk.
+
+## Editors for the terminal
+
+| Editor | Install | Start | Result |
+|---|---|---|---|
+| nano | `pkg install nano` | `nano FILE` | Works |
+| micro | `pkg install micro` | `micro FILE` | Works |
+| Neovim | `pkg install neovim` | `nvim FILE` | Works |
+| Helix | `pkg install helix` | `hx FILE` | Works |
+| vi | `pkg install busybox` | `busybox vi FILE` | Works |
+
+Works: text was typed, saved and read back, on the text console. The desktop's own Terminal
+does not know the codes for moving the cursor yet. On the desktop, install `foot` and start
+the editor in it; so far only nano was tried there.
+
+## Commands
+
+| Program | For | Install | Start |
+|---|---|---|---|
+| htop | Running programs | `pkg install htop` | `htop` |
+| Bash | Shell | `pkg install bash` | `bash` |
+| BusyBox | Many small commands | `pkg install busybox` | `busybox` |
+| jq | JSON | `pkg install jq` | `jq` |
+| tree | Folders as a tree | `pkg install tree` | `tree` |
+| SQLite | Database | `pkg install sqlite` | `sqlite3 FILE` |
+| Lua | Language | `pkg install lua5.4` | `lua5.4` |
+| OpenSSH client | Other computers | `pkg install openssh-client-default openssh-keygen` | `ssh you@server` ([ssh.md](ssh.md)) |
+| Dropbear | Lets you in with SSH | `pkg install dropbear` | `dropbear -R -s` ([ssh.md](ssh.md)) |
+
+All of these work. Bash does not find OxideOS's own commands, such as `ls`
+([why](packages.md#not-done)).
+
+## Servers, as containers
+
+These come from Docker Hub, not from `pkg` ([containers.md](containers.md)):
+
+| Program | Command |
+|---|---|
+| nginx | `oci run -d --restart --name web -p 80:80 nginx:alpine` |
+| PostgreSQL | `oci run -d --restart --name db -e POSTGRES_PASSWORD=example -v /data/db:/var/lib/postgresql/data postgres:16-alpine` |
+| Redis | `oci run -d --restart --name cache redis:alpine` |
+| Python | `oci run --rm python:3-alpine python3 --version` |
+| Alpine | `oci run --rm alpine echo hello` |
+| Debian | `oci run --rm debian:stable-slim echo hello` |
+
+Take a password of your own for PostgreSQL.
+
+## Does not work yet
+
+| Program | Package | What happens |
+|---|---|---|
+| vim | `vim` | Installs, but stops at its start. Use Neovim |
+| git | `git` | Starts, but `git clone` did not find github.com |
+| mpv | `mpv` | Stopped after its first pictures; not tried since. Use VLC |
+
+VS Code was not tried and is unlikely to run: it is made for another C library (glibc).
+Compilers and most programming languages are untested; they are in the
+[plan](plan.md#3-develop-software-on-oxideos).
+
+## Where it was tried
+
+- **x86-64, in QEMU:** Geany, NetSurf, wev, the editors for the terminal, and the commands but htop
+- **ARM64, in VMware Fusion:** VLC, LibreOffice, AbiWord, Galculator, foot, htop, git and mpv
+- **Both:** Firefox, Mousepad and nano
+- **On Amazon EC2** (x86-64): nginx and PostgreSQL; see [ec2.md](ec2.md)
+
+Nothing here has been tried on every kind of computer. The same package names exist for
+x86-64 and ARM64.
+
+Tried another one? Add a line here: name, command, and what you did with it.
