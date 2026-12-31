@@ -5,10 +5,8 @@
 starts an EC2 instance that you log in to with SSH and that runs nginx, a database or
 a backend of yours.
 
-> **Tested on EC2 once**, on a `t3.micro` on 31 December 2026: SSH, user data, nginx, PostgreSQL,
-> stopping and starting again. Other types were only imitated in QEMU. There the kernel
-> did not find out how to switch the machine off itself (`off unknown` in the system log); "Stop
-> instance" works. If an instance can't be reached, see [below](#if-it-cannot-be-reached).
+> **Tested on EC2** on a `t3.micro`, on 31 December 2026: SSH, user data, nginx, PostgreSQL,
+> stopping, starting again, and `poweroff`. Other types were only imitated in QEMU. If an instance can't be reached, see [below](#if-it-cannot-be-reached).
 
 ## Try it here first
 
@@ -92,7 +90,7 @@ and so in every AMI and snapshot made of it; `oci logout` removes it.
 ## Stopping and starting
 
 "Stop instance" is a press of the power button: containers get 10 seconds to end, so that
-databases can save. Those with `--restart` start again with the instance, and all files are
+databases can save. `poweroff` in its shell does the same. Those with `--restart` start again with the instance, and all files are
 kept. "Terminate" deletes the disk.
 
 An AMI that you make of a running instance has its files and containers. An instance
