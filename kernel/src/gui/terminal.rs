@@ -1034,7 +1034,7 @@ impl TerminalApp {
             }
 
             "about" => {
-                self.push_line("OxideOS — a hobby OS written in Rust");
+                self.push_line("OxideOS — a Rust operating system");
                 self.push_line("Features: VFS, RamFS, FAT16, pipes, IPC, GUI");
                 self.push_line("Type 'help' for available commands.");
             }

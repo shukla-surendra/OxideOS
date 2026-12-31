@@ -20,6 +20,7 @@ unsafe fn outb(port: u16, val: u8) {
 pub fn poweroff() -> ! {
     unsafe {
         SERIAL_PORT.write_str("OxideOS: shutting down...\n");
+        crate::kernel::ext2::unmount();
         crate::kernel::ata::flush_all();
 
         super::acpi::off();
@@ -37,6 +38,7 @@ pub fn poweroff() -> ! {
 pub fn reboot() -> ! {
     unsafe {
         SERIAL_PORT.write_str("OxideOS: rebooting...\n");
+        crate::kernel::ext2::unmount();
         crate::kernel::ata::flush_all();
         for _ in 0..0xFF_FFFFu32 {
             let status: u8;

@@ -900,7 +900,7 @@ impl SyscallRuntime for KernelRuntime {
     }
 
     fn fsync_impl(&mut self, _fd: i32) -> i64 { self.sync_impl() }
-    fn fdatasync_impl(&mut self, _fd: i32) -> i64 { self.sync_impl() }
+    fn fdatasync_impl(&mut self, _fd: i32) -> i64 { if unsafe { crate::kernel::ext2::sync_data() } { 0 } else { crate::kernel::fs::EIO } }
     fn sync_impl(&mut self) -> i64 {
         if unsafe { crate::kernel::ext2::sync() } { 0 } else { crate::kernel::fs::EIO }
     }

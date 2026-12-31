@@ -27,13 +27,13 @@ fn psci_call(function: u64) {
 }
 
 pub fn poweroff() -> ! {
-    unsafe { SERIAL_PORT.write_str("PSCI SYSTEM_OFF...\n"); }
+    unsafe { SERIAL_PORT.write_str("PSCI SYSTEM_OFF...\n"); crate::kernel::ext2::unmount(); }
     psci_call(PSCI_SYSTEM_OFF);
     cpu::halt_forever()
 }
 
 pub fn reboot() -> ! {
-    unsafe { SERIAL_PORT.write_str("PSCI SYSTEM_RESET...\n"); }
+    unsafe { SERIAL_PORT.write_str("PSCI SYSTEM_RESET...\n"); crate::kernel::ext2::unmount(); }
     psci_call(PSCI_SYSTEM_RESET);
     cpu::halt_forever()
 }

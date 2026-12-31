@@ -98,11 +98,13 @@ started from that gets a new SSH host key and runs its own user data.
 
 ## Know the limits
 
-- **Not for untrusted code, nor for secrets that matter.** This is a hobby system: its
+- **Not for untrusted code, nor for secrets that matter.** Nobody has reviewed its security: its
   network code and its containers were never tested against attackers, and file
   permissions are not enforced. See [containers.md](containers.md#not-a-wall-against-bad-programs).
-- **The filesystem is ext2, without a journal.** A crash can damage it. Keep backups of a
-  database somewhere else, for example with `pg_dump`.
+- **The filesystem has a journal**, so a crash does not damage it. What programs wrote in
+  the last two seconds can be lost, unless they waited for the disk, as databases do. Still
+  keep backups of a database somewhere else, for example with `pg_dump`. Images made before
+  31 December 2026 have no journal.
 - One processor core, one network card, IPv4 only. Further EBS volumes are found, but not mounted.
 - AVX and AVX2 work, AVX-512 is off. The clock is that of the instance's hardware; there is no NTP.
 - Containers can't reach the metadata service (`169.254.169.254`), as is usual with Docker, so

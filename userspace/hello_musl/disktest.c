@@ -3,6 +3,8 @@
  *
  *   disktest          run everything, and leave some files behind
  *   disktest check    after a restart: are they still as they were?
+ *   disktest crash N  write and delete files N times, storing each; tools/test-journal.py
+ *                     looks at what is left of them if the power fails meanwhile
  *   disktest tty      the terminal, without a disk; somebody has to type a key */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -569,6 +571,41 @@ static void check(void)
     close(f);
 }
 
+/* Round n leaves the file f-n and takes f-(n-8) away; before that it writes its number
+ * into a log, as databases do. So if there is a f-n, all before it must be right as well. */
+static void crash(int rounds)
+{
+    char name[64], old[64];
+    CHECK(mkdir("/crash", 0755) == 0 && chdir("/crash") == 0);
+    int log = open("log", O_RDWR | O_CREAT, 0644), nameless = open("nameless", O_RDWR | O_CREAT, 0644);
+    memset(block, 0, sizeof block);
+    CHECK(write(log, block, sizeof block) == sizeof block && fsync(log) == 0);
+    CHECK(unlink("nameless") == 0);
+    for (int n = 1; n <= rounds; n++) {
+        CHECK(pwrite(log, &n, sizeof n, n * 512 % 65536) == sizeof n && fdatasync(log) == 0);
+        int f = open("new", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        memset(block, 'a' + n % 26, sizeof block);
+        for (int i = 0; i <= n % 5; i++) CHECK(write(f, block, sizeof block) == sizeof block);
+        CHECK(ftruncate(f, 1000 + n * 7919 % 60000) == 0);
+        CHECK(write(nameless, block, 9000) == 9000);
+        CHECK(fsync(f) == 0);
+        close(f);
+        sprintf(name, "f-%d", n);
+        CHECK(rename("new", name) == 0);
+        sprintf(name, "d-%d", n);
+        sprintf(old, "d-%d/inside", n);
+        CHECK(mkdir(name, 0755) == 0 && put(old, name));
+        if (n > 8) {
+            sprintf(name, "f-%d", n - 8);
+            CHECK(unlink(name) == 0);
+            sprintf(name, "d-%d/inside", n - 8);
+            sprintf(old, "d-%d", n - 8);
+            CHECK(unlink(name) == 0 && rmdir(old) == 0);
+        }
+        if (n % 3 == 0) sync();
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strncmp(argv[1], "show", 4) == 0) {
@@ -578,6 +615,8 @@ int main(int argc, char **argv)
     if (argc > 1 && strcmp(argv[1], "check") == 0) {
         CHECK(chdir("/disktest") == 0);
         check();
+    } else if (argc > 2 && strcmp(argv[1], "crash") == 0) {
+        crash(atoi(argv[2]));
     } else if (argc > 1 && strcmp(argv[1], "tty") == 0) {
         terminal();
     } else {

@@ -55,6 +55,7 @@ pub unsafe fn run() -> ! {
         }
 
         scheduler::output_drain(|_| {});
+        crate::kernel::ext2::tick();
         crate::kernel::shutdown::poll();
 
         unsafe { net::poll(); }

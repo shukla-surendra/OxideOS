@@ -3,8 +3,12 @@
 //! `init()` is told which ATA disk and partition offset to use. Block and
 //! inode allocation is bitmap-based (one bitmap block per group). Changes are
 //! gathered in the block cache and go to the disk at the end of every
-//! operation (`commit`), so nothing is pending between two system calls. The
-//! drive may still hold them in its own cache; `sync` makes it store them.
+//! operation (`commit`). The drive may still hold them in its own cache;
+//! `sync` makes it store them.
+//!
+//! With a journal (ext3) that is so for the contents of files only. What the
+//! filesystem itself needs is gathered in `TXN` for up to two seconds, and then
+//! stored as a whole (`store`), so that a power cut does no harm.
 //!
 //! # Limitations
 //! - 1024 / 2048 / 4096 byte blocks supported
@@ -16,16 +20,16 @@
 //!
 //! Functions here do not follow symbolic links: `rootfs::follow` turns a path
 //! into one without any first.
-//! - No journal: run `e2fsck` on the image if the machine lost power mid-write
 //!
 //! # Mount point
 //! When a disk is present this is the root filesystem (see `fs::rootfs`); the
 //! same tree is also visible at `/ext2/`.
 
 extern crate alloc;
-use alloc::{vec, vec::Vec};
+use alloc::{collections::BTreeMap, vec, vec::Vec};
 
 use crate::kernel::ata;
+use super::journal::Journal;
 use crate::kernel::page_cache;
 use crate::kernel::serial::SERIAL_PORT;
 use crate::kernel::fs::{ENOENT, EEXIST, ENOSPC, EACCES, ENOTEMPTY, ENOTDIR, EFBIG,
@@ -47,7 +51,10 @@ const ENAMETOOLONG: i64 = -36;
 const ROOT_INO: u32 = 2;
 
 // Superblock feature flags this driver understands
+const COMPAT_HAS_JOURNAL:     u32 = 0x4;
 const INCOMPAT_FILETYPE:      u32 = 0x2;
+/// The journal is in use: whoever mounts this next must look into it.
+const INCOMPAT_RECOVER:       u32 = 0x4;
 /// The group table is not in one piece, but in the groups that it describes. So there
 /// is always room for more of it.
 const INCOMPAT_META_BG:       u32 = 0x10;
@@ -207,6 +214,28 @@ static mut EXT2: Ext2State = Ext2State::new();
 // ── Scratch buffer (avoids large stack allocations) ────────────────────────
 static mut SCRATCH: [u8; MAX_BLOCK] = [0u8; MAX_BLOCK];
 
+// ── The transaction ─────────────────────────────────────────────────────────
+
+/// What changed in the filesystem's own structures since `store`, if there is a
+/// journal. These blocks are here and not in the cache, which could need the room.
+struct Txn {
+    journal: Option<Journal>,
+    blocks:  BTreeMap<u32, *mut u8>,
+    /// Blocks that files gave up: first and count. Nobody gets them before all this is
+    /// stored: until then the files still have them, should the power fail.
+    freed:   Vec<(u32, u32)>,
+    since:   u64,
+    /// There is more to it than a file's times.
+    urgent:  bool,
+}
+
+static mut TXN: Txn = Txn { journal: None, blocks: BTreeMap::new(), freed: Vec::new(), since: 0, urgent: false };
+
+fn txn() -> &'static mut Txn { unsafe { &mut *(&raw mut TXN) } }
+
+/// Store a transaction after this many ticks.
+const TXN_TICKS: u64 = 200;
+
 // ── Block cache ─────────────────────────────────────────────────────────────
 //
 // Sets of eight blocks each; a block can be in one set only, where it replaces
@@ -300,6 +329,9 @@ fn block_of(state: &Ext2State, slot: &Slot) -> &'static mut [u8] {
 /// A block's bytes. Use them before touching other blocks: the cache may reuse
 /// the memory.
 unsafe fn block(state: &Ext2State, block_no: u32) -> Option<&'static mut [u8]> {
+    if let Some(&page) = txn().blocks.get(&block_no) {
+        return Some(unsafe { core::slice::from_raw_parts_mut(page, state.block_size as usize) });
+    }
     if let Some(slot) = find_slot(block_no) { return Some(block_of(state, slot)); }
     let slot = unsafe { claim_slot(state, block_no) }?;
     let bytes = block_of(state, slot);
@@ -310,20 +342,56 @@ unsafe fn block(state: &Ext2State, block_no: u32) -> Option<&'static mut [u8]> {
     Some(bytes)
 }
 
-/// Like `block`, for changing it: it is written at the next `commit`.
-unsafe fn block_mut(state: &Ext2State, block_no: u32) -> Option<&'static mut [u8]> {
+/// Like `block`, for changing the contents of a file: it is written at the next `commit`.
+unsafe fn data_mut(state: &Ext2State, block_no: u32) -> Option<&'static mut [u8]> {
     let bytes = unsafe { block(state, block_no) }?;
     mark_dirty(find_slot(block_no)?);
     Some(bytes)
 }
 
-/// Like `block_mut`, for a block whose old contents don't matter: zeros.
-unsafe fn block_new(state: &Ext2State, block_no: u32) -> Option<&'static mut [u8]> {
+/// Like `data_mut`, for a block whose old contents don't matter: zeros.
+unsafe fn data_new(state: &Ext2State, block_no: u32) -> Option<&'static mut [u8]> {
     let slot = unsafe { claim_slot(state, block_no) }?;
     let bytes = block_of(state, slot);
     bytes.fill(0);
     mark_dirty(slot);
     Some(bytes)
+}
+
+/// Like `block`, for changing something of the filesystem itself. It is written at the
+/// next `store`, or if there is no journal, at the next `commit`.
+unsafe fn block_mut(state: &Ext2State, block_no: u32) -> Option<&'static mut [u8]> {
+    if txn().journal.is_none() { return unsafe { data_mut(state, block_no) }; }
+    if !txn().blocks.contains_key(&block_no) {
+        let old = unsafe { block(state, block_no) }?;
+        unsafe { txn_page(state, block_no) }?.copy_from_slice(old);
+    }
+    txn().urgent = true;
+    unsafe { block(state, block_no) }
+}
+
+/// Like `block_mut`, for a block whose old contents don't matter: zeros.
+unsafe fn block_new(state: &Ext2State, block_no: u32) -> Option<&'static mut [u8]> {
+    if txn().journal.is_none() { return unsafe { data_new(state, block_no) }; }
+    if !txn().blocks.contains_key(&block_no) { unsafe { txn_page(state, block_no) }?; }
+    txn().urgent = true;
+    let bytes = unsafe { block(state, block_no) }?;
+    bytes.fill(0);
+    Some(bytes)
+}
+
+/// Make a block part of the transaction.
+unsafe fn txn_page(state: &Ext2State, block_no: u32) -> Option<&'static mut [u8]> {
+    let page = new_page()?;
+    let t = txn();
+    if t.blocks.is_empty() && t.freed.is_empty() { t.since = unsafe { crate::kernel::timer::get_ticks() }; }
+    t.blocks.insert(block_no, page);
+    Some(unsafe { core::slice::from_raw_parts_mut(page, state.block_size as usize) })
+}
+
+fn drop_page(page: *mut u8) {
+    use crate::kernel::paging_allocator as pa;
+    pa::release_frame(page as u64 - crate::kernel::arch::page_table::DIRECT_MAP);
 }
 
 fn mark_dirty(slot: &mut Slot) {
@@ -379,7 +447,7 @@ unsafe fn commit(state: &Ext2State) -> bool {
     c.dirty = dirty; // keep its memory
     // Don't leave it to the drive for long when to store all this.
     let now = unsafe { crate::kernel::timer::get_ticks() };
-    if now.wrapping_sub(c.flushed) > 200 {
+    if txn().journal.is_none() && now.wrapping_sub(c.flushed) > 200 {
         c.flushed = now;
         unsafe { ata::flush(state.disk); }
     }
@@ -391,12 +459,97 @@ unsafe fn finish(state: &Ext2State, result: i64) -> i64 {
     if unsafe { commit(state) } { result } else { EIO }
 }
 
+/// Store the transaction, and with it all that was written before. Only between two
+/// operations: what belongs together must be in one transaction.
+unsafe fn store(state: &mut Ext2State) -> bool {
+    unsafe {
+        if !commit(state) { return false; }
+        if txn().journal.is_none() { return ata::flush(state.disk); }
+        for (first, count) in core::mem::take(&mut txn().freed) {
+            if !release_blocks(state, first, count) { return false; }
+        }
+        let t = txn();
+        let Some(journal) = &mut t.journal else { return false };
+        if t.blocks.is_empty() { return ata::flush(state.disk); }
+        let mut ok = if t.blocks.len() <= journal.room() { journal.store(&t.blocks) } else { journal.empty() };
+        if !ok {
+            SERIAL_PORT.write_str("ext2: the journal can't be written; going on without it\n");
+            journal.empty(); // or the next boot copies what is old by then
+            t.journal = None;
+        }
+        // Now to their places.
+        let blocks = core::mem::take(&mut t.blocks);
+        t.urgent = false;
+        for (&block_no, &page) in &blocks {
+            let from = core::slice::from_raw_parts(page, state.block_size as usize);
+            match data_new(state, block_no) {
+                Some(to) => to.copy_from_slice(from),
+                None     => ok &= ata::write_sectors(state.disk, lba_of(state, block_no), state.sects_per_block, from),
+            }
+            drop_page(page);
+        }
+        ok &= commit(state);
+        ok
+    }
+}
+
+/// Before an operation: store the transaction if it is old or large, or if blocks are
+/// needed that files gave up.
+unsafe fn settle(state: &mut Ext2State) {
+    let t = txn();
+    let Some(journal) = &t.journal else { return };
+    if t.blocks.is_empty() && t.freed.is_empty() { return; }
+    let old = unsafe { crate::kernel::timer::get_ticks() }.wrapping_sub(t.since) > TXN_TICKS;
+    if old || t.blocks.len() > journal.room() / 4 || t.freed.len() > 4096 || !t.freed.is_empty() && state.sb_free_blocks < 4096 {
+        if !unsafe { store(state) } { cache().failed = true; }
+    }
+}
+
+/// Called again and again, so that nothing waits for long.
+pub fn tick() { if let Some(state) = unsafe { mounted() } { unsafe { settle(state) } } }
+
 /// Wait until the drive has stored everything.
 pub unsafe fn sync() -> bool {
     match unsafe { mounted() } {
-        Some(state) => unsafe { commit(state) && ata::flush(state.disk) },
+        Some(state) => unsafe { store(state) },
         None        => true,
     }
+}
+
+/// The same, but the times of files may wait: databases do this for every change.
+pub unsafe fn sync_data() -> bool {
+    match unsafe { mounted() } {
+        Some(state) if !txn().urgent && txn().freed.is_empty() => unsafe { commit(state) && ata::flush(state.disk) },
+        _ => unsafe { sync() },
+    }
+}
+
+/// Before the power goes: store everything, and note that the journal is empty.
+pub unsafe fn unmount() {
+    unsafe {
+        let Some(state) = mounted() else { return };
+        let ok = store(state);
+        if let Some(mut journal) = txn().journal.take() && ok && journal.empty() { mark_in_use(state, false); }
+    }
+}
+
+/// Note in the superblock whether the journal must be looked at.
+unsafe fn mark_in_use(state: &Ext2State, yes: bool) -> bool {
+    let Some(b) = (unsafe { data_mut(state, 1024 / state.block_size) }) else { return false };
+    let at = 1024 % state.block_size as usize + 96;
+    let flags = get_u32(b, at) & !INCOMPAT_RECOVER | if yes { INCOMPAT_RECOVER } else { 0 };
+    b[at..at + 4].copy_from_slice(&flags.to_le_bytes());
+    unsafe { commit(state) && ata::flush(state.disk) }
+}
+
+/// The journal in the file `ino`.
+unsafe fn open_journal(state: &mut Ext2State, ino: u32) -> Option<Journal> {
+    let mut inode = Inode::zero();
+    if !unsafe { read_inode(state, ino, &mut inode) } || !inode.is_file() { return None; }
+    let blocks = (inode.size_lo / state.block_size).min(65536);
+    let mut map = Vec::with_capacity(blocks as usize);
+    for i in 0..blocks { map.push(unsafe { bmap(state, 0, &mut inode, i, false) }.ok()?.0); }
+    Journal::open(state.disk, state.lba_offset, state.blocks_count, state.block_size as usize, map)
 }
 
 // ── Low-level block I/O ─────────────────────────────────────────────────────
@@ -546,20 +699,34 @@ unsafe fn alloc_zeroed_block(state: &mut Ext2State, goal: u32) -> u32 {
     block_no
 }
 
-/// Free a previously allocated block (clear its bitmap bit, bump free counts).
+/// Free a block. With a journal nobody gets it before the next `store`.
 unsafe fn ext2_free_block(state: &mut Ext2State, block_no: u32) -> bool {
-    if block_no == 0 { return true; } // no-op
-    let (g, bit) = block_to_group_bit(state, block_no);
-    if g >= state.groups_count as usize { return false; }
+    if block_no == 0 { return true; }
+    if block_no < state.first_data_block || block_no >= state.blocks_count { return false; }
+    let t = txn();
+    if t.journal.is_none() { return unsafe { release_blocks(state, block_no, 1) }; }
+    if t.blocks.is_empty() && t.freed.is_empty() { t.since = unsafe { crate::kernel::timer::get_ticks() }; }
+    if let Some(page) = t.blocks.remove(&block_no) { drop_page(page); }
+    match t.freed.last_mut() {
+        Some((first, count)) if *first + *count == block_no => *count += 1,
+        _ => t.freed.push((block_no, 1)),
+    }
+    true
+}
 
-    let Some(bitmap) = (unsafe { block_mut(state, state.bgdt[g].block_bitmap) }) else { return false };
-    bitmap[(bit / 8) as usize] &= !(1u8 << (bit % 8));
-
-    state.bgdt[g].free_blocks_count += 1;
-    state.sb_free_blocks += 1;
-    let bgdt_ok = unsafe { write_bgdt_entry(state, g) };
-    let sb_ok   = unsafe { write_superblock_free_counts(state) };
-    bgdt_ok && sb_ok
+/// Clear the bits of blocks in the bitmaps, and count them as free.
+unsafe fn release_blocks(state: &mut Ext2State, mut first: u32, mut count: u32) -> bool {
+    while count > 0 {
+        let (g, bit) = block_to_group_bit(state, first);
+        let n = count.min(state.blocks_per_group - bit);
+        let Some(bitmap) = (unsafe { block_mut(state, state.bgdt[g].block_bitmap) }) else { return false };
+        for i in bit..bit + n { bitmap[i as usize / 8] &= !(1u8 << (i % 8)); }
+        state.bgdt[g].free_blocks_count += n as u16;
+        state.sb_free_blocks += n;
+        if !unsafe { write_bgdt_entry(state, g) } { return false; }
+        (first, count) = (first + n, count - n);
+    }
+    unsafe { write_superblock_free_counts(state) }
 }
 
 /// Allocate one free inode (1-based number), preferring `pref_group` for
@@ -841,11 +1008,8 @@ unsafe fn resize_inode(state: &mut Ext2State, ino: u32, inode: &mut Inode, new_l
         let group = inode_to_group_bit(state, ino).0;
         match unsafe { bmap(state, group, inode, new_len / block_size, false) } {
             Ok((blk, _)) if blk != 0 => {
-                if !unsafe { read_block_into_scratch(state, blk) } { return EIO; }
-                unsafe {
-                    (&mut *(&raw mut SCRATCH))[(new_len % block_size) as usize..block_size as usize].fill(0);
-                    if !write_block_from_scratch(state, blk) { return EIO; }
-                }
+                let Some(b) = (unsafe { data_mut(state, blk) }) else { return EIO };
+                b[(new_len % block_size) as usize..].fill(0);
             }
             Ok(_)  => {}
             Err(e) => return e,
@@ -895,9 +1059,53 @@ unsafe fn drop_link(state: &mut Ext2State, ino: u32, inode: &mut Inode) {
     inode.ctime = now();
     if inode.links_count == 0 && !is_open(state, ino) {
         unsafe { destroy_inode(state, ino, inode); }
-    } else {
-        unsafe { write_inode(state, ino, inode); }
+        return;
     }
+    if inode.links_count == 0 {
+        inode.dtime = unsafe { first_orphan(state) };
+        unsafe { set_first_orphan(state, ino); }
+    }
+    unsafe { write_inode(state, ino, inode); }
+}
+
+// Files without a name that are still open. The superblock has the first one, and each has
+// the next one in `dtime`. If the power fails, the next boot frees them.
+
+unsafe fn first_orphan(state: &Ext2State) -> u32 {
+    unsafe { block(state, 1024 / state.block_size) }.map_or(0, |b| get_u32(b, 1024 % state.block_size as usize + 232))
+}
+
+unsafe fn set_first_orphan(state: &Ext2State, ino: u32) {
+    let Some(b) = (unsafe { block_mut(state, 1024 / state.block_size) }) else { return };
+    let at = 1024 % state.block_size as usize + 232;
+    b[at..at + 4].copy_from_slice(&ino.to_le_bytes());
+}
+
+/// Take a file out of that list.
+unsafe fn forget_orphan(state: &Ext2State, ino: u32, next: u32) {
+    let mut at = unsafe { first_orphan(state) };
+    if at == ino { return unsafe { set_first_orphan(state, next) }; }
+    let mut inode = Inode::zero();
+    for _ in 0..EXT2_FD_COUNT {
+        if at == 0 || !unsafe { read_inode(state, at, &mut inode) } { return; }
+        if inode.dtime == ino {
+            inode.dtime = next;
+            unsafe { write_inode(state, at, &inode); }
+            return;
+        }
+        at = inode.dtime;
+    }
+}
+
+unsafe fn free_orphans(state: &mut Ext2State) {
+    let mut inode = Inode::zero();
+    for _ in 0..EXT2_FD_COUNT {
+        let ino = unsafe { first_orphan(state) };
+        if ino == 0 || ino > state.inodes_per_group * state.groups_count { break; }
+        if !unsafe { read_inode(state, ino, &mut inode) } || inode.links_count != 0 { break; }
+        unsafe { set_first_orphan(state, inode.dtime); destroy_inode(state, ino, &mut inode); }
+    }
+    unsafe { store(state); }
 }
 
 // ── Directories ─────────────────────────────────────────────────────────────
@@ -1151,17 +1359,18 @@ pub unsafe fn init(disk: usize, partition_lba: u32) -> bool {
     let blocks_per_group = r32(32);
     let inodes_per_group = r32(40);
     let rev_level        = r32(76);
-    let (inode_size, incompat, ro_compat) =
-        if rev_level >= 1 { (r16(88) as u32, r32(96), r32(100)) } else { (128, 0, 0) };
+    let (inode_size, compat, incompat, ro_compat) =
+        if rev_level >= 1 { (r16(88) as u32, r32(92), r32(96), r32(100)) } else { (128, 0, 0, 0) };
+    let has_journal = compat & COMPAT_HAS_JOURNAL != 0;
 
     // Refuse anything we would corrupt by writing to it, such as an ext4
-    // filesystem's extents or a dirty ext3 journal.
+    // filesystem's extents.
     let meta_bg = incompat & INCOMPAT_META_BG != 0;
-    if incompat & !(INCOMPAT_FILETYPE | INCOMPAT_META_BG) != 0
+    if incompat & !(INCOMPAT_FILETYPE | INCOMPAT_META_BG | if has_journal { INCOMPAT_RECOVER } else { 0 }) != 0
         || meta_bg && (ro_compat & RO_COMPAT_SPARSE_SUPER == 0 || r32(260) != 0)
         || ro_compat & !(RO_COMPAT_SPARSE_SUPER | RO_COMPAT_LARGE_FILE) != 0
     {
-        return fail("unsupported features (ext3/ext4?), not mounting");
+        return fail("unsupported features (ext4?), not mounting");
     }
     if log_block_size > 2 { return fail("block size too large"); }
     let block_size = 1024u32 << log_block_size;
@@ -1207,7 +1416,24 @@ pub unsafe fn init(disk: usize, partition_lba: u32) -> bool {
             used_dirs_count:   get_u16(b, base + 16),
         });
     }
+    if has_journal {
+        txn().journal = None;
+        let Some(mut journal) = (unsafe { open_journal(state, r32(224)) }) else { return fail("can't use the journal, not mounting") };
+        if incompat & INCOMPAT_RECOVER != 0 {
+            match journal.replay() {
+                Some(0) => {}
+                Some(n) => {
+                    unsafe { SERIAL_PORT.write_fmt(format_args!("ext2: the power was cut; {} blocks from the journal\n", n)); }
+                    return unsafe { init(disk, partition_lba) }; // now with the right contents
+                }
+                None => return fail("can't read the journal, not mounting"),
+            }
+        }
+        if !journal.empty() || !unsafe { mark_in_use(state, true) } { return fail("can't write the journal, not mounting"); }
+        txn().journal = Some(journal);
+    }
     state.ready = true;
+    if unsafe { first_orphan(state) } != 0 { unsafe { free_orphans(state); } }
 
     unsafe {
         SERIAL_PORT.write_str("ext2: mounted disk");
@@ -1220,7 +1446,7 @@ pub unsafe fn init(disk: usize, partition_lba: u32) -> bool {
         SERIAL_PORT.write_decimal(state.sb_free_blocks);
         SERIAL_PORT.write_str(" free_inodes=");
         SERIAL_PORT.write_decimal(state.sb_free_inodes);
-        SERIAL_PORT.write_str(" (rw)\n");
+        SERIAL_PORT.write_str(if has_journal { " (rw, journal)\n" } else { " (rw)\n" });
     }
     true
 }
@@ -1295,6 +1521,7 @@ unsafe fn grow_to(state: &mut Ext2State, total: u32) -> Option<()> {
             }
             state.bgdt.push(desc);
             if !write_bgdt_entry(state, g as usize) || !commit(state) { return None; }
+            settle(state);
         }
         // Each part of the table has two copies.
         for first in (last / per_block * per_block..groups).step_by(per_block as usize) {
@@ -1303,7 +1530,7 @@ unsafe fn grow_to(state: &mut Ext2State, total: u32) -> Option<()> {
                 if !write_block_from_scratch(state, group_bit_to_block(state, g as usize, 0) + has_super(g) as u32) { return None; }
             }
         }
-        if !commit(state) || !ata::flush(state.disk) { return None; }
+        if !store(state) { return None; }
 
         let free_blocks: u32 = state.bgdt.iter().map(|d| d.free_blocks_count as u32).sum();
         let free_inodes: u32 = state.bgdt.iter().map(|d| d.free_inodes_count as u32).sum();
@@ -1314,14 +1541,15 @@ unsafe fn grow_to(state: &mut Ext2State, total: u32) -> Option<()> {
             b[at + field..][..4].copy_from_slice(&v.to_le_bytes());
         }
         sb.copy_from_slice(&b[at..at + 1024]);
-        if !commit(state) || !ata::flush(state.disk) { return None; }
+        sb[96] &= !(INCOMPAT_RECOVER as u8); // the copies are not for that
+        if !store(state) { return None; }
         (state.groups_count, state.blocks_count) = (groups, total);
         (state.sb_free_blocks, state.sb_free_inodes) = (free_blocks, free_inodes);
         for g in (1..groups).filter(|&g| has_super(g)) {
             sb[90..92].copy_from_slice(&(g as u16).to_le_bytes());
             block_new(state, group_bit_to_block(state, g as usize, 0))?[..1024].copy_from_slice(&sb);
         }
-        commit(state);
+        store(state);
         Some(())
     }
 }
@@ -1339,6 +1567,13 @@ pub fn mounted_disk() -> Option<usize> {
 unsafe fn mounted() -> Option<&'static mut Ext2State> {
     let state = unsafe { &mut *(&raw mut EXT2) };
     state.ready.then_some(state)
+}
+
+/// Like `mounted`, for an operation that changes something.
+unsafe fn changing() -> Option<&'static mut Ext2State> {
+    let state = unsafe { mounted() }?;
+    unsafe { settle(state); }
+    Some(state)
 }
 
 // ── Open files ──────────────────────────────────────────────────────────────
@@ -1374,7 +1609,7 @@ unsafe fn create_in(state: &mut Ext2State, parent: u32, name: &[u8], mut inode: 
 /// Open the file at `path`. Returns a raw ext2 FD (≥80), or a negative error.
 /// Supports `O_CREAT`, `O_TRUNC` and `O_APPEND`.
 pub unsafe fn open(path: &[u8], flags: u32) -> i64 {
-    let Some(state) = (unsafe { mounted() }) else { return ENOENT };
+    let Some(state) = (unsafe { changing() }) else { return ENOENT };
     let path = strip_ext2_prefix(path);
 
     // Find a slot first, so a full table cannot create or truncate a file.
@@ -1428,7 +1663,7 @@ pub unsafe fn close(fd: i32) -> i64 {
         // Deleted while open: this was the last user, so free it now.
         let mut inode = Inode::zero();
         if unsafe { read_inode(state, ino, &mut inode) } && inode.links_count == 0 {
-            unsafe { destroy_inode(state, ino, &mut inode); }
+            unsafe { forget_orphan(state, ino, inode.dtime); destroy_inode(state, ino, &mut inode); }
             return unsafe { finish(state, 0) };
         }
     }
@@ -1536,6 +1771,7 @@ pub unsafe fn write_fd(fd: i32, buf: &[u8]) -> i64 {
 /// Write to a file, at its end if there is no offset. Returns the bytes
 /// written or an error, and where the next write goes.
 unsafe fn write_inode_at(state: &mut Ext2State, inode_no: u32, offset: Option<u32>, buf: &[u8]) -> (i64, Option<u32>) {
+    unsafe { settle(state); }
     let mut inode = Inode::zero();
     if !unsafe { read_inode(state, inode_no, &mut inode) } { return (EIO, None); }
     let offset = offset.unwrap_or(inode.size_lo);
@@ -1545,6 +1781,8 @@ unsafe fn write_inode_at(state: &mut Ext2State, inode_no: u32, offset: Option<u3
     let block_size = state.block_size as usize;
     let mut done   = 0usize;
     let mut err    = 0i64;
+    // Writing over what is there changes no more than the file's times.
+    let (urgent, before) = (txn().urgent, (inode.size_lo, inode.blocks_512));
     while done < buf.len() {
         let pos = offset as usize + done;
         let at  = pos % block_size;
@@ -1553,7 +1791,7 @@ unsafe fn write_inode_at(state: &mut Ext2State, inode_no: u32, offset: Option<u3
             Ok(b)  => b,
             Err(e) => { err = e; break; }
         };
-        let bytes = unsafe { if fresh || n == block_size { block_new(state, blk) } else { block_mut(state, blk) } };
+        let bytes = unsafe { if fresh || n == block_size { data_new(state, blk) } else { data_mut(state, blk) } };
         let Some(bytes) = bytes else { err = EIO; break };
         bytes[at..at + n].copy_from_slice(&buf[done..done + n]);
         done += n;
@@ -1567,6 +1805,7 @@ unsafe fn write_inode_at(state: &mut Ext2State, inode_no: u32, offset: Option<u3
     }
     // Even a failed write may have attached blocks, so always store the inode.
     if !unsafe { write_inode(state, inode_no, &inode) && commit(state) } { return (EIO, None); }
+    if before == (inode.size_lo, inode.blocks_512) { txn().urgent = urgent; }
     page_cache::update(inode_no, offset as u64, &buf[..done]);
     (if done == 0 { err } else { done as i64 }, Some(end))
 }
@@ -1600,6 +1839,7 @@ pub unsafe fn truncate(fd: i32, length: u64) -> i64 {
     let Some(idx) = slot_of(state, fd) else { return EBADF };
     if !state.fds[idx].writable { return EACCES; }
     if length > u32::MAX as u64 { return EFBIG; }
+    unsafe { settle(state); }
     let ino = state.fds[idx].inode_no;
     let mut inode = Inode::zero();
     if !unsafe { read_inode(state, ino, &mut inode) } { return EIO; }
@@ -1651,7 +1891,7 @@ pub unsafe fn is_dir(path: &[u8]) -> bool {
 
 /// Apply `f` to the inode at `path` and write it back.
 unsafe fn edit_inode(path: &[u8], f: impl FnOnce(&mut Inode)) -> i64 {
-    let Some(state) = (unsafe { mounted() }) else { return ENOENT };
+    let Some(state) = (unsafe { changing() }) else { return ENOENT };
     let ino = unsafe { lookup_path(state, strip_ext2_prefix(path)) };
     if ino == 0 { return ENOENT; }
     let mut inode = Inode::zero();
@@ -1672,7 +1912,7 @@ pub unsafe fn chown(path: &[u8], uid: u32, gid: u32) -> i64 {
 
 /// Like `edit_inode`, for an open file.
 unsafe fn edit_open(fd: i32, f: impl FnOnce(&mut Inode)) -> i64 {
-    let Some(state) = (unsafe { mounted() }) else { return EBADF };
+    let Some(state) = (unsafe { changing() }) else { return EBADF };
     let Some(idx) = slot_of(state, fd) else { return EBADF };
     let ino = state.fds[idx].inode_no;
     let mut inode = Inode::zero();
@@ -1717,14 +1957,15 @@ pub fn current_time() -> u32 { now() }
 /// `(block size, blocks, free blocks, inodes, free inodes)`
 pub fn usage() -> Option<(u32, u32, u32, u32, u32)> {
     let s = unsafe { mounted() }?;
-    Some((s.block_size, s.blocks_count, s.sb_free_blocks, s.inodes_per_group * s.groups_count, s.sb_free_inodes))
+    let freed: u32 = txn().freed.iter().map(|f| f.1).sum();
+    Some((s.block_size, s.blocks_count, s.sb_free_blocks + freed, s.inodes_per_group * s.groups_count, s.sb_free_inodes))
 }
 
 // ── Links ───────────────────────────────────────────────────────────────────
 
 /// Create the symbolic link `path`, which leads to `target`.
 pub unsafe fn symlink(target: &[u8], path: &[u8]) -> i64 {
-    let Some(state) = (unsafe { mounted() }) else { return ENOENT };
+    let Some(state) = (unsafe { changing() }) else { return ENOENT };
     if target.is_empty() { return ENOENT; }
     if target.len() >= state.block_size as usize { return ENAMETOOLONG; }
     let Some((parent, name)) = (unsafe { resolve_parent(state, strip_ext2_prefix(path)) }) else { return ENOENT };
@@ -1788,7 +2029,7 @@ pub unsafe fn has_link(path: &[u8], last: bool) -> bool {
 
 /// Give the file `old` the additional name `new`.
 pub unsafe fn link(old: &[u8], new: &[u8]) -> i64 {
-    let Some(state) = (unsafe { mounted() }) else { return ENOENT };
+    let Some(state) = (unsafe { changing() }) else { return ENOENT };
     let ino = unsafe { lookup_path(state, strip_ext2_prefix(old)) };
     if ino == 0 { return ENOENT; }
     let mut inode = Inode::zero();
@@ -1854,7 +2095,7 @@ pub unsafe fn list_dir(path: &[u8], mut f: impl FnMut(&[u8], u32, u8)) -> i64 {
 
 /// Create a directory at `path`. Returns 0 on success, or a negative error.
 pub unsafe fn mkdir(path: &[u8]) -> i64 {
-    let Some(state) = (unsafe { mounted() }) else { return ENOENT };
+    let Some(state) = (unsafe { changing() }) else { return ENOENT };
     let path = strip_ext2_prefix(path);
     let Some((parent, name)) = (unsafe { resolve_parent(state, path) }) else { return ENOENT };
     if unsafe { dir_lookup(state, parent, name) } != 0 { return EEXIST; }
@@ -1892,7 +2133,7 @@ pub unsafe fn mkdir(path: &[u8]) -> i64 {
 /// Remove a file, or an empty directory, at `path`. Serves both `unlink`
 /// and `rmdir` (mirrors `fat::unlink`'s dual role).
 pub unsafe fn unlink(path: &[u8]) -> i64 {
-    let Some(state) = (unsafe { mounted() }) else { return ENOENT };
+    let Some(state) = (unsafe { changing() }) else { return ENOENT };
     let path = strip_ext2_prefix(path);
     let Some((parent, name)) = (unsafe { resolve_parent(state, path) }) else { return ENOENT };
     let ino = unsafe { dir_lookup(state, parent, name) };
@@ -1915,7 +2156,7 @@ pub unsafe fn unlink(path: &[u8]) -> i64 {
 
 /// Move `old_path` to `new_path`, replacing an existing file there.
 pub unsafe fn rename(old_path: &[u8], new_path: &[u8]) -> i64 {
-    let Some(state) = (unsafe { mounted() }) else { return ENOENT };
+    let Some(state) = (unsafe { changing() }) else { return ENOENT };
     let old = strip_ext2_prefix(old_path);
     let new = strip_ext2_prefix(new_path);
 

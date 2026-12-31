@@ -71,7 +71,7 @@ pub fn print_banner(term: &mut Terminal) {
     term.log(" |   # #  ####  # #  #    #  #  #    #            |", 0xFF0088CC);
     term.log(" |   ###  #  #  ###  #    #  #  ###  ###          |", 0xFF006699);
     term.log(" |                                                  |", 0xFF007ACC);
-    term.log(" |         Hobby OS written in Rust                |", 0xFF4A6080);
+    term.log(" |         A Rust operating system                 |", 0xFF4A6080);
     term.log(" |                     v0.1.0-dev                  |", 0xFF4A6080);
     term.log(" |                                                  |", 0xFF007ACC);
     term.log(" +--------------------------------------------------+", 0xFF007ACC);

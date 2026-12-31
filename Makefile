@@ -54,9 +54,11 @@ override DISK_IMAGE := oxide_disk.img
 # mke2fs: Homebrew's e2fsprogs is keg-only, so also look outside PATH.
 MKE2FS = $(shell PATH="$$PATH:/usr/sbin:/sbin:/opt/homebrew/opt/e2fsprogs/sbin:/usr/local/opt/e2fsprogs/sbin" command -v mke2fs)
 override need_mke2fs = @test -n "$(MKE2FS)" || { echo "mke2fs not found: install e2fsprogs (apt/brew install e2fsprogs)"; exit 1; }
+# With a journal of 16 MB (fs/journal.rs), as in ext3.
+override JOURNAL := -j -J size=16
 # An empty root disk in the file $(1)
 override make_root = dd if=/dev/zero of=$(1).tmp bs=1048576 count=0 seek=$(ROOT_SIZE_MB) 2>/dev/null && \
-	$(MKE2FS) -q -F -t ext2 -b 4096 -L OXIDEEXT2 $(1).tmp && mv $(1).tmp $(1)
+	$(MKE2FS) -q -F -t ext2 $(JOURNAL) -b 4096 -L OXIDEEXT2 $(1).tmp && mv $(1).tmp $(1)
 
 oxide_ext2.img oxide_ext2-arm.img smoke-root.img:
 	$(need_mke2fs)
@@ -266,7 +268,7 @@ $(INSTALL_IMAGE): limine/limine kernel
 	# Format FAT16 data partition (no -F flag so mformat picks FAT16 for 64 MB)
 	mformat -i $(INSTALL_IMAGE)@@$(INSTALL_DATA_OFFSET) -T $(INSTALL_DATA_SECTORS) -h 255 -s 63 -c 4 -v OXIDEDATA ::
 	# Format the ext2 root partition (size in KB)
-	$(MKE2FS) -q -F -t ext2 -b 4096 -L OXIDEROOT \
+	$(MKE2FS) -q -F -t ext2 $(JOURNAL) -b 4096 -L OXIDEROOT \
 		-E offset=$$(($(INSTALL_ROOT_START) * 512)) $(INSTALL_IMAGE) $$(($(INSTALL_ROOT_SECTORS) / 2))k
 	@echo ""
 	@echo "✓  $(INSTALL_IMAGE) ready ($(INSTALL_SIZE_MB) MB)"
@@ -301,7 +303,7 @@ $(SERVER_IMAGE): limine/limine kernel
 	mcopy -i $@.tmp@@1M tools/limine-server.conf ::/boot/limine/limine.conf
 	mcopy -i $@.tmp@@1M kernel/kernel ::/boot/
 	# With meta_bg the kernel can enlarge the filesystem on a larger volume (ext2::grow).
-	$(MKE2FS) -q -F -t ext2 -O meta_bg,^resize_inode -b 4096 -L OXIDEROOT -E offset=$$(($(SERVER_ROOT_START) * 512)),root_owner=0:0 \
+	$(MKE2FS) -q -F -t ext2 $(JOURNAL) -O meta_bg,^resize_inode -b 4096 -L OXIDEROOT -E offset=$$(($(SERVER_ROOT_START) * 512)),root_owner=0:0 \
 		-d tools/server-root $@.tmp $$(($(SERVER_ROOT_SECTORS) / 2))k
 	mv $@.tmp $@
 	@echo "✓  $@ is ready. To try it: make run-server. To make an AMI of it: docs/ec2.md"
@@ -331,7 +333,9 @@ test-x86:
 	rm -f smoke-root.img
 	$(MAKE) smoke-root.img
 	python3 tools/smoke-headless.py oxide_os-x86_64-headless.iso --log smoke-persist.log --root-disk smoke-root.img
+	$(dir $(MKE2FS))e2fsck -p smoke-root.img || [ $$? -le 1 ]
 	$(dir $(MKE2FS))e2fsck -fn smoke-root.img
+	python3 tools/test-journal.py oxide_os-x86_64-headless.iso
 	rm -f smoke-root.img
 
 # Runs test programs on several emulated processors and, on an Apple Silicon Mac, on the

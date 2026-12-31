@@ -8,6 +8,7 @@
 pub mod ramfs;
 pub mod fat;
 pub mod ext2;
+mod journal;
 #[cfg(target_arch = "x86_64")]
 pub mod mkfs_ext2;
 pub mod mbr;

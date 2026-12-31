@@ -38,6 +38,7 @@ included. For development there are also:
 | `make test` | All tests: `test-x86`, then `test-arm` |
 | `make test-x86` | Boots without the desktop, uses the serial shell, checks that files survive a power cut |
 | `python3 tools/test-server.py` | The server image for EC2, after `make server`; needs the internet |
+| `python3 tools/test-journal.py ISO` | Simulated power cuts while files are written: is the filesystem whole, and are the files right? Part of `test-x86` |
 | `python3 tools/soak.py --hours 24` | The server image under load for as long as you like: answers, databases, memory, filesystem |
 | `make -C kernel test-ena` | The driver for EC2's network card, against a card made of software |
 | `make test-arm` | Runs the ARM test programs on several emulated processors and on that of an Apple Silicon Mac |

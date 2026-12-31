@@ -83,7 +83,7 @@ def test(name, tmp, results):
     log, disk, variables = (os.path.join(tmp, name + end) for end in (".log", ".img", ".fd"))
     shutil.copy(FIRMWARE % "vars", variables)
     with open(disk, "wb") as f: f.truncate(64 << 20)
-    made = e2("mke2fs", "-q", "-F", "-t", "ext2", "-b", str(PAGE), "-L", "OXIDEEXT2", disk)
+    made = e2("mke2fs", "-q", "-F", "-t", "ext2", "-j", "-J", "size=16", "-b", str(PAGE), "-L", "OXIDEEXT2", disk)
     if made.returncode: results[name] = (0, ["mke2fs: " + made.stderr.decode()]); return
     open(log, "w").close()
     begin = time.monotonic()

@@ -198,6 +198,7 @@ impl Desktop<'_> {
                 self.toasts.push("Switching off", "Programs are saving their work", false);
                 self.redraw = true;
             }
+            crate::kernel::ext2::tick();
             crate::kernel::shutdown::poll();
             self.closing();
             if let Some(path) = open_file { self.open_file(&path); }

@@ -1,6 +1,6 @@
 # Contributing to OxideOS
 
-OxideOS is a hobby OS written in Rust. Contributions of all kinds are welcome — new syscalls, drivers, filesystem features, userspace programs, documentation fixes, and bug reports.
+OxideOS is an operating system written in Rust. Contributions of all kinds are welcome — new syscalls, drivers, filesystem features, userspace programs, documentation fixes, and bug reports.
 
 ## Quick start
 

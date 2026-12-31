@@ -480,15 +480,17 @@ pub unsafe fn run() -> (String, bool) {
         .filter(|n| ext2::is_ready() || !FILE_TESTS.contains(&n.0))
         .copied().chain(c_programs).collect();
     for &(name, expected) in &tests {
-        // What the kernel keeps for itself, such as a larger heap, is not lost. It
-        // does not grow again when the same is done twice.
+        // What the kernel keeps for itself, such as a larger heap or blocks of the disk, is
+        // not lost. That ends when the same is done a few times.
         let (mut result, mut lost) = (Ok(0), 0);
         // Those with musl leave files and what the kernel remembers of the disk.
         let musl = C_PROGRAMS.iter().any(|p| p.0 == name && p.2);
-        for _ in 0..if musl { 1 } else { 2 } {
-            let before = pa::frame_stats().0;
+        for _ in 0..if musl { 1 } else { 4 } {
+            // What waits to be stored takes memory, but not for long.
+            let used = || { unsafe { ext2::sync(); } pa::frame_stats().0 as i64 };
+            let before = used();
             result = unsafe { run_one(name) };
-            lost = pa::frame_stats().0 as i64 - before as i64;
+            lost = used() - before;
             if musl { lost = 0; }
             if lost == 0 { break; }
         }

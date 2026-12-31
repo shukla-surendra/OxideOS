@@ -2,9 +2,11 @@
 
 # OxideOS
 
-**A hobby operating system written in Rust**
+**A Rust operating system**
 
-x86-64 **and ARM64** · Limine bootloader · BIOS + UEFI · Ring 3 userspace · GUI desktop · TCP/IP · musl libc · Bash · Python 3 · Lua 5.4 · BusyBox 1.36
+On Amazon EC2, in a virtual machine, or with a desktop on your own screen
+
+x86-64 and ARM64 · Containers · EC2 · SSH · Journaling filesystem · Desktop · Runs Linux programs
 
 [![Build](https://github.com/shukla-surendra/OxideOS/actions/workflows/build.yml/badge.svg)](https://github.com/shukla-surendra/OxideOS/actions/workflows/build.yml)
 [![License](https://img.shields.io/badge/license-Custom%20Open%20Source-blue)](#license)
@@ -18,9 +20,29 @@ x86-64 **and ARM64** · Limine bootloader · BIOS + UEFI · Ring 3 userspace · 
 
 ---
 
-OxideOS is a fully preemptive, multi-process operating system written from scratch in Rust (`no_std`). It boots on real hardware and in QEMU, runs a composited desktop GUI (window manager, dock, program launcher, window overview, Settings, Files, Notepad, Terminal, calendar, notifications and quick settings), has a TCP/IP network stack, and can execute programs compiled with **musl libc** — including a full **Bash** shell, the **Lua 5.4 interpreter**, **BusyBox 1.36**, and (loaded from the FAT disk at runtime) the **CPython 3** interpreter.
+OxideOS has its own kernel (`no_std` Rust), not Linux, but it runs Linux programs: nginx, Redis
+and PostgreSQL from their usual images, Bash and Python, and on the desktop even Firefox and LibreOffice.
+
+```bash
+oci run -d --restart --name web -p 80:80 nginx:alpine
+```
+
+> **Before you rely on it:** nobody has reviewed its security yet, and it uses one processor
+> core. Use it for small servers of your own, and keep copies of data that matters.
 
 ## Highlights
+
+### As a server
+
+| | |
+|---|---|
+| **Runs on Amazon EC2** | Make an AMI with one command, log in with SSH, set it up with user data. Tried on a `t3.micro`: SSH answers after 17 seconds ([docs](docs/ec2.md)) |
+| **Containers without Docker** | `oci run nginx:alpine`: images from Docker Hub and other registries, private ones too, on x86-64 and ARM64. Ports, volumes, memory limits, names, start at boot ([docs](docs/containers.md)) |
+| **Survives power cuts** | A journal like that of ext3, tested with hundreds of simulated power cuts |
+| **Made for clouds** | NVMe disks, Amazon's ENA network card, a filesystem that grows with the disk, and a clean stop when the instance is stopped |
+| **Small** | No desktop, no services besides SSH; the AMI's snapshot takes about 60 MB |
+
+### As a desktop, and underneath
 
 | | |
 |---|---|
@@ -37,7 +59,6 @@ OxideOS is a fully preemptive, multi-process operating system written from scrat
 | **Python 3** | CPython 3 interpreter, loaded from the FAT disk at runtime via PATH fallback (not embedded) |
 | **Lua 5.4.7** | Full REPL and script execution, embedded in the kernel |
 | **BusyBox 1.36.1** | 300+ Unix applets — ash, awk, sed, find, gzip, tar, … |
-| **Containers** | `oci run nginx:alpine`: runs images from Docker Hub and other registries, without Docker ([docs](docs/containers.md)), also as a [server image for EC2](docs/ec2.md) |
 | **Installable** | `/bin/install` writes OxideOS to a second disk from inside the OS, or updates it and keeps your files |
 | **Two architectures** | One tree builds for x86-64 and ARM64 — see below |
 
@@ -222,7 +243,7 @@ Working on OxideOS itself? Tests and the rest are in the
 
 | Filesystem | Access | Mounted at |
 |-----------|--------|-----------|
-| ext2 | Read/write, persistent, symbolic and hard links | `/` (and `/ext2`) |
+| ext2, and ext3 with its journal | Read/write, persistent, symbolic and hard links | `/` (and `/ext2`) |
 | RamFS | Read/write, volatile | `/tmp`, and `/` when no ext2 disk is attached |
 | FAT16 | Read/write | `/disk` |
 | procfs | Read-only | `/proc` (`version`, `cpuinfo`, `meminfo`, `uptime`, `mounts`, `net/pnp`) |
@@ -612,7 +633,7 @@ See [docs/plan.md](docs/plan.md) for the full feature roadmap. Key upcoming mile
 - [x] Basic procfs (`/proc/version`, `/proc/cpuinfo`, `/proc/meminfo`, `/proc/uptime`, `/proc/mounts`)
 - [ ] Per-process procfs (`/proc/PID/maps`, `/proc/PID/status`)
 - [x] Copy-on-write fork
-- [x] ext2 write support
+- [x] ext2 write support, with a journal
 - [ ] Job control (`bg`, `fg`, `Ctrl+Z`)
 - [x] Shared memory (`memfd`, shared `mmap`; System V `shm` calls are missing)
 - [x] Package installer

@@ -155,6 +155,7 @@ def run_persistence(args):
         s.send(b"vmtest\r")
         s.expect(b"vmtest: ALL OK", 60, "vmtest to pass")
         s.expect(PROMPT, 10, "prompt after vmtest")
+        time.sleep(4)  # what is older than two seconds must be there, without `sync`
     finally:
         s.close()  # kills QEMU: no clean shutdown
 
