@@ -490,7 +490,7 @@ pub unsafe fn draw_text(
 ) -> i64 {
     let Some(surf) = (unsafe { surface(pid, window_id) }) else { return -9 };
     if let Ok(s) = core::str::from_utf8(text_bytes) {
-        fonts::draw_string(&surf, x as u64, y as u64, s, color);
+        fonts::mono(&surf, x as u64, y as u64, s, color);
         unsafe { damage(pid, window_id, 0, 0, u32::MAX, u32::MAX); }
     }
     0

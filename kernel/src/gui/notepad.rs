@@ -1087,7 +1087,7 @@ impl NotepadApp {
             graphics.fill_rect(cx, bar_y, cw, 1, FIND_BAR_BORDER);
 
             let label = "Find: ";
-            let label_w = label.len() as u64 * CHAR_W;
+            let label_w = fonts::get_text_width(label);
             fonts::draw_string(graphics, cx + 10, bar_y + 9, label, STATUS_FG);
 
             let input_x = cx + 14 + label_w;
@@ -1095,7 +1095,7 @@ impl NotepadApp {
             graphics.fill_smooth_rect(input_x - 6, bar_y + 5, input_w, FIND_BAR_H - 9, 6, FIND_INPUT_BG);
 
             if let Ok(s) = core::str::from_utf8(&self.bar_text[..self.bar_len]) {
-                fonts::draw_string(graphics, input_x, bar_y + 9, s, TEXT_COL);
+                fonts::mono(graphics, input_x, bar_y + 9, s, TEXT_COL);
             }
 
             // Bar cursor
@@ -1128,11 +1128,12 @@ impl NotepadApp {
 
             let name = if self.path.is_empty() { "Untitled" } else { self.path.as_str() };
             let status = format!(
-                "  Ln {}, Col {}{}  {} lines  |  {}  |  {}",
+                "  Ln {}, Col {}{}  |  {} line{}  |  {}  |  {}",
                 self.cursor_row + 1,
                 self.cursor_col + 1,
                 sel_info,
                 self.num_lines,
+                if self.num_lines == 1 { "" } else { "s" },
                 if self.dirty { "Modified" } else if self.path.is_empty() { "New" } else { "Saved" },
                 name,
             );
@@ -1145,7 +1146,7 @@ impl NotepadApp {
 
             let wrap_hint = if self.word_wrap { "Wrap" } else { "" };
             if !wrap_hint.is_empty() {
-                let hx = cx + cw.saturating_sub(wrap_hint.len() as u64 * CHAR_W + 6);
+                let hx = cx + cw.saturating_sub(fonts::get_text_width(wrap_hint) + 8);
                 fonts::draw_string(graphics, hx, sy + 4, wrap_hint, STATUS_FG);
             }
         }
@@ -1212,7 +1213,7 @@ impl NotepadApp {
             // Text content
             let len = self.line_lens[row].min(max_cols);
             if let Ok(s) = core::str::from_utf8(&self.lines[row][..len]) {
-                fonts::draw_string(graphics, text_x, y + 1, s, TEXT_COL);
+                fonts::mono(graphics, text_x, y + 1, s, TEXT_COL);
             }
 
             // Cursor bar
@@ -1257,7 +1258,7 @@ impl NotepadApp {
                     draw_linenum(graphics, cx + 2, y + 1, logical_row + 1, gnum_col);
                 } else {
                     // Continuation marker
-                    fonts::draw_string(graphics, cx + GUTTER_W.saturating_sub(12), y + 1, ">>", GUTTER_FG);
+                    fonts::mono(graphics, cx + GUTTER_W.saturating_sub(12), y + 1, ">>", GUTTER_FG);
                 }
 
                 // Selection highlight for this chunk
@@ -1296,7 +1297,7 @@ impl NotepadApp {
                 // Text
                 if chunk_start < line_len {
                     if let Ok(s) = core::str::from_utf8(&self.lines[logical_row][chunk_start..chunk_end]) {
-                        fonts::draw_string(graphics, text_x, y + 1, s, TEXT_COL);
+                        fonts::mono(graphics, text_x, y + 1, s, TEXT_COL);
                     }
                 }
 
@@ -1338,8 +1339,7 @@ fn draw_linenum(graphics: &Graphics, x: u64, y: u64, num: usize, color: u32) {
     let mut count  = 0usize;
     while n > 0 && count < 4 { digits[count] = (n % 10) as u8; n /= 10; count += 1; }
     if count == 0 { digits[0] = 0; count = 1; }
-    let right_edge_x = x + GUTTER_W - 6;
-    let start_x      = right_edge_x.saturating_sub((count as u64).saturating_sub(1) * CHAR_W);
+    let start_x = x + GUTTER_W - 5 - count as u64 * CHAR_W;
     for i in (0..count).rev() {
         let cx = start_x + (count - 1 - i) as u64 * CHAR_W;
         fonts::draw_char(graphics, cx, y, (b'0' + digits[i]) as char, color);

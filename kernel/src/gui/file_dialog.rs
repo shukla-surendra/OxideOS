@@ -217,7 +217,7 @@ impl FileDialog {
         self.zones.push((ok, Cmd::Accept));
 
         if let Some(e) = self.error {
-            let w = e.len() as u64 * 8 + 24;
+            let w = super::fonts::get_text_width(e) + 24;
             let tip = Rect::new(field.x, field.y - 38, w, 28);
             fv::boxed(g, tip, 6, fv::DANGER, 0xFF3A1E22);
             fv::text_centered(g, tip, e, fv::WARN_TEXT);

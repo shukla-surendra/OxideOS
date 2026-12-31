@@ -390,7 +390,7 @@ For continuity with commit history and older design docs:
 
 | Crate | Status | For |
 |-------|--------|-----|
-| `pc-keyboard`, `smoltcp`, `limine`, `lazy_static`, `png`, `linked_list_allocator`, `oxide-gui-core` | ✅ in use | — |
+| `pc-keyboard`, `smoltcp`, `limine`, `lazy_static`, `png`, `linked_list_allocator` | ✅ in use | — |
 | `noto-sans-mono-bitmap` | planned | M3 fonts |
 | `sha2` | planned | M4 password hashing |
 | `virtio-drivers` | planned | M6 / B6 |

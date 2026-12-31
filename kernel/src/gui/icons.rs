@@ -58,7 +58,7 @@ pub fn set_pictures(pictures: Vec<Picture>) {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Sign {
     Logo, Globe, Sun, Power, Windows, Drop, Dock, Clock, Apps, Disk, Chip, Info,
-    Right, Left, Check, Close, Minimize, Maximize, Restore, Keyboard, Picture, Pulse, Speaker, Silent,
+    Right, Left, Check, Close, Minimize, Maximize, Restore, Keyboard, Picture, Pulse, Speaker, Silent, Search,
 }
 
 /// For a volume in percent.
@@ -201,6 +201,7 @@ fn sign_parts(sign: Sign) -> &'static [Part] {
         Sign::Disk => &[(Box(8, 20, 80, 56, 10), T), (Box(18, 54, 60, 5, 0), HOLE), (Oval(70, 67, 4, 4), HOLE)],
         Sign::Chip => &[(Line(34, 10, 34, 86, 7), T), (Line(48, 10, 48, 86, 7), T), (Line(62, 10, 62, 86, 7), T), (Line(10, 34, 86, 34, 7), T),
             (Line(10, 48, 86, 48, 7), T), (Line(10, 62, 86, 62, 7), T), (Box(20, 20, 56, 56, 8), T), (Box(34, 34, 28, 28, 3), HOLE)],
+        Sign::Search => &[(Ring(40, 40, 30, 30, 9), T), (Line(62, 62, 82, 82, 10), T)],
         Sign::Info => &[(Ring(48, 48, 40, 40, 8), T), (Oval(48, 29, 6, 6), T), (Line(48, 46, 48, 68, 9), T)],
         Sign::Right => &[(Line(36, 22, 62, 48, 11), T), (Line(62, 48, 36, 74, 11), T)],
         Sign::Left => &[(Line(60, 22, 34, 48, 11), T), (Line(34, 48, 60, 74, 11), T)],
@@ -299,6 +300,6 @@ pub fn letter(g: &Graphics, x: u64, y: u64, size: u64, title: &str) {
     g.fill_smooth_rect(x + pad, y + pad, size - 2 * pad, size - 2 * pad, size * 22 / 96, color);
     let mut buf = [0u8; 4];
     let s = c.encode_utf8(&mut buf);
-    if size >= 32 { fonts::draw_string_large(g, x + (size - 16) / 2, y + (size - 32) / 2, s, W, 32, true); }
-    else { fonts::draw_string_bold(g, x + (size.saturating_sub(8)) / 2, y + size.saturating_sub(16) / 2, s, W); }
+    if size >= 32 { fonts::draw_string_large(g, x + size.saturating_sub(fonts::large_width(s)) / 2, y + (size - 32) / 2, s, W, 32, true); }
+    else { fonts::draw_string_bold(g, x + size.saturating_sub(fonts::bold_width(s)) / 2, y + size.saturating_sub(16) / 2, s, W); }
 }

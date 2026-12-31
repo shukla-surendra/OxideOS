@@ -151,6 +151,9 @@ impl Graphics {
         px < x0 || py < y0 || px >= x1 || py >= y1
     }
 
+    /// Nothing can be drawn in this row of device pixels now.
+    pub fn row_hidden(&self, py: u64) -> bool { let c = self.clip.get(); py < c[1] || py >= c[3] }
+
     /// Copy a picture to (x, y). `w`×`h` is its size there; `src` has its device
     /// pixels, in rows of `stride`.
     pub fn blit(&self, x: u64, y: u64, w: u64, h: u64, stride: u64, src: &[u32]) {
@@ -447,7 +450,7 @@ impl Graphics {
 
     /// Draw the arrow at (x, y) into the back buffer.
     pub fn draw_cursor(&self, x: i64, y: i64, color: u32) {
-        const ARROW: [&[u8; CURSOR.0]; 17] = [
+        const ARROW: [&[u8; 11]; 17] = [
             b".          ",
             b".X.        ",
             b".XX.       ",
@@ -486,6 +489,31 @@ impl Graphics {
         }
     }
 
+    /// Two arrows for moving the edge of a window; the middle is at (9, 9) of the area.
+    /// `way` is the direction, one of (1, 0), (0, 1), (1, 1) and (1, -1).
+    pub fn draw_resize_cursor(&self, x: i64, y: i64, way: (i64, i64)) {
+        let k = self.scale as i64;
+        // In 1/8 of a unit, from the middle: along the arrows and across.
+        let (mid, slant) = (CURSOR.1 as i64 * 4, way.0 != 0 && way.1 != 0);
+        let inside = |along: i64, across: i64, more: i64| {
+            let (along, across) = (along.abs(), across.abs());
+            across <= 7 + more && along <= 44 || along >= 28 - more && along + across <= 62 + more * 3 / 2 && across <= 34 + more
+        };
+        for (py, px) in (0..CURSOR.1 as i64 * k).flat_map(|py| (0..CURSOR.0 as i64 * k).map(move |px| (py, px))) {
+            let (mut black, mut white) = (0, 0);
+            for n in 0..16 {
+                let (dx, dy) = ((px * 8 + n % 4 * 2 + 1) / k - mid, (py * 8 + n / 4 * 2 + 1) / k - mid);
+                let (mut along, mut across) = (dx * way.0 + dy * way.1, dy * way.0 - dx * way.1);
+                if slant { (along, across) = (along * 181 / 256, across * 181 / 256); }
+                if inside(along, across, 0) { white += 1; } else if inside(along, across, 8) { black += 1; }
+            }
+            let (px, py) = (x * k + px, y * k + py);
+            if black + white == 0 || px < 0 || py < 0 { continue; }
+            let grey = 255 * white / (black + white);
+            self.blend_px(px as u64, py as u64, 0xFF00_0000 | grey << 16 | grey << 8 | grey, ((black + white) * 255 / 16) as u8);
+        }
+    }
+
     /// Save what is under the cursor from the back buffer.
     pub fn save_cursor_area(&self, x: i64, y: i64) -> Vec<u32> {
         let (k, x, y) = (self.scale, x.max(0) as u64, y.max(0) as u64);
@@ -500,7 +528,7 @@ impl Graphics {
 }
 
 /// Room for the cursor: width, height.
-pub const CURSOR: (usize, usize) = (11, 19);
+pub const CURSOR: (usize, usize) = (19, 19);
 
 /// How much of the pixel `i`, `j` from the corner a rounded corner covers.
 #[inline]

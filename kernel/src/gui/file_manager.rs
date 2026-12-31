@@ -461,7 +461,10 @@ impl FileManager {
             let r = Rect::new(inner.x, top, inner.w, by - top - 12);
             fv::boxed(g, r, 6, fv::LINE, fv::FIELD);
             for (i, l) in d.preview.iter().take(((r.h - 10) / 16) as usize).enumerate() {
-                fv::text(g, Rect::new(r.x + 8, r.y + 5 + i as u64 * 16, r.w - 12, 16), l, fv::DIM);
+                {
+                    let most = (r.w.saturating_sub(12) / super::fonts::CHAR_W) as usize;
+                    super::fonts::mono(g, r.x + 8, r.y + 5 + i as u64 * 16, &l.chars().take(most).collect::<String>(), fv::DIM);
+                }
             }
         }
         if by < area.y + 190 { return; }
@@ -496,7 +499,7 @@ impl FileManager {
             if self.hover == Some(cmd) { fv::smooth(g, row, 6, fv::selected()); }
             let color = if cmd == Cmd::Delete { fv::WARN_TEXT } else { fv::TEXT };
             fv::text(g, Rect::new(row.x + 10, row.y, 110, row.h), label, color);
-            let w = keys.len() as u64 * 8;
+            let w = super::fonts::get_text_width(keys);
             fv::text(g, Rect::new(row.x + row.w - w - 10, row.y, w, row.h), keys, fv::FAINT);
             self.zones.push((row, cmd));
         }

@@ -8,6 +8,7 @@ use core::ptr;
 use crate::gui::bar::{Bar, Part};
 use crate::gui::calendar::{self, Calendar};
 use crate::gui::dock::{self, Dock, Item};
+use crate::gui::file_view::Rect;
 use crate::gui::file_manager::{Action as FileAction, FileManager};
 use crate::gui::graphics::{Graphics, CURSOR};
 use crate::gui::launcher::{self, Launcher};
@@ -22,7 +23,7 @@ use crate::gui::settings::{self, Page, Settings};
 use crate::gui::terminal::{self, TerminalApp};
 use crate::gui::theme::{self, BAR_H, TITLE_H};
 use crate::gui::widgets::Window;
-use crate::gui::window_manager::{place, WindowManager};
+use crate::gui::window_manager::{place, WindowManager, EDGE_BOTTOM, EDGE_LEFT, EDGE_RIGHT, EDGE_TOP};
 use crate::gui::{apps, clipboard, fileops, mouse, wallpapers};
 use crate::kernel::keyboard::{self, DesktopKey};
 use crate::kernel::{compositor, gui_proc, interrupts, programs, scheduler, timer};
@@ -253,9 +254,11 @@ impl Desktop<'_> {
             // ── Show it ──────────────────────────────────────────────────────
             let was = cursor_drawn;
             if let Some((x, y)) = pos {
-                under_cursor = self.g.save_cursor_area(x, y);
-                self.g.draw_cursor(x, y, 0xFFFFFFFF);
-                cursor_drawn = pos;
+                let way = self.resize_way(x, y);
+                let at = if way.is_some() { (x - 9, y - 9) } else { (x, y) };
+                under_cursor = self.g.save_cursor_area(at.0, at.1);
+                match way { Some(way) => self.g.draw_resize_cursor(at.0, at.1, way), None => self.g.draw_cursor(x, y, 0xFFFFFFFF) }
+                cursor_drawn = Some(at);
             }
             if all { self.g.present(); }
             else {
@@ -294,7 +297,7 @@ impl Desktop<'_> {
         let was = [self.launcher.open, self.overview.open, self.calendar.open, self.quick.open];
         self.close_panels();
         match part {
-            Part::Launcher => if !was[0] { self.launcher.show(); },
+            Part::Launcher => if !was[0] { self.toasts.clear(); self.launcher.show(); },
             Part::Overview => if !was[1] { self.show_overview(); },
             Part::Clock    => if !was[2] { self.calendar.toggle(); },
             Part::Tray     => if !was[3] { self.toasts.clear(); self.quick.toggle(); }, // same place
@@ -352,6 +355,19 @@ impl Desktop<'_> {
     }
 
     // ── Mouse ────────────────────────────────────────────────────────────────
+
+    /// Which way the edge of a window under the pointer can be moved.
+    fn resize_way(&self, x: i64, y: i64) -> Option<(i64, i64)> {
+        let (mx, my) = (x.max(0) as u64, y.max(0) as u64);
+        if !wm().is_dragging() && (self.modal() || my < BAR_H || self.dock.has(mx, my) || self.toasts.has(mx, my)) { return None; }
+        let edges = wm().resize_edges(mx, my);
+        let (across, down) = (edges & (EDGE_LEFT | EDGE_RIGHT) != 0, edges & (EDGE_TOP | EDGE_BOTTOM) != 0);
+        match (across, down) {
+            (false, false) => None,
+            (true, true) => Some((1, if (edges & EDGE_LEFT != 0) == (edges & EDGE_TOP != 0) { 1 } else { -1 })),
+            _ => Some((across as i64, down as i64)),
+        }
+    }
 
     /// The window whose content is at this point.
     fn content_at(&self, mx: u64, my: u64) -> Option<usize> {
@@ -706,15 +722,15 @@ impl Desktop<'_> {
         self.stale.clear();
         let g = self.g;
         g.unclip();
-        wallpapers::draw(g);
         self.dock.arrange(wm());
         if self.hides_windows() {
-            g.darken(0, 0, self.screen.0, self.screen.1);
+            wallpapers::glass(g, Rect::new(0, 0, self.screen.0, self.screen.1), 0, 0xFF0B0B10, 150);
             if self.launcher.open { self.launcher.draw(g); } else { self.overview.draw(g, wm()); }
             self.bar.draw(g, wm(), Some(if self.launcher.open { Part::Launcher } else { Part::Overview }));
             self.toasts.draw(g);
             return;
         }
+        wallpapers::draw(g);
         if let Some(w) = wm().get_window(self.first_terminal) {
             unsafe { compositor::update_geometry(w.x, w.y + TITLE_H, w.width, w.height.saturating_sub(TITLE_H)); }
         }

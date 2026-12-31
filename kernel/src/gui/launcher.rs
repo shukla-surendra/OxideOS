@@ -20,6 +20,7 @@ pub struct Launcher {
 pub enum Outcome { None, Redraw, Close, Launch(usize) }
 
 const TILE_W: u64 = 148;
+const SMALL_H: u64 = 44;
 
 impl Launcher {
     pub fn new(screen: (u64, u64)) -> Self {
@@ -49,22 +50,36 @@ impl Launcher {
 
     fn columns(&self) -> usize { ((self.screen.0 - 40) / TILE_W).clamp(1, 7) as usize }
 
-    fn field(&self) -> Rect { Rect::new((self.screen.0 - 420) / 2, BAR_H + self.screen.1 / 14, 420, 40) }
+    fn field(&self) -> Rect { Rect::new((self.screen.0 - 420) / 2, BAR_H + self.screen.1 / 14, 420, 44) }
 
-    /// Where each program is, and where the heading above the examples is.
+    /// Where each program is, and where the heading above the examples is. Those are
+    /// smaller, with their names beside the icons.
     fn places(&self) -> (Vec<Rect>, Option<(u64, u64)>) {
         let columns = self.columns();
-        let split = self.found.iter().position(|&i| apps::APPS[i].example).unwrap_or(self.found.len());
-        let rows = split.div_ceil(columns) + (self.found.len() - split).div_ceil(columns);
+        let split = self.examples();
+        let (rows, small) = (split.div_ceil(columns) as u64, (self.found.len() - split).div_ceil(columns) as u64);
         let top = self.field().y + 76;
-        let tile_h = ((self.screen.1 - top).saturating_sub(70) / rows.max(1) as u64).clamp(70, 134);
+        let room = (self.screen.1 - top).saturating_sub(70 + if small > 0 { 40 + small * SMALL_H } else { 0 });
+        let tile_h = (room / rows.max(1)).clamp(70, 134);
         let left = (self.screen.0 - columns as u64 * TILE_W) / 2;
-        let second = top + split.div_ceil(columns) as u64 * tile_h + if split > 0 { 40 } else { 34 };
+        let second = top + rows * tile_h + 44;
         let places = (0..self.found.len()).map(|n| {
-            let (n, y) = if n < split { (n, top) } else { (n - split, second) };
-            Rect::new(left + (n % columns) as u64 * TILE_W, y + (n / columns) as u64 * tile_h, TILE_W, tile_h)
+            let (n, y, h) = if n < split { (n, top, tile_h) } else { (n - split, second, SMALL_H) };
+            Rect::new(left + (n % columns) as u64 * TILE_W, y + (n / columns) as u64 * h, TILE_W, h)
         }).collect();
-        (places, (split < self.found.len()).then_some((left + 10, second - 28)))
+        (places, (split < self.found.len()).then_some((left + 14, second - 28)))
+    }
+
+    /// The place of the first example in `found`.
+    fn examples(&self) -> usize { self.found.iter().position(|&i| apps::APPS[i].example).unwrap_or(self.found.len()) }
+
+    /// To the nearest program in the next row above or below.
+    fn go(&mut self, up: bool) {
+        let places = self.places().0;
+        let Some(&from) = places.get(self.chosen) else { return };
+        let next = places.iter().enumerate().filter(|(_, r)| if up { r.y < from.y } else { r.y > from.y })
+            .min_by_key(|(_, r)| (r.y.abs_diff(from.y), r.x.abs_diff(from.x)));
+        if let Some((n, _)) = next { self.chosen = n; }
     }
 
     pub fn key(&mut self, ev: u16) -> Outcome {
@@ -74,8 +89,8 @@ impl Launcher {
             10 | 13 => return self.found.get(self.chosen).map_or(Outcome::None, |&i| Outcome::Launch(i)),
             EVENT_ARROW_LEFT  => self.chosen = self.chosen.saturating_sub(1),
             EVENT_ARROW_RIGHT => self.chosen = (self.chosen + 1).min(last),
-            EVENT_ARROW_UP    => self.chosen = self.chosen.checked_sub(self.columns()).unwrap_or(self.chosen),
-            EVENT_ARROW_DOWN  => self.chosen = (self.chosen + self.columns()).min(last),
+            EVENT_ARROW_UP    => self.go(true),
+            EVENT_ARROW_DOWN  => self.go(false),
             _ => { if !self.search.key(ev) { return Outcome::None; } self.look(); }
         }
         Outcome::Redraw
@@ -97,12 +112,21 @@ impl Launcher {
     }
 
     pub fn draw(&self, g: &Graphics) {
-        self.search.draw(g, self.field(), "Search programs", true);
+        let f = self.field();
+        g.shade_smooth_rect(f.x, f.y, f.w, f.h, f.h / 2, 0xFF000000, 90);
+        g.stroke_smooth_rect(f.x, f.y, f.w, f.h, f.h / 2, 0xFFFFFFFF, 60);
+        icons::sign(g, f.x + 16, f.y + (f.h - 18) / 2, 18, icons::Sign::Search, theme::DIM);
+        self.search.draw_text(g, Rect::new(f.x + 46, f.y, f.w - 66, f.h), "Search programs", true);
         let (places, examples) = self.places();
-        if let Some((x, y)) = examples { fonts::draw_string_bold(g, x, y, "EXAMPLES", theme::DIM); }
+        if let Some((x, y)) = examples { fonts::draw_string_bold(g, x, y, "Examples", theme::DIM); }
         for (n, r) in places.iter().enumerate() {
             let app = &apps::APPS[self.found[n]];
             if n == self.chosen { g.shade_smooth_rect(r.x + 6, r.y + 2, r.w - 12, r.h - 4, 14, 0xFFFFFFFF, 36); }
+            if app.example {
+                icons::draw(g, r.x + 14, r.y + (r.h - 24) / 2, 24, app.icon);
+                fv::text(g, Rect::new(r.x + 46, r.y, r.w - 54, r.h), app.name, theme::TEXT);
+                continue;
+            }
             let size = r.h.saturating_sub(62).clamp(32, 68);
             let top = r.y + (r.h - size - 24) / 2;
             icons::draw(g, r.x + (r.w - size) / 2, top, size, app.icon);

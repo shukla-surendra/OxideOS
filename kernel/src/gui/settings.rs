@@ -600,7 +600,7 @@ impl Settings {
         let hover = |cmd| if self.hover == Some(cmd) { fv::smooth(g, Rect::new(r.x + 4, r.y + 4, r.w - 8, r.h - 8), 9, theme::HOVER); };
         match row {
             Row::Heading(label) => fonts::draw_string_bold(g, r.x + 4, r.y + r.h - 24, label, theme::FAINT),
-            Row::Note(text) => for (n, line) in wrap(text, r.w - 8).iter().enumerate() {
+            Row::Note(text) => for (n, line) in fonts::wrap(text, r.w - 8).iter().enumerate() {
                 fonts::draw_string(g, r.x + 4, r.y + 12 + n as u64 * 20, line, theme::DIM);
             },
             Row::Banner => {
@@ -733,7 +733,7 @@ fn in_card(row: &Row) -> bool { !matches!(row, Row::Heading(_) | Row::Note(_) | 
 fn row_height(row: &Row, width: u64) -> u64 {
     match row {
         Row::Heading(_) => 46,
-        Row::Note(text) => wrap(text, width - 8).len() as u64 * 20 + 24,
+        Row::Note(text) => fonts::wrap(text, width - 8).len() as u64 * 20 + 24,
         Row::Banner | Row::AppBanner(_) => 92,
         Row::Info(..) | Row::Shortcut(..) => 42,
         Row::Pick { .. } => 40,
@@ -743,18 +743,6 @@ fn row_height(row: &Row, width: u64) -> u64 {
         Row::Wallpapers(..) => THUMB.1 + 40,
         _ => 62,
     }
-}
-
-/// `text` in lines of at most `width` pixels, broken between words.
-fn wrap(text: &str, width: u64) -> Vec<String> {
-    let most = (width / fonts::CHAR_W).max(8) as usize;
-    let mut lines: Vec<String> = alloc::vec![String::new()];
-    for word in text.split(' ') {
-        let line = lines.last_mut().unwrap();
-        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > most { lines.push(String::from(word)); }
-        else { if !line.is_empty() { line.push(' '); } line.push_str(word); }
-    }
-    lines
 }
 
 /// Every file system is read once a page is opened, so say when it changed.

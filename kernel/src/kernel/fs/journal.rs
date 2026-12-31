@@ -155,8 +155,11 @@ impl Journal {
     /// in any order. There must be room for them.
     pub fn store(&mut self, blocks: &BTreeMap<u32, *mut u8>) -> bool {
         // What the transaction speaks of, and what the one before it changed, must be on the
-        // disk before this replaces the latter.
-        if !self.flush() || !self.write_head(1) { return false; }
+        // disk before this replaces the latter. And the head with the new number must be there
+        // before the first new block: else a power cut could leave the beginning and the end
+        // of the old transaction with blocks of this one between them, to be copied to the
+        // old one's places.
+        if !self.flush() || !self.write_head(1) || !self.flush() { return false; }
         let mut out = Run { at: 1, bytes: Vec::with_capacity(RUN_BYTES) };
         let mut rest = blocks.len();
         let mut all = blocks.iter();

@@ -46,7 +46,7 @@ pub fn boxed(g: &Graphics, r: Rect, radius: u64, border: u32, color: u32) {
 /// Something floating over the desktop: a menu, a panel, a message.
 pub fn panel(g: &Graphics, r: Rect, radius: u64) {
     g.draw_soft_shadow(r.x, r.y, r.w, r.h, 18, 0x60);
-    smooth(g, r, radius, PANEL);
+    super::wallpapers::glass(g, r, radius, PANEL, 205);
     g.stroke_smooth_rect(r.x, r.y, r.w, r.h, radius, 0xFFFFFFFF, 26);
 }
 
@@ -70,15 +70,7 @@ pub fn slider_at(r: Rect, mx: u64) -> u64 {
     (mx.max(r.x + 8) - r.x - 8).min(r.w.saturating_sub(16)) * 1000 / r.w.saturating_sub(16).max(1)
 }
 
-/// `text` cut to fit `width` pixels, ending in ".." if it was cut.
-pub fn fit(text: &str, width: u64) -> String {
-    let max = (width / CH) as usize;
-    if text.chars().count() <= max { return String::from(text); }
-    if max < 3 { return text.chars().take(max).collect(); }
-    let mut s: String = text.chars().take(max - 2).collect();
-    s.push_str("..");
-    s
-}
+pub use super::fonts::{fit, fit_bold};
 
 pub fn text(g: &Graphics, r: Rect, s: &str, color: u32) {
     fonts::draw_string(g, r.x, r.y + r.h.saturating_sub(16) / 2, &fit(s, r.w), color);
@@ -300,7 +292,7 @@ pub const PLACES: [(&str, &str, Glyph); 6] = [
 /// Draw the places list; returns what was drawn as `(area, index)`.
 pub fn draw_places(g: &Graphics, area: Rect, current: &str, hover: Option<usize>, fat: bool) -> Vec<(Rect, usize)> {
     fill(g, area, PANEL);
-    text(g, Rect::new(area.x + 14, area.y + 8, area.w.saturating_sub(16), 20), "PLACES", FAINT);
+    text(g, Rect::new(area.x + 14, area.y + 8, area.w.saturating_sub(16), 20), "Places", FAINT);
     let mut zones = Vec::new();
     let mut y = area.y + 32;
     for (i, &(label, path, icon)) in PLACES.iter().enumerate() {
@@ -329,7 +321,7 @@ pub fn draw_path(g: &Graphics, area: Rect, path: &str, hover: Option<usize>) -> 
     boxed(g, area, 7, LINE, FIELD);
     let mut parts: Vec<&str> = Vec::from(["Computer"]);
     parts.extend(path.split('/').filter(|p| !p.is_empty()));
-    let width = |p: &str| (p.chars().count() as u64).min(24) * CH + 14;
+    let width = |p: &str| fonts::get_text_width(p).min(190) + 14;
     let mut first = parts.len() - 1;
     let mut used  = width(parts[first]);
     while first > 0 && used + width(parts[first - 1]) + 12 <= area.w.saturating_sub(10) {
@@ -403,18 +395,27 @@ impl TextField {
 
     pub fn draw(&self, g: &Graphics, r: Rect, hint: &str, focused: bool) {
         boxed(g, r, 6, if focused { accent() } else { LINE }, FIELD);
-        let inner = Rect::new(r.x + 8, r.y, r.w.saturating_sub(16), r.h);
-        if self.text.is_empty() { text(g, inner, hint, FAINT); }
-        let cols = (inner.w / CH) as usize;
-        let skip = self.cursor.saturating_sub(cols.saturating_sub(1));
-        let shown: String = self.text.chars().skip(skip).take(cols).collect();
+        self.draw_text(g, Rect::new(r.x + 10, r.y, r.w.saturating_sub(20), r.h), hint, focused);
+    }
+
+    /// Without a box around it.
+    pub fn draw_text(&self, g: &Graphics, r: Rect, hint: &str, focused: bool) {
+        let inner = r;
+        if self.text.is_empty() { text(g, Rect::new(r.x + if focused { 6 } else { 0 }, r.y, r.w, r.h), hint, FAINT); }
+        // So much is left out at the start that the cursor can be seen.
+        let end = self.byte(self.cursor);
+        let from = self.text[..end].char_indices().map(|c| c.0).find(|&i| fonts::get_text_width(&self.text[i..end]) + 4 <= inner.w).unwrap_or(end);
+        let shown: String = {
+            let mut width = 0;
+            self.text[from..].chars().take_while(|c| { width = width + fonts::get_text_width(c.encode_utf8(&mut [0; 4])); width <= inner.w + 8 }).collect()
+        };
         let ty = r.y + (r.h - 16) / 2;
         if self.all && focused {
             g.fill_rect(inner.x, ty, fonts::get_text_width(&shown), 16, selected());
         }
         fonts::draw_string(g, inner.x, ty, &shown, TEXT);
         if focused && !self.all {
-            g.fill_rect(inner.x + (self.cursor - skip) as u64 * CH, ty, 2, 16, accent());
+            g.fill_rect(inner.x + fonts::get_text_width(&self.text[from..end]), ty - 1, 2, 18, accent());
         }
     }
 }
@@ -481,19 +482,15 @@ impl Prompt {
         g.draw_soft_shadow(r.x, r.y, r.w, r.h, 14, 0x60);
         boxed(g, r, 10, LINE, PANEL);
         let w = r.w.saturating_sub(40);
-        fonts::draw_string_bold(g, r.x + 20, r.y + 18, &fit(self.title, w), TEXT);
+        fonts::draw_string_bold(g, r.x + 20, r.y + 18, &fit_bold(self.title, w), TEXT);
         let line = |n: u64| Rect::new(r.x + 20, r.y + 46 + n * 20, w, 20);
         if let Some(f) = &self.field {
             f.draw(g, Rect::new(r.x + 20, r.y + 48, w, 32), "Name", true);
         } else {
             // Two lines are enough for the questions asked here.
-            let cols = (w / CH).max(1) as usize;
-            let head: String = self.message.chars().take(cols).collect();
-            let tail: String = self.message.chars().skip(cols).collect();
-            match head.rfind(' ').filter(|_| !tail.is_empty()) {
-                Some(i) => { text(g, line(0), &head[..i], DIM); text(g, line(1), &format!("{}{}", &head[i + 1..], tail), DIM); }
-                None    => { text(g, line(0), &head, DIM); text(g, line(1), &tail, DIM); }
-            }
+            let lines = fonts::wrap(&self.message, w);
+            text(g, line(0), &lines[0], DIM);
+            text(g, line(1), &lines[1..].join(" "), DIM);
         }
         if let Some(e) = self.error { text(g, Rect::new(r.x + 20, r.y + 88, w, 20), e, WARN_TEXT); }
         let by = r.y + r.h.saturating_sub(46);

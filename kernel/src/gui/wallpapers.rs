@@ -5,7 +5,8 @@
 extern crate alloc;
 use alloc::vec::Vec;
 
-use super::graphics::Graphics;
+use super::file_view::Rect;
+use super::graphics::{corner_hole, Graphics};
 use super::prefs::{self, Key};
 use super::theme::mix;
 
@@ -41,6 +42,88 @@ pub const ALL: [(&str, Wallpaper); 11] = [
 /// The picture on the screen: which one, and its pixels.
 static mut SHOWN: Option<(usize, Vec<u32>)> = None;
 
+/// The same, small and blurred: what shines through panels, as through frosted glass.
+/// Not what is really behind them: that would have to be blurred again for every picture,
+/// and a panel can be drawn in parts. Width, height, pixels.
+static mut SOFT: (u64, u64, Vec<[i32; 3]>) = (0, 0, Vec::new());
+/// Pixels of the screen for each of `SOFT`, both ways.
+const COARSE: u64 = 32;
+
+fn soften(pixels: &[u32], w: u64, h: u64) -> (u64, u64, Vec<[i32; 3]>) {
+    let (sw, sh) = (w.div_ceil(COARSE) + 1, h.div_ceil(COARSE) + 1);
+    let mut small: Vec<[i32; 3]> = (0..sw * sh).map(|i| {
+        // The mean of 16 places in its square, or in the last ones at the edge.
+        let (x, y) = ((i % sw * COARSE).min(w - COARSE.min(w)), (i / sw * COARSE).min(h - COARSE.min(h)));
+        let mut sum = [0; 3];
+        for n in 0..16 {
+            let p = pixels[(((y + n / 4 * 8).min(h - 1)) * w + (x + n % 4 * 8).min(w - 1)) as usize];
+            for (s, at) in sum.iter_mut().zip([16, 8, 0]) { *s += (p >> at & 0xFF) as i32; }
+        }
+        sum.map(|s| s / 16)
+    }).collect();
+    // Each becomes the mean of its neighbours, along and down, three times.
+    for step in [1, sw as i64].repeat(3) {
+        let before = small.clone();
+        for (i, p) in small.iter_mut().enumerate() {
+            let (at, len) = if step == 1 { (i as i64 % sw as i64, sw as i64) } else { (i as i64 / sw as i64, sh as i64) };
+            let near = |d: i64| before[(i as i64 + ((at + d).clamp(0, len - 1) - at) * step) as usize];
+            *p = core::array::from_fn(|c| (-2..=2).map(|d| near(d)[c]).sum::<i32>() / 5);
+        }
+    }
+    (sw, sh, small)
+}
+
+/// Fill a rectangle with round corners with frosted glass: the blurred wallpaper, and
+/// `tint` over it with `strength` of 255.
+pub fn glass(g: &Graphics, r: Rect, radius: u64, tint: u32, strength: i32) {
+    if r.w == 0 || r.h == 0 { return; }
+    shown(g);
+    let k = g.scale();
+    let (sw, sh, soft) = unsafe { &*core::ptr::addr_of!(SOFT) };
+    if soft.is_empty() { return g.fill_smooth_rect(r.x, r.y, r.w, r.h, radius, tint); }
+    let (screen_w, screen_h) = g.get_dimensions();
+    let (left, right, top, bottom) = (r.x * k, (r.x + r.w).min(screen_w) * k, r.y * k, (r.y + r.h).min(screen_h) * k);
+    let (radius, tint) = (radius * k, [16, 8, 0].map(|at| (tint >> at & 0xFF) as i32));
+    let mut line: Vec<u32> = alloc::vec![0; right.saturating_sub(left) as usize];
+    for y in top..bottom {
+        if g.row_hidden(y) { continue; }
+        let (row, down) = ((y / COARSE).min(sh - 2), (y % COARSE) as i32);
+        // The colour at a point of the coarse grid, between its two rows; in 1/256.
+        let at = |x: u64| -> [i32; 3] {
+            let i = (row * sw + x.min(sw - 1)) as usize;
+            let (a, b) = (soft[i], soft[i + *sw as usize]);
+            core::array::from_fn(|c| {
+                let mid = a[c] * (COARSE as i32 - down) + b[c] * down;
+                (mid * (255 - strength) + tint[c] * COARSE as i32 * strength) * 256 / (255 * COARSE as i32)
+            })
+        };
+        let mut x = left;
+        while x < right {
+            let cell = x / COARSE;
+            let (a, b) = (at(cell), at(cell + 1));
+            let end = ((cell + 1) * COARSE).min(right);
+            while x < end {
+                let along = (x % COARSE) as i32;
+                let extra = ORDER[(y as usize % 4) * 4 + x as usize % 4] as i32 * 16; // as in `blend`
+                let [red, green, blue]: [u32; 3] = core::array::from_fn(|c| (a[c] + (b[c] - a[c]) * along / COARSE as i32 + extra >> 8).min(255) as u32);
+                line[(x - left) as usize] = 0xFF00_0000 | red << 16 | green << 8 | blue;
+                x += 1;
+            }
+        }
+        // Rows with a part of the corners: smooth edges.
+        let from_edge = (y - top).min((r.y + r.h) * k - 1 - y);
+        let inset = if from_edge < radius { radius.min(line.len() as u64 / 2) } else { 0 };
+        for i in 0..inset {
+            let cover = 255 - corner_hole(radius, i, from_edge);
+            let last = line.len() - 1 - i as usize;
+            g.blend_px(left + i, y, line[i as usize], cover);
+            g.blend_px(left + last as u64, y, line[last], cover);
+        }
+        let middle = line.len() as u64 - 2 * inset;
+        g.blit_px(left + inset, y, middle, 1, middle, &line[inset as usize..]);
+    }
+}
+
 fn shown(g: &Graphics) -> &'static [u32] {
     let ((w, h), k) = (g.get_dimensions(), g.scale());
     let (w, h) = (w * k, h * k);
@@ -51,7 +134,9 @@ fn shown(g: &Graphics) -> &'static [u32] {
         Some((which, pixels)) if *which == want && pixels.len() as u64 == w * h => {}
         _ => {
             *shown = None; // make room first
-            *shown = Some((want, render(want, w, h)));
+            let pixels = render(want, w, h);
+            unsafe { SOFT = soften(&pixels, w, h); }
+            *shown = Some((want, pixels));
         }
     }
     shown.as_ref().map_or(&[], |s| &s.1)
@@ -93,9 +178,10 @@ pub fn render(which: usize, w: u64, h: u64) -> Vec<u32> {
     out
 }
 
+const ORDER: [u32; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+
 /// `a` to `b` at `t` of 65536. A fine pattern hides the steps between shades.
 fn blend(a: u32, b: u32, t: u32, x: u64, y: u64) -> u32 {
-    const ORDER: [u32; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
     let extra = ORDER[(y as usize % 4) * 4 + x as usize % 4] * 4096;
     let t = t.min(65536) as i64;
     let part = |at: u32| {

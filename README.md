@@ -2,11 +2,11 @@
 
 # OxideOS
 
-**A Rust operating system**
+**The operating system written in Rust, for your server and your screen**
 
-On Amazon EC2, in a virtual machine, or with a desktop on your own screen
+Run containers on Amazon EC2, or a full desktop in a virtual machine
 
-x86-64 and ARM64 · Containers · EC2 · SSH · Journaling filesystem · Desktop · Runs Linux programs
+x86-64 and ARM64 · Containers without Docker · EC2 · SSH · Journaling filesystem · Desktop · Runs Linux programs
 
 [![Build](https://github.com/shukla-surendra/OxideOS/actions/workflows/build.yml/badge.svg)](https://github.com/shukla-surendra/OxideOS/actions/workflows/build.yml)
 [![License](https://img.shields.io/badge/license-Custom%20Open%20Source-blue)](#license)
@@ -14,13 +14,13 @@ x86-64 and ARM64 · Containers · EC2 · SSH · Journaling filesystem · Desktop
 [![Platform](https://img.shields.io/badge/platform-x86--64%20%7C%20aarch64-lightgrey)](#dual-architecture-x86-64--arm64)
 [![Latest Release](https://img.shields.io/github/v/release/shukla-surendra/OxideOS?label=latest%20ISO)](https://github.com/shukla-surendra/OxideOS/releases/latest)
 
-![OxideOS desktop at 1920x1080: the NetSurf browser showing a Wikipedia article with a picture over HTTPS](./docs/screenshots/desktop-browser.png)
+![The OxideOS desktop: Files and Settings over a sunset wallpaper, with a bar above and a dock below](./docs/screenshots/desktop.png)
 
 </div>
 
 ---
 
-OxideOS has its own kernel (`no_std` Rust), not Linux, but it runs Linux programs: nginx, Redis
+OxideOS is not a Linux distribution. Its kernel is its own, written in Rust, and yet it runs Linux programs: nginx, Redis
 and PostgreSQL from their usual images, Bash and Python, and on the desktop even Firefox and LibreOffice.
 
 ```bash
@@ -38,7 +38,7 @@ oci run -d --restart --name web -p 80:80 nginx:alpine
 |---|---|
 | **Runs on Amazon EC2** | Make an AMI with one command, log in with SSH, set it up with user data. Tried on a `t3.micro`: SSH answers after 17 seconds ([docs](docs/ec2.md)) |
 | **Containers without Docker** | `oci run nginx:alpine`: images from Docker Hub and other registries, private ones too, on x86-64 and ARM64. Ports, volumes, memory limits, names, start at boot ([docs](docs/containers.md)) |
-| **Survives power cuts** | A journal like that of ext3, tested with hundreds of simulated power cuts |
+| **Survives power cuts** | A journal like that of ext3, tested with thousands of simulated power cuts |
 | **File permissions** | Owner, group and mode count as on Linux: a server in a container that gives up being root is held to them ([docs](docs/filesystem.md#who-may-do-what)) |
 | **Made for clouds** | NVMe disks, Amazon's ENA network card, a filesystem that grows with the disk, and a clean stop when the instance is stopped |
 | **Small** | No desktop, no services besides SSH; the AMI's snapshot takes about 60 MB |
@@ -50,7 +50,7 @@ oci run -d --restart --name web -p 80:80 nginx:alpine
 | **Boots on real hardware** | BIOS and UEFI via Limine v9 |
 | **Preemptive multitasking** | Round-robin scheduler, Ring 3, fork/exec/waitpid |
 | **Copy-on-write fork** | Parent/child share refcounted physical frames; private copy made lazily on first write |
-| **GUI desktop** | Compositor, window manager, dock, launcher with search, window overview, wallpapers and accent colours, PS/2 mouse |
+| **Desktop** | Dock, launcher with search, window overview, frosted-glass panels, wallpapers and accent colours, sharp on HiDPI screens |
 | **Desktop apps** | Settings, Files (file manager), Notepad, Terminal, System Monitor, Calculator, Browser, calendar, notifications, quick settings |
 | **Web browser** | A port of [NetSurf](https://www.netsurf-browser.org/): HTML, CSS, pictures and simple JavaScript over HTTPS ([build it](#web-browser-netsurf)) |
 | **Full TCP/IP stack** | RTL8139 / Intel e1000 / AMD PCnet / Amazon ENA NIC (auto-detected) + smoltcp — TCP, UDP, ICMP, DHCP (auto), ARP, DNS |
@@ -87,18 +87,18 @@ design docs: **[docs/arm/](docs/arm/README.md)**.
 
 ## Screenshots
 
-Captured in QEMU at 1920×1080, and the last two in VMware Fusion at 2560×1600.
+Captured in QEMU at 1920×1080, and LibreOffice and Firefox in VMware Fusion at 2560×1600.
 
 | | |
 |:---:|:---:|
-| ![Settings, showing the System page over the file manager](./docs/screenshots/settings.png) | ![The wallpaper page of Settings with eleven small pictures](./docs/screenshots/settings-wallpaper.png) |
-| **Settings** — eight sections with deeper pages | **Settings → Appearance → Wallpaper** |
+| ![Settings, showing the System page](./docs/screenshots/settings.png) | ![The wallpaper page of Settings with eleven small pictures](./docs/screenshots/settings-wallpaper.png) |
+| **Settings** — nine sections with deeper pages | **Settings → Appearance → Wallpaper** |
 | ![All programs, with a search field above them](./docs/screenshots/launcher.png) | ![Small live pictures of four open windows](./docs/screenshots/overview.png) |
 | **All programs** — the Windows key, then type to search | **Overview** — every open window |
 | ![The file manager with a text file selected and previewed](./docs/screenshots/files.png) | ![Terminal after running primes, with the System Monitor app](./docs/screenshots/terminal-sysmon.png) |
 | **Files** — the file manager, with a preview | **Terminal** and the **System Monitor** app |
-| ![Settings, showing the network card and its addresses](./docs/screenshots/settings-network.png) | ![Browser refusing a site whose certificate expired](./docs/screenshots/certificate-error.png) |
-| **Settings → Network → Network card** | **Text browser** refusing an expired certificate |
+| ![Settings, showing the network's state and address](./docs/screenshots/settings-network.png) | ![Browser refusing a site whose certificate expired](./docs/screenshots/certificate-error.png) |
+| **Settings → Network** | **Text browser** refusing an expired certificate |
 | ![LibreOffice Writer with a Word document](./docs/screenshots/libreoffice.png) | ![Firefox showing the Wikipedia article on Rust](./docs/screenshots/firefox-vmware.png) |
 | **LibreOffice** — `pkg install libreoffice` | **Firefox** — `pkg install firefox` |
 
@@ -270,7 +270,7 @@ Interpreters: lua busybox (embedded), python3 (loaded from /disk at runtime)
 
 A composited desktop environment:
 
-- **Window manager** — windows that move, resize, maximise (double-click the title) and snap to half the screen at its edges
+- **Window manager** — windows that move, resize from every edge and corner, maximise (double-click the title) and snap to half the screen at its edges
 - **Dock**, **launcher** (Windows key, type to search) and **overview** — starting programs and switching windows (also Alt+Tab)
 - **Settings** — system, memory, running programs, power, accent colour, wallpaper, dock, brightness, network with a connection test, date and time zone, apps, storage, mouse and shortcuts; kept in `/etc/desktop.conf`
 - **Notepad** — text editor with a menu bar (open/save, find, word wrap, etc.)
@@ -304,14 +304,14 @@ memfd_create fallocate ppoll close_range … (+OxideOS's own: 400 and up through
 
 ## Demo
 
-### The desktop
+### The web
 
 | | |
 |:---:|:---:|
 | ![A Wikipedia article with pictures in the maximised browser](./docs/screenshots/browser-wikipedia.png) | ![The Hacker News front page in the browser](./docs/screenshots/browser-hackernews.png) |
 | **Browser** — Wikipedia, with its pictures | **Browser** — Hacker News |
-| ![Firefox showing a Wikipedia article](./docs/screenshots/firefox.png) | |
-| **Firefox** — Alpine Linux's package, unchanged | |
+| ![Firefox showing a Wikipedia article](./docs/screenshots/firefox.png) | ![The NetSurf browser on the desktop](./docs/screenshots/desktop-browser.png) |
+| **Firefox** — Alpine Linux's package, unchanged | **Browser** — in a window |
 
 More pictures are under [Screenshots](#screenshots).
 
@@ -377,8 +377,7 @@ musl-gcc -O2 -o myprogram myprogram.c -L. -lmylib
 ```
 
 Programs built for glibc (most desktop distributions) need glibc's dynamic
-linker instead and do not run. Symbolic links are not followed yet, so copy a
-library under the name the program asks for (`libz.so.1`, not `libz.so.1.3`).
+linker instead and do not run.
 
 ---
 
@@ -391,18 +390,17 @@ OxideOS/
 │       ├── main.rs              # entry point, subsystem init
 │       ├── gui_loop.rs          # desktop GUI main loop
 │       ├── gui/                 # desktop environment
-│       │   ├── window_manager.rs, dock, launcher, settings, themes
-│       │   ├── notepad.rs, terminal.rs, text_editor.rs
-│       │   ├── start_menu.rs, launcher.rs, overview.rs
+│       │   ├── window_manager.rs, bar.rs, dock.rs, launcher.rs, overview.rs
+│       │   ├── notepad.rs, terminal.rs, file_manager.rs, settings.rs
 │       │   ├── calendar.rs, notifications.rs, quick_settings.rs
-│       │   └── menu.rs, widgets.rs, fonts.rs, colors.rs
+│       │   └── graphics.rs, fonts.rs, icons.rs, wallpapers.rs, theme.rs
 │       └── kernel/
 │           ├── proc/            # scheduler, ELF loader, programs, tty
 │           ├── sys/             # syscall dispatch (syscall_core, syscall)
 │           ├── mem/             # paging frame allocator
-│           ├── fs/              # vfs, ramfs, fat, ext2, procfs, diskfs, mbr
-│           ├── drivers/         # ata, pic, timer, keyboard, serial, screen, sound
-│           │   └── net/         # rtl8139, e1000, pcnet, smoltcp glue, dns
+│           ├── fs/              # vfs, ext2 and its journal, permissions, ramfs, fat, procfs
+│           ├── drivers/         # ata, nvme, pic, timer, keyboard, serial, screen, sound
+│           │   └── net/         # rtl8139, e1000, pcnet, ena, virtio, smoltcp glue, dns
 │           ├── ipc/             # pipes, shared memory, Unix sockets, epoll
 │           └── arch/            # gdt, idt, interrupts
 ├── userspace/                   # Rust userspace crates (workspace)
@@ -485,7 +483,8 @@ debugfs -w -R "write myfile.txt home/myfile.txt" oxide_ext2.img
 
 ### ATA Disk and QEMU Machine Types
 
-OxideOS uses ATA PIO for disk I/O (port `0x1F0`). This requires the legacy IDE controller:
+On x86-64, OxideOS drives IDE disks (port `0x1F0`, with DMA) and NVMe disks. SATA (AHCI) works on ARM64
+only, so with QEMU's `-M q35` attach the disk as IDE or NVMe:
 
 | QEMU flag | Chipset | IDE at 0x1F0? | Use case |
 |-----------|---------|--------------|----------|
@@ -635,7 +634,7 @@ See [docs/plan.md](docs/plan.md) for the full feature roadmap. Key upcoming mile
 - [ ] Per-process procfs (`/proc/PID/maps`, `/proc/PID/status`)
 - [x] Copy-on-write fork
 - [x] ext2 write support, with a journal
-- [ ] Job control (`bg`, `fg`, `Ctrl+Z`)
+- [ ] Stopping programs with `Ctrl+Z` (`jobs` and `fg` work)
 - [x] Shared memory (`memfd`, shared `mmap`; System V `shm` calls are missing)
 - [x] Package installer
 - [x] Wayland display support for Linux programs (drawn by the processor; no OpenGL)
@@ -659,6 +658,7 @@ known limitations for each subsystem:
 - [docs/wayland.md](docs/wayland.md)
 - [docs/firefox.md](docs/firefox.md)
 - [docs/containers.md](docs/containers.md)
+- [docs/ec2.md](docs/ec2.md)
 
 For step-by-step "how it works" walkthroughs instead, see
 [docs/oxide_cocepts/](docs/oxide_cocepts/) and [docs/study/](docs/study/).
@@ -675,6 +675,8 @@ Good first issues: [issues labeled `good first issue`](https://github.com/shukla
 
 ## License
 
-Copyright © 2025 Surendra Shukla. See [LICENSE](LICENSE) for terms.
+Copyright © 2025–2027 Surendra Shukla. See [LICENSE](LICENSE) for terms.
+
+The letters of the desktop are [Noto Sans](https://fonts.google.com/noto) and Noto Sans Mono, which have their own free licenses.
 
 Attribution required. Commercial redistribution of OxideOS itself is not permitted — building products on top of it is fine.

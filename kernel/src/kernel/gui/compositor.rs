@@ -143,7 +143,7 @@ fn process_one(gfx: &Graphics, msg: &crate::kernel::ipc::Message) {
             if let Ok(s) = core::str::from_utf8(text_bytes) {
                 let ax = cx + x.min(cw);
                 let ay = cy + y.min(ch);
-                fonts::draw_string(gfx, ax, ay, s, color);
+                fonts::mono(gfx, ax, ay, s, color);
             }
         }
 

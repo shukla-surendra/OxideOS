@@ -5,9 +5,55 @@ fn main() {
 
     emit_version_info();
     encode_wallpaper();
+    #[cfg(feature = "gui")]
+    draw_letters();
     probe_optional_binaries();
     if arch == "x86_64" { extract_limine_bios_stages(); }
     if std::env::var_os("CARGO_FEATURE_PROGRAM_TESTS").is_some() { embed_arm_tests(); }
+}
+
+/// Draw the letters of Noto Sans in all sizes that the desktop uses, for `gui/fonts.rs`:
+/// how much of each pixel a letter covers. In the smallest size there are four of each, a
+/// quarter of a pixel further to the right every time, so that letters stand evenly.
+#[cfg(feature = "gui")]
+fn draw_letters() {
+    use std::fmt::Write;
+    const FINE: i32 = 4; // steps in a pixel, both ways
+    let (mut pixels, mut faces) = (Vec::<u8>::new(), String::new());
+    let letters: Vec<char> = ('!'..='~').chain('\u{A1}'..='\u{17F}').chain("\u{2013}\u{2014}\u{2018}\u{2019}\u{201C}\u{201D}\u{2022}\u{2026}\u{20AC}\u{FFFD}".chars()).collect();
+    for (bold, font) in [(false, ttf_noto_sans::REGULAR), (true, ttf_noto_sans::BOLD)] {
+        let font = fontdue::Font::from_bytes(font, Default::default()).expect("Noto Sans");
+        // The size, and how many pixels a unit of the screen has.
+        for (size, scale) in [(14, 1), (14, 2), (17, 1), (17, 2), (23, 1), (23, 2)] {
+            let px = (size * scale) as f32;
+            let shifts = if size == 14 && scale == 1 { FINE } else { 1 };
+            let space = font.metrics(' ', px).advance_width;
+            write!(faces, "Face {{ bold: {bold}, size: {size}, scale: {scale}, shifts: {shifts}, space: {}, letters: &[", (space * 64.0).round()).unwrap();
+            for &c in &letters {
+                if font.lookup_glyph_index(c) == 0 && c != '\u{FFFD}' { continue; }
+                let (m, big) = font.rasterize(c, px * FINE as f32);
+                let (left, bottom) = (m.xmin.div_euclid(FINE), m.ymin.div_euclid(FINE));
+                let w = (m.xmin + m.width as i32 + shifts - 1 - left * FINE + FINE - 1) / FINE;
+                let h = (m.ymin + m.height as i32 - bottom * FINE + FINE - 1) / FINE;
+                let at = pixels.len();
+                for shift in 0..shifts {
+                    let mut sums = vec![0u32; (w * h) as usize];
+                    for (i, &cover) in big.iter().enumerate() {
+                        let x = m.xmin + (i % m.width) as i32 + shift - left * FINE;
+                        let up = m.ymin + (m.height - 1 - i / m.width) as i32 - bottom * FINE;
+                        sums[((h - 1 - up / FINE) * w + x / FINE) as usize] += cover as u32;
+                    }
+                    pixels.extend(sums.iter().map(|s| (s / (FINE * FINE) as u32) as u8));
+                }
+                let advance = (font.metrics(c, px).advance_width * 64.0).round();
+                write!(faces, "Letter {{ code: {}, left: {left}, top: {}, w: {w}, h: {h}, advance: {advance}, at: {at} }},", c as u32, bottom + h).unwrap();
+            }
+            faces.push_str("] },");
+        }
+    }
+    let out = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(format!("{out}/letters.bin"), pixels).expect("cannot write letters.bin");
+    std::fs::write(format!("{out}/letters.rs"), format!("&[{faces}]")).expect("cannot write letters.rs");
 }
 
 /// List the C test programs that `make -C userspace arm-tests` has built, as

@@ -1,7 +1,7 @@
 //! The bar along the top of the screen: the launcher, the overview, the name
 //! of the window in front, the clock, and the way to the quick settings.
 
-use super::file_view::{fit, Rect};
+use super::file_view::{fit_bold, Rect};
 use super::graphics::Graphics;
 use super::icons::{self, Sign};
 use super::theme::{self, BAR_H};
@@ -40,8 +40,7 @@ impl Bar {
 
     /// `open` is the part whose panel is showing.
     pub fn draw(&self, g: &Graphics, wm: &WindowManager, open: Option<Part>) {
-        wallpapers::restore(g, 0, 0, self.width, BAR_H);
-        g.shade_rect(0, 0, self.width, BAR_H, 0xFF101116, 190);
+        wallpapers::glass(g, Rect::new(0, 0, self.width, BAR_H), 0, 0xFF101116, 150);
 
         for part in [Part::Launcher, Part::Overview, Part::Clock, Part::Tray] {
             let r = self.rect(part);
@@ -52,7 +51,7 @@ impl Bar {
         icons::sign(g, 54, 7, 18, Sign::Windows, theme::TEXT);
 
         if let Some(w) = wm.get_focused().and_then(|id| wm.get_window(id)) {
-            let title = fit(w.title, (self.width / 2 - 100).saturating_sub(110));
+            let title = fit_bold(w.title, (self.width / 2 - 100).saturating_sub(110));
             fonts::draw_string_bold(g, 94, 8, &title, theme::TEXT);
         }
 

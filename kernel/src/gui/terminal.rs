@@ -502,7 +502,7 @@ impl TerminalApp {
                               above + self.scroll_offset);
             graphics.fill_rect(cx, text_top, cw.saturating_sub(SB_W), LINE_HEIGHT, theme::PANEL);
             let d = if msg.len() > max_cols { cut(&msg, max_cols) } else { msg.as_str() };
-            fonts::draw_string(graphics, text_x, text_top + 2, d, theme::DIM);
+            fonts::mono(graphics, text_x, text_top + 2, d, theme::DIM);
         }
 
         // ── History ───────────────────────────────────────────────────────
@@ -531,7 +531,7 @@ impl TerminalApp {
             }
             let col = line_color(line);
             let d   = if line.len() > max_cols { cut(line, max_cols) } else { line.as_str() };
-            fonts::draw_string(graphics, text_x, y, d, col);
+            fonts::mono(graphics, text_x, y, d, col);
         }
 
         // ── Scrollbar thumb ───────────────────────────────────────────────
@@ -560,14 +560,14 @@ impl TerminalApp {
                 None    => String::new(),
             };
             let label_len = label.len();
-            fonts::draw_string(graphics, text_x, prompt_row_y, &label, C_DIM);
+            fonts::mono(graphics, text_x, prompt_row_y, &label, C_DIM);
 
             let echo_x    = text_x + label_len as u64 * CHAR_WIDTH;
             let avail     = max_cols.saturating_sub(label_len);
             let raw       = &self.passthrough_input;
             let eo        = raw.len().saturating_sub(avail);
             let vis_echo  = &raw[eo..];
-            fonts::draw_string(graphics, echo_x, prompt_row_y, vis_echo, C_INPUT);
+            fonts::mono(graphics, echo_x, prompt_row_y, vis_echo, C_INPUT);
 
             // Thin I-beam cursor at end of echo
             if is_focused {
@@ -585,19 +585,19 @@ impl TerminalApp {
             let mut px = text_x;
 
             // "oxide@os" in green (Ubuntu-style user@host)
-            fonts::draw_string(graphics, px, prompt_row_y, "oxide@os", C_USER);
+            fonts::mono(graphics, px, prompt_row_y, "oxide@os", C_USER);
             px += 8 * CHAR_WIDTH;
 
             // ":" in dim
-            fonts::draw_string(graphics, px, prompt_row_y, ":", C_DIM);
+            fonts::mono(graphics, px, prompt_row_y, ":", C_DIM);
             px += CHAR_WIDTH;
 
             // path in cyan
-            fonts::draw_string(graphics, px, prompt_row_y, short_cwd, C_CWD_COL);
+            fonts::mono(graphics, px, prompt_row_y, short_cwd, C_CWD_COL);
             px += short_cwd.len() as u64 * CHAR_WIDTH;
 
             // "$ " in white
-            fonts::draw_string(graphics, px, prompt_row_y, "$ ", 0xFFFFFFFF);
+            fonts::mono(graphics, px, prompt_row_y, "$ ", 0xFFFFFFFF);
             px += 2 * CHAR_WIDTH;
 
             let prompt_cols = 8 + 1 + short_cwd.len() + 2;
@@ -621,7 +621,7 @@ impl TerminalApp {
                 vis_slice
             };
 
-            fonts::draw_string(graphics, px, prompt_row_y, display, C_INPUT);
+            fonts::mono(graphics, px, prompt_row_y, display, C_INPUT);
 
             // Block cursor
             if is_focused {
@@ -632,7 +632,7 @@ impl TerminalApp {
                 if let Some(ch) = self.input[self.cursor_pos..].chars().next() {
                     let mut buf = [0u8; 4];
                     let s = ch.encode_utf8(&mut buf);
-                    fonts::draw_string(graphics, cur_x, prompt_row_y, s, BG);
+                    fonts::mono(graphics, cur_x, prompt_row_y, s, BG);
                 }
             }
         }

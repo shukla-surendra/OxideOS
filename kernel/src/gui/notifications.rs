@@ -59,7 +59,7 @@ impl Notifications {
             g.fill_smooth_rect(r.x + 14, r.y + 17, 36, 36, 18, if t.bad { theme::DANGER } else { theme::accent() });
             icons::sign(g, r.x + 23, r.y + 26, 18, if t.bad { Sign::Close } else { Sign::Logo }, 0xFFFFFFFF);
             let w = r.w - 80;
-            fonts::draw_string_bold(g, r.x + 64, r.y + 16, &fv::fit(&t.title, w), theme::TEXT);
+            fonts::draw_string_bold(g, r.x + 64, r.y + 16, &fv::fit_bold(&t.title, w), theme::TEXT);
             fonts::draw_string(g, r.x + 64, r.y + 37, &fv::fit(&t.body, w), theme::DIM);
         }
     }

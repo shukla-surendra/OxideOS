@@ -26,7 +26,6 @@ const MAX_ITEMS: usize = 12;
 const ITEM_H:        u64 = 28;
 const SEP_H:         u64 = 9;
 const DROPDOWN_W:    u64 = 230;
-const CHAR_W:        u64 = fonts::CHAR_W;
 const TAB_PAD_X:     u64 = 12;
 const DROPDOWN_PAD_Y: u64 = 6;
 const ITEM_PAD_X:    u64 = 32;
@@ -196,7 +195,7 @@ impl MenuBar {
     pub fn layout(&mut self, bar_x: u64) {
         let mut x = bar_x + 4;
         for i in 0..self.menu_count {
-            let w = self.menus[i].label.len() as u64 * CHAR_W + TAB_PAD_X * 2;
+            let w = fonts::get_text_width(self.menus[i].label) + TAB_PAD_X * 2;
             self.menus[i].tab_x = x;
             self.menus[i].tab_w = w;
             x += w;
@@ -262,7 +261,7 @@ impl MenuBar {
 
             // Shortcut hint (right-aligned)
             if !item.shortcut.is_empty() {
-                let sc_w   = item.shortcut.len() as u64 * CHAR_W;
+                let sc_w   = fonts::get_text_width(item.shortcut);
                 let sc_x   = drop_x + w.saturating_sub(sc_w + 14);
                 fonts::draw_string(graphics, sc_x, cur_y + (ITEM_H - 16) / 2, item.shortcut, if self.hov_item == Some(i) { ITEM_TEXT } else { ITEM_DIM });
             }

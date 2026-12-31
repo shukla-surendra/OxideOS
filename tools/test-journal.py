@@ -100,7 +100,7 @@ def look(disk, boot=None):
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("iso")
-    p.add_argument("--cuts", type=int, default=300)
+    p.add_argument("--cuts", type=int, default=1500)
     p.add_argument("--boots", type=int, default=6)
     p.add_argument("--rounds", type=int, default=150)
     p.add_argument("--no-journal", action="store_true", help="to see the test fail")

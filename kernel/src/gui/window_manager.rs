@@ -5,11 +5,19 @@ use super::graphics::{corner_hole, Graphics};
 use super::icons::{self, Sign};
 use super::theme::{self, BAR_H, TITLE_H, WINDOW_R};
 use super::widgets::Window;
-use super::{apps, fonts, file_view::{fit, Rect}};
+use super::{apps, fonts, file_view::{fit_bold, Rect}};
 use crate::kernel::serial::SERIAL_PORT;
 
 const MAX_WINDOWS: usize = 16;
-const RESIZE_ZONE: u64 = 8;   // px from window edge that activates resize
+/// How far outside and inside of a window its edge can be taken, and how close to a corner
+/// both edges move.
+const EDGE_OUT:    u64 = 6;
+const EDGE_IN:     u64 = 4;
+const EDGE_CORNER: u64 = 16;
+pub const EDGE_RIGHT: u8 = 1;
+pub const EDGE_BOTTOM: u8 = 2;
+pub const EDGE_LEFT: u8 = 4;
+pub const EDGE_TOP: u8 = 8;
 const MIN_WIN_W:   u64 = 200;
 const MIN_WIN_H:   u64 = 100;
 /// The pointer this close to the screen's edge offers to fill half of it.
@@ -60,11 +68,11 @@ pub struct WindowManager {
     title_press: (usize, u64),
     // Window resize state
     resizing_window:   Option<usize>,
-    resize_edge:       u8,           // 1=right, 2=bottom, 3=corner
+    resize_edge:       u8,           // EDGE_…
     resize_start_mx:   i64,
     resize_start_my:   i64,
-    resize_start_w:    u64,
-    resize_start_h:    u64,
+    /// The window as it was.
+    resize_start:      Rect,
 }
 
 impl WindowManager {
@@ -91,8 +99,7 @@ impl WindowManager {
             resize_edge: 0,
             resize_start_mx: 0,
             resize_start_my: 0,
-            resize_start_w: 0,
-            resize_start_h: 0,
+            resize_start: Rect { x: 0, y: 0, w: 0, h: 0 },
         }
     }
 
@@ -300,21 +307,33 @@ impl WindowManager {
         }
     }
 
-    /// Returns 0=none, 1=right edge, 2=bottom edge, 3=bottom-right corner.
-    fn detect_resize_edge(&self, window: &super::widgets::Window, mx: u64, my: u64) -> u8 {
-        let right  = mx >= window.x + window.width.saturating_sub(RESIZE_ZONE) &&
-                     mx <  window.x + window.width + RESIZE_ZONE;
-        let bottom = my >= window.y + window.height.saturating_sub(RESIZE_ZONE) &&
-                     my <  window.y + window.height + RESIZE_ZONE;
-        // Must be at least roughly inside the window horizontally/vertically
-        if mx < window.x { return 0; }
-        if my < window.y + TITLE_H { return 0; } // don't conflict with titlebar
-        match (right, bottom) {
-            (true,  true)  => 3,
-            (true,  false) => 1,
-            (false, true)  => 2,
-            _              => 0,
+    /// The edges of a window that a press here would move, as bits.
+    fn edges_at(window: &Window, mx: u64, my: u64) -> u8 {
+        let (right, bottom) = (window.x + window.width, window.y + window.height);
+        if mx + EDGE_OUT < window.x || mx >= right + EDGE_OUT || my + EDGE_OUT < window.y || my >= bottom + EDGE_OUT { return 0; }
+        // Near a corner both edges move, which is easier to hit than the corner itself.
+        let side = mx < window.x + EDGE_IN || mx + EDGE_IN >= right || my < window.y + EDGE_IN || my + EDGE_IN >= bottom;
+        if !side { return 0; }
+        let mut edges = 0;
+        if mx + EDGE_CORNER >= right { edges |= EDGE_RIGHT; }
+        else if mx < window.x + EDGE_CORNER { edges |= EDGE_LEFT; }
+        if my + EDGE_CORNER >= bottom { edges |= EDGE_BOTTOM; }
+        else if my < window.y + EDGE_CORNER { edges |= EDGE_TOP; }
+        edges
+    }
+
+    /// The same for all windows, and while an edge is being moved: what the pointer shows.
+    pub fn resize_edges(&self, mx: u64, my: u64) -> u8 {
+        if self.resizing_window.is_some() { return self.resize_edge; }
+        if self.dragging_window.is_some() { return 0; }
+        for &id in self.z_order[..self.window_count].iter().rev() {
+            let Some(w) = self.windows[id].as_ref().filter(|w| w.visible && self.window_states[id] != WindowState::Minimized) else { continue };
+            if Self::button_at(w, mx, my).is_some() { return 0; }
+            let edges = if self.window_states[id] == WindowState::Normal { Self::edges_at(w, mx, my) } else { 0 };
+            if edges != 0 { return edges; }
+            if Rect::new(w.x, w.y, w.width, w.height).has(mx, my) { return 0; }
         }
+        0
     }
 
     pub fn handle_click(&mut self, mouse_x: u64, mouse_y: u64) -> bool {
@@ -347,7 +366,7 @@ impl WindowManager {
 
                 // Check resize edges (only Normal windows)
                 if self.window_states[window_id] == WindowState::Normal {
-                    let edge = self.detect_resize_edge(window, mouse_x, mouse_y);
+                    let edge = Self::edges_at(window, mouse_x, mouse_y);
                     if edge > 0 {
                         clicked_window = Some(window_id);
                         clicked_resize_edge = edge;
@@ -386,8 +405,7 @@ impl WindowManager {
                     self.resize_edge      = clicked_resize_edge;
                     self.resize_start_mx  = mouse_x as i64;
                     self.resize_start_my  = mouse_y as i64;
-                    self.resize_start_w   = w.width;
-                    self.resize_start_h   = w.height;
+                    self.resize_start     = Rect::new(w.x, w.y, w.width, w.height);
                 }
             } else if clicked_titlebar {
                 self.bring_to_front(window_id);
@@ -450,11 +468,18 @@ impl WindowManager {
             let dy = mouse_y as i64 - self.resize_start_my;
             let edge = self.resize_edge;
             if let Some(ref mut win) = self.windows[window_id] {
-                if edge == 1 || edge == 3 {
-                    win.width = ((self.resize_start_w as i64 + dx).max(MIN_WIN_W as i64)) as u64;
+                let was = self.resize_start;
+                if edge & EDGE_RIGHT != 0 { win.width = (was.w as i64 + dx).max(MIN_WIN_W as i64) as u64; }
+                if edge & EDGE_BOTTOM != 0 { win.height = (was.h as i64 + dy).max(MIN_WIN_H as i64) as u64; }
+                // The opposite edge stays where it is.
+                let (right, bottom) = (was.x + was.w, was.y + was.h);
+                if edge & EDGE_LEFT != 0 {
+                    win.x = (was.x as i64 + dx).clamp(0, right.saturating_sub(MIN_WIN_W) as i64) as u64;
+                    win.width = right - win.x;
                 }
-                if edge == 2 || edge == 3 {
-                    win.height = ((self.resize_start_h as i64 + dy).max(MIN_WIN_H as i64)) as u64;
+                if edge & EDGE_TOP != 0 {
+                    win.y = (was.y as i64 + dy).clamp(BAR_H as i64, bottom.saturating_sub(MIN_WIN_H).max(BAR_H) as i64) as u64;
+                    win.height = bottom - win.y;
                 }
             }
             return;
@@ -554,7 +579,7 @@ impl WindowManager {
             Some(icon) => icons::draw(g, w.x + 9, w.y + 7, 20, icon),
             None       => icons::letter(g, w.x + 9, w.y + 7, 20, w.title),
         }
-        let title = fit(w.title, w.width.saturating_sub(38 + 104));
+        let title = fit_bold(w.title, w.width.saturating_sub(38 + 104));
         let color = if front { theme::TEXT } else { theme::FAINT };
         fonts::draw_string_bold(g, w.x + 38, w.y + 9, &title, color);
 

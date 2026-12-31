@@ -106,8 +106,8 @@ impl Overview {
             } else {
                 g.blit(r.x, r.y, r.w, r.h, r.w * g.scale(), &p.pixels);
             }
-            let title = fv::fit(w.title, self.cell(self.pictures.len()).1.saturating_sub(40));
-            let x = r.x + r.w / 2 - (fonts::get_text_width(&title) + 28).min(r.x * 2 + r.w) / 2;
+            let title = fv::fit_bold(w.title, self.cell(self.pictures.len()).1.saturating_sub(40));
+            let x = r.x + r.w / 2 - (fonts::bold_width(&title) + 28).min(r.x * 2 + r.w) / 2;
             icon(x, r.y + r.h + 12, 20);
             fonts::draw_string_bold(g, x + 28, r.y + r.h + 14, &title, theme::TEXT);
             if hot {
