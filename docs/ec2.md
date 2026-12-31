@@ -5,11 +5,10 @@
 starts an EC2 instance that you log in to with SSH and that runs nginx, a database or
 a backend of yours.
 
-> **Not yet run on EC2.** Everything here was tested in QEMU, with an NVMe disk and a
-> stand-in for EC2's metadata service. The driver for EC2's network card (ENA) was only
-> tested against a card made of software, because QEMU has none; Amazon's own driver for
-> Linux works with that card too. If an instance
-> can't be reached, see [below](#if-it-cannot-be-reached).
+> **Tested on EC2 once**, on a `t3.micro` on 31 December 2026: SSH, user data, nginx, PostgreSQL,
+> stopping and starting again. Other types were only imitated in QEMU. There the kernel
+> did not find out how to switch the machine off itself (`off unknown` in the system log); "Stop
+> instance" works. If an instance can't be reached, see [below](#if-it-cannot-be-reached).
 
 ## Try it here first
 

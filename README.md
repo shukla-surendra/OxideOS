@@ -121,7 +121,7 @@ Then choose one of the [five commands](#commands). `make` alone lists them.
 | [`make run-arm`](#make-run-arm) | OxideOS for ARM in a QEMU window | Linux, Mac; fast on an Apple Silicon Mac |
 | [`make vm`](#make-vm) | A virtual machine for **VMware** or **VirtualBox** | An Intel/AMD computer with Linux, Windows or macOS |
 | [`make vm-arm`](#make-vm-arm) | A virtual machine for **VMware Fusion** | An Apple Silicon Mac |
-| [`make server`](docs/ec2.md) | A disk image without the desktop that runs containers, to make an **AMI** of | EC2 (not yet tried there), QEMU |
+| [`make server`](docs/ec2.md) | A disk image without the desktop that runs containers, to make an **AMI** of | EC2 (tried on a `t3.micro`), QEMU |
 
 Each one builds what it needs, so the first time takes several minutes and downloads
 the boot loader. Your files are on a disk of their own: running a
