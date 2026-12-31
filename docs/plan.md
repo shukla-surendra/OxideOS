@@ -28,7 +28,38 @@ can log in with SSH.
 
 **Done when** `Ctrl+Z` stops `htop`, `ps` shows it as `T`, and `fg` brings it back.
 
-### 3. Use all processor cores
+### 3. Develop software on OxideOS
+
+Write, build, run, debug and publish a program without another computer. The tools come
+from Alpine's packages; OxideOS has to give them what they need. One step at a time:
+
+1. **Terminal and editor.** The desktop's Terminal learns the codes for moving the cursor
+   (or `foot` takes its place), and vim starts, which waits for `timer_create`. Geany,
+   Mousepad, neovim, helix, micro and nano work ([packages.md](packages.md)).
+2. **Git.** `git clone`, `commit` and `push`, over HTTPS and SSH. When last tried, `git`
+   did not find github.com.
+3. **C and C++.** `pkg install build-base`: gcc, make, headers. Then cmake and ninja.
+4. **Python.** Remove the built-in Python 3 (the one on the FAT disk, with what builds it);
+   `pkg install python3` takes its place, with `pip` and virtual environments.
+5. **Other languages.** Node.js with `npm`, Go, Rust with `cargo`, Java. Each needs a lot
+   of memory, threads and small files, so each will show something that is missing.
+6. **Finding mistakes.** `ptrace`, for `gdb` and `strace`, and `inotify`, with which
+   editors and development servers notice changed files.
+7. **Databases and services** run in containers already; a project with several of them
+   should start with one command, as with Docker Compose.
+8. **A short name for all of it:** `pkg install dev` brings editor, git, C and Python, and
+   says how much room it takes. New disks need more than 2 GB for this.
+
+VS Code comes last, if at all: it is made for glibc and needs most of what Chromium does.
+Its server part, used from a browser on another computer, may be the shorter way.
+
+Building is slow on one core, so the next item helps here too.
+
+**Done when** somebody clones a project from GitHub, changes it in an editor, builds and
+debugs it and pushes the change, for one project each in C, Python, Node.js and Rust; and
+OxideOS builds one of its own programs on itself.
+
+### 4. Use all processor cores
 
 One core does everything. This is the largest item, and what Firefox and busy servers need most:
 
@@ -40,7 +71,7 @@ One core does everything. This is the largest item, and what Firefox and busy se
 **Done when** `nproc` tells the truth, two busy programs take as long as one, and the
 24-hour load test passes on four cores.
 
-### 4. More real computers (x86-64)
+### 5. More real computers (x86-64)
 
 - SATA disks (AHCI) and USB keyboards and mice (xHCI). Both drivers exist for ARM64
   only; they have to move to the shared part. x86-64 has IDE, NVMe and PS/2.
@@ -50,7 +81,7 @@ One core does everything. This is the largest item, and what Firefox and busy se
 **Done when** a laptop made after 2015 starts from a USB drive, and keyboard, touchpad or
 mouse, and disk work.
 
-### 5. Harder to attack
+### 6. Harder to attack
 
 - programs, libraries and stacks at another address each time (ASLR)
 - containers as a boundary: today they separate, but are not a protection against an attacker
@@ -58,14 +89,10 @@ mouse, and disk work.
 ### Smaller things
 
 - `/proc`: names of mapped files in `maps`, `environ`, and descriptors 0 to 2 of programs in the console
-- remove the built-in Python 3 (the one on the FAT disk, with what builds it) and let it come
-  from packages: `pkg install python3`, tried with a script and with `pip`
-- `timer_create` (vim waits for it) and codes for moving the cursor in the desktop's Terminal
-- System V shared memory and `inotify` for Linux programs
+- System V shared memory
 - letters other than Latin in the desktop's font (Linux programs bring their own)
 - a picture viewer (Firefox shows them until then), and dragging files between windows
 - `ls -l` of OxideOS's own `ls` does not show where links lead
-- a C compiler on OxideOS itself
 
 ## Done
 

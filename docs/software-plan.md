@@ -86,8 +86,9 @@ changes and saves a file. A double click in Files opens the right one: `OPENERS`
 |---|---|---|
 | Thunderbird (mail) | 111 MB | Close to Firefox, so likely to work |
 | GIMP (pictures) | 57 MB | Memory |
-| Geany + `build-base` (C) | 89 MB | gcc on OxideOS itself |
-| Python 3, Node.js | 9, 22 MB | Python 3.12 was built in on x86 already |
+
+Compilers, languages and other tools for developers have a part of their own in
+[plan.md](plan.md#3-develop-software-on-oxideos).
 
 ### 5. Finding programs
 
