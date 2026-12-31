@@ -21,6 +21,8 @@ pub struct Image {
     pub entry: u64,
     pub rsp:   u64,
     pub mmap:  MmapTable,
+    /// What it was started with, each argument ended by a 0: for `/proc/PID/cmdline`.
+    pub args:  Vec<u8>,
 }
 
 /// Load `code`, an ELF file or a flat binary, into a new address space, with a
@@ -91,7 +93,8 @@ unsafe fn fill(cr3: u64, code: &[u8], args: &[&[u8]], env: &[&[u8]]) -> Result<I
     let called = cfg!(target_arch = "x86_64") && !program.aux.iter().any(|a| a.0 == AT_BASE) && super::container::current().is_none();
     let (rsp, stack) = initial_stack(args, env, program.aux, random, called).ok_or(LoadError::TooManyArguments)?;
     unsafe { pa::copy_to_region_in(cr3, rsp, &stack); }
-    Ok(Image { cr3, entry: program.start, rsp, mmap })
+    let args = args.iter().flat_map(|a| a.iter().copied().chain([0])).collect();
+    Ok(Image { cr3, entry: program.start, rsp, mmap, args })
 }
 
 /// What a program finds on its stack (System V AMD64 ABI): the stack pointer

@@ -87,7 +87,7 @@ impl Entry {
     pub fn is_shared(self) -> bool { self.0 & SHARED != 0 }
     pub fn frame(self) -> u64 { self.0 & FRAME }
 
-    fn is_executable(self) -> bool { self.0 & USER_NO_EXECUTE == 0 }
+    pub fn is_executable(self) -> bool { self.0 & USER_NO_EXECUTE == 0 }
 
     pub fn with_frame(self, frame: u64) -> Self { Self(self.0 & !FRAME | frame & FRAME) }
     /// Not to be written any more, but copied then.

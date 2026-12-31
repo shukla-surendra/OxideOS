@@ -68,6 +68,7 @@ impl Entry {
     pub fn is_cow(self) -> bool { self.0 & COW != 0 }
     /// Belongs to several programs for good: a fork shares it, too.
     pub fn is_shared(self) -> bool { self.0 & SHARED != 0 }
+    pub fn is_executable(self) -> bool { self.0 & NO_EXECUTE == 0 }
     pub fn frame(self) -> u64 { self.0 & FRAME }
 
     pub fn with_frame(self, frame: u64) -> Self { Self(self.0 & !FRAME | frame & FRAME) }

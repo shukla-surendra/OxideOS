@@ -161,6 +161,11 @@ pub struct Task {
     /// Path of the program being run, cut short if it is very long.
     exe:            [u8; CWD_MAX],
     exe_len:        usize,
+    /// Its arguments, each ended by a 0.
+    pub args:       alloc::vec::Vec<u8>,
+    /// Cycles of the processor that the process had, and the tick at which it began.
+    pub cycles:     u64,
+    pub began:      u64,
     /// Bitmask of pending signals (bit N = signal N+1 is pending).
     pub pending_signals: u64,
     /// Bitmask of blocked signals (sigprocmask). SIGKILL/SIGSTOP can't be blocked.
@@ -229,6 +234,9 @@ impl Task {
             ids:        super::ids::Ids::new(USER, USER),
             exe:        [0u8; CWD_MAX],
             exe_len:    0,
+            args:       alloc::vec::Vec::new(),
+            cycles:     0,
+            began:      0,
             pending_signals: 0,
             signal_mask: 0,
             saved_signal_mask: 0,
@@ -385,6 +393,9 @@ pub unsafe fn spawn_with(code: &[u8], name: &str, args: &[&[u8]]) -> Result<Pid,
     (*task).guest               = false;
     (*task).ids                 = super::ids::Ids::new(USER, USER);
     (*task).set_exe(name.as_bytes());
+    (*task).args                = image.args;
+    (*task).cycles              = 0;
+    (*task).began               = crate::kernel::timer::get_ticks();
     (*task).pending_signals     = 0;
     (*task).signal_mask         = 0;
     (*task).saved_signal_mask   = 0;
@@ -530,11 +541,15 @@ unsafe fn close_files(idx: usize) {
 /// Returns `Some((pid, exit_code))` when a process ends, else `None`.
 pub unsafe fn tick() -> Option<(Pid, i64)> {
     let start = crate::kernel::timer::get_ticks();
+    crate::kernel::procfs::count_load(start);
     loop {
         let (ran, ended) = run_next();
         if ended.is_some() || !ran || crate::kernel::timer::get_ticks() != start { return ended; }
     }
 }
+
+/// The cycles that all programs had together.
+pub static mut BUSY_CYCLES: u64 = 0;
 
 /// Something happened that a waiting task may have to be told: a process
 /// ended or was killed, or a message queue is being waited for.
@@ -665,7 +680,11 @@ unsafe fn run(idx: usize) -> Option<(Pid, i64)> {
         crate::kernel::user_mode::resume_user_context(&*ctx_ptr, cr3)
     };
 
-    super::container::ran(container, cpu::cycles() - begun);
+    let had = cpu::cycles() - begun;
+    super::container::ran(container, had);
+    (*sched).tasks[proc].cycles += had;
+    if idx != proc { (*sched).tasks[idx].cycles += had; }
+    BUSY_CYCLES += had;
 
     // A thread that exec'd has taken over the slot of the first one.
     let idx = CURRENT_TASK_IDX;
@@ -1052,6 +1071,9 @@ pub unsafe fn fork_task(
     (*child).ids             = (*sched).tasks[parent_idx].ids;
     (*child).exe             = (*sched).tasks[parent_idx].exe;
     (*child).exe_len         = (*sched).tasks[parent_idx].exe_len;
+    (*child).args            = (&(*sched).tasks[parent_idx].args).clone();
+    (*child).cycles          = 0;
+    (*child).began           = crate::kernel::timer::get_ticks();
     // Children inherit handlers and blocked signals, but not pending ones, alarm and shm.
     (*child).pending_signals   = 0;
     (*child).signal_mask       = mask;
@@ -1100,6 +1122,8 @@ pub unsafe fn spawn_thread(ctx: TaskContext, fs_base: u64, clear_tid: u64) -> Op
     (*thread).clear_tid         = clear_tid;
     (*thread).container         = 0; // the leader's counts
     (*thread).parent_pid        = 0;
+    (*thread).cycles            = 0;
+    (*thread).began             = crate::kernel::timer::get_ticks();
     (*thread).pgid              = 0; // the leader's count
     (*thread).sid               = 0;
     (*thread).fs_base           = fs_base;

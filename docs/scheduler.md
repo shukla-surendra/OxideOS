@@ -96,7 +96,7 @@ Not done: running threads on more than one processor core.
 
 ## Signals
 
-`proc/signals.rs` (x86-64 only). A signal is noted in `Task::pending_signals` and
+`proc/signals.rs`. A signal is noted in `Task::pending_signals` and
 acted on just before that task next runs, so there is one place where handlers
 start, whatever sent the signal.
 

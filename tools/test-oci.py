@@ -20,6 +20,8 @@ CC = "x86_64-linux-musl-gcc"
 # One program for everything the containers do; its first argument says what.
 PROGRAM = r"""
 #include <arpa/inet.h>
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -30,6 +32,7 @@ PROGRAM = r"""
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysinfo.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -58,6 +61,17 @@ int main(int argc, char **argv) {
         printf("dir %s user %d:%d host %s FROM_IMAGE=%s MINE=%s\n", getcwd(dir, sizeof dir), getuid(), getgid(), host, getenv("FROM_IMAGE"), getenv("MINE"));
     } else if (!strcmp(what, "show")) {
         for (int i = 2; i < argc; i++) show(argv[i]);
+    } else if (!strcmp(what, "procs")) { /* what /proc tells of programs */
+        char exe[100] = "", cwd[100] = "", line[100]; int n = 0, mine = 0; struct dirent *e; DIR *d = opendir("/proc");
+        while ((e = readdir(d))) if (isdigit(e->d_name[0])) { n++; mine += atoi(e->d_name) == getpid(); }
+        readlink("/proc/self/exe", exe, 99); readlink("/proc/self/cwd", cwd, 99);
+        printf("%d program, mine %d, exe %s, cwd %s\n", n, mine, exe, cwd);
+        for (int p = 1, hit = 0; p <= 64; p++) { sprintf(line, "/proc/%d/stat", p); if (p != getpid() && !access(line, F_OK) && !hit++) printf("reads of process %d\n", p); }
+        FILE *f = fopen("/proc/self/maps", "r"); int stack = 0;
+        while (f && fgets(line, sizeof line, f)) stack |= !!strstr(line, "[stack]");
+        struct stat a; int l = !lstat("/proc/self/exe", &a) && S_ISLNK(a.st_mode);
+        struct sysinfo i; sysinfo(&i); sprintf(line, "/proc/self/task/%d/stat", getpid());
+        printf("stack %d link %d threads %d memory %d\n", stack, l, !access(line, R_OK), i.totalram > i.freeram && i.freeram > 1 << 20 && i.procs == 1); show("/proc/mounts");
     } else if (!strcmp(what, "write")) {
         int f = open(argv[2], O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (f < 0) { printf("%s: %s\n", argv[2], strerror(errno)); return 1; }
@@ -363,6 +377,8 @@ def main():
             if results != [b"from container"] * 12:
                 raise smoke.Failure("%d of 12 requests at once were answered" % results.count(b"from container"))
             run("oci ps", "running")
+            run("oci run --rm %stry procs" % at, "1 program, mine 1, exe /bin/try, cwd /srv", "stack 1 link 1 threads 1 memory 1", "/dev/root / ext2", without=("reads of",))
+            run("ps", "/bin/try serve")
             run("oci logs web", "serving port 80")
             run("oci exec web /bin/try show /etc/note", "/etc/note: second")
             run("oci run --rm -p 8080:81 %stry" % at, "used by another container")
@@ -427,7 +443,7 @@ def main():
             step("ending and removing")
             run("oci run -d --name leaver %stry leave" % at)
             time.sleep(1)
-            run("ps", without=("try",))
+            run("ps", "COMMAND", without=("try",))
             run("oci run -d --restart --name again %stry exit 3" % at)
             time.sleep(3)
             run("oci logs again", "ended with status 3; starting it again")

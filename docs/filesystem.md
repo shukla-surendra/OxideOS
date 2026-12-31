@@ -44,7 +44,7 @@ RamFS, the boot log says so, and nothing else changes.
   Later boots leave existing files alone, except `/etc/version`, which
   describes the running kernel.
 - `/ext2` still works, as another name for `/`.
-- Filesystems with features the driver doesn't know (ext3/ext4 journals,
+- Filesystems with features the driver doesn't know (those of ext4, such as
   extents) are refused rather than mounted, because writing would corrupt them.
 
 ## ext2 writes: write-through, with a read cache
@@ -130,7 +130,8 @@ see, and use the network. The rules are in `proc/ids.rs` and `fs/permissions.rs`
 - An ext2 disk made without a journal can be damaged by a power cut; run `e2fsck` on it
   then. Those that the Makefile makes have one.
 - An ext2 root is limited to 1024 block groups: 128 GB with 4 KB blocks.
-- No per-process `/proc/PID/*` yet — procfs is system-wide only
-  (`/proc/version`, `/proc/meminfo`, etc.).
+- `/proc/PID/maps` does not name the files that are mapped, and there is no `environ`.
+  What there is about a program is made when it is read (`fs/procfs.rs`); a container
+  finds only its own programs.
 - There is no login and there are no setuid programs (`su`, `sudo`): see
   [who may do what](#who-may-do-what). The FAT disk has no permissions.

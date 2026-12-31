@@ -631,13 +631,14 @@ oxide_install.img  (192 MB)
 See [docs/plan.md](docs/plan.md) for the full feature roadmap. Key upcoming milestones:
 - [x] DHCP auto-activation (DNS resolver and `dhcpv4::Socket` wired into the net stack)
 - [x] Basic procfs (`/proc/version`, `/proc/cpuinfo`, `/proc/meminfo`, `/proc/uptime`, `/proc/mounts`)
-- [ ] Per-process procfs (`/proc/PID/maps`, `/proc/PID/status`)
+- [x] Per-process procfs: `ps`, `top` and `htop` show what runs
 - [x] Copy-on-write fork
 - [x] ext2 write support, with a journal
 - [ ] Stopping programs with `Ctrl+Z` (`jobs` and `fg` work)
 - [x] Shared memory (`memfd`, shared `mmap`; System V `shm` calls are missing)
 - [x] Package installer
 - [x] Wayland display support for Linux programs (drawn by the processor; no OpenGL)
+- [ ] Accounts and passwords, on the console and on the desktop
 - [ ] SMP (multi-core)
 
 ---

@@ -12,7 +12,6 @@ use crate::kernel::ext2;
 use crate::kernel::fs::{permissions::{self, R, W}, rootfs, EACCES, EEXIST, EINVAL, EISDIR, ENOENT, ENOTDIR, O_CREAT, O_RDWR, O_TRUNC, O_WRONLY};
 use crate::kernel::fs::ramfs::{FdBackend, FdEntry};
 use crate::kernel::kobj;
-use crate::kernel::proc::container;
 use super::linux_entry::Call;
 use crate::kernel::vfs::{self, LinuxStat, Resolved, S_IFDIR, S_IFREG};
 
@@ -150,11 +149,7 @@ fn locate(from: Dir, path: &[u8], last: bool) -> Result<String, i64> {
     let path = core::str::from_utf8(path).map_err(|_| ENOENT)?;
     if path.is_empty() { return Err(ENOENT); }
     // The program that is running. `gosu`, which changes the user in many images, looks at it.
-    if last && path == "/proc/self/exe" {
-        use crate::kernel::scheduler::{CURRENT_PROC_IDX, SCHED};
-        let exe = container::seen(unsafe { (*(&raw const SCHED)).tasks[CURRENT_PROC_IDX].exe() });
-        return vfs::locate(core::str::from_utf8(&exe).map_err(|_| ENOENT)?, true);
-    }
+    if last && let Some(to) = crate::kernel::procfs::target(path) { return vfs::locate(&to, true); }
     match from {
         Some(fd) if !path.starts_with('/') => vfs::locate_from(&directory(fd)?, path, last),
         _ => vfs::locate(path, last),
@@ -186,6 +181,13 @@ fn stat(path: &str) -> Result<LinuxStat, i64> {
     }
     if kobj::is_bound(path.as_bytes()) { st.st_mode = kobj::S_IFSOCK | st.st_mode & 0o7777; }
     Ok(st)
+}
+
+/// `stat` or, without `follow`, `lstat`: of a link to an open file, and not that file.
+fn look(path: &str, follow: bool) -> Result<LinuxStat, i64> {
+    let mut st = LinuxStat::zeroed();
+    if !follow && path.starts_with("/proc/self/fd/") && unsafe { vfs::vfs_stat_linux(path, &mut st) } == 0 { return Ok(st); }
+    stat(path)
 }
 
 fn is_dir(st: &LinuxStat) -> bool { st.st_mode & S_IFMT == S_IFDIR }
@@ -268,7 +270,7 @@ fn open_at(from: Dir, path: &[u8], flags: u32, mode: u32) -> i64 {
 }
 
 pub fn stat_at(from: Dir, path: &[u8], out: u64, follow: bool) -> i64 {
-    match locate(from, path, follow).and_then(|p| stat(&p)) {
+    match locate(from, path, follow).and_then(|p| look(&p, follow)) {
         Ok(st) => unsafe { put(out, st) }.err().unwrap_or(0),
         Err(e) => e,
     }
@@ -294,7 +296,7 @@ fn statx(from: Dir, path: &[u8], flags: u64, out: u64) -> i64 {
     let r = match from {
         Some(fd) if path.is_empty() && flags & AT_EMPTY_PATH != 0 => KernelRuntime.fstat_impl(fd, &raw mut st as u64),
         None if path.is_empty() && flags & AT_EMPTY_PATH != 0 => locate(None, b".", true).and_then(|p| stat(&p)).map_or_else(|e| e, |s| { st = s; 0 }),
-        _ => locate(from, path, flags & AT_SYMLINK_NOFOLLOW == 0).and_then(|p| stat(&p)).map_or_else(|e| e, |s| { st = s; 0 }),
+        _ => locate(from, path, flags & AT_SYMLINK_NOFOLLOW == 0).and_then(|p| look(&p, flags & AT_SYMLINK_NOFOLLOW == 0)).map_or_else(|e| e, |s| { st = s; 0 }),
     };
     if r < 0 { return r; }
     let time = |sec, nsec: i64| Time { sec, nsec: nsec as u32, _pad: 0 };
@@ -418,6 +420,8 @@ pub fn read_link(from: Dir, path: &[u8], out: u64, size: u64) -> i64 {
         let found = if on_ext2(&path) { unsafe { ext2::readlink(path.as_bytes()) } } else { None };
         match found {
             Some(t) => t,
+            None if path == "/proc/self" => alloc::format!("{}", crate::kernel::scheduler::current_ids().0).into_bytes(),
+            None if let Some(crate::kernel::procfs::Node::Link(to)) = crate::kernel::procfs::node(&path) => to.into_bytes(),
             None    => return match stat(&path) { Ok(_) => EINVAL, Err(e) => e },
         }
     };

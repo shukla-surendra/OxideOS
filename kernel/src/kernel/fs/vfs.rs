@@ -17,6 +17,7 @@
 extern crate alloc;
 use alloc::string::String;
 
+use crate::kernel::procfs::{self, Node};
 use crate::kernel::fs::{permissions, rootfs, ramfs::{FdBackend, FdEntry, RAMFS}};
 
 // ── Resolved ──────────────────────────────────────────────────────────────
@@ -252,6 +253,21 @@ unsafe fn open(path: &str, flags: u32) -> i64 {
             }
         }
 
+        Resolved::Proc { path } if procfs::is_made(path) => match procfs::node(path) {
+            Some(Node::Dir(_)) => (*fdt).open_dir(path.as_bytes()),
+            Some(Node::File(_)) if flags & 3 != 0 => crate::kernel::fs::EACCES,
+            // A file in memory without a name, which stays as it is while it is open.
+            Some(Node::File(text)) => {
+                use crate::kernel::kobj;
+                let id = match kobj::memory_file(false) { Ok(id) => id, Err(e) => return e };
+                let (all, _) = (unsafe { kobj::write(id, text.as_bytes()) }, kobj::seek(id, 0, 0));
+                let fd = if all < 0 { all } else { (*fdt).add(FdEntry::new(FdBackend::Object, id, false)) };
+                if fd < 0 { kobj::release(id); }
+                fd
+            }
+            _ => crate::kernel::fs::ENOENT,
+        },
+
         Resolved::Proc { path } => {
             crate::kernel::procfs::refresh(path);
             match crate::kernel::fs::ramfs::RAMFS.get() {
@@ -349,10 +365,21 @@ pub fn vfs_readdir(path: &str, buf: &mut [u8]) -> i64 {
             }
         }
         Resolved::Proc { path } => {
-            match unsafe { crate::kernel::fs::ramfs::RAMFS.get() } {
+            let put = |to: &mut [u8], names: &[u8]| {
+                // Whole names only.
+                let n = if names.len() <= to.len() { names.len() } else { names[..to.len()].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1) };
+                to[..n].copy_from_slice(&names[..n]);
+                n as i64
+            };
+            if procfs::is_made(path) {
+                return match procfs::node(path) { Some(Node::Dir(names)) => put(buf, &names), _ => -2 };
+            }
+            let n = match unsafe { crate::kernel::fs::ramfs::RAMFS.get() } {
                 Some(fs) => fs.read_dir_raw(path, buf),
                 None     => -2,
-            }
+            };
+            if path != "/proc" || n < 0 { return n; }
+            n + put(&mut buf[n as usize..], &procfs::made_names())
         }
         Resolved::DiskStore { .. } => {
             crate::kernel::diskfs::list_store_raw(buf)
@@ -419,6 +446,7 @@ pub unsafe fn vfs_chdir(path: &str) -> i64 {
         Resolved::Dev { name } | Resolved::Shm { name } => name.is_empty(),
         Resolved::Proc { path: rpath } => {
             rpath == "/proc"
+            || matches!(procfs::node(rpath), Some(Node::Dir(_)))
             || unsafe { crate::kernel::fs::ramfs::RAMFS.get() }
                    .and_then(|fs| fs.list_dir(rpath))
                    .is_some()
@@ -647,6 +675,18 @@ pub unsafe fn vfs_stat_linux(path: &str, out: *mut LinuxStat) -> i64 {
                 }
             }
         }
+        Resolved::Proc { path: rpath } if procfs::is_made(rpath) => {
+            let mut st = match procfs::node(rpath) {
+                Some(Node::Dir(_)) => LinuxStat::fill_dir(0),
+                Some(Node::File(_)) => LinuxStat::fill_file(0, 0), // as on Linux: nobody knows before it is read
+                Some(Node::Link(to)) => { let mut st = LinuxStat::fill_file(to.len() as u64, 0); st.st_mode = 0o120777; st }
+                None => return -2,
+            }.identify(5, rpath.as_bytes());
+            st.st_mode &= !0o222; // nothing can be written
+            if let Some((uid, gid)) = procfs::owner(rpath) { (st.st_uid, st.st_gid) = (uid, gid); }
+            unsafe { *out = st; }
+            0
+        }
         Resolved::Proc { path: rpath } => {
             crate::kernel::procfs::refresh(rpath);
             match unsafe { crate::kernel::fs::ramfs::RAMFS.get() } {
@@ -747,6 +787,16 @@ pub unsafe fn vfs_stat(path: &str, out: *mut FileStat) -> i64 {
                         } else { -7 }
                     }
                 }
+            }
+            Resolved::Proc { path: rpath } if procfs::is_made(rpath) => {
+                let (size, kind) = match procfs::node(rpath) {
+                    Some(Node::Dir(_)) => (0, StatKind::Directory),
+                    Some(Node::File(text)) => (text.len(), StatKind::File),
+                    Some(Node::Link(_)) => (0, StatKind::File),
+                    None => return -7,
+                };
+                (*out) = FileStat { size: size as _, kind: kind as u32, _pad: 0 };
+                0
             }
             Resolved::Proc { path: rpath } => {
                 crate::kernel::procfs::refresh(rpath);

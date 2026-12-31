@@ -23,7 +23,7 @@ fn task(slot: usize) -> &'static mut Task { unsafe { &mut (*(&raw mut SCHED)).ta
 
 /// The bytes of a process, not those of files that can be read again. Of what it
 /// shares with others it has its part.
-fn size(slot: usize) -> u64 {
+pub fn size(slot: usize) -> u64 {
     let t = task(slot);
     if t.cr3 == 0 { return 0; }
     let count = |from, to, file, others| unsafe { pa::memory_in(t.cr3, from, to, file, others) };

@@ -961,6 +961,19 @@ unsafe fn for_entries(cr3: u64, start: u64, end: u64, mut f: impl FnMut(u64, &mu
     }
 }
 
+/// The memory in the range, as pieces with the same rights: start, end, and whether
+/// it may be executed.
+pub unsafe fn ranges(cr3: u64, start: u64, end: u64) -> alloc::vec::Vec<(u64, u64, bool)> {
+    let mut list = alloc::vec::Vec::<(u64, u64, bool)>::new();
+    unsafe {
+        for_entries(cr3, start, end, |at, entry| match list.last_mut() {
+            Some(last) if last.1 == at && last.2 == entry.is_executable() => last.1 = at + 4096,
+            _ => list.push((at, at + 4096, entry.is_executable())),
+        });
+    }
+    list
+}
+
 /// The bytes of memory in the range. A page that is held by several, not counting
 /// `others`, counts in part. Of a file's pages (`file`) only changed copies count.
 pub unsafe fn memory_in(cr3: u64, start: u64, end: u64, file: bool, others: u16) -> u64 {

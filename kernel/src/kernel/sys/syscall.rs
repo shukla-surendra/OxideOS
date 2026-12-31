@@ -965,11 +965,11 @@ impl SyscallRuntime for KernelRuntime {
         unsafe {
             let (total, free) = crate::kernel::proc::limits::seen();
             core::ptr::write_bytes(buf_ptr as *mut u8, 0, 112);
-            // uptime at offset 0 (i64), totalram at 8 (u64)
-            let ticks = crate::kernel::timer::get_ticks();
-            core::ptr::write_unaligned(buf_ptr as *mut i64, (ticks / 100) as i64);
-            core::ptr::write_unaligned((buf_ptr + 8) as *mut u64, total);
-            core::ptr::write_unaligned((buf_ptr + 16) as *mut u64, free);
+            let (load, processes) = crate::kernel::procfs::load_and_count();
+            // Seconds since the start, load, memory in all and unused.
+            let numbers = [crate::kernel::timer::get_ticks() / 100, load[0], load[1], load[2], total, free];
+            core::ptr::write_unaligned(buf_ptr as *mut [u64; 6], numbers);
+            core::ptr::write_unaligned((buf_ptr + 80) as *mut u16, processes as u16);
             core::ptr::write_unaligned((buf_ptr + 104) as *mut u32, 1); // mem_unit
         }
         0
@@ -2004,7 +2004,9 @@ impl KernelRuntime {
             let old = (core::mem::replace(&mut (*task).cr3, image.cr3), core::mem::replace(&mut (*task).mmap, image.mmap));
             (*task).entry       = image.entry;
             (*task).set_exe(exe);
-            (*task).set_name(exe.rsplit(|&b| b == b'/').next().unwrap_or(exe));
+            // The name it was called by: that of a link to BusyBox, say.
+            (*task).set_name(path.split(|&b| b == 0).next().and_then(|p| p.rsplit(|&b| b == b'/').next()).unwrap_or(exe));
+            (*task).args        = image.args;
             (*task).guest       = false;
             (*task).ids         = (*task).ids.after_exec();
             (*task).first_run   = true;

@@ -1,11 +1,17 @@
-//! procfs — virtual /proc filesystem for OxideOS.
+//! `/proc`: what the system says about itself.
 //!
-//! `populate()` is called once at boot to create the /proc directory tree in
-//! RamFS and write the static files.  `refresh(path)` is called by vfs_open
-//! every time a dynamic file is opened so its contents are up-to-date.
+//! - Files about the whole system are in RamFS. `populate` makes them at boot, and
+//!   `refresh` writes those that change again whenever one is opened.
+//! - What there is about each program (`/proc/PID`, `/proc/self`), and `stat` and
+//!   `loadavg`, is not kept anywhere: `node` makes it when somebody asks.
 
 extern crate alloc;
-use alloc::vec::Vec;
+use alloc::{format, string::String, vec::Vec};
+use core::fmt::Write;
+
+use crate::kernel::proc::{container, ids, limits, mmap::Backing};
+use crate::kernel::scheduler::{self, Pid, Task, TaskState, CURRENT_PROC_IDX, NSIG, SCHED};
+use crate::kernel::fs::ramfs::FdBackend;
 
 // ── tiny write-to-vec helpers ─────────────────────────────────────────────────
 
@@ -24,6 +30,7 @@ fn push_u64(v: &mut Vec<u8>, mut n: u64) {
 // ── populate (called once at boot) ───────────────────────────────────────────
 
 pub fn populate() {
+    unsafe { BEGAN = (crate::kernel::cpu::cycles(), crate::kernel::timer::get_ticks()); }
     let Some(fs) = (unsafe { crate::kernel::fs::ramfs::RAMFS.get() }) else { return };
 
     let _ = fs.create_dir("/proc");
@@ -43,12 +50,6 @@ pub fn populate() {
             b"processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\n\
 model name\t: OxideOS Virtual CPU @ 100Hz\narch\t\t: x86_64\n"
         },
-    );
-
-    // /proc/mounts — static snapshot of the mount table
-    let _ = fs.write_file(
-        "/proc/mounts",
-        b"ramfs / ramfs rw 0 0\nfat16 /disk fat16 rw 0 0\next2 /ext2 ext2 rw 0 0\ndevfs /dev devfs rw 0 0\n",
     );
 
     let _ = fs.create_dir("/proc/net");
@@ -88,15 +89,8 @@ fn refresh_name_server() {
 fn refresh_uptime() {
     let ticks  = unsafe { crate::kernel::timer::get_ticks() };
     let secs   = ticks / 100;
-    let frac   = (ticks % 100) / 10; // one decimal place
-
-    let mut buf: Vec<u8> = Vec::new();
-    push_u64(&mut buf, secs);
-    buf.push(b'.');
-    push_u64(&mut buf, frac);
-    push_str(&mut buf, " 0.00\n");
-
-    write_proc_file("/proc/uptime", &buf);
+    let idle   = ticks - busy(ticks);
+    write_proc_file("/proc/uptime", format!("{secs}.{:02} {}.{:02}\n", ticks % 100, idle / 100, idle % 100).as_bytes());
 }
 
 fn refresh_meminfo() {
@@ -119,4 +113,276 @@ fn write_proc_file(path: &str, data: &[u8]) {
         fs.inodes[idx].data.clear();
         fs.inodes[idx].data.extend_from_slice(data);
     }
+}
+
+// ── Programs ─────────────────────────────────────────────────────────────────
+
+/// Something that is made when it is asked for.
+pub enum Node { File(String), Link(String), Dir(Vec<u8>) }
+
+/// Whether `node` answers for this path, rather than RamFS.
+pub fn is_made(path: &str) -> bool {
+    path.strip_prefix("/proc/").is_some_and(|p| {
+        let first = p.split('/').next().unwrap_or("");
+        matches!(first, "self" | "stat" | "loadavg" | "mounts") || first.bytes().all(|b| b.is_ascii_digit()) && !first.is_empty()
+    })
+}
+
+fn task(slot: usize) -> &'static Task { unsafe { &(*(&raw const SCHED)).tasks[slot] } }
+
+/// Slots of the processes that the running one may know of.
+fn processes() -> impl Iterator<Item = usize> {
+    scheduler::slots().filter(|&i| {
+        let t = task(i);
+        // One that ended, and that nobody will ask about any more, is only an unused slot.
+        t.leader == i && t.state != TaskState::Empty && !(ended(t) && t.parent_pid == 0) && container::sees(t.pid)
+    })
+}
+
+/// What is at `path`. A directory is a line for each name, those of directories with a `/`.
+pub fn node(path: &str) -> Option<Node> {
+    let mut parts = path.strip_prefix("/proc/")?.trim_end_matches('/').splitn(3, '/');
+    let slot = match parts.next()? {
+        "stat" => return Some(Node::File(system_stat())),
+        "loadavg" => return Some(Node::File(load())),
+        "mounts" => return Some(Node::File(mounts())),
+        "self" => unsafe { CURRENT_PROC_IDX },
+        pid => { let pid = pid.parse::<Pid>().ok()?; processes().find(|&i| task(i).pid == pid)? }
+    };
+    let t = task(slot);
+    let (name, below) = (parts.next(), parts.next());
+    // Where its files are is only for the same user, and for those who may do everything.
+    let mine = ids::is_owner() || ids::current().user[0] == t.ids.user[0];
+    Some(match (name, below) {
+        (None, None) => Node::Dir(b"cmdline\ncomm\ncwd\nexe\nfd/\nmaps\nmounts\nstat\nstatm\nstatus\ntask/\n".to_vec()),
+        (Some("cmdline"), None) => Node::File(if ended(t) { String::new() } else { String::from_utf8_lossy(&t.args).into_owned() }),
+        (Some("comm"), None) => Node::File(format!("{}\n", t.name_str())),
+        (Some("stat"), None) => Node::File(stat(slot)),
+        (Some("statm"), None) => {
+            let (all, used) = memory(slot);
+            Node::File(format!("{} {} 0 0 0 {} 0\n", all / 4096, used / 4096, all / 4096))
+        }
+        (Some("status"), None) => Node::File(status(slot)),
+        (Some("task"), None) => {
+            let mut list = String::new();
+            for i in threads_of(slot) { let _ = writeln!(list, "{}/", task(i).pid); }
+            Node::Dir(list.into_bytes())
+        }
+        (Some("task"), Some(below)) => {
+            let (thread, name) = below.split_once('/').unwrap_or((below, ""));
+            let thread = thread.parse::<Pid>().ok().and_then(|pid| threads_of(slot).find(|&i| task(i).pid == pid))?;
+            match name {
+                "" => Node::Dir(b"comm\nstat\nstatus\n".to_vec()),
+                "comm" => Node::File(format!("{}\n", task(thread).name_str())),
+                "stat" => Node::File(stat(thread)),
+                "status" => Node::File(status(thread)),
+                _ => return None,
+            }
+        }
+        (Some("mounts"), None) => Node::File(mounts()),
+        _ if !mine || ended(t) => return None,
+        (Some("maps"), None) => Node::File(maps(slot)),
+        (Some("exe"), None) => Node::Link(seen(t.exe())),
+        (Some("cwd"), None) => Node::Link(seen(&t.cwd[..t.cwd_len])),
+        (Some("fd"), None) => {
+            let mut list = String::new();
+            for (fd, _) in t.fd_table.entries.iter().enumerate().filter(|(_, e)| e.is_some()) { let _ = writeln!(list, "{fd}"); }
+            Node::Dir(list.into_bytes())
+        }
+        (Some("fd"), Some(fd)) => Node::Link(open_file(t, fd.parse().ok()?)?),
+        _ => return None,
+    })
+}
+
+/// What else is in `/proc`, besides what is in RamFS.
+pub fn made_names() -> Vec<u8> {
+    let mut names = String::from("loadavg\nmounts\nself/\nstat\n");
+    for i in processes() { let _ = writeln!(names, "{}/", task(i).pid); }
+    names.into_bytes()
+}
+
+/// The user and group of the process that `path` tells of.
+pub fn owner(path: &str) -> Option<(u32, u32)> {
+    let slot = match path.strip_prefix("/proc/")?.split('/').next()? {
+        "self" => unsafe { CURRENT_PROC_IDX },
+        "stat" | "loadavg" | "mounts" => return Some((0, 0)),
+        pid => { let pid = pid.parse::<Pid>().ok()?; processes().find(|&i| task(i).pid == pid)? }
+    };
+    Some((task(slot).ids.user[1], task(slot).ids.group[1]))
+}
+
+/// Where a link in `/proc` leads that stands for a file: the program or the directory
+/// of a process, as that is outside of containers.
+pub fn target(path: &str) -> Option<String> {
+    if !path.starts_with("/proc/") || !path.ends_with("/exe") && !path.ends_with("/cwd") { return None; }
+    match node(path)? { Node::Link(to) => Some(to), _ => None }
+}
+
+fn ended(t: &Task) -> bool { matches!(t.state, TaskState::Dead(_)) }
+fn seen(path: &[u8]) -> String { String::from_utf8_lossy(&container::seen(path)).into_owned() }
+
+/// What a descriptor stands for, if that has a name.
+fn open_file(t: &Task, fd: usize) -> Option<String> {
+    use crate::kernel::kobj;
+    let e = t.fd_table.entries.get(fd)?.as_ref()?;
+    Some(match e.backend {
+        FdBackend::Dir => seen(e.dir_path().as_bytes()),
+        FdBackend::DevNull => "/dev/null".into(),
+        FdBackend::DevZero => "/dev/zero".into(),
+        FdBackend::DevRandom => "/dev/urandom".into(),
+        FdBackend::DevTty => "/dev/tty".into(),
+        FdBackend::Pipe => format!("pipe:[{}]", e.raw_fd),
+        FdBackend::Object => match kobj::pty(e.raw_fd) {
+            Some((_, true)) => "/dev/ptmx".into(),
+            Some((n, false)) => format!("/dev/pts/{n}"),
+            None if kobj::is_socket(e.raw_fd) => format!("socket:[{}]", e.raw_fd),
+            None => return None,
+        },
+        _ => return None,
+    })
+}
+
+/// The letter for what a process does, by all its threads.
+fn state(slot: usize) -> (char, &'static str) {
+    if ended(task(slot)) { return ('Z', "zombie"); }
+    let runs = scheduler::slots().any(|i| (i == slot || task(i).leader == slot) && matches!(task(i).state, TaskState::Ready | TaskState::Running));
+    if runs { ('R', "running") } else { ('S', "sleeping") }
+}
+
+/// Slots of the threads of a process, the first one always being there.
+fn threads_of(slot: usize) -> impl Iterator<Item = usize> {
+    scheduler::slots().filter(move |&i| i == slot || task(i).leader == slot && !matches!(task(i).state, TaskState::Empty | TaskState::Dead(_) | TaskState::ThreadDone(_)))
+}
+
+/// Bytes of addresses that a process has, and bytes of memory.
+fn memory(slot: usize) -> (u64, u64) {
+    let used = limits::size(slot);
+    let given: u64 = task(slot).mmap.regions().iter().map(|r| r.end - r.start).sum();
+    (given.max(used), used)
+}
+
+/// Signals that it ignores, and those it handles.
+fn handled(t: &Task) -> (u64, u64) {
+    (1..NSIG).fold((0, 0), |(ignored, caught), n| match t.signal_actions[n].handler {
+        0 => (ignored, caught),
+        1 => (ignored | 1 << (n - 1), caught),
+        _ => (ignored, caught | 1 << (n - 1)),
+    })
+}
+
+/// For a process or, in `task`, one of its threads.
+fn stat(slot: usize) -> String {
+    let t = task(slot);
+    let process = task(t.leader);
+    let terminal = crate::kernel::pty::of_session(process.sid).map_or(0, |n| 136 << 8 | n);
+    let ((all, used), (ignored, caught)) = (memory(t.leader), handled(process));
+    // Of 52 numbers those that this system has; `man proc_pid_stat` names them all.
+    format!("{} ({}) {} {} {} {} {terminal} -1 0 0 0 0 0 {} 0 0 0 20 0 {} 0 {} {all} {} 18446744073709551615 0 0 0 0 0 {} {} {ignored} {caught} 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+        t.pid, t.name_str(), state(slot).0, process.parent_pid, process.pgid, process.sid, in_ticks(t.cycles), threads_of(t.leader).count(),
+        t.began, used / 4096, t.pending_signals, t.signal_mask)
+}
+
+fn status(slot: usize) -> String {
+    let t = task(slot);
+    let process = task(t.leader);
+    let (letter, word) = state(slot);
+    let ((all, used), (ignored, caught)) = (memory(t.leader), handled(process));
+    let (u, g) = (process.ids.user, process.ids.group);
+    let mut s = format!("Name:\t{}\nUmask:\t{:04o}\nState:\t{letter} ({word})\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t0\n",
+        t.name_str(), process.umask, process.pid, t.pid, process.parent_pid);
+    let _ = write!(s, "Uid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t{}\n", u[0], u[1], u[2], u[1], g[0], g[1], g[2], g[1], process.fd_table.entries.len());
+    if !ended(t) { let _ = write!(s, "VmSize:\t{:8} kB\nVmRSS:\t{:8} kB\n", all / 1024, used / 1024); }
+    let _ = write!(s, "Threads:\t{}\nSigPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{ignored:016x}\nSigCgt:\t{caught:016x}\nCpus_allowed:\t1\nCpus_allowed_list:\t0\n",
+        threads_of(t.leader).count(), t.pending_signals, t.signal_mask);
+    s
+}
+
+fn maps(slot: usize) -> String {
+    let t = task(slot);
+    let mut s = String::new();
+    // A program that isn't position-independent, and its heap, are not in the table.
+    for (start, end, execute) in unsafe { crate::kernel::paging_allocator::ranges(t.cr3, 0, crate::kernel::proc::mmap::BASE) } {
+        let name = match start {
+            scheduler::USER_SIGTRAMP => "[sigpage]".into(),
+            _ if execute => seen(t.exe()),
+            _ => String::new(),
+        };
+        let _ = writeln!(s, "{start:08x}-{end:08x} rw{}p 00000000 00:00 0 {name}", if execute { 'x' } else { '-' });
+    }
+    for r in t.mmap.regions() {
+        let (page, shared) = match r.backing { Backing::Anonymous => (0, false), Backing::File { page, shared, .. } | Backing::Memory { page, shared, .. } => (page, shared) };
+        let yes = |on: bool, c: char| if on { c } else { '-' };
+        let _ = writeln!(s, "{:08x}-{:08x} {}{}{}{} {:08x} 00:00 0 {}", r.start, r.end, yes(r.access.any, 'r'), yes(r.access.write, 'w'), yes(r.access.execute, 'x'),
+            if shared { 's' } else { 'p' }, page * 4096, if r.end == crate::kernel::proc::mmap::LIMIT { "[stack]" } else { "" });
+    }
+    s
+}
+
+// ── The processor ────────────────────────────────────────────────────────────
+
+/// The counter of cycles and that of ticks at the start.
+static mut BEGAN: (u64, u64) = (0, 0);
+/// The mean number of programs that wanted to run in the last 1, 5 and 15 minutes, in 1/2048.
+static mut LOAD: [u64; 3] = [0; 3];
+static mut NEXT_LOAD: u64 = 0;
+
+/// Cycles as hundredths of a second, which Linux counts in, too.
+fn in_ticks(cycles: u64) -> u64 {
+    let (cycles_then, ticks_then) = unsafe { BEGAN };
+    let gone = crate::kernel::cpu::cycles().wrapping_sub(cycles_then).max(1);
+    let ticks = unsafe { crate::kernel::timer::get_ticks() }.saturating_sub(ticks_then);
+    (cycles as u128 * ticks as u128 / gone as u128) as u64
+}
+
+/// Called often; every five seconds it counts who wants to run.
+pub fn count_load(now: u64) {
+    unsafe {
+        if now < NEXT_LOAD { return; }
+        // After a long pause of the machine, one look has to do for all that were missed.
+        let missed = if NEXT_LOAD == 0 { 1 } else { (1 + (now - NEXT_LOAD) / 500).min(1000) };
+        NEXT_LOAD = now + 500;
+        let running = 2048 * scheduler::slots().filter(|&i| matches!(task(i).state, TaskState::Ready | TaskState::Running)).count() as u64;
+        // e^(-5/60), e^(-5/300) and e^(-5/900)
+        for (load, keep) in (*(&raw mut LOAD)).iter_mut().zip([1884, 2014, 2037]) {
+            for _ in 0..missed { *load = (*load * keep + running * (2048 - keep)) / 2048; }
+        }
+    }
+}
+
+/// The same for `sysinfo`, which has it in 1/65536, and the number of processes.
+pub fn load_and_count() -> ([u64; 3], usize) { (unsafe { LOAD }.map(|l| l * 32), processes().count()) }
+
+fn load() -> String {
+    let mut s = String::new();
+    for l in unsafe { LOAD } { let _ = write!(s, "{}.{:02} ", l / 2048, l % 2048 * 100 / 2048); }
+    let all = processes().count();
+    let running = processes().filter(|&i| state(i).0 == 'R').count();
+    let _ = writeln!(s, "{running}/{all} {}", task(unsafe { CURRENT_PROC_IDX }).pid);
+    s
+}
+
+/// How many of the `ticks` since the start programs were running.
+fn busy(ticks: u64) -> u64 { in_ticks(unsafe { scheduler::BUSY_CYCLES }).min(ticks) }
+
+/// What is mounted where. A container sees its own folders, not where they really are.
+fn mounts() -> String {
+    let mut s = String::new();
+    if container::current().is_some() || crate::kernel::fs::rootfs::on_ext2("/") {
+        s.push_str("/dev/root / ext2 rw 0 0\n");
+    } else {
+        s.push_str("ramfs / ramfs rw 0 0\n");
+        if crate::kernel::ext2::is_ready() { s.push_str("/dev/root /ext2 ext2 rw 0 0\n"); }
+    }
+    if container::current().is_none() && crate::kernel::ata::is_present() { s.push_str("/dev/disk /disk vfat rw 0 0\n"); }
+    s.push_str("proc /proc proc rw 0 0\ndevtmpfs /dev devtmpfs rw 0 0\ntmpfs /dev/shm tmpfs rw 0 0\n");
+    s
+}
+
+fn system_stat() -> String {
+    let ticks = unsafe { crate::kernel::timer::get_ticks() };
+    let busy = busy(ticks);
+    let idle = ticks - busy;
+    let began = (crate::kernel::ext2::current_time() as u64).saturating_sub(ticks / 100);
+    let running = processes().filter(|&i| state(i).0 == 'R').count();
+    format!("cpu  {busy} 0 0 {idle} 0 0 0 0 0 0\ncpu0 {busy} 0 0 {idle} 0 0 0 0 0 0\nintr 0\nctxt 0\nbtime {began}\nprocesses {}\nprocs_running {running}\nprocs_blocked 0\n", processes().count())
 }

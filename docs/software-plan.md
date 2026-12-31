@@ -17,7 +17,7 @@ Tried on 28 December 2026 in VMware Fusion on ARM. Sizes are downloads, on top o
 | Galculator | Calculator | 0.1 MB | Opens |
 | foot | Full terminal | 1 MB | Works, also with nano in it |
 | nano | Text, in a terminal | 0.2 MB | Works in foot; not in the desktop's Terminal, which leaves out the codes that move the cursor |
-| htop | Running programs | 0.2 MB | Stops: no `/proc/stat` |
+| htop | Running programs | 0.2 MB | Works |
 | git | Source code | 5 MB | Starts; `git clone` does not find github.com |
 | mpv | Video | 110 MB | Stopped after its first pictures. VLC's fixes may help it; not tried since |
 | VLC | Video, music | 150 MB | Works: `pkg install vlc` |
@@ -54,7 +54,6 @@ It takes 0.65 GB. With Firefox and VLC, a 2 GB disk has about 0.3 GB left.
 
 ### 2. Tools for the terminal
 
-- `/proc/stat`, `/proc/loadavg` and what else htop reads.
 - Find why git's lookup fails (it reports "DNS server returned answer with no data";
   Firefox and `pkg` find their servers).
 - The desktop's Terminal: either teach it the codes for moving the cursor, or bring foot
