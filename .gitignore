@@ -4,6 +4,7 @@
 *.hdd
 *.img
 *.log
+*.csv
 test-arm-logs/
 *.vdi
 *.vmwarevm/
