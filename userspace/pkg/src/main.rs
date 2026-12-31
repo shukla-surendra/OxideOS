@@ -258,18 +258,31 @@ fn install(names: &[&str], upgrade: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// What GTK does not ask for, but its programs stop or show boxes without: pictures, icons, letters.
+const FOR_GTK: [&str; 4] = ["glycin-image-rs", "adwaita-icon-theme", "font-cantarell", "font-liberation"];
+
 fn install_packages(names: &[&str], upgrade: bool) -> Result<(), String> {
     let (lists, installed) = (load_lists()?, files::read_text(disk::INSTALLED)?);
     let all = parse_lists(&lists, &installed);
-    let mut wanted = world()?;
-    wanted.extend(names.iter().map(|n| n.to_string()));
-    let needs: Vec<Need> = names.iter().map(|n| Need::parse(n)).collect();
+    let mut names = names.to_vec();
+    let mut needs: Vec<Need> = names.iter().map(|n| Need::parse(n)).collect();
     if let Some(n) = needs.iter().find(|n| n.not || n.name.is_empty()) { return Err(format!("{} is not a package name", n.text)); }
 
     let mut solver = Solver::new(&all);
     if upgrade { solver.upgrade(); }
     solver.solve(&needs)?;
-    let changes = solver.changes();
+    let mut changes = solver.changes();
+    // Those with a short name bring what they need themselves.
+    if !names.contains(&"font-cantarell") && changes.iter().any(|(p, _)| ["gtk+3.0", "gtk4.0"].contains(&&p.name[..])) {
+        names.extend(FOR_GTK);
+        needs = names.iter().map(|n| Need::parse(n)).collect();
+        solver = Solver::new(&all);
+        if upgrade { solver.upgrade(); }
+        solver.solve(&needs)?;
+        changes = solver.changes();
+    }
+    let mut wanted = world()?;
+    wanted.extend(names.iter().map(|n| n.to_string()));
     if changes.is_empty() {
         println!("{}", if upgrade { "Everything is up to date." } else { "Already installed." });
         return if upgrade { Ok(()) } else { save_world(wanted) };

@@ -279,15 +279,18 @@ pub fn glyph(g: &Graphics, x: u64, y: u64, which: Glyph, c: u32) {
 
 // ── Places and the path bar ──────────────────────────────────────────────────
 
-pub const PLACES: [(&str, &str, Glyph); 6] = [
-    ("Home",      "/home", Glyph::Home),
-    // Where LibreOffice and Firefox save, once they are there.
-    ("Documents", "/Documents", Glyph::Folder),
-    ("Downloads", "/Downloads", Glyph::Folder),
-    ("Computer",  "/",     Glyph::Disk),
-    ("Temporary", "/tmp",  Glyph::Folder),
-    ("FAT disk",  "/disk", Glyph::Disk),
-];
+pub fn places() -> [(&'static str, String, Glyph); 6] {
+    let own = super::fileops::own();
+    [
+        ("Home",      super::fileops::home(), Glyph::Home),
+        // Where LibreOffice and Firefox save, once they are there.
+        ("Documents", format!("{own}/Documents"), Glyph::Folder),
+        ("Downloads", format!("{own}/Downloads"), Glyph::Folder),
+        ("Computer",  "/".into(),     Glyph::Disk),
+        ("Temporary", "/tmp".into(),  Glyph::Folder),
+        ("FAT disk",  "/disk".into(), Glyph::Disk),
+    ]
+}
 
 /// Draw the places list; returns what was drawn as `(area, index)`.
 pub fn draw_places(g: &Graphics, area: Rect, current: &str, hover: Option<usize>, fat: bool) -> Vec<(Rect, usize)> {
@@ -295,7 +298,8 @@ pub fn draw_places(g: &Graphics, area: Rect, current: &str, hover: Option<usize>
     text(g, Rect::new(area.x + 14, area.y + 8, area.w.saturating_sub(16), 20), "Places", FAINT);
     let mut zones = Vec::new();
     let mut y = area.y + 32;
-    for (i, &(label, path, icon)) in PLACES.iter().enumerate() {
+    for (i, (label, path, icon)) in places().iter().enumerate() {
+        let (label, path, icon) = (*label, &path[..], *icon);
         if path == "/disk" && !fat || i > 0 && path != "/disk" && !super::fileops::is_dir(path) { continue; }
         if y + 30 > area.y + area.h { break; }
         let r = Rect::new(area.x + 6, y, area.w.saturating_sub(12), 28);
@@ -350,9 +354,14 @@ pub struct TextField {
     cursor: usize, // in characters
     /// The whole text is selected: typing replaces it.
     all: bool,
+    /// Show dots: it is a password.
+    pub secret: bool,
 }
 
 impl TextField {
+    /// An empty field, which shows dots if what is typed is `secret`.
+    pub fn new(secret: bool) -> Self { Self { secret, ..Default::default() } }
+
     pub fn set(&mut self, text: &str, select: bool) {
         self.text = String::from(text);
         self.cursor = text.chars().count();
@@ -401,13 +410,15 @@ impl TextField {
     /// Without a box around it.
     pub fn draw_text(&self, g: &Graphics, r: Rect, hint: &str, focused: bool) {
         let inner = r;
+        let dots: String = self.text.chars().map(|_| '\u{2022}').collect();
+        let all = if self.secret { &dots } else { &self.text };
         if self.text.is_empty() { text(g, Rect::new(r.x + if focused { 6 } else { 0 }, r.y, r.w, r.h), hint, FAINT); }
         // So much is left out at the start that the cursor can be seen.
-        let end = self.byte(self.cursor);
-        let from = self.text[..end].char_indices().map(|c| c.0).find(|&i| fonts::get_text_width(&self.text[i..end]) + 4 <= inner.w).unwrap_or(end);
+        let end = all.char_indices().nth(self.cursor).map_or(all.len(), |(i, _)| i);
+        let from = all[..end].char_indices().map(|c| c.0).find(|&i| fonts::get_text_width(&all[i..end]) + 4 <= inner.w).unwrap_or(end);
         let shown: String = {
             let mut width = 0;
-            self.text[from..].chars().take_while(|c| { width = width + fonts::get_text_width(c.encode_utf8(&mut [0; 4])); width <= inner.w + 8 }).collect()
+            all[from..].chars().take_while(|c| { width = width + fonts::get_text_width(c.encode_utf8(&mut [0; 4])); width <= inner.w + 8 }).collect()
         };
         let ty = r.y + (r.h - 16) / 2;
         if self.all && focused {
@@ -415,7 +426,7 @@ impl TextField {
         }
         fonts::draw_string(g, inner.x, ty, &shown, TEXT);
         if focused && !self.all {
-            g.fill_rect(inner.x + fonts::get_text_width(&self.text[from..end]), ty - 1, 2, 18, accent());
+            g.fill_rect(inner.x + fonts::get_text_width(&all[from..end]), ty - 1, 2, 18, accent());
         }
     }
 }

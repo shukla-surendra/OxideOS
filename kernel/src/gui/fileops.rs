@@ -5,7 +5,7 @@ extern crate alloc;
 use alloc::{format, string::String, vec::Vec};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use crate::kernel::fat;
+use crate::kernel::{accounts, fat, proc::ids};
 use crate::kernel::fs::{rootfs, EACCES, EEXIST, EFBIG, EINVAL, EIO, EISDIR, ENOENT, ENOSPC,
                         ENOTDIR, ENOTEMPTY, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY};
 
@@ -75,6 +75,16 @@ pub fn can_change(path: &str) -> bool {
         && !["/", "/bin", "/dev", "/disk", "/etc", "/home", "/proc", "/store", "/tmp"].contains(&path)
 }
 
+/// Where programs keep what belongs to whoever is logged in: nothing before the names
+/// for the computer's owner, whose home is the root.
+pub fn own() -> String { accounts::session().map_or(String::new(), |s| String::from(s.home.trim_end_matches('/'))) }
+
+/// Where that person keeps their files.
+pub fn home() -> String { let own = own(); if own.is_empty() { "/home".into() } else { own } }
+
+/// The FAT disk knows no users. Only the computer's owner changes it.
+fn fat_allowed() -> Result<(), i64> { if ids::is_owner() { Ok(()) } else { Err(EACCES) } }
+
 // ── Queries ──────────────────────────────────────────────────────────────────
 
 /// `(is_dir, size, mtime)`, or `None` if there is nothing at `path`.
@@ -130,6 +140,7 @@ pub fn write(path: &str, data: &[u8]) -> Result<(), i64> {
 }
 
 fn write_fat(path: &str, data: &[u8]) -> Result<(), i64> {
+    fat_allowed()?;
     if !fat_ready() { return Err(EIO); }
     let fd = unsafe { fat::open(path.as_bytes(), O_WRONLY | O_CREAT | O_TRUNC) };
     check(fd)?;
@@ -148,7 +159,7 @@ fn write_fat(path: &str, data: &[u8]) -> Result<(), i64> {
 
 pub fn mkdir(path: &str) -> Result<(), i64> {
     if stat(path).is_some() { return Err(EEXIST); }
-    changed(if on_fat(path) { check(unsafe { fat::mkdir(path.as_bytes()) }) } else { rootfs::mkdir(path) })
+    changed(if on_fat(path) { fat_allowed().and_then(|()| check(unsafe { fat::mkdir(path.as_bytes()) })) } else { rootfs::mkdir(path) })
 }
 
 /// Delete a file, or a folder and everything in it.
@@ -164,7 +175,7 @@ fn delete_tree(path: &str) -> Result<(), i64> {
             if name != "." && name != ".." { delete_tree(&join(path, &name))?; }
         }
     }
-    if on_fat(path) { return check(unsafe { fat::unlink(path.as_bytes()) }); }
+    if on_fat(path) { fat_allowed()?; return check(unsafe { fat::unlink(path.as_bytes()) }); }
     if dir { rootfs::remove_dir(path) } else { rootfs::remove(path) }
 }
 
@@ -196,7 +207,7 @@ pub fn rename(from: &str, to: &str) -> Result<(), i64> {
     if stat(to).is_some() { return Err(EEXIST); }
     if under(to, from) { return Err(EINVAL); }
     let direct = match (on_fat(from), on_fat(to)) {
-        (true, true)   => Some(check(unsafe { fat::rename(from.as_bytes(), to.as_bytes()) })),
+        (true, true)   => Some(fat_allowed().and_then(|()| check(unsafe { fat::rename(from.as_bytes(), to.as_bytes()) }))),
         (false, false) => rootfs::rename(from, to),
         _              => None,
     };
@@ -229,6 +240,7 @@ pub fn describe(err: i64) -> &'static str {
     match err {
         ENOENT    => "It no longer exists",
         EEXIST    => "Something with that name already exists",
+        EACCES if !ids::is_owner() => "You are not allowed to change this",
         EACCES    => "OxideOS needs this, so it can't be changed",
         ENOSPC    => "The disk is full",
         EFBIG     => "The file is too big for this disk",

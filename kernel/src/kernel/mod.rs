@@ -88,6 +88,7 @@ pub use proc::elf_loader;
 pub use proc::user_mode;
 pub use proc::programs;
 pub use proc::env;
+pub use proc::accounts;
 pub use proc::tty;
 
 // ipc/ (ipc::Message etc. are re-exported at the ipc module level via ipc/mod.rs)

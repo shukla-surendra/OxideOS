@@ -110,15 +110,14 @@ ext2 filesystem, corrupting it.
 Owner, group and mode of files count as on Linux, also for directories on the way, the
 sticky bit of `/tmp`, Unix sockets and shared memory. Two users may do everything:
 
-- **User 1000** outside of containers: whoever is at the console or logs in with SSH,
-  and all programs that they start.
+- **User 1000**, the computer's owner, outside of containers, and all programs that they
+  start. Other people are held to the permissions: see [users.md](users.md).
 - **User 0** in a container, with the files of that container.
 
 Any of their programs can become another user (`setuid`, `setgroups`) and is then held
 to the permissions. That is what nginx and databases do in containers.
 
-This is about files only: such a program can still send signals to others that it can
-see, and use the network. The rules are in `proc/ids.rs` and `fs/permissions.rs`;
+Only the owner may send signals to programs of others. The rules are in `proc/ids.rs` and `fs/permissions.rs`;
 `disktest` and `tools/test-oci.py` test them.
 
 ## Current limitations
@@ -133,5 +132,5 @@ see, and use the network. The rules are in `proc/ids.rs` and `fs/permissions.rs`
 - `/proc/PID/maps` does not name the files that are mapped, and there is no `environ`.
   What there is about a program is made when it is read (`fs/procfs.rs`); a container
   finds only its own programs.
-- There is no login and there are no setuid programs (`su`, `sudo`): see
-  [who may do what](#who-may-do-what). The FAT disk has no permissions.
+- There are no setuid programs, so Linux's `su` and `sudo` do not work; OxideOS has its
+  own `su`. The FAT disk has no permissions: only the owner can write to it on the desktop.

@@ -182,6 +182,9 @@ pub enum Syscall {
     GuiBlit       = 439,
     /// For display servers: arg1=win_id, arg2=what (`gui_proc::CONTROL_*`), arg3, arg4
     GuiControl    = 441,
+    /// Logging in, passwords, adding users: arg1=what, arg2=text, arg3=its length; see
+    /// `accounts::call`.
+    Account       = 442,
     /// Linux nanosleep(const struct timespec *). The `syscall` entry maps
     /// Linux's own numbers to this one; number 35 through `int 0x80` is
     /// OxideOS's sleep in milliseconds.
@@ -290,6 +293,7 @@ impl Syscall {
             Self::GuiBlitShm    => "gui_blit_shm",
             Self::GuiBlit       => "gui_blit",
             Self::GuiControl    => "gui_control",
+            Self::Account       => "account",
             Self::GetRandom     => "getrandom",
             Self::Nanosleep     => "nanosleep",
             Self::InstallQuery  => "install_query",
@@ -506,6 +510,7 @@ impl From<u64> for Syscall {
             438 => Self::ReadDirPath,
             439 => Self::GuiBlit,
             441 => Self::GuiControl,
+            442 => Self::Account,
             318 => Self::GetRandom,
             440 => Self::Nanosleep,
             217 => Self::Getdents64,
@@ -772,6 +777,8 @@ pub trait SyscallRuntime {
     /// getpgrp — returns current PID.
     fn getpgrp_impl(&mut self) -> i64 { self.current_pid() as i64 }
 
+    fn account_impl(&mut self, _what: u64, _text: &str) -> i64 { ENOSYS }
+
     /// setsid — returns the session's number.
     fn setsid_impl(&mut self) -> i64 { self.current_pid() as i64 }
 
@@ -997,6 +1004,18 @@ pub fn validate_user_range(ptr_addr: u64, len: u64) -> Result<(), i64> {
     Ok(())
 }
 
+/// Bytes that `validate_user_range` allows. If there are none, the address can be
+/// anything, also null, which Rust's slices must not have.
+pub(super) unsafe fn user_bytes(ptr: u64, len: usize) -> &'static [u8] {
+    if len == 0 { return &[]; }
+    unsafe { slice::from_raw_parts(ptr as *const u8, len) }
+}
+
+pub(super) unsafe fn user_bytes_mut(ptr: u64, len: usize) -> &'static mut [u8] {
+    if len == 0 { return &mut []; }
+    unsafe { slice::from_raw_parts_mut(ptr as *mut u8, len) }
+}
+
 unsafe fn write_user_value<T>(ptr_addr: u64, value: T) -> Result<(), i64> {
     validate_user_range(ptr_addr, size_of::<T>() as u64)?;
     unsafe { ptr::write_unaligned(ptr_addr as *mut T, value); }
@@ -1068,7 +1087,7 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
             let buf_ptr = request.arg2;
             let count   = request.arg3 as usize;
             if let Err(e) = validate_user_range(buf_ptr, count as u64) { return SyscallResult::err(e); }
-            let buf = slice::from_raw_parts_mut(buf_ptr as *mut u8, count);
+            let buf = user_bytes_mut(buf_ptr, count);
             result(runtime.getdents64_impl(fd, buf))
         },
         Syscall::ReadDirPath   => unsafe {
@@ -1252,7 +1271,7 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
             let title: &[u8] = if !matches!(request.arg2, 0 | 7) || b == 0 { &[] } else {
                 if b > 4096 { return SyscallResult::err(EINVAL); }
                 if let Err(e) = validate_user_range(a, b) { return SyscallResult::err(e); }
-                unsafe { slice::from_raw_parts(a as *const u8, b as usize) }
+                unsafe { user_bytes(a, b as usize) }
             };
             let pid = runtime.current_pid();
             let r = runtime.gui_control_impl(pid, request.arg1 as u32, request.arg2 as u32, a, b, title);
@@ -1347,7 +1366,7 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
             let path_len = strnlen_user(request.arg2, 4096);
             if path_len == 0 { return SyscallResult::err(EINVAL); }
             if let Err(code) = validate_user_range(request.arg2, path_len) { return SyscallResult::err(code); }
-            let path = slice::from_raw_parts(request.arg2 as *const u8, path_len as usize);
+            let path = user_bytes(request.arg2, path_len as usize);
             let r = runtime.fs_open(path, request.arg3 as u32);
             if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
         }
@@ -1366,7 +1385,7 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
             let path_len = strnlen_user(request.arg1, 4096);
             if path_len == 0 { return SyscallResult::err(EINVAL); }
             if let Err(e) = validate_user_range(request.arg1, path_len) { return SyscallResult::err(e); }
-            let path = slice::from_raw_parts(request.arg1 as *const u8, path_len as usize);
+            let path = user_bytes(request.arg1, path_len as usize);
             let r = runtime.access_impl(path, request.arg2 as u32);
             if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
         }
@@ -1397,7 +1416,7 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
             let path_len = strnlen_user(request.arg1, 4096);
             if path_len == 0 { return SyscallResult::err(EINVAL); }
             if let Err(e) = validate_user_range(request.arg1, path_len) { return SyscallResult::err(e); }
-            let path = slice::from_raw_parts(request.arg1 as *const u8, path_len as usize);
+            let path = user_bytes(request.arg1, path_len as usize);
             let r = runtime.readlink_impl(path, request.arg2, request.arg3);
             if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
         }
@@ -1448,7 +1467,7 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
             let len = request.arg2.min(256);
             if len == 0 { return SyscallResult::ok(0); }
             if let Err(e) = validate_user_range(request.arg1, len) { return SyscallResult::err(e); }
-            let buf = slice::from_raw_parts_mut(request.arg1 as *mut u8, len as usize);
+            let buf = user_bytes_mut(request.arg1, len as usize);
             if runtime.random_impl(buf) { SyscallResult::ok(len as i64) } else { SyscallResult::err(ENOSYS) }
         }
         Syscall::DnsResolve => unsafe {
@@ -1456,8 +1475,15 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
             let host_len = request.arg2 as usize;
             if host_len == 0 || host_len > 253 { return SyscallResult::err(EINVAL); }
             if let Err(e) = validate_user_range(host_ptr, host_len as u64) { return SyscallResult::err(e); }
-            let hostname = slice::from_raw_parts(host_ptr as *const u8, host_len);
+            let hostname = user_bytes(host_ptr, host_len);
             let r = runtime.dns_resolve_impl(hostname);
+            if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
+        }
+        Syscall::Account => {
+            if request.arg3 > 4096 { return SyscallResult::err(EINVAL); }
+            if let Err(e) = validate_user_range(request.arg2, request.arg3) { return SyscallResult::err(e); }
+            let text = unsafe { user_bytes(request.arg2, request.arg3 as usize) };
+            let r = core::str::from_utf8(text).map_or(EINVAL, |t| runtime.account_impl(request.arg1, t));
             if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
         }
         Syscall::GuiClipboardSet => unsafe {
@@ -1465,7 +1491,7 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
             if len > 1 << 20 { return SyscallResult::err(EINVAL); }
             let data: &[u8] = if len == 0 { &[] } else {
                 if let Err(e) = validate_user_range(ptr, len as u64) { return SyscallResult::err(e); }
-                slice::from_raw_parts(ptr as *const u8, len)
+                user_bytes(ptr, len)
             };
             let r = runtime.clipboard_set_impl(data);
             if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
@@ -1475,7 +1501,7 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
             if cap > 1 << 20 { return SyscallResult::err(EINVAL); }
             let out: &mut [u8] = if cap == 0 { &mut [] } else {
                 if let Err(e) = validate_user_range(ptr, cap as u64) { return SyscallResult::err(e); }
-                slice::from_raw_parts_mut(ptr as *mut u8, cap)
+                user_bytes_mut(ptr, cap)
             };
             let r = runtime.clipboard_get_impl(out);
             if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
@@ -1495,7 +1521,7 @@ unsafe fn sys_open<R: SyscallRuntime>(
     if let Err(code) = validate_user_range(path_ptr, path_len) {
         return SyscallResult::err(code);
     }
-    let path = unsafe { slice::from_raw_parts(path_ptr as *const u8, path_len as usize) };
+    let path = unsafe { user_bytes(path_ptr, path_len as usize) };
     let result = runtime.fs_open(path, flags as u32);
     if result < 0 { SyscallResult::err(result) } else { SyscallResult::ok(result) }
 }
@@ -1512,7 +1538,7 @@ unsafe fn sys_read<R: SyscallRuntime>(
     if let Err(code) = validate_user_range(buf_ptr, count) {
         return SyscallResult::err(code);
     }
-    let buf = unsafe { slice::from_raw_parts_mut(buf_ptr as *mut u8, count as usize) };
+    let buf = unsafe { user_bytes_mut(buf_ptr, count as usize) };
     if fd == 0 {
         // Try FD-table first (supports dup2-redirected stdin from a pipe).
         // fs_read returns fs::EBADF (-9) when fd=0 has no FdTable entry.
@@ -1537,7 +1563,7 @@ unsafe fn sys_write<R: SyscallRuntime>(
     if let Err(code) = validate_user_range(buf_ptr, count) {
         return SyscallResult::err(code);
     }
-    let buf = unsafe { slice::from_raw_parts(buf_ptr as *const u8, count as usize) };
+    let buf = unsafe { user_bytes(buf_ptr, count as usize) };
     if fd == 1 || fd == 2 {
         // Try FD-table first (supports dup2-redirected stdout/stderr to a pipe).
         // write_fd returns fs::EBADF (-9) when fd=1/2 has no FdTable entry.
@@ -1596,7 +1622,7 @@ unsafe fn sys_exec<R: SyscallRuntime>(
     if let Err(code) = validate_user_range(path_ptr, path_len) {
         return SyscallResult::err(code);
     }
-    let path = unsafe { slice::from_raw_parts(path_ptr as *const u8, path_len as usize) };
+    let path = unsafe { user_bytes(path_ptr, path_len as usize) };
     let err = runtime.exec_program(path);
     SyscallResult::err(err)
 }
@@ -1613,12 +1639,12 @@ unsafe fn sys_exec_args<R: SyscallRuntime>(
         return SyscallResult::err(code);
     }
     if path_len == 0 { return SyscallResult::err(EINVAL); }
-    let path = unsafe { slice::from_raw_parts(path_ptr as *const u8, path_len as usize) };
+    let path = unsafe { user_bytes(path_ptr, path_len as usize) };
     let args = if args_len > 0 {
         if let Err(code) = validate_user_range(args_ptr, args_len) {
             return SyscallResult::err(code);
         }
-        unsafe { slice::from_raw_parts(args_ptr as *const u8, args_len as usize) }
+        unsafe { user_bytes(args_ptr, args_len as usize) }
     } else {
         b""
     };
@@ -1664,8 +1690,8 @@ unsafe fn sys_readdir<R: SyscallRuntime>(
 ) -> SyscallResult {
     if let Err(e) = validate_user_range(path_ptr, path_len) { return SyscallResult::err(e); }
     if let Err(e) = validate_user_range(buf_ptr,  buf_len)  { return SyscallResult::err(e); }
-    let path = unsafe { slice::from_raw_parts(path_ptr as *const u8, path_len as usize) };
-    let buf  = unsafe { slice::from_raw_parts_mut(buf_ptr as *mut u8, buf_len as usize) };
+    let path = unsafe { user_bytes(path_ptr, path_len as usize) };
+    let buf  = unsafe { user_bytes_mut(buf_ptr, buf_len as usize) };
     let r = runtime.readdir_impl(path, buf);
     if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
 }
@@ -1685,7 +1711,7 @@ unsafe fn sys_chdir<R: SyscallRuntime>(
     let path_len = unsafe { strnlen_user(path_ptr, 4096) };
     if path_len == 0 { return SyscallResult::err(EINVAL); }
     if let Err(e) = validate_user_range(path_ptr, path_len) { return SyscallResult::err(e); }
-    let path = unsafe { slice::from_raw_parts(path_ptr as *const u8, path_len as usize) };
+    let path = unsafe { user_bytes(path_ptr, path_len as usize) };
     let r = runtime.chdir_impl(path);
     if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
 }
@@ -1694,7 +1720,7 @@ unsafe fn sys_getcwd<R: SyscallRuntime>(
     runtime: &mut R, buf_ptr: u64, buf_len: u64,
 ) -> SyscallResult {
     if let Err(e) = validate_user_range(buf_ptr, buf_len) { return SyscallResult::err(e); }
-    let buf = unsafe { slice::from_raw_parts_mut(buf_ptr as *mut u8, buf_len as usize) };
+    let buf = unsafe { user_bytes_mut(buf_ptr, buf_len as usize) };
     let r = runtime.getcwd_impl(buf);
     if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
 }
@@ -1723,7 +1749,7 @@ unsafe fn user_path<'a>(ptr: u64) -> Result<&'a [u8], i64> {
     let len = unsafe { strnlen_user(ptr, 4096) };
     if len == 0 { return Err(EINVAL); }
     validate_user_range(ptr, len)?;
-    Ok(unsafe { slice::from_raw_parts(ptr as *const u8, len as usize) })
+    Ok(unsafe { user_bytes(ptr, len as usize) })
 }
 
 /// Measure length of a NUL-terminated user string (excluding the NUL), up to `max` bytes.
@@ -1754,8 +1780,8 @@ unsafe fn sys_getenv<R: SyscallRuntime>(
 ) -> SyscallResult {
     if let Err(e) = validate_user_range(key_ptr, key_len) { return SyscallResult::err(e); }
     if let Err(e) = validate_user_range(buf_ptr, buf_len)  { return SyscallResult::err(e); }
-    let key = unsafe { slice::from_raw_parts(key_ptr as *const u8, key_len as usize) };
-    let buf = unsafe { slice::from_raw_parts_mut(buf_ptr as *mut u8, buf_len as usize) };
+    let key = unsafe { user_bytes(key_ptr, key_len as usize) };
+    let buf = unsafe { user_bytes_mut(buf_ptr, buf_len as usize) };
     let r = runtime.getenv_impl(key, buf);
     if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
 }
@@ -1765,10 +1791,10 @@ unsafe fn sys_setenv<R: SyscallRuntime>(
     runtime: &mut R, key_ptr: u64, key_len: u64, val_ptr: u64, val_len: u64,
 ) -> SyscallResult {
     if let Err(e) = validate_user_range(key_ptr, key_len) { return SyscallResult::err(e); }
-    let key = unsafe { slice::from_raw_parts(key_ptr as *const u8, key_len as usize) };
+    let key = unsafe { user_bytes(key_ptr, key_len as usize) };
     let val = if val_len > 0 {
         if let Err(e) = validate_user_range(val_ptr, val_len) { return SyscallResult::err(e); }
-        unsafe { slice::from_raw_parts(val_ptr as *const u8, val_len as usize) }
+        unsafe { user_bytes(val_ptr, val_len as usize) }
     } else {
         &[]
     };
@@ -1790,7 +1816,7 @@ unsafe fn sys_msgsnd<R: SyscallRuntime>(
     runtime: &mut R, id: u32, type_id: u32, data_ptr: u64, data_len: u64,
 ) -> SyscallResult {
     if let Err(e) = validate_user_range(data_ptr, data_len) { return SyscallResult::err(e); }
-    let data = unsafe { slice::from_raw_parts(data_ptr as *const u8, data_len as usize) };
+    let data = unsafe { user_bytes(data_ptr, data_len as usize) };
     let r = runtime.msgsnd(id, type_id, data);
     if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
 }
@@ -1842,7 +1868,7 @@ unsafe fn sys_gui_create<R: SyscallRuntime>(
     if let Err(e) = validate_user_range(title_ptr, title_len as u64) {
         return SyscallResult::err(e);
     }
-    let title = unsafe { slice::from_raw_parts(title_ptr as *const u8, title_len) };
+    let title = unsafe { user_bytes(title_ptr, title_len) };
     let pid = runtime.current_pid();
     let r = unsafe { runtime.gui_create_impl(pid, title, width, height) };
     if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
@@ -1862,7 +1888,7 @@ unsafe fn sys_gui_draw_text<R: SyscallRuntime>(
     if let Err(e) = validate_user_range(text_ptr, text_len as u64) {
         return SyscallResult::err(e);
     }
-    let text = unsafe { slice::from_raw_parts(text_ptr as *const u8, text_len) };
+    let text = unsafe { user_bytes(text_ptr, text_len) };
     let pid = runtime.current_pid();
     let r = unsafe { runtime.gui_draw_text_impl(pid, win_id, x, y, color, text) };
     if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }

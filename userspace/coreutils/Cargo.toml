@@ -83,6 +83,30 @@ path = "src/false_.rs"
 name = "forktest"
 path = "src/forktest.rs"
 
+[[bin]]
+name = "login"
+path = "src/login.rs"
+
+[[bin]]
+name = "passwd"
+path = "src/passwd.rs"
+
+[[bin]]
+name = "adduser"
+path = "src/adduser.rs"
+
+[[bin]]
+name = "deluser"
+path = "src/deluser.rs"
+
+[[bin]]
+name = "su"
+path = "src/su.rs"
+
+[[bin]]
+name = "calltest"
+path = "src/calltest.rs"
+
 [dependencies]
 oxide-rt = { path = "../oxide-rt" }
 

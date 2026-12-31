@@ -6,9 +6,13 @@ use alloc::{format, string::String};
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use super::fileops;
-use crate::kernel::{drivers::{mouse, sound}, rtc};
+use crate::kernel::{accounts, drivers::{mouse, sound}, rtc};
 
+/// The owner's, which are also those of the login screen, and what others begin with.
 const FILE: &str = "/etc/desktop.conf";
+
+/// What others changed is in their home.
+fn own_file() -> Option<String> { accounts::session().filter(|s| !s.is_owner()).map(|s| format!("{}/.config/desktop.conf", s.home)) }
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Key { Accent, Wallpaper, Brightness, DockSize, DockHides, Clock24, Zone, PointerSpeed, WheelReversed, Pins, Volume }
@@ -59,14 +63,22 @@ fn apply() {
     mouse::set_speed([50, 75, 100, 150, 200][get(Key::PointerSpeed) as usize], on(Key::WheelReversed));
 }
 
+/// Read the settings of whoever is logged in now.
 pub fn load() {
-    let data = fileops::read(FILE).unwrap_or_default();
+    for (v, k) in VALUES.iter().zip(KEYS) { v.store(k.1, Ordering::Relaxed); }
+    read(FILE);
+    if let Some(own) = own_file() { read(&own); }
+    CHANGED.store(false, Ordering::Relaxed);
+    apply();
+}
+
+fn read(file: &str) {
+    let data = fileops::read(file).unwrap_or_default();
     for line in String::from_utf8_lossy(&data).lines() {
         let Some((name, value)) = line.split_once('=') else { continue };
         let (Some(i), Ok(v)) = (KEYS.iter().position(|k| k.0 == name.trim()), value.trim().parse::<i32>()) else { continue };
         VALUES[i].store(v.clamp(KEYS[i].2, KEYS[i].3), Ordering::Relaxed);
     }
-    apply();
 }
 
 /// Write the file, if anything changed since the last time.
@@ -76,5 +88,7 @@ pub fn save() {
     for (i, k) in KEYS.iter().enumerate() {
         text.push_str(&format!("{}={}\n", k.0, VALUES[i].load(Ordering::Relaxed)));
     }
-    let _ = fileops::write(FILE, text.as_bytes());
+    let own = own_file();
+    if let Some(own) = &own { let _ = fileops::mkdir(fileops::parent(own)); }
+    let _ = fileops::write(own.as_deref().unwrap_or(FILE), text.as_bytes());
 }

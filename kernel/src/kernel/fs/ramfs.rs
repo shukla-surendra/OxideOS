@@ -239,6 +239,13 @@ fn release_open_file(backend: FdBackend, number: i32) {
     }
 }
 
+/// Whether a file in memory can grow so much. It is copied as it grows, and the rest of
+/// the system needs memory too.
+fn room_for(from: usize, to: usize) -> bool {
+    let (used, total) = crate::kernel::paging_allocator::frame_stats();
+    to <= from || to < total.saturating_sub(used) * 4096 / 2
+}
+
 // ── Per-task FD table ──────────────────────────────────────────────────────
 /// Owned by each `Task`.  Holds up to `MAX_FD` open RamFS file descriptors.
 ///
@@ -409,7 +416,7 @@ impl FdTable {
             FdBackend::DevRandom => return if crate::kernel::random::fill(buf) { buf.len() as i64 } else { super::EIO },
             FdBackend::DevTty  => {
                 if buf.is_empty() { return 0; }
-                return match crate::kernel::stdin::pop() {
+                return match crate::kernel::stdin::take() {
                     Some(ch) => { buf[0] = ch; 1 }
                     None     => -6,
                 };
@@ -471,6 +478,7 @@ impl FdTable {
 
         let offset = if entry.append { inode.data.len() } else { entry.offset() };
         let end = offset + buf.len();
+        if !room_for(inode.data.len(), end) { return super::ENOSPC; }
         if offset == inode.data.len() {
             inode.data.extend_from_slice(buf);
         } else {
@@ -769,6 +777,7 @@ impl RamFs {
     }
 
     /// Truncate a file to `length` bytes.
+    #[allow(dead_code)]
     pub fn truncate(&mut self, path: &str, length: usize) -> Result<(), i64> {
         let idx = self.resolve(path).ok_or(ENOENT)?;
         if self.inodes[idx].kind == NodeKind::Directory { return Err(EISDIR); }
@@ -780,13 +789,15 @@ impl RamFs {
     }
 
     /// Truncate an already-open inode by index.
-    pub fn truncate_by_idx(&mut self, inode_idx: usize, length: usize) {
+    pub fn truncate_by_idx(&mut self, inode_idx: usize, length: usize) -> i64 {
+        if self.inodes.get(inode_idx).is_some_and(|i| !room_for(i.data.len(), length)) { return super::ENOSPC; }
         if inode_idx < self.inodes.len() {
             self.inodes[inode_idx].data.truncate(length);
             if length > self.inodes[inode_idx].data.len() {
                 self.inodes[inode_idx].data.resize(length, 0);
             }
         }
+        0
     }
 
     /// Returns `true` if the path exists.

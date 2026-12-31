@@ -177,7 +177,7 @@ $(CA_ROOTS): oxide-net/certs/update-roots.py
 
 RUST_TARGET := $(KARCH)-unknown-none
 RUST_PROGRAMS := hello_rust sh terminal ls cat ps cp mkdir pwd wget edit nc rm mv filemanager \
-    echo grep wc head tail sort sleep kill touch true false forktest install sysmon ping \
+    echo grep wc head tail sort sleep kill touch true false forktest login passwd adduser deluser su calltest install sysmon ping \
     browser calculator pkg oci cloud wayland
 
 rust-programs: $(BINDIR) $(CA_ROOTS)

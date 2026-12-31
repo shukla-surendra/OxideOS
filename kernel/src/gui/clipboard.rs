@@ -37,6 +37,11 @@ pub fn set(data: &[u8]) {
     });
 }
 
+/// Forget it: somebody else will be here.
+pub fn clear() { locked(|| unsafe { (*core::ptr::addr_of_mut!(BUFFER)).clear(); COPY_NOTICE = None; }); }
+
+pub fn is_empty() -> bool { locked(|| unsafe { (*core::ptr::addr_of!(BUFFER)).is_empty() }) }
+
 /// A copy of the clipboard contents.
 pub fn get() -> Vec<u8> {
     locked(|| unsafe { (*core::ptr::addr_of!(BUFFER)).clone() })

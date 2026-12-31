@@ -1,9 +1,8 @@
 //! Who a process is: its user and groups, and the calls that change them.
 //!
-//! The machine's owner, user 1000, may do everything: that is whoever sits at the
-//! console or logs in with SSH, and there is no other login. Inside a container the
+//! The machine's owner, user 1000, may do everything. Inside a container the
 //! superuser, 0, may do everything with the container's files. All others are held
-//! to the permissions of files; see `fs/permissions.rs`.
+//! to the permissions of files; see `fs/permissions.rs`. Who there is: `accounts.rs`.
 
 use crate::kernel::fs::EINVAL;
 use crate::kernel::scheduler::{CURRENT_PROC_IDX, SCHED, USER};
@@ -37,6 +36,10 @@ impl Ids {
         let own = |i: [u32; 3]| [i[0], i[1], i[1]];
         Self { user: own(self.user), group: own(self.group), keep: false, kept: false, ..self }
     }
+    /// Be in one more group.
+    pub fn join(&mut self, group: u32) {
+        if self.count < MAX_GROUPS && !self.is_in(group, false) { self.more[self.count] = group; self.count += 1; }
+    }
     fn groups(&self) -> &[u32] { &self.more[..self.count] }
     /// `group` is one of its groups. `real`: as the user that started it.
     pub fn is_in(&self, group: u32, real: bool) -> bool {
@@ -44,14 +47,38 @@ impl Ids {
     }
 }
 
-fn mine() -> &'static mut Ids { unsafe { &mut (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX].ids } }
+/// Whom the desktop works for now. It is part of the kernel and no process.
+static mut ACTING: Option<Ids> = None;
+
+/// The desktop does something for the user with these ids, or (None) no longer. Returns
+/// how it was before. While programs run it must be None.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn act_as(ids: Option<Ids>) -> Option<Ids> { unsafe { core::mem::replace(&mut *(&raw mut ACTING), ids) } }
+
+/// Whether it does now. Otherwise the kernel's own use of files is not checked.
+pub fn acting() -> bool { unsafe { (*(&raw const ACTING)).is_some() } }
+
+/// Do something for the system itself, whoever is at the desktop.
+pub fn as_system<T>(f: impl FnOnce() -> T) -> T {
+    let before = act_as(None);
+    let result = f();
+    act_as(before);
+    result
+}
+
+fn mine() -> &'static mut Ids {
+    unsafe {
+        if let Some(ids) = &mut *(&raw mut ACTING) { return ids; }
+        &mut (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX].ids
+    }
+}
 
 pub fn current() -> Ids { *mine() }
 
 /// The effective user and group of the running process.
 pub fn effective() -> (u32, u32) { (mine().user[1], mine().group[1]) }
 
-fn may_all(user: u32) -> bool { user == 0 || user == USER && super::container::number() == 0 }
+fn may_all(user: u32) -> bool { user == 0 || user == USER && (acting() || super::container::number() == 0) }
 
 /// May the running process do everything?
 pub fn is_owner() -> bool { may_all(mine().user[1]) }
@@ -123,12 +150,13 @@ pub fn keep(on: Option<bool>) -> i64 {
 }
 
 /// `capget`: what the superuser may do beyond others, which is everything.
-/// `header` is a version and a pid; each half of the bits comes as three words.
+/// The computer's owner may do it all as well, but not as user 0, and is not told: bwrap
+/// takes that for a mistake and gives up. `header` is a version and a pid; each half of the bits comes as three words.
 pub unsafe fn capabilities(header: u64, out: u64) -> i64 {
     const VERSION_3: u32 = 0x2008_0522;
     const CHOOSE_GROUPS: u32 = 1 << 6;
     if let Err(e) = unsafe { put(header, VERSION_3) } { return e; }
-    let all = if is_owner() { [!0u32, 0x1FF] } else if mine().kept { [CHOOSE_GROUPS, 0] } else { [0, 0] };
+    let all = if is_owner() && mine().user[1] == 0 { [!0u32, 0x1FF] } else if mine().kept { [CHOOSE_GROUPS, 0] } else { [0, 0] };
     if out == 0 { return 0; }
     unsafe { put(out, [all[0], all[0], 0, all[1], all[1], 0]) }.err().unwrap_or(0)
 }

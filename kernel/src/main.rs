@@ -326,7 +326,6 @@ unsafe extern "C" fn kmain() -> ! {
     unsafe {
         kernel::fs::ramfs::RAMFS.init();
         kernel::procfs::populate();
-        kernel::env::init_defaults();
         kernel::arch::aarch64::disks::init();
         if kernel::ata::is_present() { kernel::disk_store::mount(0); }
         if kernel::ata::is_present_sec() { kernel::disk_store::mount(3); }

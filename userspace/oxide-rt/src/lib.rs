@@ -242,6 +242,7 @@ pub mod sys {
     pub const DNS_RESOLVE:  u64 = 435;
     /// Path-based directory listing (OxideOS-specific; 78 is Linux getdents).
     pub const READDIR_PATH: u64 = 438;
+    pub const ACCOUNT:      u64 = 442;
 }
 
 // ── TTY / termios structs ─────────────────────────────────────────────────────
@@ -396,6 +397,13 @@ pub fn setenv(key: &str, val: &str) -> i64 {
     let vb = val.as_bytes();
     unsafe { raw::syscall4(sys::SETENV, kb.as_ptr() as u64, kb.len() as u64,
                            vb.as_ptr() as u64, vb.len() as u64) }
+}
+
+/// Logging in, passwords and users: `what` and `parts` are as in `accounts::call` of the
+/// kernel. The result is the error, or 0.
+pub fn account(what: u64, parts: &[&str]) -> i64 {
+    let text = parts.join("\0");
+    unsafe { raw::syscall3(sys::ACCOUNT, what, text.as_ptr() as u64, text.len() as u64) }
 }
 
 /// Remove (unlink) a file at `path`.  Returns 0 on success.

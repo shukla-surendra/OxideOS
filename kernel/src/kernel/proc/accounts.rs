@@ -1,0 +1,285 @@
+//! Who may use this computer: the accounts in `/etc/passwd`, their groups, and their
+//! passwords in `/etc/shadow`, all in the form that Linux programs know.
+//!
+//! User 1000 is the computer's owner and may do everything. While they have no
+//! password, nobody is asked for one. Before others can be added, they must have one.
+//!
+//! Programs that log people in (`login`, `su`, `passwd`, `adduser`) ask for that with
+//! one system call; see `call`. So they need no special rights of their own.
+
+extern crate alloc;
+use alloc::{format, string::String, vec::Vec};
+
+use super::{env, ids, sha512};
+use crate::kernel::fs::{permissions, rootfs, EACCES, EEXIST, EINVAL, ENOENT, ENOTEMPTY};
+use crate::kernel::scheduler::{CURRENT_PROC_IDX, SCHED, USER};
+use crate::kernel::{random, timer, vfs};
+
+const EPERM: i64 = -1;
+const EAGAIN: i64 = -11;
+
+const PASSWD: &str = "/etc/passwd";
+const GROUP: &str = "/etc/group";
+const SHADOW: &str = "/etc/shadow";
+
+/// The numbers for people. Those below are the system's own.
+const PEOPLE: core::ops::Range<u32> = USER..60_000;
+/// After a wrong password: so many ticks until the next try.
+const WAIT: u64 = 200;
+
+#[derive(Clone)]
+pub struct Account {
+    pub name:  String,
+    pub user:  u32,
+    pub group: u32,
+    /// What the person is called; empty if nobody said.
+    pub full:  String,
+    pub home:  String,
+    pub shell: String,
+}
+
+impl Account {
+    /// What to show for a name.
+    pub fn title(&self) -> &str { if self.full.is_empty() { &self.name } else { &self.full } }
+    pub fn is_owner(&self) -> bool { self.user == USER }
+
+    /// Their user and groups, for a process.
+    pub fn ids(&self) -> ids::Ids {
+        let mut ids = ids::Ids::new(self.user, self.group);
+        for line in text(GROUP).lines() {
+            let mut parts = line.split(':');
+            let (Some(number), Some(members)) = (parts.nth(2).and_then(|n| n.parse().ok()), parts.next()) else { continue };
+            if members.split(',').any(|m| m == self.name) { ids.join(number); }
+        }
+        ids
+    }
+}
+
+fn text(path: &str) -> String { ids::as_system(|| rootfs::read(path)).map_or(String::new(), |d| String::from_utf8_lossy(&d).into_owned()) }
+
+/// Replace a file as a whole, so that a power cut leaves the old one or the new one.
+fn store(path: &str, text: &str, mode: u16) -> Result<(), i64> {
+    let new = format!("{path}.new");
+    ids::as_system(|| {
+        let _ = rootfs::remove(&new);
+        rootfs::touch(&new)?;
+        vfs::set_mode(&new, mode);
+        vfs::set_owner(&new, 0, 0);
+        rootfs::write(&new, text.as_bytes())?;
+        rootfs::rename(&new, path).unwrap_or(Err(EINVAL))
+    })
+}
+
+/// The lines of a file, but for the one of `name`; and that one's place and text.
+fn without(path: &str, name: &str) -> (Vec<String>, Option<(usize, String)>) {
+    let mut lines: Vec<String> = text(path).lines().filter(|l| !l.is_empty()).map(String::from).collect();
+    let at = lines.iter().position(|l| l.split(':').next() == Some(name));
+    let line = at.map(|i| (i, lines.remove(i)));
+    (lines, line)
+}
+
+fn join(lines: Vec<String>) -> String { lines.join("\n") + "\n" }
+
+fn every() -> impl Iterator<Item = Account> {
+    let lines: Vec<String> = text(PASSWD).lines().map(String::from).collect();
+    lines.into_iter().filter_map(|line| {
+        let f: Vec<&str> = line.split(':').collect();
+        let [name, _, user, group, full, home, shell] = f[..] else { return None };
+        let or = |s: &str, other: &str| String::from(if s.is_empty() { other } else { s });
+        Some(Account {
+            name: name.into(), user: user.parse().ok()?, group: group.parse().ok()?,
+            full: full.split(',').next().unwrap_or("").into(), home: or(home, "/"), shell: or(shell, "/bin/sh"),
+        })
+    })
+}
+
+/// The people that can log in.
+pub fn people() -> Vec<Account> { every().filter(|a| PEOPLE.contains(&a.user) && !a.shell.ends_with("/nologin") && !a.shell.ends_with("/false")).collect() }
+pub fn find(name: &str) -> Option<Account> { every().find(|a| a.name == name) }
+
+/// The computer's owner, also if the file is lost.
+pub fn owner() -> Account {
+    every().find(|a| a.user == USER).unwrap_or_else(|| Account {
+        name: "oxide".into(), user: USER, group: USER, full: String::new(), home: "/".into(), shell: "/bin/sh".into(),
+    })
+}
+
+/// What is kept of a password: `$6$salt$...`. None if there is none, or the account is locked.
+fn kept(name: &str) -> Option<String> {
+    let line = without(SHADOW, name).1?.1;
+    line.split(':').nth(1).filter(|h| h.starts_with('$')).map(String::from)
+}
+
+pub fn has_password(name: &str) -> bool { kept(name).is_some() }
+
+/// Whether people have to log in.
+pub fn needed() -> bool { has_password(&owner().name) }
+
+// ── Passwords ────────────────────────────────────────────────────────────────
+
+/// Who tried a wrong password, and until when they have to wait.
+static mut WAITING: Vec<(u32, u64)> = Vec::new();
+fn waiting() -> &'static mut Vec<(u32, u64)> { unsafe { &mut *(&raw mut WAITING) } }
+
+/// The account, if this is its password. EACCES: it is not. EAGAIN: too soon after the
+/// last wrong one. Whether there is such an account it doesn't tell.
+pub fn check(name: &str, password: &str) -> Result<Account, i64> {
+    if password.is_empty() { return Err(EACCES); } // nobody has that, so it is no try
+    // Whoever asks has to wait, not the account, which nobody can lock for others so.
+    let asking = ids::effective().0;
+    let now = unsafe { timer::get_ticks() };
+    waiting().retain(|w| w.1 > now);
+    if waiting().iter().any(|w| w.0 == asking) { return Err(EAGAIN); }
+    let kept = kept(name);
+    // As much work for a name that isn't there.
+    let hash = sha512::crypt(password.as_bytes(), kept.as_deref().unwrap_or("$6$nobody$"));
+    let same = match (&kept, &hash) {
+        (Some(k), Some(h)) => k.len() == h.len() && k.bytes().zip(h.bytes()).fold(0, |all, (a, b)| all | a ^ b) == 0,
+        _ => false,
+    };
+    match find(name) {
+        Some(account) if same => Ok(account),
+        _ => { waiting().push((asking, now + WAIT)); Err(EACCES) }
+    }
+}
+
+pub fn set_password(name: &str, password: &str) -> Result<(), i64> {
+    if password.is_empty() || password.len() > 256 || password.contains(['\0', '\n']) { return Err(EINVAL); }
+    if find(name).is_none() { return Err(ENOENT); }
+    let mut salt = [0u8; 16];
+    // It is no secret; it only has to be another one each time.
+    if !random::fill(&mut salt) { for (i, b) in salt.iter_mut().enumerate() { *b = (crate::kernel::cpu::cycles() >> (i % 5 * 3)) as u8; } }
+    let salt: String = salt.iter().map(|b| sha512::LETTERS[*b as usize % 64] as char).collect();
+    let hash = sha512::crypt(password.as_bytes(), &format!("$6${salt}$")).ok_or(EINVAL)?;
+    let (mut lines, old) = without(SHADOW, name);
+    let days = unsafe { crate::kernel::syscall::realtime_base(timer::get_ticks()) } / 86_400;
+    let line = format!("{name}:{hash}:{days}:0:99999:7:::");
+    lines.insert(old.map_or(lines.len(), |o| o.0), line);
+    store(SHADOW, &join(lines), 0o600)
+}
+
+/// No password for the owner, so nobody is asked for one. Only while there are no others.
+pub fn remove_password() -> Result<(), i64> {
+    if people().len() > 1 { return Err(ENOTEMPTY); }
+    store(SHADOW, &join(without(SHADOW, &owner().name).0), 0o600)
+}
+
+// ── Adding and removing ──────────────────────────────────────────────────────
+
+pub fn good_name(name: &str) -> bool {
+    (1..=31).contains(&name.len()) && name.as_bytes()[0].is_ascii_lowercase()
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_".contains(&b))
+}
+
+/// A new account with a home of its own.
+pub fn add(name: &str, full: &str, password: &str) -> Result<Account, i64> {
+    if !good_name(name) || full.len() > 100 || full.contains([':', ',', '\n', '\0']) || password.is_empty() { return Err(EINVAL); }
+    if !needed() { return Err(EPERM); }
+    let groups = text(GROUP);
+    if find(name).is_some() || groups.lines().any(|l| l.split(':').next() == Some(name)) { return Err(EEXIST); }
+    let used: Vec<u32> = every().flat_map(|a| [a.user, a.group])
+        .chain(groups.lines().filter_map(|l| l.split(':').nth(2)?.parse().ok())).collect();
+    let number = PEOPLE.skip(1).find(|n| !used.contains(n) && !owns_home(*n)).ok_or(EINVAL)?;
+    let home = format!("/home/{name}");
+    // Somebody else's files are not for a new account that happens to have the name.
+    ids::as_system(|| {
+        if rootfs::stat(&home).is_some() { return Err(EEXIST); }
+        rootfs::mkdir(&home)?;
+        vfs::set_owner(&home, number, number);
+        vfs::set_mode(&home, 0o700);
+        Ok(())
+    })?;
+    store(GROUP, &format!("{}\n{name}:x:{number}:\n", groups.trim_end()), 0o644)?;
+    store(PASSWD, &format!("{}\n{name}:x:{number}:{number}:{full}:{home}:/bin/sh\n", text(PASSWD).trim_end()), 0o644)?;
+    set_password(name, password)?;
+    find(name).ok_or(EINVAL)
+}
+
+/// Whether there are files left in `/home` of a user with this number, whose account is gone.
+fn owns_home(user: u32) -> bool {
+    ids::as_system(|| rootfs::list("/home").unwrap_or_default()).iter().any(|(name, _)| permissions::owner(&format!("/home/{name}")) == Some(user))
+}
+
+/// Remove an account. Its files stay, and are then for the computer's owner only.
+pub fn remove(name: &str) -> Result<(), i64> {
+    let account = find(name).ok_or(ENOENT)?;
+    if account.is_owner() || !PEOPLE.contains(&account.user) { return Err(EPERM); }
+    super::scheduler::end_user(account.user);
+    for (path, mode) in [(SHADOW, 0o600), (PASSWD, 0o644), (GROUP, 0o644)] { store(path, &join(without(path, name).0), mode)?; }
+    Ok(())
+}
+
+pub fn set_full_name(name: &str, full: &str) -> Result<(), i64> {
+    if full.len() > 100 || full.contains([':', ',', '\n', '\0']) { return Err(EINVAL); }
+    let (mut lines, old) = without(PASSWD, name);
+    let (at, line) = old.ok_or(ENOENT)?;
+    let mut parts: Vec<&str> = line.split(':').collect();
+    if parts.len() != 7 { return Err(EINVAL); }
+    parts[4] = full;
+    lines.insert(at, parts.join(":"));
+    store(PASSWD, &join(lines), 0o644)
+}
+
+// ── Who sits at the desktop ──────────────────────────────────────────────────
+
+static mut SESSION: Option<Account> = None;
+
+/// Who is logged in on the desktop.
+pub fn session() -> Option<&'static Account> { unsafe { (*(&raw const SESSION)).as_ref() } }
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn set_session(who: Option<Account>) { unsafe { SESSION = who; } }
+
+/// Whether the running program may have windows and see the clipboard: only what the
+/// person at the desktop runs.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn at_desktop() -> bool { session().is_some_and(|s| s.user == ids::effective().0) }
+
+// ── The system call ──────────────────────────────────────────────────────────
+
+/// Make the running process one of `who`, with their home and environment.
+fn become_user(who: &Account) {
+    let task = unsafe { &mut (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX] };
+    task.ids = who.ids();
+    let term = env::get(b"TERM").map(Vec::from);
+    task.env = env::defaults(who);
+    if let Some(term) = term { env::set(b"TERM", &term); }
+    let home = if rootfs::is_dir(&who.home) && who.home.len() < task.cwd.len() { &who.home[..] } else { "/" };
+    task.cwd[..home.len()].copy_from_slice(home.as_bytes());
+    task.cwd_len = home.len();
+}
+
+/// The call of native programs. `text` has what it needs, with zeros between.
+/// 0: log in, with name and password. Works for the computer's owner, who runs `login`.
+/// 1: become NAME, with their password unless the computer's owner asks.
+/// 2: change the password of NAME from OLD to NEW. The owner may leave out OLD.
+/// 3: add NAME, with their full name and a password. 4: remove NAME.
+/// 5: whether people have to log in. 6: whether NAME has a password.
+/// 7: remove the owner's password. 8: change the full name of NAME.
+pub fn call(what: u64, text: &str) -> i64 {
+    let mut parts = text.split('\0');
+    let mut next = || parts.next().unwrap_or("");
+    let (name, second, third) = (next(), next(), next());
+    let owner = ids::is_owner();
+    let done = |r: Result<(), i64>| r.err().unwrap_or(0);
+    match what {
+        0 | 1 => {
+            let who = if what == 1 && owner { find(name).ok_or(ENOENT) } else { check(name, second) };
+            match who { Ok(who) => { become_user(&who); 0 } Err(e) => e }
+        }
+        2 => {
+            let own = find(name).is_some_and(|a| a.user == ids::effective().0);
+            if !owner && !own { return EPERM; }
+            if (!owner || !second.is_empty()) && let Err(e) = check(name, second) { return e; }
+            done(set_password(name, third))
+        }
+        8 if !owner && find(name).is_none_or(|a| a.user != ids::effective().0) => EPERM,
+        8 => done(set_full_name(name, second)),
+        5 => needed() as i64,
+        6 => has_password(name) as i64,
+        3 | 4 | 7 if !owner => EPERM,
+        3 => done(add(name, second, third).map(|_| ())),
+        4 => done(remove(name)),
+        7 => done(remove_password()),
+        _ => EINVAL,
+    }
+}

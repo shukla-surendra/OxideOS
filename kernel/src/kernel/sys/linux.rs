@@ -330,7 +330,7 @@ unsafe fn pipe(fds: u64, flags: u64) -> i64 {
     if let Err(e) = unsafe { get::<[i32; 2]>(fds) } { return e; }
     let r = unsafe { handle_syscall(22, fds, fds + 4, 0, 0, 0).value };
     if r < 0 { return if r == -6 { kobj::ENFILE } else { r }; }
-    for fd in unsafe { *(fds as *const [i32; 2]) } {
+    for fd in unsafe { (fds as *const [i32; 2]).read_unaligned() } {
         set_cloexec(fd as i32, flags & CLOEXEC != 0);
         if let Ok(e) = entry(fd) { unsafe { crate::kernel::pipe::set_nonblock(e.raw_fd, flags & NONBLOCK != 0); } }
     }
@@ -497,6 +497,7 @@ unsafe fn kill(pid: i32, signum: u64) -> i64 {
     if signum > 64 { return EINVAL; }
     let signum = signum as u8;
     let number = |n: i32| scheduler::Pid::try_from(n).unwrap_or(0);
+    if pid > 0 && container::sees(number(pid)) && !scheduler::may_signal_pid(number(pid)) { return EPERM; }
     let found = unsafe { match pid {
         // everybody
         -1 if container::current().is_some() => return container::signal_others(signum),
@@ -504,8 +505,12 @@ unsafe fn kill(pid: i32, signum: u64) -> i64 {
         0 if !container::sees_group(scheduler::current_ids().1) => return EPERM,
         1.. if !container::sees(number(pid)) => return ESRCH,
         ..0 if !container::sees_group(number(pid.wrapping_neg())) => return ESRCH,
-        0 => scheduler::signal_group(scheduler::current_ids().1, signum),
-        ..0 => scheduler::signal_group(number(pid.wrapping_neg()), signum),
+        ..=0 => {
+            let group = if pid == 0 { scheduler::current_ids().1 } else { number(pid.wrapping_neg()) };
+            let r = scheduler::signal_group_if_allowed(group, signum);
+            super::syscall::stop_if_killed();
+            return r;
+        }
         _ if signum == 0 => scheduler::find_live(number(pid)).is_some(),
         _ => scheduler::send_signal(number(pid), signum),
     } };

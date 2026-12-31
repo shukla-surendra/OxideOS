@@ -124,15 +124,15 @@ const OPENERS: [(&[&str], &str, &str, &str); 3] = [
 /// As a viewer Firefox has settings of its own. Two of them must not share the user's
 /// bookmarks and history at a time, and one may be open already. Not in /.mozilla: where
 /// that exists, Firefox looks there for the user's, too.
-const VIEWER: &str = "--no-remote --profile /.config/viewer";
-const VIEWER_SETTINGS: (&str, &str) = ("/.config/viewer", r#"user_pref("browser.aboutwelcome.enabled", false);
+const VIEWER: &str = "/.config/viewer";
+const VIEWER_SETTINGS: &str = r#"user_pref("browser.aboutwelcome.enabled", false);
 user_pref("browser.startup.homepage_override.mstone", "ignore");
 user_pref("browser.startup.page", 0);
 user_pref("browser.sessionstore.resume_from_crash", false);
 user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("datareporting.policy.dataSubmissionEnabled", false);
 user_pref("termsofuse.bypassNotification", true);
-"#);
+"#;
 
 /// The program for a file, and the command for the shell. None: it may be text. The error
 /// says what is missing.
@@ -142,13 +142,16 @@ pub fn opener(path: &str) -> Option<Result<(&'static str, String), &'static str>
     let Some((name, command)) = installed().iter().flatten().find(|a| a.id.contains(id)).and_then(|a| Some((a.name, a.command?))) else {
         return Some(Err(missing));
     };
-    if *options == VIEWER {
-        let (dir, text) = VIEWER_SETTINGS;
+    let own = fileops::own();
+    let mut options = String::from(*options);
+    if options == VIEWER {
+        let dir = &format!("{own}{VIEWER}");
+        options = format!("--no-remote --profile {dir}");
         let file = format!("{dir}/user.js");
         if rootfs::stat(&file).is_none() {
-            let _ = rootfs::mkdir("/.config");
+            let _ = rootfs::mkdir(&format!("{own}/.config"));
             let _ = rootfs::mkdir(dir);
-            let _ = fileops::write(&file, text.as_bytes());
+            let _ = fileops::write(&file, VIEWER_SETTINGS.as_bytes());
         }
     }
     Some(Ok((name, format!("{command} {options} '{}'", path.replace('\'', "'\\''")))))

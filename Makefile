@@ -336,6 +336,8 @@ test-x86:
 	$(dir $(MKE2FS))e2fsck -p smoke-root.img || [ $$? -le 1 ]
 	$(dir $(MKE2FS))e2fsck -fn smoke-root.img
 	python3 tools/test-journal.py oxide_os-x86_64-headless.iso
+	python3 tools/test-accounts.py oxide_os-x86_64-headless.iso --log smoke-accounts.log
+	python3 tools/test-calls.py oxide_os-x86_64-headless.iso
 	rm -f smoke-root.img
 
 # Runs test programs on several emulated processors and, on an Apple Silicon Mac, on the

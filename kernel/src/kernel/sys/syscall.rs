@@ -76,7 +76,7 @@ impl SyscallRuntime for KernelRuntime {
             let mut byte = [0];
             return if crate::kernel::pty::read(n, false, &mut byte) == 1 { byte[0] as i64 } else { -6 };
         }
-        match crate::kernel::stdin::pop() {
+        match crate::kernel::stdin::take() {
             Some(ch) => ch as i64,
             None     => -6, // EAGAIN
         }
@@ -300,6 +300,7 @@ impl SyscallRuntime for KernelRuntime {
             let tasks = &raw const (*(&raw const sched::SCHED)).tasks;
             if pid.is_some_and(|p| (*tasks)[(*tasks)[slot].leader].pid as u64 != p) { return -3; }
             if !crate::kernel::proc::container::sees(tid as sched::Pid) { return -3; }
+            if !sched::may_signal(slot) { return -1; } // EPERM
             if signum == 0 { return 0; } // only asks whether it is there
             let sent = sched::send_signal_to_thread(tid as crate::kernel::scheduler::Pid, signum as u8);
             stop_if_killed();
@@ -441,6 +442,7 @@ impl SyscallRuntime for KernelRuntime {
     }
 
     fn kill_pid_sig(&mut self, pid: u64, signum: u8) -> i64 {
+        if !crate::kernel::scheduler::may_signal_pid(pid as crate::kernel::scheduler::Pid) { return -1; } // EPERM
         let ok = unsafe { crate::kernel::scheduler::send_signal(pid as crate::kernel::scheduler::Pid, signum) };
         unsafe { stop_if_killed(); }
         if ok { 0 } else { -3 }
@@ -711,6 +713,7 @@ impl SyscallRuntime for KernelRuntime {
             Err(_) => return -22, // EINVAL
         };
         let path_str = &match crate::kernel::vfs::locate(path_str, true) { Ok(p) => p, Err(e) => return e };
+        if let Err(e) = permissions::may(path_str, permissions::R) { return e; }
         crate::kernel::vfs::vfs_readdir(path_str, buf)
     }
 
@@ -754,11 +757,14 @@ impl SyscallRuntime for KernelRuntime {
         };
         let path_str = &match crate::kernel::vfs::locate(path_str, true) { Ok(p) => p, Err(e) => return e };
         unsafe {
-            let out = buf_ptr as *mut crate::kernel::vfs::LinuxStat;
+            // Written at the end, as the program's address can be a crooked one.
+            let mut stat = crate::kernel::vfs::LinuxStat::zeroed();
+            let out = &raw mut stat;
             let r = crate::kernel::vfs::vfs_stat_linux(path_str, out);
             if r == 0 && crate::kernel::kobj::is_bound(path_str.as_bytes()) {
                 (*out).st_mode = crate::kernel::kobj::S_IFSOCK | (*out).st_mode & 0o7777;
             }
+            if r == 0 { (buf_ptr as *mut crate::kernel::vfs::LinuxStat).write_unaligned(stat); }
             r
         }
     }
@@ -816,7 +822,7 @@ impl SyscallRuntime for KernelRuntime {
             let len  = unsafe { core::ptr::read_unaligned((iov_entry + 8) as *const u64) };
             if len == 0 { continue; }
             if !usable(base, len) { return if total > 0 { total } else { EFAULT }; }
-            let buf = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, len as usize) };
+            let buf = unsafe { super::syscall_core::user_bytes_mut(base, len as usize) };
             // Wait only before the first byte: a wait restarts the whole call.
             let r = if total == 0 { self.fs_read(fd, buf) } else { self.read_now(fd, buf) };
             if r < 0 { return if total > 0 { total } else { r }; }
@@ -836,7 +842,7 @@ impl SyscallRuntime for KernelRuntime {
             let len  = unsafe { core::ptr::read_unaligned((iov_entry + 8) as *const u64) };
             if len == 0 { continue; }
             if !usable(base, len) { return if total > 0 { total } else { EFAULT }; }
-            let buf = unsafe { core::slice::from_raw_parts(base as *const u8, len as usize) };
+            let buf = unsafe { super::syscall_core::user_bytes(base, len as usize) };
             // Like write(2): stdout/stderr go to the console unless redirected.
             // Wait only before the first byte: a wait restarts the whole call.
             let mut r = if total == 0 { self.fs_write_file(fd, buf) } else { self.write_now(fd, buf) };
@@ -981,7 +987,7 @@ impl SyscallRuntime for KernelRuntime {
         if saved < 0 { return saved; }
         let r = self.lseek_impl(fd, offset, 0); // SEEK_SET
         if r < 0 { return r; }
-        let buf = unsafe { core::slice::from_raw_parts_mut(buf_ptr as *mut u8, count as usize) };
+        let buf = unsafe { super::syscall_core::user_bytes_mut(buf_ptr, count as usize) };
         let n = self.fs_read(fd, buf);
         let _ = self.lseek_impl(fd, saved, 0); // restore
         n
@@ -992,7 +998,7 @@ impl SyscallRuntime for KernelRuntime {
         if saved < 0 { return saved; }
         let r = self.lseek_impl(fd, offset, 0);
         if r < 0 { return r; }
-        let buf = unsafe { core::slice::from_raw_parts(buf_ptr as *const u8, count as usize) };
+        let buf = unsafe { super::syscall_core::user_bytes(buf_ptr, count as usize) };
         let n = self.fs_write_file(fd, buf);
         let _ = self.lseek_impl(fd, saved, 0);
         n
@@ -1012,10 +1018,9 @@ impl SyscallRuntime for KernelRuntime {
                 None    => return -9,
                 Some(e) => e,
             };
-            let out = buf_ptr as *mut LinuxStat;
-            *out = LinuxStat::zeroed();
-
-            match entry.backend {
+            let mut stat = LinuxStat::zeroed();
+            let out = &raw mut stat;
+            let r = match entry.backend {
                 FdBackend::DevNull | FdBackend::DevZero | FdBackend::DevRandom | FdBackend::DevTty => {
                     *out = LinuxStat::fill_chardev(fd as u64 + 1);
                     0
@@ -1063,7 +1068,9 @@ impl SyscallRuntime for KernelRuntime {
                     (*out).st_mode = mode;
                     0
                 }
-            }
+            };
+            if r == 0 { (buf_ptr as *mut LinuxStat).write_unaligned(stat); }
+            r
         }
     }
 
@@ -1080,7 +1087,7 @@ impl SyscallRuntime for KernelRuntime {
 
         let n = nfds as usize;
         if n == 0 { return 0; }
-        if n > 64 || fds_ptr < 0x1000 { return -22; } // EINVAL
+        if n > 64 || fds_ptr < 0x1000 || fds_ptr % align_of::<PollFd>() as u64 != 0 { return -22; } // EINVAL
         if !usable(fds_ptr, nfds * size_of::<PollFd>() as u64) { return EFAULT; }
 
         let fds = unsafe {
@@ -1177,9 +1184,9 @@ impl SyscallRuntime for KernelRuntime {
             return -22;
         } else {
             unsafe {
-                let tv_sec  = *(timeout_ptr as *const i64);
-                let tv_usec = *((timeout_ptr + 8) as *const i64);
-                tv_sec * 1000 + tv_usec / 1000
+                if !usable(timeout_ptr, 16) { return EFAULT; }
+                let [secs, micros] = core::ptr::read_unaligned(timeout_ptr as *const [i64; 2]);
+                secs.saturating_mul(1000).saturating_add(micros / 1000).max(0)
             }
         };
 
@@ -1292,8 +1299,7 @@ impl SyscallRuntime for KernelRuntime {
                 FdBackend::RamFS => {
                     if !entry.writable { return -22; }
                     if let Some(fs) = RAMFS.get() {
-                        fs.truncate_by_idx(entry.inode_idx, length as usize);
-                        0
+                        fs.truncate_by_idx(entry.inode_idx, length as usize)
                     } else { -2 }
                 }
                 FdBackend::Ext2 => crate::kernel::ext2::truncate(entry.raw_fd, length),
@@ -1305,7 +1311,7 @@ impl SyscallRuntime for KernelRuntime {
     }
 
     fn getenv_impl(&mut self, key: &[u8], buf: &mut [u8]) -> i64 {
-        match crate::kernel::env::getenv(key) {
+        match crate::kernel::env::get(key) {
             None => -7, // ENOENT
             Some(val) => {
                 let n = val.len().min(buf.len());
@@ -1316,7 +1322,7 @@ impl SyscallRuntime for KernelRuntime {
     }
 
     fn setenv_impl(&mut self, key: &[u8], val: &[u8]) -> i64 {
-        if crate::kernel::env::setenv(key, val) { 0 } else { -1 }
+        if crate::kernel::env::set(key, val) { 0 } else { -1 }
     }
 
     fn shmget_impl(&mut self, key: u32, size: u64, flags: u32) -> i64 {
@@ -1516,6 +1522,7 @@ impl SyscallRuntime for KernelRuntime {
 
     #[cfg(feature = "gui")]
     unsafe fn gui_create_impl(&mut self, pid: u64, title: &[u8], w: u32, h: u32) -> i64 {
+        if !crate::kernel::accounts::at_desktop() { return -1; } // EPERM
         unsafe { crate::kernel::gui_proc::create_window(pid as u32, title, w, h) }
     }
 
@@ -1575,13 +1582,16 @@ impl SyscallRuntime for KernelRuntime {
 
     #[cfg(feature = "gui")]
     fn clipboard_set_impl(&mut self, data: &[u8]) -> i64 {
+        if !crate::kernel::accounts::at_desktop() { return -1; } // EPERM
         crate::gui::clipboard::set(data);
         0
     }
 
+    fn account_impl(&mut self, what: u64, text: &str) -> i64 { crate::kernel::accounts::call(what, text) }
+
     #[cfg(feature = "gui")]
     fn clipboard_get_impl(&mut self, out: &mut [u8]) -> i64 {
-        crate::gui::clipboard::read_into(out) as i64
+        if crate::kernel::accounts::at_desktop() { crate::gui::clipboard::read_into(out) as i64 } else { -1 }
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -1616,7 +1626,7 @@ impl SyscallRuntime for KernelRuntime {
 /// Read first two u64 words from an fd_set pointer (covers fds 0-127).
 fn read_from_fdset(ptr: u64, n: usize) -> [u64; 2] {
     if ptr == 0 || ptr < 0x1000 || n == 0 { return [0u64; 2]; }
-    unsafe { [*(ptr as *const u64), *((ptr + 8) as *const u64)] }
+    unsafe { core::ptr::read_unaligned(ptr as *const [u64; 2]) }
 }
 
 const EFAULT: i64 = -14;
@@ -1643,7 +1653,7 @@ fn set_fdset_bit(ptr: u64, fd: usize) {
         let word = fd / 64;
         let bit  = fd % 64;
         let p = (ptr as *mut u64).add(word);
-        *p |= 1u64 << bit;
+        p.write_unaligned(p.read_unaligned() | 1 << bit);
     }
 }
 
@@ -1850,7 +1860,7 @@ impl KernelRuntime {
         let image = match Self::load_program(path, &argv, &mut exe) {
             Ok((binary, argv)) => {
                 let argv: alloc::vec::Vec<&[u8]> = argv.iter().map(|a| &a[..]).collect();
-                unsafe { crate::kernel::proc::image::build_native(&binary, &argv) }
+                unsafe { crate::kernel::proc::image::build_native(&binary, &argv, crate::kernel::env::mine()) }
             }
             Err(e) => return e,
         };
@@ -2078,7 +2088,9 @@ pub unsafe fn linux_execve(path: u64, argv: u64, envp: u64) -> i64 {
     };
     // As in `exec_native`: what follows does not return.
     drop(args);
+    let kept = env.iter().flat_map(|e| e.iter().copied().chain([0])).collect();
     drop(env);
+    if image.is_ok() { *crate::kernel::env::mine() = kept; }
     match runtime.exec_image(exe.get(), image, true) {
         -1 => -8,  // ENOEXEC
         -4 => -12, // ENOMEM
@@ -2191,7 +2203,7 @@ pub unsafe fn user_string(ptr: u64) -> Option<&'static [u8]> {
         if unsafe { *(at as *const u8) } == 0 { break; }
         len += 1;
     }
-    Some(unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) })
+    Some(unsafe { super::syscall_core::user_bytes(ptr, len as usize) })
 }
 
 /// The strings of an `argv` or `envp` array. A null array is an empty one.
@@ -2385,7 +2397,7 @@ pub mod user {
 /// Unix time at tick 0, from the RTC on first use. Reading the CMOS for every
 /// call would be slow and would make the clock jump in 1-second steps. Every ten
 /// minutes it is compared, in case the ticks went wrong, as when a machine was paused.
-pub(super) fn realtime_base(ticks_now: u64) -> u64 {
+pub fn realtime_base(ticks_now: u64) -> u64 {
     use core::sync::atomic::{AtomicU64, Ordering};
     static BASE: AtomicU64 = AtomicU64::new(0);
     static CHECKED: AtomicU64 = AtomicU64::new(0);

@@ -29,3 +29,5 @@ pub mod file_view;
 pub mod file_dialog;
 pub mod file_manager;
 pub mod settings;
+pub mod form;
+pub mod login;

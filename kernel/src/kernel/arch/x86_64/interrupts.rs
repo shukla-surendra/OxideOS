@@ -353,7 +353,7 @@ unsafe fn handle_system_call(frame: *mut InterruptFrame) {
     crate::kernel::user_mode::CURRENT_SYSCALL_CTX = Some(frame_to_ctx(&*frame));
 
     // The calls of native programs know nothing of containers.
-    if crate::kernel::proc::container::confined() {
+    if crate::kernel::proc::container::confined((*frame).rax) {
         (*frame).rax = -38i64 as u64; // ENOSYS
         return;
     }

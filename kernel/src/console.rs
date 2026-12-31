@@ -8,13 +8,13 @@
 //!           (`write_console`), so the per-task capture buffers are only
 //!           drained here to keep them from filling up
 //!   Ctrl+C  SIGINT to every task except the shell
-//! The shell is respawned whenever it exits.
+//! The shell is started again whenever it exits. If people have to log in, that is
+//! `login`, which turns into their shell.
 
 use crate::kernel::serial::SERIAL_PORT;
 use crate::kernel::scheduler::{self, Pid, TaskState};
-use crate::kernel::{cpu, keyboard, net, programs, stdin};
+use crate::kernel::{accounts, cpu, keyboard, net, programs, stdin};
 
-const SHELL: &str = "sh";
 const CTRL_C: u8 = 0x03;
 
 pub unsafe fn run() -> ! {
@@ -30,6 +30,8 @@ pub unsafe fn run() -> ! {
         let _ = unsafe { scheduler::spawn(code, "cloud") };
     }
 
+    // Somebody logged out: until when what they started may take to end.
+    let mut leaving: Option<u64> = None;
     loop {
         unsafe { keyboard::poll(); }
 
@@ -49,7 +51,18 @@ pub unsafe fn run() -> ! {
 
         if let Some((pid, _exit_code)) = unsafe { scheduler::tick() } {
             if Some(pid) == shell_pid && !crate::kernel::shutdown::is_ending() {
-                unsafe { SERIAL_PORT.write_str("\n[console] shell exited — restarting\n"); }
+                shell_pid = None;
+                // It could read the next one's password.
+                if accounts::needed() { scheduler::signal_seat(scheduler::SIGHUP); }
+                else { unsafe { SERIAL_PORT.write_str("\n[console] shell exited — restarting\n"); } }
+                leaving = Some(unsafe { crate::kernel::timer::get_ticks() } + 100);
+            }
+        }
+        if let Some(until) = leaving {
+            let late = unsafe { crate::kernel::timer::get_ticks() } >= until;
+            if !accounts::needed() || !scheduler::signal_seat(if late { 9 } else { 0 }) {
+                leaving = None;
+                stdin::clear();
                 shell_pid = unsafe { spawn_shell() };
             }
         }
@@ -64,8 +77,9 @@ pub unsafe fn run() -> ! {
 }
 
 unsafe fn spawn_shell() -> Option<Pid> {
-    let result = match programs::find(SHELL) {
-        Some(code) => unsafe { scheduler::spawn(code, SHELL) },
+    let name = if accounts::needed() { "login" } else { "sh" };
+    let result = match programs::find(name) {
+        Some(code) => unsafe { scheduler::spawn_at_console(code, name) },
         None       => Err("not embedded in this build"),
     };
     match result {

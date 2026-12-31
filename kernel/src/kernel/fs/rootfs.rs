@@ -10,6 +10,8 @@
 extern crate alloc;
 use alloc::{string::String, vec, vec::Vec};
 
+use super::permissions;
+use crate::kernel::proc::ids;
 use crate::kernel::{ata, ext2, mbr, fs::ramfs::{RAMFS, NodeKind}};
 use crate::kernel::serial::SERIAL_PORT;
 use crate::kernel::fs::{EIO, ENOENT, O_CREAT, O_TRUNC, O_WRONLY};
@@ -95,10 +97,27 @@ fn plain(path: &str) -> String {
     abs
 }
 
-/// Where `path` leads; if that fails, itself, which then won't be found.
-fn target(path: &str) -> String { follow(path, true).unwrap_or_else(|_| path.into()) }
+/// Where `path` leads, if the user for whom the desktop asks may go there.
+fn target(path: &str) -> Result<String, i64> { place(path, true) }
 /// The same, but a link at the end is meant itself.
-fn itself(path: &str) -> String { follow(path, false).unwrap_or_else(|_| path.into()) }
+fn itself(path: &str) -> Result<String, i64> { place(path, false) }
+fn place(path: &str, last: bool) -> Result<String, i64> { walk(path, last, &|p| p.into(), checked().then_some(0)) }
+
+/// The desktop does this for a user who may not do everything. The kernel's own use of
+/// files is not checked, nor that of programs here: `vfs` does it.
+fn checked() -> bool { ids::acting() && !ids::is_owner() }
+
+fn may(path: &str, want: u32) -> Result<(), i64> { if checked() { permissions::may(path, want) } else { Ok(()) } }
+
+/// Do `make`, which writes to `path` and may bring it into being.
+fn making(path: &str, make: impl FnOnce() -> Result<(), i64>) -> Result<(), i64> {
+    if !checked() { return make(); }
+    let new = permissions::owner(path).is_none();
+    if new { permissions::may_make(path)? } else { permissions::may(path, permissions::W)? }
+    make()?;
+    if new { permissions::take(path); }
+    Ok(())
+}
 
 /// Find an ext2 root and mount it: a whole disk (the secondary slave first,
 /// where the Makefile attaches it), else a Linux partition on the first disk. The
@@ -149,14 +168,15 @@ fn populate() {
 }
 
 pub fn is_dir(path: &str) -> bool {
-    let path = &target(path)[..];
+    let Ok(path) = &target(path) else { return false };
     if use_ext2(path) { return unsafe { ext2::is_dir(path.as_bytes()) }; }
     unsafe { RAMFS.get() }.is_some_and(|fs| fs.is_dir(path))
 }
 
 /// List a directory as `(name, is_dir)`, or `None` if it isn't one.
 pub fn list(path: &str) -> Option<Vec<(String, bool)>> {
-    let path = &target(path)[..];
+    let path = &target(path).ok()?[..];
+    may(path, permissions::R).ok()?;
     if !use_ext2(path) {
         let entries = unsafe { RAMFS.get() }?.list_dir(path)?;
         return Some(entries.into_iter().map(|(n, k)| (n, k == NodeKind::Directory)).collect());
@@ -176,7 +196,8 @@ pub fn list(path: &str) -> Option<Vec<(String, bool)>> {
 
 /// Read a whole file.
 pub fn read(path: &str) -> Option<Vec<u8>> {
-    let path = &target(path)[..];
+    let path = &target(path).ok()?[..];
+    may(path, permissions::R).ok()?;
     if !use_ext2(path) {
         return unsafe { RAMFS.get() }?.read_file(path).map(|d| d.to_vec());
     }
@@ -196,7 +217,11 @@ pub fn read(path: &str) -> Option<Vec<u8>> {
 
 /// Create or replace a file.
 pub fn write(path: &str, data: &[u8]) -> Result<(), i64> {
-    let path = &target(path)[..];
+    let path = &target(path)?[..];
+    making(path, || write_at(path, data))
+}
+
+fn write_at(path: &str, data: &[u8]) -> Result<(), i64> {
     if !use_ext2(path) {
         return unsafe { RAMFS.get() }.ok_or(ENOENT)?.write_file(path, data);
     }
@@ -209,7 +234,11 @@ pub fn write(path: &str, data: &[u8]) -> Result<(), i64> {
 
 /// Create an empty file if there is none; an existing one keeps its contents.
 pub fn touch(path: &str) -> Result<(), i64> {
-    let path = &target(path)[..];
+    let path = &target(path)?[..];
+    making(path, || touch_at(path))
+}
+
+fn touch_at(path: &str) -> Result<(), i64> {
     if !use_ext2(path) {
         let fs = unsafe { RAMFS.get() }.ok_or(ENOENT)?;
         return if fs.exists(path) { Ok(()) } else { fs.create_file(path).map(|_| ()) };
@@ -221,7 +250,11 @@ pub fn touch(path: &str) -> Result<(), i64> {
 }
 
 pub fn mkdir(path: &str) -> Result<(), i64> {
-    let path = &itself(path)[..];
+    let path = &itself(path)?[..];
+    making(path, || mkdir_at(path))
+}
+
+fn mkdir_at(path: &str) -> Result<(), i64> {
     if !use_ext2(path) {
         return unsafe { RAMFS.get() }.ok_or(ENOENT)?.create_dir(path).map(|_| ());
     }
@@ -230,7 +263,8 @@ pub fn mkdir(path: &str) -> Result<(), i64> {
 
 /// Remove a file.
 pub fn remove(path: &str) -> Result<(), i64> {
-    let path = &itself(path)[..];
+    let path = &itself(path)?[..];
+    if checked() { permissions::may_remove(path)?; }
     if !use_ext2(path) {
         if is_dir(path) { return Err(crate::kernel::fs::EISDIR); }
         unsafe { RAMFS.get() }.ok_or(ENOENT)?.remove_file(path)?;
@@ -242,7 +276,8 @@ pub fn remove(path: &str) -> Result<(), i64> {
 
 /// Remove an empty directory.
 pub fn remove_dir(path: &str) -> Result<(), i64> {
-    let path = &itself(path)[..];
+    let path = &itself(path)?[..];
+    if checked() { permissions::may_remove(path)?; }
     if !use_ext2(path) {
         unsafe { RAMFS.get() }.ok_or(ENOENT)?.remove_dir(path)?;
         return Ok(());
@@ -257,7 +292,7 @@ pub fn remove_dir(path: &str) -> Result<(), i64> {
 
 /// `(is_dir, size, mtime)`. RamFS keeps no times, so its `mtime` is 0.
 pub fn stat(path: &str) -> Option<(bool, u64, u32)> {
-    let path = &target(path)[..];
+    let path = &target(path).ok()?[..];
     if use_ext2(path) {
         let st = unsafe { ext2::stat(path.as_bytes()) }?;
         return Some((st.mode & 0xF000 == 0x4000, st.size as u64, st.mtime));
@@ -270,7 +305,9 @@ pub fn stat(path: &str) -> Option<(bool, u64, u32)> {
 /// Rename within one filesystem. `None` means it can't be done in place (the
 /// paths are on different filesystems, or it is a RamFS directory).
 pub fn rename(from: &str, to: &str) -> Option<Result<(), i64>> {
-    let (from, to) = (&itself(from)[..], &itself(to)[..]);
+    let (from, to) = match (itself(from), itself(to)) { (Ok(f), Ok(t)) => (f, t), (Err(e), _) | (_, Err(e)) => return Some(Err(e)) };
+    let (from, to) = (&from[..], &to[..]);
+    if checked() && let Err(e) = permissions::may_rename(from, to) { return Some(Err(e)); }
     match (use_ext2(from), use_ext2(to)) {
         (true, true) => Some(match unsafe { ext2::rename(from.as_bytes(), to.as_bytes()) } {
             0 => Ok(()),

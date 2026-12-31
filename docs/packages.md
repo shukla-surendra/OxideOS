@@ -38,8 +38,19 @@ without one.
 
 These have been installed and run: `jq`, `tree`, `lua5.4`, `sqlite`, `bash`,
 `busybox`, `firefox-esr` (see [firefox.md](firefox.md)), `openssh-client-default`
-and `dropbear` (see [ssh.md](ssh.md)). Of `nano`, only
-`nano --version`.
+and `dropbear` (see [ssh.md](ssh.md)).
+
+Text editors that were tried, by writing and saving a file or typing in the window:
+
+| Where | Works | Does not |
+|---|---|---|
+| In a terminal | `nano`, `micro`, `neovim` (`nvim`), `helix` (`hx`), `busybox` (`busybox vi`) | `vim`: stops at its start |
+| On the desktop | `mousepad` (small), `geany` (for code) | |
+
+The terminal ones were tried on the serial console, not in the desktop's Terminal, which
+does not know the codes for moving the cursor yet.
+
+With GTK programs `pkg` also installs fonts, icons and what reads pictures.
 
 ## Trust
 

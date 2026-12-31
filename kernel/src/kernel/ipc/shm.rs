@@ -42,12 +42,20 @@ struct ShmSegment {
     pages:     usize,
     refcount:  u32,
     active:    bool,
+    /// Who made it, and may use it: others too if the lowest bits of `mode` say so.
+    user:      u32,
+    mode:      u32,
 }
 
 impl ShmSegment {
     const fn empty() -> Self {
-        Self { key: 0, size: 0, phys_base: 0, pages: 0, refcount: 0, active: false }
+        Self { key: 0, size: 0, phys_base: 0, pages: 0, refcount: 0, active: false, user: 0, mode: 0 }
     }
+}
+
+fn may_use(s: &ShmSegment) -> bool {
+    use crate::kernel::proc::ids;
+    ids::is_owner() || s.user == ids::effective().0 || s.mode & 0o6 == 0o6
 }
 
 static mut SEGTAB: [ShmSegment; MAX_SEGMENTS] = [const { ShmSegment::empty() }; MAX_SEGMENTS];
@@ -73,7 +81,7 @@ impl ShmAttach {
 /// Create or open a shared memory segment.
 ///
 /// Returns the segment id (≥ 0) or a negative error code.
-pub unsafe fn shmget(key: u32, size: u64, _flags: u32) -> i64 {
+pub unsafe fn shmget(key: u32, size: u64, flags: u32) -> i64 {
     if size == 0 || size > MAX_SEG_SIZE { return -22; } // EINVAL
 
     let segtab = &raw mut SEGTAB;
@@ -81,7 +89,7 @@ pub unsafe fn shmget(key: u32, size: u64, _flags: u32) -> i64 {
     // Return existing segment if the key matches.
     for i in 0..MAX_SEGMENTS {
         if (*segtab)[i].active && (*segtab)[i].key == key {
-            return i as i64;
+            return if may_use(&(*segtab)[i]) { i as i64 } else { -13 }; // EACCES
         }
     }
 
@@ -100,6 +108,7 @@ pub unsafe fn shmget(key: u32, size: u64, _flags: u32) -> i64 {
 
     (*segtab)[slot] = ShmSegment {
         key, size: actual, phys_base: phys, pages, refcount: 0, active: true,
+        user: crate::kernel::proc::ids::effective().0, mode: flags & 0o777,
     };
     slot as i64
 }
@@ -117,6 +126,7 @@ pub unsafe fn shmat(
     let id     = shmid as usize;
 
     if id >= MAX_SEGMENTS || !(*segtab)[id].active { return -22; } // EINVAL
+    if !may_use(&(*segtab)[id]) { return -13; } // EACCES
 
     // Already attached?
     for a in attaches.iter() {

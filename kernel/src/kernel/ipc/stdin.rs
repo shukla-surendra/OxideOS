@@ -40,6 +40,13 @@ pub fn pop() -> Option<u8> {
     }
 }
 
+/// The same for the running process, if that belongs to whoever types there.
+pub fn take() -> Option<u8> {
+    use crate::kernel::{proc::ids, scheduler::{CURRENT_PROC_IDX, SCHED}};
+    if !ids::is_owner() && !unsafe { (*(&raw const SCHED)).tasks[CURRENT_PROC_IDX].seat } { return None; }
+    pop()
+}
+
 /// Discard everything typed so far.
 pub fn clear() {
     unsafe { HEAD = TAIL; }

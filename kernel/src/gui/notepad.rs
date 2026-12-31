@@ -527,8 +527,9 @@ impl NotepadApp {
     /// Show the Open or Save As dialog, starting in the open file's folder.
     fn browse(&mut self, mode: Mode) {
         self.bar_mode = BarMode::None;
+        let home = fileops::home();
         let (dir, name) = if self.path.is_empty() {
-            ("/home", "untitled.txt")
+            (&home[..], "untitled.txt")
         } else {
             (fileops::parent(&self.path), fileops::file_name(&self.path))
         };

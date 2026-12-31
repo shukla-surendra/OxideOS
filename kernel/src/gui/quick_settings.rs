@@ -11,12 +11,12 @@ use super::prefs::{self, Key};
 use super::settings::Page;
 use super::theme::{self, BAR_H};
 use super::fonts;
-use crate::kernel::{net, shutdown};
+use crate::kernel::{accounts, net, shutdown};
 
 #[derive(Clone, Copy, PartialEq)]
-enum Part { Network, Toggle(Key), Slider(Key), Settings, Restart, Off }
+enum Part { Network, Toggle(Key), Slider(Key), Person, Lock, LogOut, Settings, Restart, Off }
 
-pub enum Outcome { Redraw, Close, Settings(Page) }
+pub enum Outcome { Redraw, Close, Settings(Page), Lock, LogOut }
 
 pub struct QuickSettings {
     pub open: bool,
@@ -29,7 +29,7 @@ pub struct QuickSettings {
 }
 
 const W: u64 = 348;
-const H: u64 = 296;
+const H: u64 = 360;
 
 impl QuickSettings {
     pub fn new(screen_w: u64) -> Self { Self { open: false, screen_w, hover: None, sure: None, sliding: None } }
@@ -38,16 +38,21 @@ impl QuickSettings {
 
     fn area(&self) -> Rect { Rect::new(self.screen_w - W - 8, BAR_H + 8, W, H) }
 
-    fn parts(&self) -> [(Part, Rect); 8] {
+    fn parts(&self) -> [(Part, Rect); 11] {
         let a = self.area();
         let (x, w) = (a.x + 14, W - 28);
         let third = (w - 16) / 3;
+        // Without a password there is nothing to lock.
+        let small = if accounts::needed() { 40 } else { 0 };
         [
             (Part::Network, Rect::new(x, a.y + 14, w, 56)),
             (Part::Toggle(Key::DockHides), Rect::new(x, a.y + 78, (w - 8) / 2, 52)),
             (Part::Toggle(Key::Clock24), Rect::new(x + (w + 8) / 2, a.y + 78, (w - 8) / 2, 52)),
             (Part::Slider(Key::Volume), Rect::new(x + 34, a.y + 146, w - 84, 26)),
             (Part::Slider(Key::Brightness), Rect::new(x + 34, a.y + 184, w - 84, 26)),
+            (Part::Person, Rect::new(x, a.y + 222, w - 2 * (small + if small > 0 { 8 } else { 0 }), 56)),
+            (Part::Lock, Rect::new(x + w - 2 * small - 8, a.y + 230, small, 40)),
+            (Part::LogOut, Rect::new(x + w - small, a.y + 230, small, 40)),
             (Part::Settings, Rect::new(x, a.y + H - 48, third, 34)),
             (Part::Restart, Rect::new(x + third + 8, a.y + H - 48, third, 34)),
             (Part::Off, Rect::new(x + 2 * (third + 8), a.y + H - 48, third, 34)),
@@ -75,6 +80,9 @@ impl QuickSettings {
         match part {
             Part::Network     => return Outcome::Settings(Page::Network),
             Part::Settings    => return Outcome::Settings(Page::System),
+            Part::Person      => return Outcome::Settings(Page::Accounts),
+            Part::Lock        => return Outcome::Lock,
+            Part::LogOut      => return Outcome::LogOut,
             Part::Toggle(key) => prefs::set(key, !prefs::on(key) as i32),
             Part::Slider(key) => { self.sliding = Some((key, r)); self.slide(key, r, mx); }
             Part::Restart | Part::Off if sure != Some(part) => self.sure = Some(part),
@@ -118,6 +126,17 @@ impl QuickSettings {
                     let label = format!("{}%", v);
                     fonts::draw_string(g, r.x + r.w + 48 - fonts::get_text_width(&label), r.y + 5, &label, theme::DIM);
                 }
+                Part::Person => {
+                    card(false);
+                    let Some(who) = accounts::session() else { continue };
+                    super::login::face(g, r.x + 12, r.y + 12, 32, who);
+                    fonts::draw_string_bold(g, r.x + 56, r.y + 10, &fv::fit_bold(who.title(), r.w.saturating_sub(66)), theme::TEXT);
+                    fonts::draw_string(g, r.x + 56, r.y + 30, if accounts::needed() { &who.name } else { "No password is set" }, theme::DIM);
+                }
+                Part::Lock | Part::LogOut => if r.w > 0 {
+                    fv::button(g, r, "", Look::Plain, hot);
+                    icons::sign(g, r.x + 11, r.y + 11, 18, if part == Part::Lock { Sign::Lock } else { Sign::Leave }, theme::TEXT);
+                },
                 Part::Settings => fv::button(g, r, "Settings", Look::Plain, hot),
                 Part::Restart | Part::Off => {
                     let sure = self.sure == Some(part);

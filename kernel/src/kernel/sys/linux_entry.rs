@@ -73,7 +73,7 @@ unsafe fn dispatch(c: &Call) -> i64 {
                 SyscallResult::ok(text.map_or(-14, |t| container::call(a, t, e)))
             }
             // These know nothing of containers, and can do anything.
-            1400..2000 if container::confined() => SyscallResult::err(-38),
+            n @ 1400..2000 if container::confined(n - 1000) => SyscallResult::err(-38),
             n @ 1400..2000 => handle_syscall(n - 1000, a, b, d, e, f),
             // chdir(path) and mkdir(path, mode); ours take the path's length
             80 | 83 => match super::syscall::user_string(a) {

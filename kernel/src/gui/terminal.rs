@@ -42,6 +42,10 @@ pub const EVENT_SHIFT_RIGHT: u16 = 0x10B;
 // Clipboard shortcuts that don't collide with Ctrl+C (interrupt) — Ctrl+Shift+C/V.
 pub const EVENT_COPY:  u16 = 0x110;
 pub const EVENT_PASTE: u16 = 0x111;
+pub const EVENT_SELECT_ALL: u16 = 0x112;
+
+/// As if this key was pressed, for the window in front.
+pub fn press(event: u16) { with_interrupts_disabled(|| unsafe { queue_event(event) }) }
 
 const SCROLL_AMOUNT: usize = 5;
 
@@ -243,7 +247,7 @@ impl TerminalApp {
             cursor_pos:       0,
             command_history:  Vec::new(),
             history_cursor:   None,
-            cwd:              String::from("/"),
+            cwd:              crate::kernel::accounts::session().map_or("/".into(), |s| s.home.clone()),
             passthrough_mode: false,
             fg_pid:           None,
             passthrough_input: String::new(),
@@ -411,6 +415,7 @@ impl TerminalApp {
                         }
                     }
                     EVENT_COPY  => { self.copy_selection(); }
+                    EVENT_SELECT_ALL => { self.select_all(); changed = true; }
                     // Paste goes to the running program's stdin.
                     EVENT_PASTE => { changed |= self.paste_to_program(); }
                     // Scroll history while program is running
@@ -576,8 +581,11 @@ impl TerminalApp {
             }
         } else {
             // ── Bash-style multi-colour prompt: oxide : path $ ─────────────
-            let short_cwd = if self.cwd == "/" || self.cwd.is_empty() {
+            let who = crate::kernel::accounts::session();
+            let short_cwd = if self.cwd.is_empty() || who.is_some_and(|w| self.cwd == w.home) {
                 "~"
+            } else if self.cwd == "/" {
+                "/"
             } else {
                 self.cwd.trim_end_matches('/')
             };
@@ -585,8 +593,9 @@ impl TerminalApp {
             let mut px = text_x;
 
             // "oxide@os" in green (Ubuntu-style user@host)
-            fonts::mono(graphics, px, prompt_row_y, "oxide@os", C_USER);
-            px += 8 * CHAR_WIDTH;
+            let user = format!("{}@os", who.map_or("oxide", |w| &w.name));
+            fonts::mono(graphics, px, prompt_row_y, &user, C_USER);
+            px += user.len() as u64 * CHAR_WIDTH;
 
             // ":" in dim
             fonts::mono(graphics, px, prompt_row_y, ":", C_DIM);
@@ -600,7 +609,7 @@ impl TerminalApp {
             fonts::mono(graphics, px, prompt_row_y, "$ ", 0xFFFFFFFF);
             px += 2 * CHAR_WIDTH;
 
-            let prompt_cols = 8 + 1 + short_cwd.len() + 2;
+            let prompt_cols = user.len() + 1 + short_cwd.len() + 2;
             let avail_input = max_cols.saturating_sub(prompt_cols);
 
             // Scroll window so cursor stays visible
@@ -681,6 +690,7 @@ impl TerminalApp {
                 true
             }
             EVENT_COPY        => { self.copy_selection(); false }
+            EVENT_SELECT_ALL  => { self.select_all(); true }
             EVENT_PASTE       => self.paste_to_input(),
             // Plain Ctrl+V also pastes in the built-in shell (there is no
             // program here that would want a literal ^V).
@@ -746,7 +756,8 @@ impl TerminalApp {
             // ── Filesystem commands ──────────────────────────────────────────
 
             "cd" => {
-                let target = parts.next().unwrap_or("/");
+                let home = crate::kernel::accounts::session().map_or("/", |s| &s.home[..]);
+                let target = parts.next().unwrap_or(home);
                 let resolved = self.resolve_path(target);
 
                 if resolved == "/" {
@@ -837,7 +848,7 @@ impl TerminalApp {
                         } else {
                             let result = rootfs::read(&path);
                             match result {
-                                None => self.push_line("cat: no such file"),
+                                None => self.push_line("cat: no such file, or not yours to read"),
                                 Some(data) => {
                                     if data.is_empty() {
                                         self.push_line("(empty file)");
@@ -860,7 +871,9 @@ impl TerminalApp {
                     Some(arg) => {
                         let path = self.resolve_path(arg);
                         if Self::is_disk_path(&path) {
-                            if !crate::kernel::ata::is_present() {
+                            if !crate::kernel::proc::ids::is_owner() {
+                                self.push_line("mkdir: only the computer's owner may do that");
+                            } else if !crate::kernel::ata::is_present() {
                                 self.push_line("mkdir: no disk attached");
                             } else {
                                 let r = unsafe { crate::kernel::fat::mkdir(path.as_bytes()) };
@@ -875,7 +888,7 @@ impl TerminalApp {
                                 Ok(())   => self.push_line("directory created"),
                                 Err(-17) => self.push_line("mkdir: already exists"),
                                 Err(-28) => self.push_line("mkdir: disk full"),
-                                Err(_)   => self.push_line("mkdir: failed (bad path?)"),
+                                Err(_)   => self.push_line("mkdir: failed (bad path, or not allowed?)"),
                             }
                         }
                     }
@@ -890,7 +903,7 @@ impl TerminalApp {
                         match rootfs::touch(&path) {
                             Ok(())   => self.push_line("file created"),
                             Err(-28) => self.push_line("touch: disk full"),
-                            Err(_)   => self.push_line("touch: failed (bad path?)"),
+                            Err(_)   => self.push_line("touch: failed (bad path, or not allowed?)"),
                         }
                     }
                 }
@@ -1129,7 +1142,9 @@ impl TerminalApp {
                 match parts.next().and_then(|s| s.parse::<Pid>().ok()) {
                     None      => self.push_line("usage: kill <pid>"),
                     Some(pid) => {
-                        if unsafe { crate::kernel::scheduler::kill(pid) } {
+                        if !crate::kernel::scheduler::may_signal_pid(pid) {
+                            self.push_line("kill: that is somebody else's");
+                        } else if unsafe { crate::kernel::scheduler::kill(pid) } {
                             self.push_line(&format!("killed pid {}", pid));
                         } else {
                             self.push_line(&format!("kill: no such task (pid {})", pid));
@@ -1195,6 +1210,8 @@ impl TerminalApp {
                 use crate::kernel::diskfs;
                 let sub = parts.next().unwrap_or("");
                 match sub {
+                    // The records know no users.
+                    _ if !crate::kernel::proc::ids::is_owner() => self.push_line("record: only the computer's owner may do that"),
                     "list" => {
                         if !disk_store::is_mounted(0) {
                             self.push_line("record: disk store not mounted");
@@ -1619,6 +1636,14 @@ impl TerminalApp {
             if seq != el { out.push('\n'); }
         }
         Some(out)
+    }
+
+    pub fn has_selection(&self) -> bool { self.selection_range().is_some() }
+
+    fn select_all(&mut self) {
+        let Some(last) = self.history.last() else { return };
+        self.sel_anchor = Some((self.trimmed, 0));
+        self.sel_end = Some((self.trimmed + self.history.len() - 1, last.len()));
     }
 
     fn copy_selection(&mut self) {

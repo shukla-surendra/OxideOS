@@ -14,14 +14,14 @@ pub fn is_ending() -> bool { unsafe { (*(&raw const ENDING)).is_some() } }
 /// first containers, then all others. Asking a second time does it at once.
 /// The main loop goes on meanwhile and calls `poll`.
 pub fn request(restart: bool) {
-    use crate::kernel::{programs, proc::container, scheduler, timer};
+    use crate::kernel::{programs, proc::{container, ids}, scheduler, timer};
     unsafe {
         if is_ending() { finish(restart); }
         SERIAL_PORT.write_str("OxideOS: asking programs to end...\n");
         // `oci` knows how each container wants to be asked, and kills those that
         // take over 10 seconds.
         let containers = if container::any() {
-            programs::find("oci").and_then(|code| scheduler::spawn_with(code, "oci", &[b"stop", b"--all"]).ok())
+            programs::find("oci").and_then(|code| ids::as_system(|| scheduler::spawn_with(code, "oci", &[b"stop", b"--all"])).ok())
         } else { None };
         ENDING = Some(Ending { restart, until: timer::get_ticks() + 1500, containers, asked: false });
     }

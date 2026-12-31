@@ -31,9 +31,8 @@ busybox chmod 600 /.ssh/id_ed25519
 
 ## Keep in mind
 
-- **Use a passphrase.** Permissions are stored but not enforced, every program runs as
-  the same user, and the disk is not encrypted: anyone with the disk image, and any
-  program, can read a key file. Better make a key for OxideOS alone than copy yours.
+- **Use a passphrase.** The disk is not encrypted: anyone with the disk image, and any
+  program that you start, can read a key file. Better make a key for OxideOS alone than copy yours.
 - What you type at a question of `ssh` is not shown, not even a `yes`.
 
 ## Logging in to OxideOS
@@ -63,7 +62,7 @@ ssh -p 2222 oxide@127.0.0.1
 ssh -p 2222 oxide@127.0.0.1 'ls / | wc -l'
 ```
 
-The user is always `oxide`. The key and the host key stay on the disk, but `dropbear`
+The user is always `oxide`, the computer's owner; [others](users.md) can't log in this way yet. The key and the host key stay on the disk, but `dropbear`
 has to be started again after each boot.
 
 - The shell is OxideOS's own `sh`: no `;`, `&&` or `if`, and Ctrl+Z does nothing.

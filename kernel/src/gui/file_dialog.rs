@@ -3,7 +3,7 @@
 extern crate alloc;
 use alloc::{format, string::String};
 
-use super::file_view::{self as fv, Answer, DirView, Glyph, Look, Prompt, Rect, TextField, ViewEvent, PLACES};
+use super::file_view::{self as fv, Answer, DirView, Glyph, Look, Prompt, Rect, TextField, ViewEvent};
 use super::fileops;
 use super::graphics::Graphics;
 use super::terminal::{EVENT_ARROW_DOWN, EVENT_ARROW_UP, EVENT_PAGE_DOWN, EVENT_PAGE_UP};
@@ -85,7 +85,7 @@ impl FileDialog {
     fn run(&mut self, cmd: Cmd) -> Outcome {
         match cmd {
             Cmd::Up        => { let p = String::from(fileops::parent(&self.view.path)); self.go(&p); }
-            Cmd::Place(i)  => self.go(PLACES[i].1),
+            Cmd::Place(i)  => self.go(&fv::places()[i].1),
             Cmd::Path(d)   => { let p = fv::path_prefix(&self.view.path, d); self.go(&p); }
             Cmd::NewFolder => {
                 self.prompt = Some((Prompt::name("New folder", "New folder", "Create"), Asking::NewFolder));

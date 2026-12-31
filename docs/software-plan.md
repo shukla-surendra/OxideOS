@@ -13,6 +13,7 @@ Tried on 28 December 2026 in VMware Fusion on ARM. Sizes are downloads, on top o
 | Program | For | Size | Result |
 |---|---|---|---|
 | Mousepad | Text | 2 MB | Opens, takes text |
+| Geany | Code | | Opens, takes text; icons and menus are there (31 December, QEMU, x86-64) |
 | AbiWord | Letters, documents | 7 MB | Opens; pictures on its buttons are missing: try the package `glycin-image-rs` |
 | Galculator | Calculator | 0.1 MB | Opens |
 | foot | Full terminal | 1 MB | Works, also with nano in it |

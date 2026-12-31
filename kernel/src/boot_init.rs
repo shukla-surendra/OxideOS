@@ -66,7 +66,7 @@ pub unsafe fn init_interrupt_system() {
 pub unsafe fn init_memory_and_fs(
     memory_map: &limine::request::MemoryMapRequest,
 ) {
-    use crate::kernel::{fs::{ramfs::RAMFS, rootfs}, procfs, env, ata, disk_store, diskfs, mbr, fat, net};
+    use crate::kernel::{fs::{ramfs::RAMFS, rootfs}, procfs, ata, disk_store, diskfs, mbr, fat, net};
 
     paging_allocator::init_paging_heap(memory_map);
     SERIAL_PORT.write_str("✓ Paging allocator initialized\n");
@@ -76,9 +76,6 @@ pub unsafe fn init_memory_and_fs(
 
     procfs::populate();
     SERIAL_PORT.write_str("✓ procfs initialized\n");
-
-    env::init_defaults();
-    SERIAL_PORT.write_str("✓ Environment initialized\n");
 
     crate::kernel::arch::x86_64::acpi::init();
     crate::kernel::arch::x86_64::apic::ensure_timer();

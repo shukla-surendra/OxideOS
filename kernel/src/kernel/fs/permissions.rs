@@ -39,6 +39,9 @@ fn check(path: &str, want: u32, real: bool) -> Result<(), i64> {
     }
 }
 
+/// The user that something belongs to.
+pub fn owner(path: &str) -> Option<u32> { stat(path).map(|st| st.st_uid) }
+
 /// May the process use the file or directory in this way?
 pub fn may(path: &str, want: u32) -> Result<(), i64> {
     if ids::is_owner() { Ok(()) } else { check(path, want, false) }

@@ -112,7 +112,7 @@ fn extended_key(code: u8) -> Option<u8> {
 /// Keys the desktop keeps for itself.
 #[derive(Clone, Copy, PartialEq)]
 #[allow(dead_code)] // the headless build has no desktop
-pub enum DesktopKey { None, Launcher, NextWindow }
+pub enum DesktopKey { None, Launcher, NextWindow, Lock, Copy, Paste }
 
 static mut DESKTOP_KEY: DesktopKey = DesktopKey::None;
 /// The Logo key is down, and no other was pressed since.
@@ -131,6 +131,13 @@ unsafe fn desktop_key(scancode: u8) -> bool {
         match scancode {
             0x5B | 0x5C if extended => LOGO_ALONE = true,
             0xDB | 0xDC if extended => if core::mem::replace(&mut *core::ptr::addr_of_mut!(LOGO_ALONE), false) { DESKTOP_KEY = DesktopKey::Launcher; },
+            0x26 if RAW_PREFIX == 0 && LOGO_ALONE => { LOGO_ALONE = false; DESKTOP_KEY = DesktopKey::Lock; return true; } // L
+            // Command + C and V, as on a Mac.
+            0x2E | 0x2F if RAW_PREFIX == 0 && (*core::ptr::addr_of!(MODS)).logo => {
+                LOGO_ALONE = false;
+                DESKTOP_KEY = if scancode == 0x2E { DesktopKey::Copy } else { DesktopKey::Paste };
+                return true;
+            }
             0x0F if RAW_PREFIX == 0 && is_alt_pressed() => { DESKTOP_KEY = DesktopKey::NextWindow; return true; }
             _ => LOGO_ALONE = false,
         }

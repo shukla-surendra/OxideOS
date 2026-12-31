@@ -128,6 +128,30 @@ pub static TAIL: &[u8] =
 pub static SORT: &[u8] =
     include_bytes!("../../../../userspace/bin/sort.elf");
 
+/// login — ask for name and password, and start that user's shell.
+pub static LOGIN: &[u8] =
+    include_bytes!("../../../../userspace/bin/login.elf");
+
+/// passwd — change a password.
+pub static PASSWD: &[u8] =
+    include_bytes!("../../../../userspace/bin/passwd.elf");
+
+/// adduser — add a user.
+pub static ADDUSER: &[u8] =
+    include_bytes!("../../../../userspace/bin/adduser.elf");
+
+/// deluser — remove a user.
+pub static DELUSER: &[u8] =
+    include_bytes!("../../../../userspace/bin/deluser.elf");
+
+/// su — become another user.
+pub static SU: &[u8] =
+    include_bytes!("../../../../userspace/bin/su.elf");
+
+/// calltest — every system call with addresses that are not allowed.
+pub static CALLTEST: &[u8] =
+    include_bytes!("../../../../userspace/bin/calltest.elf");
+
 /// sleep — pause for N seconds.
 pub static SLEEP: &[u8] =
     include_bytes!("../../../../userspace/bin/sleep.elf");
@@ -295,6 +319,12 @@ pub fn find(name: &str) -> Option<&'static [u8]> {
         "tail"  => Some(TAIL),
         "sort"  => Some(SORT),
         "sleep" => Some(SLEEP),
+        "login" => Some(LOGIN),
+        "passwd" => Some(PASSWD),
+        "adduser" => Some(ADDUSER),
+        "deluser" => Some(DELUSER),
+        "su" => Some(SU),
+        "calltest" => Some(CALLTEST),
         "kill"  => Some(KILL),
         "touch" => Some(TOUCH),
         "true"    => Some(TRUE),
@@ -342,6 +372,7 @@ pub const NAMES: &[&str] = &[
     "ls", "cat", "ps", "cp", "mkdir", "pwd", "wget", "edit", "nc", "rm", "mv",
     "filemanager",
     "echo", "grep", "wc", "head", "tail", "sort", "sleep", "kill", "touch",
+    "login", "passwd", "adduser", "deluser", "su", "calltest",
     "true", "false", "forktest",
     "hello_c",
     "install",

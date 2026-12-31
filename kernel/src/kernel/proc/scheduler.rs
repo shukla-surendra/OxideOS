@@ -163,6 +163,11 @@ pub struct Task {
     exe_len:        usize,
     /// Its arguments, each ended by a 0.
     pub args:       alloc::vec::Vec<u8>,
+    /// Its environment; see `env`.
+    pub env:        alloc::vec::Vec<u8>,
+    /// Whoever sits at the console or the desktop started it there. It ends when they
+    /// log out, and only such a process gets what is typed on the console.
+    pub seat:       bool,
     /// Cycles of the processor that the process had, and the tick at which it began.
     pub cycles:     u64,
     pub began:      u64,
@@ -235,6 +240,8 @@ impl Task {
             exe:        [0u8; CWD_MAX],
             exe_len:    0,
             args:       alloc::vec::Vec::new(),
+            env:        alloc::vec::Vec::new(),
+            seat:       false,
             cycles:     0,
             began:      0,
             pending_signals: 0,
@@ -352,15 +359,28 @@ pub fn task_infos() -> alloc::vec::Vec<TaskInfo> {
 /// and marks the task Ready.  Returns the 1-based PID on success.
 pub unsafe fn spawn(code: &[u8], name: &str) -> Result<Pid, &'static str> { unsafe { spawn_with(code, name, &[]) } }
 
-/// The same with arguments behind the name.
+/// The same for the shell on the console.
+#[cfg_attr(feature = "gui", allow(dead_code))]
+pub unsafe fn spawn_at_console(code: &[u8], name: &str) -> Result<Pid, &'static str> {
+    let pid = unsafe { spawn(code, name)? };
+    if let Some(slot) = find_live(pid) { (*(&raw mut SCHED)).tasks[slot].seat = true; }
+    Ok(pid)
+}
+
+/// The same with arguments behind the name. It runs as the user for whom the desktop
+/// does this, or as the computer's owner.
 pub unsafe fn spawn_with(code: &[u8], name: &str, args: &[&[u8]]) -> Result<Pid, &'static str> {
+    use super::{accounts, env, ids};
+    let who = if ids::acting() { accounts::session().cloned() } else { None };
+    let (seat, who) = (who.is_some(), who.unwrap_or_else(accounts::owner));
+    let env = env::defaults(&who);
     let sched = &raw mut SCHED;
 
     // Find a free slot.
     let slot = free_slot().ok_or("too many programs and threads are running")?;
 
     let argv: alloc::vec::Vec<&[u8]> = core::iter::once(name.as_bytes()).chain(args.iter().copied()).collect();
-    let image = unsafe { super::image::build_native(code, &argv) }.map_err(|e| e.message())?;
+    let image = unsafe { super::image::build_native(code, &argv, &env) }.map_err(|e| e.message())?;
 
     // Initialise the task slot.
     let pid  = (slot + 1) as Pid;
@@ -385,13 +405,16 @@ pub unsafe fn spawn_with(code: &[u8], name: &str, args: &[&[u8]]) -> Result<Pid,
     (*task).heap_end        = 0;
     (*task).fd_table            = FdTable::new();
     (*task).cwd                 = [0u8; CWD_MAX];
-    (*task).cwd[0]              = b'/';
-    (*task).cwd_len             = 1;
+    let home = if crate::kernel::fs::rootfs::is_dir(&who.home) && who.home.len() < CWD_MAX { &who.home[..] } else { "/" };
+    (&mut (*task).cwd)[..home.len()].copy_from_slice(home.as_bytes());
+    (*task).cwd_len             = home.len();
     (*task).umask               = DEFAULT_UMASK;
     (*task).container           = 0;
     (*task).out_of_memory       = false;
     (*task).guest               = false;
-    (*task).ids                 = super::ids::Ids::new(USER, USER);
+    (*task).ids                 = who.ids();
+    (*task).env                 = env;
+    (*task).seat                = seat;
     (*task).set_exe(name.as_bytes());
     (*task).args                = image.args;
     (*task).cycles              = 0;
@@ -570,7 +593,7 @@ unsafe fn look_at(i: usize, now: u64) -> Option<(Pid, i64)> {
         TaskState::WaitingForMsg(queue_id, msg_ptr) => {
             LOOK_AT_ALL = true; // next time too
             let mut msg = crate::kernel::ipc::Message::empty();
-            if crate::kernel::ipc::msgrcv(queue_id, &mut msg) == 0 {
+            if crate::kernel::ipc::take(queue_id, &mut msg) == 0 {
                 // The address is one of that program, and none is running now.
                 let cr3 = (*sched).tasks[(*task).leader].cr3;
                 let taken = paging_allocator::with_page_table(cr3, || {
@@ -852,6 +875,7 @@ pub fn session_of(pid: i32) -> Option<Pid> {
 pub fn new_session() -> i64 {
     let task = unsafe { &mut (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX] };
     if group_exists_for(task.pid) { return -1; } // EPERM
+    task.seat = false;
     task.sid  = task.pid;
     task.pgid = task.pid;
     task.pid as i64
@@ -988,6 +1012,45 @@ pub fn ask_all_to_end() -> bool {
     any
 }
 
+fn each_process(which: impl Fn(&Task) -> bool, signum: u8) -> bool {
+    let mut any = false;
+    for i in slots() {
+        let t = unsafe { &(*(&raw const SCHED)).tasks[i] };
+        if t.leader != i || matches!(t.state, TaskState::Empty | TaskState::Dead(_)) || !which(t) { continue; }
+        any = true;
+        if signum != 0 { unsafe { send_signal(t.pid, signum); } }
+    }
+    any
+}
+
+/// Send a signal to what was started at the console or desktop; 0 only asks whether
+/// there is something.
+pub fn signal_seat(signum: u8) -> bool { each_process(|t| t.seat, signum) }
+
+/// End everything that a user runs, but not containers.
+pub fn end_user(user: u32) { each_process(|t| t.container == 0 && t.ids.user.contains(&user), SIGKILL); }
+
+/// May the running process send signals to the one in this slot? Only to those of the
+/// same user, unless it may do everything.
+pub fn may_signal(slot: usize) -> bool {
+    let (me, them) = (super::ids::current().user, unsafe { (*(&raw const SCHED)).tasks[(*(&raw const SCHED)).tasks[slot].leader].ids.user });
+    super::ids::is_owner() || [them[0], them[2]].iter().any(|u| me[..2].contains(u))
+}
+
+pub fn may_signal_pid(pid: Pid) -> bool { unsafe { find_live(pid) }.is_none_or(may_signal) }
+
+/// Send a signal to those of a group that the running process may send one to.
+pub unsafe fn signal_group_if_allowed(group: Pid, signum: u8) -> i64 {
+    let (mut sent, mut refused) = (false, false);
+    for i in slots() {
+        let t = &(*(&raw const SCHED)).tasks[i];
+        if group == 0 || t.pgid != group || is_extra_thread(i) || find_live(t.pid).is_none() { continue; }
+        if !may_signal(i) { refused = true; continue; }
+        sent |= signum == 0 || send_signal(t.pid, signum);
+    }
+    if sent { 0 } else if refused { -1 } else { -3 } // EPERM, ESRCH
+}
+
 pub fn is_alive(pid: Pid) -> bool { unsafe { find_live(pid) }.is_some() }
 
 /// Whether any process is left.
@@ -1072,6 +1135,8 @@ pub unsafe fn fork_task(
     (*child).exe             = (*sched).tasks[parent_idx].exe;
     (*child).exe_len         = (*sched).tasks[parent_idx].exe_len;
     (*child).args            = (&(*sched).tasks[parent_idx].args).clone();
+    (*child).env             = (&(*sched).tasks[parent_idx].env).clone();
+    (*child).seat            = (*sched).tasks[parent_idx].seat;
     (*child).cycles          = 0;
     (*child).began           = crate::kernel::timer::get_ticks();
     // Children inherit handlers and blocked signals, but not pending ones, alarm and shm.

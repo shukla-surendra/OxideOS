@@ -129,10 +129,13 @@ pub fn current() -> Option<&'static Container> {
     list().get((me().container as usize).checked_sub(1)?)?.as_ref()
 }
 
-/// Whether the running process must not make the calls of native programs: those know
-/// nothing of containers and permissions. So it is in containers, and for all who are
-/// not the machine's owner.
-pub fn confined() -> bool { !me().guest && (me().container != 0 || !super::ids::is_owner()) }
+/// Whether the running process must not make this call of native programs. Those know
+/// nothing of containers, so there it is all of them. Users other than the machine's
+/// owner may use those that check permissions, or need none.
+pub fn confined(number: u64) -> bool {
+    if me().guest { return false; }
+    me().container != 0 || !super::ids::is_owner() && !matches!(number, 0..=408 | 415..=432 | 435..=442)
+}
 
 /// A path as the running process knows it.
 pub fn seen(path: &[u8]) -> Vec<u8> {

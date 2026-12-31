@@ -164,6 +164,7 @@ pub unsafe fn free(cr3: u64, table: MmapTable) {
 /// `mmap` for OxideOS's own programs: new memory, anywhere.
 pub unsafe fn map_anonymous(len: u64) -> i64 {
     if len == 0 { return EINVAL; }
+    if len > LIMIT { return ENOMEM; }
     unsafe { (*current()).mmap.place(len.div_ceil(PAGE), Access::DATA, Backing::Anonymous).map_or(ENOMEM, |a| a as i64) }
 }
 
@@ -178,6 +179,7 @@ pub unsafe fn map(hint: u64, len: u64, prot: u64, flags: u64, fd: i32, offset: u
     let no_replace = flags & MAP_FIXED_NOREPLACE != 0;
     let fixed = no_replace || flags & MAP_FIXED != 0;
     if len == 0 || (fixed && hint % PAGE != 0) { return EINVAL; }
+    if len > LIMIT { return ENOMEM; }
     let pages = len.div_ceil(PAGE);
     let first = offset / PAGE;
 

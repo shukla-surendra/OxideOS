@@ -26,6 +26,8 @@ impl Message {
 struct MessageQueue {
     id: u32,
     in_use: bool,
+    /// Who made it, and may use it.
+    user: u32,
     messages: [Message; MSG_QUEUE_DEPTH],
     head: usize,
     tail: usize,
@@ -36,6 +38,7 @@ impl MessageQueue {
         Self {
             id: 0,
             in_use: false,
+            user: 0,
             messages: [Message::empty(); MSG_QUEUE_DEPTH],
             head: 0,
             tail: 0,
@@ -46,6 +49,11 @@ impl MessageQueue {
     fn is_full(&self) -> bool { (self.tail + 1) % MSG_QUEUE_DEPTH == self.head }
 }
 
+fn may_use(q: &MessageQueue) -> bool {
+    use crate::kernel::proc::ids;
+    ids::is_owner() || q.user == ids::effective().0
+}
+
 static mut QUEUES: [MessageQueue; MAX_QUEUES] = [const { MessageQueue::new() }; MAX_QUEUES];
 
 /// Creates or opens a message queue with the given ID.
@@ -54,13 +62,14 @@ pub unsafe fn msgq_create(id: u32) -> i64 {
     // Check if exists
     for i in 0..MAX_QUEUES {
         if (*queues)[i].in_use && (*queues)[i].id == id {
-            return id as i64; // Already exists, return id
+            return if may_use(&(*queues)[i]) { id as i64 } else { -13 }; // EACCES
         }
     }
     // Find free slot
     for i in 0..MAX_QUEUES {
         if !(*queues)[i].in_use {
             (*queues)[i].in_use = true;
+            (*queues)[i].user = crate::kernel::proc::ids::effective().0;
             (*queues)[i].id = id;
             (*queues)[i].head = 0;
             (*queues)[i].tail = 0;
@@ -75,7 +84,7 @@ pub unsafe fn msgsnd(id: u32, type_id: u32, data: &[u8]) -> i64 {
     if data.len() > MAX_MSG_SIZE { return -22; } // EINVAL
     let queues = &raw mut QUEUES;
     for i in 0..MAX_QUEUES {
-        if (*queues)[i].in_use && (*queues)[i].id == id {
+        if (*queues)[i].in_use && (*queues)[i].id == id && may_use(&(*queues)[i]) {
             let q = &raw mut (*queues)[i];
             if (*q).is_full() { return -6; } // EAGAIN
             
@@ -93,6 +102,12 @@ pub unsafe fn msgsnd(id: u32, type_id: u32, data: &[u8]) -> i64 {
 
 /// Receives a message from the specified queue.
 pub unsafe fn msgrcv(id: u32, msg_out: &mut Message) -> i64 {
+    if unsafe { msgq_len(id) } < 0 { return -2; } // ENOENT
+    unsafe { take(id, msg_out) }
+}
+
+/// The same, for a process that was allowed to and now waits.
+pub unsafe fn take(id: u32, msg_out: &mut Message) -> i64 {
     let queues = &raw mut QUEUES;
     for i in 0..MAX_QUEUES {
         if (*queues)[i].in_use && (*queues)[i].id == id {
@@ -113,7 +128,7 @@ pub unsafe fn msgrcv(id: u32, msg_out: &mut Message) -> i64 {
 pub unsafe fn msgq_destroy(id: u32) -> i64 {
     let queues = &raw mut QUEUES;
     for i in 0..MAX_QUEUES {
-        if (*queues)[i].in_use && (*queues)[i].id == id {
+        if (*queues)[i].in_use && (*queues)[i].id == id && may_use(&(*queues)[i]) {
             (*queues)[i].in_use = false;
             (*queues)[i].head   = 0;
             (*queues)[i].tail   = 0;
@@ -127,7 +142,7 @@ pub unsafe fn msgq_destroy(id: u32) -> i64 {
 pub unsafe fn msgq_len(id: u32) -> i64 {
     let queues = &raw const QUEUES;
     for i in 0..MAX_QUEUES {
-        if (*queues)[i].in_use && (*queues)[i].id == id {
+        if (*queues)[i].in_use && (*queues)[i].id == id && may_use(&(*queues)[i]) {
             let q = &(*queues)[i];
             let len = (q.tail + MSG_QUEUE_DEPTH - q.head) % MSG_QUEUE_DEPTH;
             return len as i64;

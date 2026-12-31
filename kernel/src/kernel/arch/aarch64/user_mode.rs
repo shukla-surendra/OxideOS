@@ -238,7 +238,7 @@ pub unsafe fn on_program_exception(frame: &mut Frame, vector: u64) {
 
 unsafe fn own_call(ctx: TaskContext) -> i64 {
     // These calls know nothing of containers.
-    if container::confined() { return -38; } // ENOSYS
+    if container::confined(ctx.call_number()) { return -38; } // ENOSYS
     unsafe {
         CURRENT_SYSCALL_CTX = Some(ctx);
         let r = handle_syscall(ctx.call_number(), ctx.arg(0), ctx.arg(1), ctx.arg(2), ctx.arg(3), ctx.arg(4));

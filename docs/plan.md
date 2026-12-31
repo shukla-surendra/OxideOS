@@ -12,18 +12,15 @@ says otherwise. Which desktop programs come next is in [software-plan.md](softwa
 
 ### 1. Log in as yourself
 
-Today whoever sits at the machine is user 1000, who may do everything; only SSH asks who
-you are. File permissions are enforced already, so what is missing is the way in:
+Passwords, `login`, the login and lock screens, `su`, `passwd` and `adduser` are there
+([users.md](users.md)). What is left:
 
-- accounts with passwords, kept as slow hashes in `/etc/shadow`
-- `login` on the console, a login screen on the desktop, and locking the screen
-- `su`, `passwd`, `adduser`, and programs with the setuid bit
 - the installer and the first start ask for a name and a password; an AMI stays with SSH keys
-- a look at every system call that takes an address or a path: it must refuse a bad one,
-  because a login is worth as much as the weakest call
+- SSH for others than the owner: `dropbear` lets in only the user that it runs as
+- programs with the setuid bit, for Linux's own `su` and `sudo`
 
-**Done when** Alice logs in with her password, in the console and on the desktop, and
-`cat /home/bob/letter` is refused.
+**Done when** a new computer asks for a name and a password at its first start, and Alice
+can log in with SSH.
 
 ### 2. Stop and continue programs
 
@@ -61,6 +58,9 @@ mouse, and disk work.
 ### Smaller things
 
 - `/proc`: names of mapped files in `maps`, `environ`, and descriptors 0 to 2 of programs in the console
+- remove the built-in Python 3 (the one on the FAT disk, with what builds it) and let it come
+  from packages: `pkg install python3`, tried with a script and with `pip`
+- `timer_create` (vim waits for it) and codes for moving the cursor in the desktop's Terminal
 - System V shared memory and `inotify` for Linux programs
 - letters other than Latin in the desktop's font (Linux programs bring their own)
 - a picture viewer (Firefox shows them until then), and dragging files between windows
@@ -71,6 +71,8 @@ mouse, and disk work.
 
 | What | How it is now |
 |---|---|
+| Log in as yourself | Passwords (SHA-512, `/etc/shadow`), `login`, a login and a lock screen, Settings > Accounts; Alice can't read what is Bob's ([users.md](users.md)) |
+| System calls refuse bad addresses | `calltest` makes every call with addresses that are not the program's; the kernel goes on ([users.md](users.md)) |
 | Files survive a restart | `/` is ext2 with a journal, a cache, symbolic and hard links; tested with thousands of simulated power cuts ([filesystem.md](filesystem.md)) |
 | Honest `ps`, `top` and `htop` | `/proc/PID` with state, arguments, memory, processor time, threads and open files, `/proc/stat`, `/proc/loadavg`. A container sees its own programs only |
 | File permissions | Owner, group and mode count as on Linux ([filesystem.md](filesystem.md#who-may-do-what)) |

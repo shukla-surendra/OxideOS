@@ -4,7 +4,7 @@
 extern crate alloc;
 use alloc::{format, string::String, vec::Vec};
 
-use super::file_view::{self as fv, Answer, DirView, Glyph, Look, Prompt, Rect, TextField, ViewEvent, PLACES};
+use super::file_view::{self as fv, Answer, DirView, Glyph, Look, Prompt, Rect, TextField, ViewEvent};
 use super::fileops::{self, Entry};
 use super::graphics::Graphics;
 use super::theme::TITLE_H;
@@ -59,7 +59,8 @@ pub struct FileManager {
 
 impl FileManager {
     pub fn new(window_id: usize) -> Self {
-        let start = if fileops::is_dir("/home") { "/home" } else { "/" };
+        let home = fileops::home();
+        let start = if fileops::is_dir(&home) { &home[..] } else { "/" };
         Self {
             window_id, view: DirView::new(start, true), back: Vec::new(), forward: Vec::new(),
             search: TextField::default(), searching: false, prompt: None, menu: None, menu_at: (0, 0),
@@ -134,7 +135,7 @@ impl FileManager {
             Cmd::Reload     => { self.message = None; self.details = None; self.view.reload(); }
             Cmd::ToggleView => self.view.toggle_grid(),
             Cmd::Search     => self.searching = true,
-            Cmd::Place(i)   => self.go(PLACES[i].1),
+            Cmd::Place(i)   => self.go(&fv::places()[i].1),
             Cmd::Path(d)    => { let p = fv::path_prefix(&self.view.path, d); self.go(&p); }
             Cmd::Open       => return self.open_selected(),
             Cmd::NewFolder | Cmd::NewFile | Cmd::Paste if !writable =>

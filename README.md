@@ -51,6 +51,7 @@ oci run -d --restart --name web -p 80:80 nginx:alpine
 | **Preemptive multitasking** | Round-robin scheduler, Ring 3, fork/exec/waitpid |
 | **Copy-on-write fork** | Parent/child share refcounted physical frames; private copy made lazily on first write |
 | **Desktop** | Dock, launcher with search, window overview, frosted-glass panels, wallpapers and accent colours, sharp on HiDPI screens |
+| **Accounts** | Passwords, a login and a lock screen, and files that others can't read ([docs](docs/users.md)) |
 | **Desktop apps** | Settings, Files (file manager), Notepad, Terminal, System Monitor, Calculator, Browser, calendar, notifications, quick settings |
 | **Web browser** | A port of [NetSurf](https://www.netsurf-browser.org/): HTML, CSS, pictures and simple JavaScript over HTTPS ([build it](#web-browser-netsurf)) |
 | **Full TCP/IP stack** | RTL8139 / Intel e1000 / AMD PCnet / Amazon ENA NIC (auto-detected) + smoltcp — TCP, UDP, ICMP, DHCP (auto), ARP, DNS |
@@ -638,7 +639,7 @@ See [docs/plan.md](docs/plan.md) for the full feature roadmap. Key upcoming mile
 - [x] Shared memory (`memfd`, shared `mmap`; System V `shm` calls are missing)
 - [x] Package installer
 - [x] Wayland display support for Linux programs (drawn by the processor; no OpenGL)
-- [ ] Accounts and passwords, on the console and on the desktop
+- [x] Accounts and passwords, on the console and on the desktop
 - [ ] SMP (multi-core)
 
 ---

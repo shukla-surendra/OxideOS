@@ -21,6 +21,7 @@ programs! {
     "edit": "edit", "nc": "nc", "rm": "rm", "mv": "mv", "filemanager": "filemanager",
     "echo": "echo", "grep": "grep", "wc": "wc", "head": "head", "tail": "tail", "sort": "sort",
     "sleep": "sleep", "kill": "kill", "touch": "touch", "true": "true", "false": "false", "forktest": "forktest",
+    "login": "login", "passwd": "passwd", "adduser": "adduser", "deluser": "deluser", "su": "su", "calltest": "calltest",
     "pkg": "pkg", "oci": "oci", "wayland": "wayland", "sysmon": "sysmon", "calculator": "calculator",
     "browser": "browser", "textbrowser": "browser",
 }

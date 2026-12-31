@@ -58,7 +58,7 @@ pub fn set_pictures(pictures: Vec<Picture>) {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Sign {
     Logo, Globe, Sun, Power, Windows, Drop, Dock, Clock, Apps, Disk, Chip, Info,
-    Right, Left, Check, Close, Minimize, Maximize, Restore, Keyboard, Picture, Pulse, Speaker, Silent, Search,
+    Right, Left, Check, Close, Minimize, Maximize, Restore, Keyboard, Picture, Pulse, Speaker, Silent, Search, Lock, Leave, People,
 }
 
 /// For a volume in percent.
@@ -192,6 +192,11 @@ fn sign_parts(sign: Sign) -> &'static [Part] {
         Sign::Globe => &[(Ring(48, 48, 40, 40, 8), T), (Ring(48, 48, 19, 40, 7), T), (Box(10, 44, 76, 8, 0), T)],
         Sign::Sun => &[(Oval(48, 48, 19, 19), T), (Line(48, 8, 48, 17, 8), T), (Line(48, 79, 48, 88, 8), T), (Line(8, 48, 17, 48, 8), T),
             (Line(79, 48, 88, 48, 8), T), (Line(20, 20, 26, 26, 8), T), (Line(70, 70, 76, 76, 8), T), (Line(76, 20, 70, 26, 8), T), (Line(26, 70, 20, 76, 8), T)],
+        Sign::Lock => &[(Ring(48, 38, 22, 26, 9), T), (Box(18, 42, 60, 44, 9), T), (Oval(48, 62, 7, 7), HOLE)],
+        // A door, and an arrow out of it.
+        Sign::Leave => &[(Box(10, 12, 44, 72, 9), T), (Box(19, 21, 35, 54, 2), HOLE), (Box(46, 30, 14, 36, 0), HOLE), (Line(36, 48, 84, 48, 9), T),
+            (Line(66, 30, 84, 48, 9), T), (Line(84, 48, 66, 66, 9), T)],
+        Sign::People => &[(Oval(36, 30, 16, 17), T), (Oval(36, 78, 28, 26), T), (Oval(68, 36, 12, 13), T), (Oval(72, 78, 20, 21), T), (Box(0, 82, 96, 14, 0), HOLE)],
         Sign::Power => &[(Arc(48, 52, 36, 9, 0), T), (Line(48, 12, 48, 46, 9), T)],
         Sign::Windows => &[(Box(8, 14, 50, 42, 8), T), (Box(16, 26, 34, 22, 2), HOLE), (Box(32, 36, 60, 50, 11), HOLE), (Box(38, 42, 50, 42, 8), T), (Box(46, 54, 34, 22, 2), HOLE)],
         Sign::Drop => &[(Oval(48, 60, 28, 28), T), (Poly(&[(48, 8), (73, 49), (23, 49)]), T), (Oval(40, 64, 8, 10), HOLE)],

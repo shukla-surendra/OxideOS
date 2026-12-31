@@ -36,11 +36,8 @@ pub unsafe fn build(code: &[u8], args: &[&[u8]], env: &[&[u8]]) -> Result<Image,
 }
 
 /// `build` with the system's environment variables.
-pub unsafe fn build_native(code: &[u8], args: &[&[u8]]) -> Result<Image, LoadError> {
-    let mut buf = [0u8; 1024];
-    let (_, len) = crate::kernel::env::write_env_strings(&mut buf);
-    let env: Vec<&[u8]> = buf[..len].split(|&b| b == 0).filter(|s| !s.is_empty()).collect();
-    unsafe { build(code, args, &env) }
+pub unsafe fn build_native(code: &[u8], args: &[&[u8]], env: &[u8]) -> Result<Image, LoadError> {
+    unsafe { build(code, args, &super::env::list(env)) }
 }
 
 unsafe fn fill(cr3: u64, code: &[u8], args: &[&[u8]], env: &[&[u8]]) -> Result<Image, LoadError> {

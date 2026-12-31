@@ -4,7 +4,7 @@
 extern crate alloc;
 use alloc::{format, string::String, vec::Vec};
 
-use super::file_view::{self as fv, Look, Rect};
+use super::file_view::{self as fv, Answer, Look, Rect};
 use super::graphics::Graphics;
 use super::icons::{self, Sign};
 use super::prefs::{self, Key};
@@ -12,8 +12,9 @@ use super::quick_settings::address;
 use super::terminal::{pop_key_event, EVENT_ARROW_DOWN, EVENT_ARROW_LEFT, EVENT_ARROW_UP, EVENT_PAGE_DOWN, EVENT_PAGE_UP};
 use super::theme::{self, TITLE_H};
 use super::window_manager::WindowManager;
+use super::form::Form;
 use super::{apps, calendar, fileops, fonts, wallpapers};
-use crate::kernel::{ata, ext2, fat, net, programs, scheduler, shutdown, timer};
+use crate::kernel::{accounts, ata, ext2, fat, net, programs, scheduler, shutdown, timer};
 use crate::net_probe::{NetProbe, NetProbePhase, ProbeFailReason};
 use crate::version;
 
@@ -28,11 +29,13 @@ pub enum Page {
     Apps, App(usize),
     Storage, Disks,
     Input, Shortcuts,
+    Accounts,
 }
 
 /// The pages in the side bar.
-const TOP: [(Page, Sign, u32); 9] = [
+const TOP: [(Page, Sign, u32); 10] = [
     (Page::System,     Sign::Info,     0xFF3F7FD6),
+    (Page::Accounts,   Sign::People,   0xFF3A9B5C),
     (Page::Appearance, Sign::Drop,     0xFFC94F7C),
     (Page::Display,    Sign::Sun,      0xFFC98A1E),
     (Page::Sound,      Sign::Speaker,  0xFFB8478F),
@@ -53,7 +56,7 @@ impl Page {
             Page::Connection => "Connection test", Page::Time => "Date & time", Page::Zone => "Time zone",
             Page::Apps => "Apps", Page::App(i) => apps::APPS[i].name,
             Page::Storage => "Storage", Page::Disks => "Disks",
-            Page::Input => "Mouse & keyboard", Page::Shortcuts => "Shortcuts",
+            Page::Accounts => "Accounts", Page::Input => "Mouse & keyboard", Page::Shortcuts => "Shortcuts",
         }
     }
 
@@ -100,11 +103,19 @@ enum Cmd {
     End(scheduler::Pid),
     TestNetwork,
     Restart, Off,
+    Ask(Asking),
+    /// The user with this number.
+    RemoveUser(u32),
+    RemovePassword,
 }
+
+/// What a form is for.
+#[derive(Clone, Copy, PartialEq)]
+enum Asking { Password, FullName, NewUser }
 
 impl Cmd {
     /// These ask for a second click.
-    fn drastic(self) -> bool { matches!(self, Cmd::End(_) | Cmd::Restart | Cmd::Off) }
+    fn drastic(self) -> bool { matches!(self, Cmd::End(_) | Cmd::Restart | Cmd::Off | Cmd::RemoveUser(_) | Cmd::RemovePassword) }
 }
 
 enum Row {
@@ -151,6 +162,7 @@ pub struct Settings {
     probe:     NetProbe,
     /// Used and total bytes of the FAT disk; it takes a moment to find out.
     fat:       Option<(u64, u64)>,
+    form:      Option<(Form, Asking)>,
 }
 
 /// The wallpapers in small.
@@ -201,7 +213,7 @@ fn count(n: usize, what: &str) -> String { format!("{} {}{}", n, what, if n == 1
 impl Settings {
     pub fn new(window_id: usize, page: Page) -> Self {
         let mut s = Self { window_id, page, scroll: 0, longest: 0, zones: Vec::new(), hover: None, sure: None,
-                           sliding: None, probe: NetProbe::new(), fat: None };
+                           sliding: None, probe: NetProbe::new(), fat: None, form: None };
         s.go(page);
         s
     }
@@ -212,6 +224,7 @@ impl Settings {
         self.page = page;
         self.scroll = 0;
         self.hover = None;
+        self.form = None;
         if page == Page::Storage { self.fat = unsafe { fat::usage() }; }
     }
 
@@ -280,6 +293,23 @@ impl Settings {
                 r.push(if r.is_empty() { note("Nothing is running besides the system itself. Terminal, Files, Notepad and Settings are part of it.") }
                        else { note("Ending a program closes its windows, and what wasn't saved in it is lost. The system starts \"wayland\" again by itself: Linux programs need it for their windows.") });
             }
+            Page::Accounts => if let Some(me) = accounts::session() {
+                let button = |label: &str, detail: &str, button, cmd| Row::Button { label: label.into(), detail: detail.into(), button, cmd };
+                let (people, set) = (accounts::people(), accounts::has_password(&me.name));
+                r.push(button(me.title(), if me.is_owner() { "You: the computer's owner, who may change everything" } else { "You" }, "Change", Cmd::Ask(Asking::FullName)));
+                r.push(info("Name to log in with", &me.name));
+                r.push(button("Password", if set { "Asked for when you log in and to unlock the screen" } else { "None: whoever switches the computer on can use it" },
+                              if set { "Change" } else { "Set" }, Cmd::Ask(Asking::Password)));
+                if me.is_owner() {
+                    if set && people.len() == 1 { r.push(button("No password", "Start without asking anybody", "Remove", Cmd::RemovePassword)); }
+                    r.push(Row::Heading("OTHER PEOPLE"));
+                    for p in people.iter().filter(|p| !p.is_owner()) { r.push(button(p.title(), &format!("{}, files in {}", p.name, p.home), "Remove", Cmd::RemoveUser(p.user))); }
+                    if set { r.push(button("Somebody else", "With a password and files of their own", "Add", Cmd::Ask(Asking::NewUser))); }
+                    r.push(note(if set { "Others can't read or change your files, and you can read theirs. When you remove somebody, their files stay in /home." }
+                                else { "Set a password for yourself first. Then you can add other people." }));
+                }
+                kept(&mut r);
+            },
             Page::Power => {
                 r.push(Row::Button { label: String::from("Restart"), detail: String::from("Close everything and start again"), button: "Restart", cmd: Cmd::Restart });
                 r.push(Row::Button { label: String::from("Shut down"), detail: String::from("Close everything and switch off"), button: "Shut down", cmd: Cmd::Off });
@@ -426,10 +456,11 @@ impl Settings {
                 r.push(Row::Heading("DESKTOP"));
                 r.push(Row::Shortcut("Windows / Command", "Show all programs"));
                 r.push(Row::Shortcut("Alt + Tab", "Go to the next window"));
+                r.push(Row::Shortcut("Windows / Command + L", "Lock the screen"));
                 r.push(Row::Shortcut("Escape", "Close a menu or panel"));
                 r.push(Row::Heading("TERMINAL"));
-                r.push(Row::Shortcut("Ctrl + Shift + C", "Copy"));
-                r.push(Row::Shortcut("Ctrl + Shift + V", "Paste"));
+                r.push(Row::Shortcut("Ctrl + Shift + C or Command + C", "Copy what is selected"));
+                r.push(Row::Shortcut("Ctrl + Shift + V or Command + V", "Paste (also with the right mouse button)"));
                 r.push(Row::Shortcut("Page Up / Page Down", "Look through the output"));
                 r.push(Row::Shortcut("Ctrl + C", "Stop the program that is running"));
                 r.push(Row::Heading("NOTEPAD"));
@@ -447,6 +478,12 @@ impl Settings {
         let mut changed = false;
         while focused {
             let Some(ev) = pop_key_event() else { break };
+            if let Some((form, _)) = &mut self.form {
+                let answer = form.key(ev);
+                self.answer(answer);
+                changed = true;
+                continue;
+            }
             match ev {
                 0x1B | 8 | EVENT_ARROW_LEFT => self.back(),
                 EVENT_ARROW_UP   => self.scroll_by(1),
@@ -460,6 +497,52 @@ impl Settings {
         changed
     }
 
+    /// Go on with a form after a key or a click.
+    fn answer(&mut self, answer: Answer) {
+        if answer == Answer::Cancel { self.form = None; }
+        let (Answer::Ok, Some((form, asking)), Some(me)) = (answer, &mut self.form, accounts::session().cloned()) else { return };
+        let last = match asking { Asking::FullName => None, Asking::NewUser => Some(2), Asking::Password => Some(accounts::has_password(&me.name) as usize) };
+        if let Some(p) = last {
+            if form.text(p).is_empty() { form.error = "Enter a password"; return; }
+            if form.text(p) != form.text(p + 1) { form.error = "The two passwords are not the same"; return; }
+        }
+        // The kernel's call for programs checks who may do what.
+        let result = match asking {
+            Asking::FullName => accounts::call(8, &format!("{}\0{}", me.name, form.text(0).trim())),
+            Asking::NewUser => accounts::call(3, &format!("{}\0{}\0{}", form.text(1).trim(), form.text(0).trim(), form.text(2))),
+            Asking::Password if last == Some(1) => accounts::call(2, &format!("{}\0{}\0{}", me.name, form.text(0), form.text(1))),
+            Asking::Password => accounts::call(2, &format!("{}\0\0{}", me.name, form.text(0))),
+        };
+        form.error = match result {
+            0 => { self.form = None; accounts::set_session(accounts::find(&me.name)); return }
+            -11 => "Wait a moment before you try again",
+            -13 => "The password until now is not right",
+            -17 => "There is a user or a folder in /home with that name",
+            -22 if *asking == Asking::NewUser => "The name to log in with needs small letters a to z",
+            -22 => "That is not possible",
+            _ => "The accounts could not be saved",
+        };
+    }
+
+    fn ask(&mut self, asking: Asking) {
+        let Some(me) = accounts::session() else { return };
+        let form = match asking {
+            Asking::Password => {
+                let all = [("Password until now", true), ("New password", true), ("The same again", true)];
+                let set = accounts::has_password(&me.name);
+                Form::new(format!("{} password", if set { "Change your" } else { "Set a" }), &all[!set as usize..], if set { "Change" } else { "Set" })
+            }
+            Asking::FullName => {
+                let mut form = Form::new(String::from("What is your name?"), &[("Name", false)], "Save");
+                form.set(0, me.title());
+                form
+            }
+            Asking::NewUser => Form::new(String::from("Add somebody"),
+                &[("Name", false), ("Name to log in with, like alice", false), ("Password", true), ("The same again", true)], "Add"),
+        };
+        self.form = Some((form, asking));
+    }
+
     fn back(&mut self) { if let Some(p) = self.page.parent() { self.go(p); } }
 
     /// Up for more than 0, as the wheel counts.
@@ -471,6 +554,7 @@ impl Settings {
 
     pub fn mouse_move(&mut self, mx: u64, my: u64, held: bool, wm: &WindowManager) -> bool {
         if !held { self.sliding = None; }
+        if let Some((form, _)) = &mut self.form { return form.mouse_move(mx, my); }
         if let Some((r, key, min, max)) = self.sliding { slide(r, key, min, max, mx); return true; }
         let here = wm.window_at(mx, my) == Some(self.window_id);
         let hover = self.at(mx, my).filter(|_| here).map(|z| z.1);
@@ -478,6 +562,11 @@ impl Settings {
     }
 
     pub fn click(&mut self, mx: u64, my: u64) -> Action {
+        if let Some((form, _)) = &mut self.form {
+            let answer = form.click(mx, my);
+            self.answer(answer);
+            return Action::Redraw;
+        }
         let sure = self.sure.take();
         let Some((r, cmd)) = self.at(mx, my) else { return if sure.is_some() { Action::Redraw } else { Action::None } };
         if cmd.drastic() && sure != Some(cmd) { self.sure = Some(cmd); return Action::Redraw; }
@@ -488,7 +577,10 @@ impl Settings {
             Cmd::Slide(key, min, max) => { self.sliding = Some((r, key, min, max)); slide(r, key, min, max, mx); }
             Cmd::Pin(i)         => prefs::set(Key::Pins, prefs::get(Key::Pins) ^ 1 << i),
             Cmd::Launch(i)      => return Action::Launch(i),
-            Cmd::End(pid)       => { unsafe { scheduler::kill(pid); } }
+            Cmd::End(pid)       => if scheduler::may_signal_pid(pid) { unsafe { scheduler::kill(pid); } },
+            Cmd::Ask(asking)    => self.ask(asking),
+            Cmd::RemoveUser(id) => if let Some(p) = accounts::people().iter().find(|p| p.user == id) { accounts::call(4, &p.name); },
+            Cmd::RemovePassword => { accounts::call(7, ""); }
             Cmd::TestNetwork    => self.probe.start(),
             Cmd::Restart        => { prefs::save(); shutdown::request(true) }
             Cmd::Off            => { prefs::save(); shutdown::request(false) }
@@ -580,6 +672,7 @@ impl Settings {
             let tall = (view.h * view.h / all).max(30);
             g.fill_smooth_rect(area.x + area.w - 9, view.y + (view.h - tall) * self.scroll / self.longest, 5, tall, 2, theme::BUTTON_ON);
         }
+        if let Some((form, _)) = &mut self.form { form.draw(g, area); }
     }
 
     /// Something to click, as far as it is in sight.
