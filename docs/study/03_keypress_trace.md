@@ -173,7 +173,7 @@ Add a new global `static mut LAST_KEY: u8 = 0` in `keyboard.rs` that stores the
 last ASCII character pressed. Then add a terminal command `lastkey` that prints it.
 
 This is the smallest possible change that touches the entire path you just traced.
-Write it yourself — don't ask Claude to generate it.
+Write it yourself.
 
 ---
 

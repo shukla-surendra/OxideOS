@@ -165,7 +165,7 @@ You'll need:
 - `kernel/src/kernel/proc/scheduler.rs` — `task_infos()` already exists
 - `kernel/src/gui/terminal.rs` — find where commands like `ls` are handled
 
-This is fully manual — write it without asking Claude. The hardest part is
+This is fully manual. The hardest part is
 converting the `[u8; 32]` name to a `&str` — figure out how the existing
 `name_str()` method works.
 
