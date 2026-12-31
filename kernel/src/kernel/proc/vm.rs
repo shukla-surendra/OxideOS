@@ -198,7 +198,8 @@ pub unsafe fn map(hint: u64, len: u64, prot: u64, flags: u64, fd: i32, offset: u
             let Some(entry) = usize::try_from(fd).ok().and_then(|fd| *(&(*task).fd_table.entries).get(fd)?) else { return EBADF };
             let write = shared && prot & PROT_WRITE != 0;
             match entry {
-                FdEntry { backend: FdBackend::Object, raw_fd: id, .. } if kobj::is_memory_file(id) => {
+                FdEntry { backend: FdBackend::Object, raw_fd: id, writable, .. } if kobj::is_memory_file(id) => {
+                    if write && !writable { return EACCES; }
                     if write && kobj::seals(id).unwrap_or(0) & kobj::SEAL_WRITE != 0 { return kobj::EPERM; }
                     Backing::Memory { id, page: first, shared }
                 }

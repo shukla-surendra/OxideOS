@@ -458,6 +458,7 @@ impl FdTable {
                 return buf.len() as i64;
             }
             FdBackend::Dir => return EISDIR,
+            FdBackend::Object if !entry.writable && crate::kernel::kobj::is_memory_file(entry.raw_fd) => return EBADF,
             FdBackend::Object => return unsafe { crate::kernel::kobj::write(entry.raw_fd, buf) },
             FdBackend::Internet => return unsafe { crate::kernel::net::socket::sys_send(entry.raw_fd as i64, buf.as_ptr(), buf.len(), 0) },
             FdBackend::RamFS => {}
@@ -527,13 +528,13 @@ impl RamFs {
             kind:       NodeKind::Directory,
             data:       Vec::new(),
             mode:       0o755,
-            uid:        0,
-            gid:        0,
+            uid:        1000,
+            gid:        1000,
         });
 
         // Standard directories
         let _ = fs.create_dir("/etc");
-        let _ = fs.create_dir("/tmp");
+        if let Ok(tmp) = fs.create_dir("/tmp") { fs.inodes[tmp].mode = 0o1777; }
         let _ = fs.create_dir("/home");
         let _ = fs.create_dir("/bin");
         let _ = fs.create_dir("/lib");
@@ -611,8 +612,8 @@ impl RamFs {
             kind:       NodeKind::Directory,
             data:       Vec::new(),
             mode:       0o755,
-            uid:        0,
-            gid:        0,
+            uid:        1000,
+            gid:        1000,
         });
         Ok(idx)
     }
@@ -669,8 +670,8 @@ impl RamFs {
             kind:       NodeKind::File,
             data:       Vec::new(),
             mode:       0o644,
-            uid:        0,
-            gid:        0,
+            uid:        1000,
+            gid:        1000,
         });
         Ok(idx)
     }

@@ -265,12 +265,11 @@ impl Credentials {
 
     pub fn current() -> Self {
         use crate::kernel::scheduler::{CURRENT_PROC_IDX, SCHED};
-        use crate::kernel::syscall_core::SyscallRuntime;
-        let mut runtime = crate::kernel::syscall::KernelRuntime;
+        let (uid, gid) = crate::kernel::proc::ids::effective();
         Self {
             pid: unsafe { (*(&raw const SCHED)).tasks[CURRENT_PROC_IDX].pid as u32 },
-            uid: runtime.getuid_impl() as u32,
-            gid: runtime.getgid_impl() as u32,
+            uid,
+            gid,
         }
     }
 }
@@ -901,13 +900,16 @@ pub fn memory_file(sealable: bool) -> Result<Id, i64> {
 
 /// Files in memory that have a name in `/dev/shm`, where `shm_open` puts them.
 /// The name holds the file, until it is removed.
-static mut SHARED: Vec<(String, Id)> = Vec::new();
+/// Then its mode and owner.
+static mut SHARED: Vec<(String, Id, (u16, u32, u32))> = Vec::new();
 
-fn shared() -> &'static mut Vec<(String, Id)> { unsafe { &mut *(&raw mut SHARED) } }
-fn find_shared(name: &str) -> Option<usize> { shared().iter().position(|(n, _)| n == name) }
+fn shared() -> &'static mut Vec<(String, Id, (u16, u32, u32))> { unsafe { &mut *(&raw mut SHARED) } }
+fn find_shared(name: &str) -> Option<usize> { shared().iter().position(|(n, ..)| n == name) }
 
-pub fn shared_names() -> impl Iterator<Item = &'static str> { shared().iter().map(|(n, _)| n.as_str()) }
+pub fn shared_names() -> impl Iterator<Item = &'static str> { shared().iter().map(|(n, ..)| n.as_str()) }
 pub fn shared_size(name: &str) -> Option<u64> { memory(shared()[find_shared(name)?].1).map(|m| m.size) }
+
+pub fn shared_owner(name: &str) -> Option<&'static mut (u16, u32, u32)> { Some(&mut shared()[find_shared(name)?].2) }
 
 /// Whoever opens it holds it, too. Unlike on Linux, the place where `read` and
 /// `write` go on is the same for all; programs map these files.
@@ -920,7 +922,7 @@ pub fn open_shared(name: &str, flags: u32) -> Result<Id, i64> {
         None if flags & O_CREAT == 0 => return Err(ENOENT),
         None => {
             let id = memory_file(false)?;
-            shared().push((String::from(name), id));
+            shared().push((String::from(name), id, (0o600, crate::kernel::scheduler::USER, crate::kernel::scheduler::USER)));
             id
         }
     };

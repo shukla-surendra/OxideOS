@@ -105,18 +105,32 @@ ext2 filesystem, corrupting it.
   *documented* boot configuration the whole time this code existed. Fixed
   by moving to secondary *slave* instead.
 
+## Who may do what
+
+Owner, group and mode of files count as on Linux, also for directories on the way, the
+sticky bit of `/tmp`, Unix sockets and shared memory. Two users may do everything:
+
+- **User 1000** outside of containers: whoever is at the console or logs in with SSH,
+  and all programs that they start.
+- **User 0** in a container, with the files of that container.
+
+Any of their programs can become another user (`setuid`, `setgroups`) and is then held
+to the permissions. That is what nginx and databases do in containers.
+
+This is about files only: such a program can still send signals to others that it can
+see, and use the network. The rules are in `proc/ids.rs` and `fs/permissions.rs`;
+`disktest` and `tools/test-oci.py` test them.
+
 ## Current limitations
 
 - File locks (`fcntl`, `flock`; `kernel/src/kernel/fs/locks.rs`) cover ext2, RamFS and
   files in memory. On FAT, and for native programs' `fcntl`, asking for one succeeds
   without an effect.
 - A file can have 64 MB on a disk with 1 KB blocks, 4 GB with 4 KB blocks.
-- ext2 has no journal. Writes are ordered so that losing power mid-operation
-  should leak space rather than cross-link files in the common cases, but run
-  `e2fsck` on the image after a crash.
+- An ext2 disk made without a journal can be damaged by a power cut; run `e2fsck` on it
+  then. Those that the Makefile makes have one.
 - An ext2 root is limited to 1024 block groups: 128 GB with 4 KB blocks.
 - No per-process `/proc/PID/*` yet — procfs is system-wide only
   (`/proc/version`, `/proc/meminfo`, etc.).
-- File permissions (uid/gid/mode) are stored but not enforced —
-  `getuid()` always returns a fixed value, so there's no real multi-user
-  access control yet.
+- There is no login and there are no setuid programs (`su`, `sudo`): see
+  [who may do what](#who-may-do-what). The FAT disk has no permissions.

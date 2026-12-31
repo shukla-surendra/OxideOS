@@ -92,13 +92,13 @@ struct BlockGroupDesc {
 #[derive(Clone, Copy)]
 struct Inode {
     mode:        u16,
-    uid:         u16,
+    uid:         u32,
     size_lo:     u32,
     atime:       u32,
     ctime:       u32,
     mtime:       u32,
     dtime:       u32,
-    gid:         u16,
+    gid:         u32,
     links_count: u16,
     blocks_512:  u32,  // number of 512-byte blocks allocated
     flags:       u32,
@@ -108,7 +108,7 @@ struct Inode {
     file_acl:    u32,
     size_hi:     u32,
     faddr:       u32,
-    // osd2 (12 bytes) ignored
+    // osd2 (12 bytes) has the upper halves of uid and gid
 }
 
 impl Inode {
@@ -133,8 +133,8 @@ impl Inode {
     fn is_short_link(&self) -> bool { self.is_link() && self.blocks_512 == 0 }
     /// -1 leaves one as it is.
     fn set_owner(&mut self, uid: u32, gid: u32) {
-        if uid != u32::MAX { self.uid = uid as u16; }
-        if gid != u32::MAX { self.gid = gid as u16; }
+        if uid != u32::MAX { self.uid = uid; }
+        if gid != u32::MAX { self.gid = gid; }
     }
     fn set_times(&mut self, atime: Option<u32>, mtime: Option<u32>) {
         if let Some(t) = atime { self.atime = t; }
@@ -791,13 +791,13 @@ unsafe fn read_inode(state: &Ext2State, ino: u32, out: &mut Inode) -> bool {
     let Some(b) = (unsafe { block(state, blk) }) else { return false };
     {
         out.mode        = get_u16(b, base);
-        out.uid         = get_u16(b, base + 2);
+        out.uid         = get_u16(b, base + 2) as u32 | (get_u16(b, base + 120) as u32) << 16;
         out.size_lo     = get_u32(b, base + 4);
         out.atime       = get_u32(b, base + 8);
         out.ctime       = get_u32(b, base + 12);
         out.mtime       = get_u32(b, base + 16);
         out.dtime       = get_u32(b, base + 20);
-        out.gid         = get_u16(b, base + 24);
+        out.gid         = get_u16(b, base + 24) as u32 | (get_u16(b, base + 122) as u32) << 16;
         out.links_count = get_u16(b, base + 26);
         out.blocks_512  = get_u32(b, base + 28);
         out.flags       = get_u32(b, base + 32);
@@ -817,13 +817,15 @@ unsafe fn write_inode(state: &Ext2State, ino: u32, inode: &Inode) -> bool {
             s[base + off..base + off + bytes.len()].copy_from_slice(bytes);
         };
         put(0,   &inode.mode.to_le_bytes());
-        put(2,   &inode.uid.to_le_bytes());
+        put(2,   &(inode.uid as u16).to_le_bytes());
+        put(120, &((inode.uid >> 16) as u16).to_le_bytes());
         put(4,   &inode.size_lo.to_le_bytes());
         put(8,   &inode.atime.to_le_bytes());
         put(12,  &inode.ctime.to_le_bytes());
         put(16,  &inode.mtime.to_le_bytes());
         put(20,  &inode.dtime.to_le_bytes());
-        put(24,  &inode.gid.to_le_bytes());
+        put(24,  &(inode.gid as u16).to_le_bytes());
+        put(122, &((inode.gid >> 16) as u16).to_le_bytes());
         put(26,  &inode.links_count.to_le_bytes());
         put(28,  &inode.blocks_512.to_le_bytes());
         put(32,  &inode.flags.to_le_bytes());
@@ -1853,8 +1855,8 @@ pub unsafe fn truncate(fd: i32, length: u64) -> i64 {
 pub struct Stat {
     pub ino:    u32,
     pub mode:   u16,
-    pub uid:    u16,
-    pub gid:    u16,
+    pub uid:    u32,
+    pub gid:    u32,
     pub links:  u16,
     pub size:   u32,
     pub blocks: u32, // 512-byte units

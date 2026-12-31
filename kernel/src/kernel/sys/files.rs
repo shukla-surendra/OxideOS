@@ -9,7 +9,7 @@ use super::linux::{bytes, entry, put};
 use super::syscall::{user_string, KernelRuntime};
 use super::syscall_core::SyscallRuntime;
 use crate::kernel::ext2;
-use crate::kernel::fs::{rootfs, EACCES, EEXIST, EINVAL, EISDIR, ENOENT, ENOTDIR, O_CREAT, O_RDWR, O_TRUNC, O_WRONLY};
+use crate::kernel::fs::{permissions::{self, R, W}, rootfs, EACCES, EEXIST, EINVAL, EISDIR, ENOENT, ENOTDIR, O_CREAT, O_RDWR, O_TRUNC, O_WRONLY};
 use crate::kernel::fs::ramfs::{FdBackend, FdEntry};
 use crate::kernel::kobj;
 use crate::kernel::proc::container;
@@ -32,6 +32,7 @@ const O_TMPFILE:   u32 = 0x40_0000;
 
 const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const AT_REMOVEDIR:        u64 = 0x200;
+const AT_EACCESS:          u64 = 0x200;
 const AT_SYMLINK_FOLLOW:   u64 = 0x400;
 const AT_EMPTY_PATH:       u64 = 0x1000;
 
@@ -78,9 +79,9 @@ pub unsafe fn call(c: &Call) -> Option<i64> {
             }, None => stat_at(None, b".", d, true) }
         } else { stat_at(dir(a), p, d, nofollow(e)) }),
         332 => with!(b, |p| statx(dir(a), p, d, f)),
-        21  => with!(a, |p| access_at(None, p, b, true)),
-        269 => with!(b, |p| access_at(dir(a), p, d, true)),
-        439 => with!(b, |p| access_at(dir(a), p, d, nofollow(e))),
+        21  => with!(a, |p| access_at(None, p, b, true, false)),
+        269 => with!(b, |p| access_at(dir(a), p, d, true, false)),
+        439 => with!(b, |p| access_at(dir(a), p, d, nofollow(e), e & AT_EACCESS != 0)),
         76  => with!(a, |p| truncate(p, b)),
         83  => with!(a, |p| make_dir(None, p, b as u32)),
         258 => with!(b, |p| make_dir(dir(a), p, d as u32)),
@@ -98,13 +99,13 @@ pub unsafe fn call(c: &Call) -> Option<i64> {
         267 => with!(b, |p| read_link(dir(a), p, d, e)),
         90  => with!(a, |p| set_mode(None, p, b as u32)),
         268 | 452 => with!(b, |p| set_mode(dir(a), p, d as u32)),
-        91  => on_file(a as i32, |raw| unsafe { ext2::fchmod(raw, b as u16) }),
+        91  => on_file(a as i32, |raw| permissions::owns_open(raw).map_or_else(|e| e, |_| unsafe { ext2::fchmod(raw, b as u16) })),
         92  => with!(a, |p| set_owner(None, p, b as u32, d as u32, true)),
         94  => with!(a, |p| set_owner(None, p, b as u32, d as u32, false)),
         260 => with!(b, |p| if p.is_empty() && f & AT_EMPTY_PATH != 0 {
-            on_file(a as i32, |raw| unsafe { ext2::fchown(raw, d as u32, e as u32) })
+            own_file(a as i32, d as u32, e as u32)
         } else { set_owner(dir(a), p, d as u32, e as u32, nofollow(f)) }),
-        93  => on_file(a as i32, |raw| unsafe { ext2::fchown(raw, b as u32, d as u32) }),
+        93  => own_file(a as i32, b as u32, d as u32),
         280 => unsafe { set_times(dir(a), b, d, nofollow(e)) },
         137 => with!(a, |p| match locate(None, p, true) { Ok(p) => space(&p, b), Err(e) => e }),
         138 => match entry(a as i32) {
@@ -192,14 +193,11 @@ fn on_ext2(path: &str) -> bool { matches!(vfs::resolve(path), Resolved::Ext2 { .
 
 // ── The calls ───────────────────────────────────────────────────────────────
 
-/// Something new at `path` gets the permissions `mode` and its owner.
-fn made(path: &str, mode: u32) {
-    if !on_ext2(path) { return; }
-    unsafe { ext2::chmod(path.as_bytes(), masked(mode)); }
-    if container::current().is_some() {
-        let (uid, gid) = container::ids();
-        if (uid, gid) != (0, 0) { unsafe { ext2::chown(path.as_bytes(), uid, gid); } }
-    }
+/// Something new at `path` gets the permissions `mode`. In a directory with setgid,
+/// a directory has got that bit already.
+pub fn made(path: &str, mode: u32) {
+    let kept = stat(path).map_or(0, |st| if is_dir(&st) { st.st_mode as u16 & 0o2000 } else { 0 });
+    vfs::set_mode(path, masked(mode) | kept);
 }
 
 /// Before the file at `path` is changed: if several containers share it, put a
@@ -258,6 +256,7 @@ fn open_at(from: Dir, path: &[u8], flags: u32, mode: u32) -> i64 {
         _ => {}
     }
     if found.is_some() && flags & (O_WRONLY | O_RDWR | O_TRUNC) != 0 {
+        if let Err(e) = permissions::may(&path, vfs::wanted(flags)) { return e; }
         let r = own(&path, flags & O_TRUNC == 0);
         if r < 0 { return r; }
     }
@@ -309,10 +308,16 @@ fn statx(from: Dir, path: &[u8], flags: u64, out: u64) -> i64 {
     }) }.err().unwrap_or(0)
 }
 
-fn access_at(from: Dir, path: &[u8], mode: u64, follow: bool) -> i64 {
+fn access_at(from: Dir, path: &[u8], mode: u64, follow: bool, effective: bool) -> i64 {
     const X_OK: u64 = 1;
-    match locate(from, path, follow).and_then(|p| stat(&p)) {
-        // Everybody is the superuser, who can execute what somebody can.
+    let look = |p: String| {
+        let st = stat(&p)?;
+        let want = mode as u32 & 7;
+        if effective { permissions::may(&p, want)? } else { permissions::may_really(&p, want)? }
+        Ok(st)
+    };
+    match locate(from, path, follow).and_then(look) {
+        // The superuser can execute what somebody can.
         Ok(st) if mode & X_OK != 0 && st.st_dev == 2 && st.st_mode & S_IFMT == S_IFREG && st.st_mode & 0o111 == 0 => EACCES,
         Ok(_)  => 0,
         Err(e) => e,
@@ -368,7 +373,14 @@ fn link(from: Dir, old: &[u8], to: Dir, new: &[u8], follow: bool) -> i64 {
         (Err(e), _) | (_, Err(e)) => return e,
     };
     match (on_ext2(&old), on_ext2(&new)) {
-        (true, true)   => unsafe { ext2::link(old.as_bytes(), new.as_bytes()) },
+        (true, true)   => {
+            // Another's file could not be got rid of by its owner any more.
+            let mine = permissions::owns(&old).or_else(|_| permissions::may(&old, R | W).map_err(|_| EPERM));
+            match permissions::may_make(&new).and(mine) {
+                Ok(()) => unsafe { ext2::link(old.as_bytes(), new.as_bytes()) },
+                Err(e) => e,
+            }
+        }
         (false, false) => EPERM, // files in memory have one name
         _              => EXDEV,
     }
@@ -378,7 +390,10 @@ fn symlink(target: &[u8], to: Dir, path: &[u8]) -> i64 {
     let path = match locate(to, path, false) { Ok(p) => p, Err(e) => return e };
     if stat(&path).is_ok() { return EEXIST; }
     if !on_ext2(&path) { return EPERM; }
-    unsafe { ext2::symlink(target, path.as_bytes()) }
+    if let Err(e) = permissions::may_make(&path) { return e; }
+    let r = unsafe { ext2::symlink(target, path.as_bytes()) };
+    if r == 0 { permissions::take(&path); }
+    r
 }
 
 /// The pseudo-terminal behind `/proc/self/fd/N`: its number, and whether that
@@ -416,7 +431,7 @@ pub fn read_link(from: Dir, path: &[u8], out: u64, size: u64) -> i64 {
 
 fn set_mode(from: Dir, path: &[u8], mode: u32) -> i64 {
     match locate(from, path, true) {
-        Ok(p) if let Some(n) = vfs::terminal_at(&p) => { crate::kernel::pty::set_mode(n, mode & 0o7777); 0 }
+        Ok(p) if let Err(e) = permissions::owns(&p) => e,
         Ok(p) if let e @ ..0 = own(&p, true) => e,
         Ok(p) => number(KernelRuntime::chmod_at(&p, (mode & 0o7777) as u16)),
         Err(e) => e,
@@ -425,9 +440,8 @@ fn set_mode(from: Dir, path: &[u8], mode: u32) -> i64 {
 
 fn set_owner(from: Dir, path: &[u8], uid: u32, gid: u32, follow: bool) -> i64 {
     let path = match locate(from, path, follow) { Ok(p) => p, Err(e) => return e };
+    if let Err(e) = permissions::may_chown(&path, uid, gid) { return e; }
     if let e @ ..0 = own(&path, true) { return e; }
-    if on_ext2(&path) { return unsafe { ext2::chown(path.as_bytes(), uid, gid) }; }
-    if let Some(n) = vfs::terminal_at(&path) { crate::kernel::pty::set_owner(n, uid, gid); return 0; }
     number(KernelRuntime::chown_at(&path, uid, gid))
 }
 
@@ -438,6 +452,10 @@ fn on_file(fd: i32, f: impl FnOnce(i32) -> i64) -> i64 {
         Ok(_)  => 0,
         Err(e) => e,
     }
+}
+
+fn own_file(fd: i32, uid: u32, gid: u32) -> i64 {
+    on_file(fd, |raw| permissions::may_chown_open(raw, uid, gid).map_or_else(|e| e, |_| unsafe { ext2::fchown(raw, uid, gid) }))
 }
 
 /// `utimensat`. A null `path` means the file `from` itself.
@@ -460,11 +478,18 @@ unsafe fn set_times(from: Dir, path: u64, times: u64, follow: bool) -> i64 {
     }
     if path == 0 {
         let Some(fd) = from else { return EFAULT };
-        return on_file(fd, |raw| unsafe { ext2::fset_times(raw, atime, mtime) });
+        let writable = entry(fd).is_ok_and(|e| e.writable);
+        return on_file(fd, |raw| match permissions::owns_open(raw) {
+            Err(e) if times != 0 => e,
+            Err(_) if !writable => EACCES,
+            _ => unsafe { ext2::fset_times(raw, atime, mtime) },
+        });
     }
     let Some(path) = (unsafe { user_string(path) }) else { return EFAULT };
     let path = match locate(from, path, follow) { Ok(p) => p, Err(e) => return e };
     if let Err(e) = stat(&path) { return e; }
+    // Whoever may write may also set the time to now.
+    if let Err(e) = permissions::owns(&path).or_else(|e| if times != 0 { Err(e) } else { permissions::may(&path, W) }) { return e; }
     if !on_ext2(&path) { return 0; }
     if let e @ ..0 = own(&path, true) { return e; }
     unsafe { ext2::set_times(path.as_bytes(), atime, mtime) }

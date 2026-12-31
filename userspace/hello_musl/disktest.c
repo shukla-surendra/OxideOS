@@ -19,8 +19,11 @@
 #include <sys/mman.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -211,6 +214,136 @@ static void user(void)
     CHECK(p && strcmp(p->pw_name, "oxide") == 0 && strcmp(p->pw_dir, getenv("HOME")) == 0);
     struct group *g = getgrgid(getgid());
     CHECK(g && strcmp(g->gr_name, "oxide") == 0);
+}
+
+static int as(uid_t uid, gid_t gid, int (*what)(void))
+{
+    int status;
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        gid_t more[1] = { 3000 };
+        CHECK(setgroups(1, more) == 0 && setgid(gid) == 0 && setuid(uid) == 0);
+        what();
+        fflush(stdout);
+        _exit(failures != 0);
+    }
+    return waitpid(child, &status, 0) == child && status == 0;
+}
+
+static int stranger(void)
+{
+    struct stat a;
+    struct sockaddr_un to = { .sun_family = AF_UNIX, .sun_path = "sock" };
+    char *args[] = { "locked-program", 0 };
+    gid_t more[4];
+    CHECK(getuid() == 2000 && geteuid() == 2000 && getgid() == 2001 && getgroups(4, more) == 1 && more[0] == 3000);
+    FAILS(setuid(1000), EPERM);
+    FAILS(setuid(0), EPERM);
+    FAILS(setgid(1000), EPERM);
+    FAILS(setgroups(0, 0), EPERM);
+    /* reading and writing: as anybody, as one of the group, or not at all */
+    CHECK(holds("open", "x"));
+    FAILS(open("open", O_WRONLY), EACCES);
+    FAILS(open("open", O_RDONLY | O_TRUNC), EACCES);
+    FAILS(truncate("open", 0), EACCES);
+    FAILS(open("closed", O_RDONLY), EACCES);
+    CHECK(holds("group", "x") && holds("group2", "x"));
+    FAILS(open("group", O_WRONLY), EACCES);
+    FAILS(open("not-for-group", O_RDONLY), EACCES);
+    CHECK(access("open", R_OK) == 0 && access("closed", F_OK) == 0);
+    FAILS(access("open", W_OK), EACCES);
+    FAILS(access("closed", R_OK), EACCES);
+    /* directories: in them, through them, what is in them */
+    FAILS(open("dark/file", O_RDONLY), EACCES);
+    FAILS(stat("dark/file", &a), EACCES);
+    FAILS(stat("dark/../open", &a), EACCES);
+    FAILS(open("way", O_RDONLY), EACCES);
+    FAILS(chdir("dark"), EACCES);
+    CHECK(opendir("dark") == NULL && errno == EACCES);
+    CHECK(holds("passage/file", "x") && opendir("passage") == NULL && errno == EACCES);
+    /* only who may write to a directory changes what is in it */
+    FAILS(open("new", O_WRONLY | O_CREAT, 0644), EACCES);
+    FAILS(mkdir("new", 0755), EACCES);
+    FAILS(mkdir("dark", 0755), EEXIST);
+    FAILS(symlink("x", "new"), EACCES);
+    FAILS(link("open", "all/new"), EPERM);
+    FAILS(unlink("open"), EACCES);
+    FAILS(unlink("nothing"), ENOENT);
+    FAILS(rmdir("dark"), EACCES);
+    FAILS(rename("open", "all/open"), EACCES);
+    CHECK(put("all/mine", "y") && stat("all/mine", &a) == 0 && a.st_uid == 2000 && a.st_gid == 2001);
+    CHECK(mkdir("all/dir", 0755) == 0 && stat("all/dir", &a) == 0 && a.st_uid == 2000);
+    CHECK(symlink("mine", "all/link") == 0 && lstat("all/link", &a) == 0 && a.st_uid == 2000);
+    CHECK(put("family/file", "y") && stat("family/file", &a) == 0 && a.st_gid == 3000);
+    FAILS(unlink("all/theirs"), EPERM);
+    FAILS(rename("all/theirs", "all/x"), EPERM);
+    FAILS(rename("all/mine", "all/theirs"), EPERM);
+    /* mode, owner and times are for the owner */
+    FAILS(chmod("open", 0777), EPERM);
+    FAILS(chown("open", 2000, -1), EPERM);
+    FAILS(utimensat(AT_FDCWD, "open", 0, 0), EACCES);
+    FAILS(utimensat(AT_FDCWD, "open", (struct timespec[2]){ { 1, 0 }, { 1, 0 } }, 0), EPERM);
+    int f = open("open", O_RDONLY);
+    FAILS(fchmod(f, 0777), EPERM);
+    FAILS(fchown(f, 2000, -1), EPERM);
+    close(f);
+    CHECK(chmod("all/mine", 0600) == 0 && chown("all/mine", -1, 3000) == 0);
+    FAILS(chown("all/mine", 1000, -1), EPERM);
+    FAILS(chown("all/mine", -1, 1000), EPERM);
+    CHECK(rename("all/mine", "all/moved") == 0 && unlink("all/moved") == 0 && unlink("all/link") == 0 && rmdir("all/dir") == 0);
+    /* files in memory */
+    FAILS(open("/tmp/disktest.closed", O_RDONLY), EACCES);
+    FAILS(unlink("/tmp/disktest.closed"), EPERM);
+    CHECK(put("/tmp/disktest.mine", "y") && stat("/tmp/disktest.mine", &a) == 0 && a.st_uid == 2000);
+    CHECK(chmod("/tmp/disktest.mine", 0600) == 0 && unlink("/tmp/disktest.mine") == 0);
+    FAILS(shm_open("/disktest", O_RDONLY, 0), EACCES);
+    /* programs and sockets */
+    FAILS(execv("./locked-program", args), EACCES);
+    FAILS(connect(socket(AF_UNIX, SOCK_STREAM, 0), (void *)&to, sizeof to), EACCES);
+    /* and none of the machine's own calls, which know no users */
+    FAILS(syscall(1721, "native", 6), ENOSYS);
+    return 0;
+}
+
+/* The user that started the program, and the one that it is for a while. */
+static int in_turns(void)
+{
+    uid_t r, e, s;
+    CHECK(seteuid(2000) == 0 && getuid() == 1000 && geteuid() == 2000);
+    FAILS(open("closed", O_RDONLY), EACCES);
+    CHECK(access("closed", R_OK) == 0);
+    CHECK(seteuid(1000) == 0 && holds("closed", "x"));
+    CHECK(setresuid(2000, 2000, 1000) == 0 && getresuid(&r, &e, &s) == 0 && r == 2000 && e == 2000 && s == 1000);
+    CHECK(setuid(1000) == 0 && geteuid() == 1000 && setuid(2000) == 0);
+    FAILS(setuid(1000), EPERM);
+    return 0;
+}
+
+/* Files are kept from other users; the owner of the machine may do everything. */
+static void permissions(void)
+{
+    struct sockaddr_un at = { .sun_family = AF_UNIX, .sun_path = "sock" };
+    struct stat a;
+    CHECK(mkdir("perm", 0755) == 0 && chdir("perm") == 0);
+    CHECK(put("open", "x") && put("closed", "x") && put("group", "x") && put("group2", "x") && put("not-for-group", "x"));
+    CHECK(chmod("closed", 0600) == 0 && chmod("group", 0640) == 0 && chmod("group2", 0640) == 0 && chmod("not-for-group", 0604) == 0);
+    CHECK(chown("group", -1, 2001) == 0 && chown("group2", -1, 3000) == 0 && chown("not-for-group", -1, 2001) == 0);
+    CHECK(mkdir("dark", 0700) == 0 && put("dark/file", "x") && symlink("dark/file", "way") == 0);
+    CHECK(mkdir("passage", 0711) == 0 && put("passage/file", "x"));
+    CHECK(mkdir("all", 0755) == 0 && chmod("all", 01777) == 0 && put("all/theirs", "x"));
+    CHECK(mkdir("family", 0755) == 0 && chown("family", -1, 3000) == 0 && chmod("family", 02775) == 0);
+    CHECK(put("locked-program", "#!/bin/disktest show\n") && chmod("locked-program", 0744) == 0);
+    CHECK(put("/tmp/disktest.closed", "x") && chmod("/tmp/disktest.closed", 0600) == 0);
+    int m = shm_open("/disktest", O_RDWR | O_CREAT, 0600), s = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(m >= 0 && close(m) == 0 && bind(s, (void *)&at, sizeof at) == 0 && listen(s, 1) == 0);
+    CHECK(chmod("sock", 0700) == 0);
+    CHECK(as(2000, 2001, stranger));
+    CHECK(as(1000, 1000, in_turns));
+    CHECK(chown("open", 100000, 70000) == 0 && stat("open", &a) == 0 && a.st_uid == 100000 && a.st_gid == 70000);
+    CHECK(holds("family/file", "y") && put("family/file", "z"));
+    close(s);
+    CHECK(shm_unlink("/disktest") == 0 && unlink("/tmp/disktest.closed") == 0 && chdir("..") == 0);
 }
 
 static void big_files(void)
@@ -626,6 +759,7 @@ int main(int argc, char **argv)
         RUN(relative());
         RUN(new_files());
         RUN(user());
+        RUN(permissions());
         RUN(big_files());
         RUN(space());
         RUN(nameless());

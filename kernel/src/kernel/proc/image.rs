@@ -74,10 +74,10 @@ unsafe fn fill(cr3: u64, code: &[u8], args: &[&[u8]], env: &[&[u8]]) -> Result<I
     const AT_EGID:   u64 = 14;
     #[cfg(target_arch = "aarch64")]
     const AT_HWCAP:  u64 = 16;
-    let (uid, gid) = super::container::ids();
-    let (uid, gid) = (uid as u64, gid as u64);
+    let ids = super::ids::current();
+    let [uid, gid] = [ids.user, ids.group].map(|i| i.map(u64::from));
     program.aux.extend([
-        (AT_PAGESZ, PAGE_SIZE as u64), (AT_UID, uid), (AT_EUID, uid), (AT_GID, gid), (AT_EGID, gid),
+        (AT_PAGESZ, PAGE_SIZE as u64), (AT_UID, uid[0]), (AT_EUID, uid[1]), (AT_GID, gid[0]), (AT_EGID, gid[1]),
     ]);
     // What the CPU can do. On x86 programs ask it themselves.
     #[cfg(target_arch = "aarch64")]

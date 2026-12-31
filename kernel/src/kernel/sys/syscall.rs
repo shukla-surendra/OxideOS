@@ -4,6 +4,7 @@
 //! those rules to live kernel services such as the serial port and timer.
 
 extern crate alloc;
+use crate::kernel::fs::permissions;
 use crate::kernel::serial::SERIAL_PORT;
 use crate::kernel::arch::cpu;
 #[cfg(feature = "user_syscalls")]
@@ -912,6 +913,7 @@ impl SyscallRuntime for KernelRuntime {
             // The FAT driver removes empty directories like files.
             return self.unlink_impl(path);
         }
+        if let Err(e) = permissions::may_remove(name) { return e; }
         match crate::kernel::fs::rootfs::remove_dir(name) { Ok(()) => 0, Err(e) => e }
     }
 
@@ -1288,12 +1290,14 @@ impl SyscallRuntime for KernelRuntime {
             };
             match entry.backend {
                 FdBackend::RamFS => {
+                    if !entry.writable { return -22; }
                     if let Some(fs) = RAMFS.get() {
                         fs.truncate_by_idx(entry.inode_idx, length as usize);
                         0
                     } else { -2 }
                 }
                 FdBackend::Ext2 => crate::kernel::ext2::truncate(entry.raw_fd, length),
+                FdBackend::Object if !entry.writable => -22,
                 FdBackend::Object => crate::kernel::kobj::resize(entry.raw_fd, length),
                 _ => -38, // ENOTSOCK — not a regular file
             }
@@ -1741,50 +1745,16 @@ unsafe fn wait_for_change_and_restart_syscall() {
 impl KernelRuntime {
     // The next three take paths that `vfs::locate` gave.
 
-    pub(super) fn chmod_at(path_str: &str, mode: u16) -> i64 {
-        if let crate::kernel::vfs::Resolved::Ext2 { .. } = crate::kernel::vfs::resolve(path_str) {
-            return unsafe { crate::kernel::ext2::chmod(path_str.as_bytes(), mode) };
-        }
-        match unsafe { crate::kernel::fs::ramfs::RAMFS.get() } {
-            None     => -2,
-            Some(fs) => {
-                match fs.resolve(path_str) {
-                    None      => -7, // ENOENT
-                    Some(idx) => {
-                        let fs_mut = unsafe {
-                            &mut *(fs as *const _ as *mut crate::kernel::fs::ramfs::RamFs)
-                        };
-                        fs_mut.inodes[idx].mode = mode;
-                        0
-                    }
-                }
-            }
-        }
+    pub(super) fn chmod_at(path: &str, mode: u16) -> i64 {
+        match permissions::owns(path) { Ok(()) => crate::kernel::vfs::set_mode(path, mode), Err(e) => e }
     }
 
-    pub(super) fn chown_at(path_str: &str, uid: u32, gid: u32) -> i64 {
-        if let crate::kernel::vfs::Resolved::Ext2 { .. } = crate::kernel::vfs::resolve(path_str) {
-            return unsafe { crate::kernel::ext2::chown(path_str.as_bytes(), uid, gid) };
-        }
-        match unsafe { crate::kernel::fs::ramfs::RAMFS.get() } {
-            None     => -2,
-            Some(fs) => {
-                match fs.resolve(path_str) {
-                    None      => -7,
-                    Some(idx) => {
-                        let fs_mut = unsafe {
-                            &mut *(fs as *const _ as *mut crate::kernel::fs::ramfs::RamFs)
-                        };
-                        fs_mut.inodes[idx].uid = uid;
-                        fs_mut.inodes[idx].gid = gid;
-                        0
-                    }
-                }
-            }
-        }
+    pub(super) fn chown_at(path: &str, uid: u32, gid: u32) -> i64 {
+        match permissions::may_chown(path, uid, gid) { Ok(()) => crate::kernel::vfs::set_owner(path, uid, gid), Err(e) => e }
     }
 
     pub(super) fn rename_at(old: &str, new: &str) -> i64 {
+        if let Err(e) = permissions::may_rename(old, new) { return e; }
         let old_fat = matches!(crate::kernel::vfs::resolve(old), crate::kernel::vfs::Resolved::Fat16 { .. });
         let new_fat = matches!(crate::kernel::vfs::resolve(new), crate::kernel::vfs::Resolved::Fat16 { .. });
 
@@ -1810,6 +1780,7 @@ impl KernelRuntime {
 
     /// Remove the file at an absolute path.
     pub(super) fn unlink_file(path_str: &str) -> i64 {
+        if let Err(e) = permissions::may_remove(path_str) { return e; }
         if let crate::kernel::vfs::Resolved::Shm { name } = crate::kernel::vfs::resolve(path_str) {
             return crate::kernel::kobj::unlink_shared(name);
         }
@@ -1900,6 +1871,11 @@ impl KernelRuntime {
         let mut argv: Vec<Vec<u8>> = argv.iter().map(|a| a.to_vec()).collect();
         let contained = crate::kernel::proc::container::current().is_some();
         for _ in 0..5 {
+            if !crate::kernel::proc::ids::is_owner() && (contained || path.contains(&b'/')) {
+                use crate::kernel::fs::permissions::{may, X};
+                let text = core::str::from_utf8(&path).map_err(|_| crate::kernel::fs::ENOENT)?;
+                may(&crate::kernel::vfs::locate(text, true)?, X)?;
+            }
             let binary = Self::find_program(&path).ok_or(crate::kernel::fs::ENOENT)?;
             let Some(line) = binary.strip_prefix(b"#!") else {
                 exe.set(&path);
@@ -2030,6 +2006,7 @@ impl KernelRuntime {
             (*task).set_exe(exe);
             (*task).set_name(exe.rsplit(|&b| b == b'/').next().unwrap_or(exe));
             (*task).guest       = false;
+            (*task).ids         = (*task).ids.after_exec();
             (*task).first_run   = true;
             (*task).initial_rsp = image.rsp;
             (*task).fd_table.close_on_exec((*task).pid);

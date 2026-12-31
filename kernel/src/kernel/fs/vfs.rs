@@ -17,7 +17,7 @@
 extern crate alloc;
 use alloc::string::String;
 
-use crate::kernel::fs::ramfs::{FdBackend, FdEntry};
+use crate::kernel::fs::{permissions, rootfs, ramfs::{FdBackend, FdEntry, RAMFS}};
 
 // ── Resolved ──────────────────────────────────────────────────────────────
 
@@ -120,17 +120,65 @@ pub fn locate(path: &str, last: bool) -> Result<String, i64> {
 /// of containers. So is the result.
 pub fn locate_from(dir: &str, path: &str, last: bool) -> Result<String, i64> {
     let path = path.trim_end_matches('\0');
-    if let Some(c) = crate::kernel::proc::container::current() {
-        if path.starts_with('/') { return crate::kernel::fs::rootfs::walk(path, last, &|p| c.outside(p)); }
-        return crate::kernel::fs::rootfs::walk(&alloc::format!("{}/{path}", c.inside(dir)), last, &|p| c.outside(p));
+    let absolute = path.starts_with('/');
+    let container = crate::kernel::proc::container::current();
+    let dir = match container { Some(c) if !absolute => c.inside(dir), _ => dir.into() };
+    let first = if absolute { 0 } else { dir.split('/').filter(|p| !p.is_empty()).count() };
+    let held = (!crate::kernel::proc::ids::is_owner()).then_some(first);
+    let path = if absolute { path.into() } else { alloc::format!("{dir}/{path}") };
+    match container {
+        Some(c) => rootfs::walk(&path, last, &|p| c.outside(p), held),
+        None    => rootfs::walk(&path, last, &|p| p.into(), held),
     }
-    if path.starts_with('/') { return crate::kernel::fs::rootfs::follow(path, last); }
-    crate::kernel::fs::rootfs::follow(&alloc::format!("{dir}/{path}"), last)
 }
 
 // ── vfs_open ──────────────────────────────────────────────────────────────
 
+/// Open a file for the running process, if it may.
 pub unsafe fn vfs_open(path: &str, flags: u32) -> i64 {
+    use crate::kernel::fs::O_CREAT;
+    let new = flags & O_CREAT != 0 && unsafe { vfs_stat_linux(path, &mut LinuxStat::zeroed()) } != 0;
+    let allowed = if new { permissions::may_make(path) } else { permissions::may(path, wanted(flags)) };
+    if let Err(e) = allowed { return e; }
+    let fd = unsafe { open(path, flags) };
+    if new && fd >= 0 { permissions::take(path); }
+    fd
+}
+
+/// What one must be allowed to do with a file to open it like this.
+pub fn wanted(flags: u32) -> u32 {
+    use crate::kernel::fs::O_TRUNC;
+    (match flags & 3 { 0 => permissions::R, 1 => permissions::W, _ => permissions::R | permissions::W }) | if flags & O_TRUNC != 0 { permissions::W } else { 0 }
+}
+
+/// Set the mode of a file, whoever asks. The result is the error, or 0.
+pub fn set_mode(path: &str, mode: u16) -> i64 {
+    match resolve(path) {
+        Resolved::Ext2 { path } => unsafe { crate::kernel::ext2::chmod(path, mode) },
+        Resolved::Shm { name } => crate::kernel::kobj::shared_owner(name).map_or(-2, |o| { o.0 = mode; 0 }),
+        _ if let Some(n) = terminal_at(path) => { crate::kernel::pty::set_mode(n, mode as u32); 0 }
+        _ => in_memory(path).map_or(-2, |i| { i.mode = mode; 0 }),
+    }
+}
+
+/// The same for the owner; `!0` leaves one as it is.
+pub fn set_owner(path: &str, uid: u32, gid: u32) -> i64 {
+    let set = |u: &mut u32, g: &mut u32| { if uid != !0 { *u = uid; } if gid != !0 { *g = gid; } 0 };
+    match resolve(path) {
+        Resolved::Ext2 { path } => unsafe { crate::kernel::ext2::chown(path, uid, gid) },
+        Resolved::Shm { name } => crate::kernel::kobj::shared_owner(name).map_or(-2, |o| set(&mut o.1, &mut o.2)),
+        _ if let Some(n) = terminal_at(path) => { crate::kernel::pty::set_owner(n, uid, gid); 0 }
+        _ => in_memory(path).map_or(-2, |i| set(&mut i.uid, &mut i.gid)),
+    }
+}
+
+fn in_memory(path: &str) -> Option<&'static mut crate::kernel::fs::ramfs::INode> {
+    let fs = unsafe { RAMFS.get() }?;
+    let i = fs.resolve(path)?;
+    fs.inodes.get_mut(i)
+}
+
+unsafe fn open(path: &str, flags: u32) -> i64 {
     use crate::kernel::scheduler::{SCHED, CURRENT_PROC_IDX};
     let sched = &raw mut SCHED;
     let idx   = CURRENT_PROC_IDX;
@@ -154,7 +202,7 @@ pub unsafe fn vfs_open(path: &str, flags: u32) -> i64 {
         Resolved::Shm { name: "" } => (*fdt).open_dir(b"/dev/shm"),
         Resolved::Shm { name } => match crate::kernel::kobj::open_shared(name, flags) {
             Ok(id) => {
-                let fd = (*fdt).add(FdEntry::new(FdBackend::Object, id, true));
+                let fd = (*fdt).add(FdEntry::new(FdBackend::Object, id, flags & 3 != 0));
                 if fd < 0 { crate::kernel::kobj::release(id); }
                 fd
             }
@@ -315,6 +363,15 @@ pub fn vfs_readdir(path: &str, buf: &mut [u8]) -> i64 {
 // ── vfs_mkdir ─────────────────────────────────────────────────────────────
 
 pub unsafe fn vfs_mkdir(path: &str) -> i64 {
+    // If there is something already, that is what to say.
+    let new = unsafe { vfs_stat_linux(path, &mut LinuxStat::zeroed()) } != 0;
+    if new && let Err(e) = permissions::may_make(path) { return e; }
+    let r = unsafe { mkdir(path) };
+    if r == 0 { permissions::take(path); }
+    r
+}
+
+unsafe fn mkdir(path: &str) -> i64 {
     match resolve(path) {
         Resolved::Fat16 { fat_path } => {
             if !crate::kernel::ata::is_present() { return -19; }
@@ -372,6 +429,7 @@ pub unsafe fn vfs_chdir(path: &str) -> i64 {
     };
 
     if !exists { return -7; }
+    if let Err(e) = permissions::may(path, permissions::X) { return e; }
 
     // Cutting a long path short would land in a different directory.
     let path = if path.len() > 1 { path.trim_end_matches('/') } else { path };
@@ -479,7 +537,15 @@ impl LinuxStat {
     /// For an open RamFS file, in /proc or elsewhere.
     pub fn open_ramfs(size: u64, path: &str) -> Self {
         let dev = if path.starts_with("/proc/") { 5 } else { 4 };
-        Self::fill_file(size, 0).identify(dev, path.as_bytes())
+        Self::fill_file(size, 0).identify(dev, path.as_bytes()).owned(path)
+    }
+    /// With mode and owner of a file in memory.
+    fn owned(mut self, path: &str) -> Self {
+        if let Some(i) = in_memory(path) {
+            self.st_mode = self.st_mode & !0o7777 | i.mode as u32;
+            (self.st_uid, self.st_gid) = (i.uid, i.gid);
+        }
+        self
     }
     pub fn from_ext2(st: &crate::kernel::ext2::Stat) -> Self {
         let mut s = Self::zeroed();
@@ -517,11 +583,15 @@ pub unsafe fn vfs_stat_linux(path: &str, out: *mut LinuxStat) -> i64 {
     unsafe { *out = LinuxStat::zeroed(); }
     match resolve(path) {
         Resolved::Shm { name: "" } => {
-            unsafe { *out = LinuxStat::fill_dir(2); }
+            unsafe { *out = LinuxStat { st_mode: S_IFDIR | 0o1777, ..LinuxStat::fill_dir(2) }; }
             0
         }
         Resolved::Shm { name } => match crate::kernel::kobj::shared_size(name) {
-            Some(size) => { unsafe { *out = LinuxStat::fill_file(size, path_id(path.as_bytes(), false)); } 0 }
+            Some(size) => {
+                let (mode, uid, gid) = crate::kernel::kobj::shared_owner(name).map_or((0, 0, 0), |o| *o);
+                unsafe { *out = LinuxStat { st_mode: S_IFREG | mode as u32, st_uid: uid, st_gid: gid, ..LinuxStat::fill_file(size, path_id(path.as_bytes(), false)) }; }
+                0
+            }
             None => -2,
         },
         Resolved::Dev { name: "" } => {
@@ -568,10 +638,10 @@ pub unsafe fn vfs_stat_linux(path: &str, out: *mut LinuxStat) -> i64 {
                 None => -2,
                 Some(fs) => {
                     if let Some(data) = fs.read_file(rpath) {
-                        unsafe { *out = LinuxStat::fill_file(data.len() as u64, 0).identify(4, rpath.as_bytes()); }
+                        unsafe { *out = LinuxStat::fill_file(data.len() as u64, 0).identify(4, rpath.as_bytes()).owned(rpath); }
                         0
                     } else if fs.list_dir(rpath).is_some() {
-                        unsafe { *out = LinuxStat::fill_dir(0).identify(4, rpath.as_bytes()); }
+                        unsafe { *out = LinuxStat::fill_dir(0).identify(4, rpath.as_bytes()).owned(rpath); }
                         0
                     } else { -2 }
                 }
@@ -583,10 +653,10 @@ pub unsafe fn vfs_stat_linux(path: &str, out: *mut LinuxStat) -> i64 {
                 None => -2,
                 Some(fs) => {
                     if let Some(data) = fs.read_file(rpath) {
-                        unsafe { *out = LinuxStat::fill_file(data.len() as u64, 0).identify(5, rpath.as_bytes()); }
+                        unsafe { *out = LinuxStat::fill_file(data.len() as u64, 0).identify(5, rpath.as_bytes()).owned(rpath); }
                         0
                     } else if fs.list_dir(rpath).is_some() {
-                        unsafe { *out = LinuxStat::fill_dir(0).identify(5, rpath.as_bytes()); }
+                        unsafe { *out = LinuxStat::fill_dir(0).identify(5, rpath.as_bytes()).owned(rpath); }
                         0
                     } else { -2 }
                 }

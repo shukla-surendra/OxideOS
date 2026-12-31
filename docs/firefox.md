@@ -64,7 +64,7 @@ signs at the right of the bar, or in Settings > Sound.
   it did so before there was sound, too. Perhaps it takes this Firefox for a robot.
   Sometimes a video plays on. Not tried: being signed in.
 - **Firefox's sandbox is off.** It needs seccomp and namespaces, which OxideOS
-  doesn't have, and every program runs as the superuser. A page that breaks out of
+  doesn't have, and every program that you start may do everything. A page that breaks out of
   Firefox can do anything to the system: don't use it for anything that matters.
 - **IPv6** and D-Bus are missing; Firefox does without.
 

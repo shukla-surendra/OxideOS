@@ -156,9 +156,8 @@ pub struct Task {
     /// It is `oci` itself, which has gone in and not yet become a program of the
     /// container: it may still make the calls of native programs.
     pub guest:      bool,
-    /// The user and group it runs as.
-    pub uid:        u32,
-    pub gid:        u32,
+    /// The user and groups it runs as.
+    pub ids:        super::ids::Ids,
     /// Path of the program being run, cut short if it is very long.
     exe:            [u8; CWD_MAX],
     exe_len:        usize,
@@ -227,8 +226,7 @@ impl Task {
             container:  0,
             out_of_memory: false,
             guest:      false,
-            uid:        USER,
-            gid:        USER,
+            ids:        super::ids::Ids::new(USER, USER),
             exe:        [0u8; CWD_MAX],
             exe_len:    0,
             pending_signals: 0,
@@ -385,7 +383,7 @@ pub unsafe fn spawn_with(code: &[u8], name: &str, args: &[&[u8]]) -> Result<Pid,
     (*task).container           = 0;
     (*task).out_of_memory       = false;
     (*task).guest               = false;
-    ((*task).uid, (*task).gid)  = (USER, USER);
+    (*task).ids                 = super::ids::Ids::new(USER, USER);
     (*task).set_exe(name.as_bytes());
     (*task).pending_signals     = 0;
     (*task).signal_mask         = 0;
@@ -1051,8 +1049,7 @@ pub unsafe fn fork_task(
     (*child).container       = (*sched).tasks[parent_idx].container;
     (*child).out_of_memory   = false;
     (*child).guest           = (*sched).tasks[parent_idx].guest;
-    (*child).uid             = (*sched).tasks[parent_idx].uid;
-    (*child).gid             = (*sched).tasks[parent_idx].gid;
+    (*child).ids             = (*sched).tasks[parent_idx].ids;
     (*child).exe             = (*sched).tasks[parent_idx].exe;
     (*child).exe_len         = (*sched).tasks[parent_idx].exe_len;
     // Children inherit handlers and blocked signals, but not pending ones, alarm and shm.

@@ -47,7 +47,7 @@ These are the gaps a user hits within minutes, in the order they hit them:
 | # | Gap | User experience today | Old phase |
 |---|-----|----------------------|-----------|
 | 1 | ✅ **Persistent root** — `/` is ext2, under `make run` and on installed disks | — | P12.1 |
-| 2 | **No real users/login** — uid hardcoded to 1000, permissions stored but never enforced | No accounts, no passwords, everything runs as one user | P18.1, P21.1 |
+| 2 | **No login** — file permissions are enforced (done), but whoever sits at the console is user 1000, who may do everything | No accounts, no passwords, all that one starts runs as one user | P18.1, P21.1 |
 | 3 | **Clipboard is per-app** — Notepad's Ctrl+C/V doesn't reach Terminal | Can't copy an error message into a note | P16.4 |
 | 4 | **`ps`/`top` are approximations** — no `/proc/PID/*` | Can't see what a process is doing or how much memory it uses | P12.3b |
 | 5 | **Disk I/O is slow** — ATA PIO, no block cache, ~3 MB/s, every read hits the disk | Launching Python from disk is visibly sluggish | P12.2, P19.2 |
@@ -151,9 +151,8 @@ Open a PNG from File Manager. `echo Привет` renders correctly.
 > in your own `/home/<user>`; other users' files are off-limits.
 
 Work items:
-- **Users & groups** (P18.1): real uid/gid on the `Task` struct, wire
-  `getuid/setuid/getgid/setgid` (currently stubs at
-  `syscall_core.rs:612-619`), enforce mode bits on `open()` (EACCES),
+- **Users & groups** (P18.1): ids per process and mode bits are done
+  (`proc/ids.rs`, `fs/permissions.rs`); missing are setuid programs,
   `/etc/passwd` + `/etc/shadow` (sha256 via `sha2` crate), `su`.
 - **Init system** (P21.1): `/sbin/oxide-init` as PID 1 — mount `/proc`
   `/dev` `/tmp`, run `/etc/rc.d/` scripts, spawn `login` on the console or

@@ -557,7 +557,7 @@ pub(super) unsafe fn ioctl(fd: i32, request: u32, arg: u64) -> Option<i64> {
         (0x5452, FdBackend::Pipe | FdBackend::Object | FdBackend::Internet) => Some(0),
         // FS_IOC_SETFLAGS; the one flag there is says that the file is shared
         (0x4008_6602, FdBackend::Ext2) => match unsafe { get::<u32>(arg) } {
-            Ok(2)  => Some(unsafe { crate::kernel::ext2::share(e.raw_fd) }),
+            Ok(2)  => Some(crate::kernel::fs::permissions::owns_open(e.raw_fd).map_or_else(|e| e, |_| unsafe { crate::kernel::ext2::share(e.raw_fd) })),
             Ok(_)  => Some(EOPNOTSUPP),
             Err(e) => Some(e),
         },
@@ -660,6 +660,13 @@ unsafe fn fill_address(ptr: u64, room: u32, name: &[u8]) -> Result<u32, i64> {
     Ok(address.len() as u32)
 }
 
+/// Whoever may write to a socket's file may speak to it.
+fn may_reach(name: &[u8], key: &[u8]) -> Result<(), i64> {
+    use crate::kernel::fs::permissions::{may, W};
+    if name.first().is_none_or(|&b| b == 0) { return Ok(()); }
+    may(core::str::from_utf8(key).unwrap_or(""), W)
+}
+
 fn file_exists(path: &str) -> bool {
     let mut stat = crate::kernel::vfs::LinuxStat::zeroed();
     unsafe { crate::kernel::vfs::vfs_stat_linux(path, &mut stat) == 0 }
@@ -684,6 +691,7 @@ unsafe fn bind(fd: i32, address: u64, len: u64) -> i64 {
     let file = unsafe { crate::kernel::vfs::vfs_open(path, crate::kernel::fs::O_CREAT | crate::kernel::fs::O_WRONLY) };
     if file < 0 { return file; }
     close(file as i32);
+    super::files::made(path, 0o777);
     kobj::bind(id, &name, key)
 }
 
@@ -693,6 +701,7 @@ unsafe fn connect(fd: i32, address: u64, len: u64) -> i64 {
     let r = match unsafe { unix_address(address, len) } {
         Err(e) => e,
         Ok((name, _)) if name.is_empty() => EINVAL,
+        Ok((name, key)) if let Err(e) = may_reach(&name, &key) => e,
         Ok((name, key)) => match kobj::connect(id, &key) {
             kobj::ECONNREFUSED if name[0] != 0 && !file_exists(core::str::from_utf8(&key).unwrap_or("")) => ENOENT,
             r => r,
@@ -778,7 +787,11 @@ unsafe fn send_once(id: Id, data: Buffers, skip: usize, control: (u64, u64), add
     }).collect();
     let to = match address.0 {
         0 => None,
-        ptr => Some(unsafe { unix_address(ptr, address.1)? }.1),
+        ptr => {
+            let (name, key) = unsafe { unix_address(ptr, address.1)? };
+            may_reach(&name, &key)?;
+            Some(key)
+        }
     };
     let (mut fds, mut by) = (Vec::new(), Credentials::current());
     if control.0 != 0 && control.1 != 0 {

@@ -121,8 +121,10 @@ A container keeps programs *tidy*, not *locked in*. Only run images you trust.
   `/proc` and `/dev` are those of the system.
 - **Processes**: it cannot send signals to processes outside. When its first process
   ends, the others are ended too.
-- **Users**: programs start as root or the image's user and can change to another,
-  but file permissions are not enforced, as everywhere in OxideOS.
+- **Users**: programs start as root or the image's user and can change to another.
+  Root may do everything with the container's files, all others are held to
+  [file permissions](filesystem.md#who-may-do-what). Root in a container can also do
+  everything in the folders that you give it with `-v`.
 - **EC2**: its metadata service, which hands out the rights of the server, can't be reached.
 - **Calls**: the native calls of OxideOS (windows, the raw kernel interface) are
   refused. There is no seccomp.
@@ -135,7 +137,7 @@ A container keeps programs *tidy*, not *locked in*. Only run images you trust.
 - **Network**: no IPv6. All containers are in one network; there are no separate ones.
 - One processor core runs everything.
 - Private images need `oci login <registry> -u <user>`, which keeps the password in
-  `/var/lib/oci/logins`, readable for every program outside of containers. Layers packed with zstd are refused.
+  `/var/lib/oci/logins`, readable for you, and so for all programs that you start. Layers packed with zstd are refused.
 - No `build`, no compose files, no Kubernetes interface.
 - At most 16 connections wait to be accepted by a server.
 

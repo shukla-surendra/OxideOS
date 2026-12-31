@@ -129,9 +129,10 @@ pub fn current() -> Option<&'static Container> {
     list().get((me().container as usize).checked_sub(1)?)?.as_ref()
 }
 
-/// Whether the running process is a program of a container, which must not make
-/// the calls of native programs: those know nothing of containers.
-pub fn confined() -> bool { me().container != 0 && !me().guest }
+/// Whether the running process must not make the calls of native programs: those know
+/// nothing of containers and permissions. So it is in containers, and for all who are
+/// not the machine's owner.
+pub fn confined() -> bool { !me().guest && (me().container != 0 || !super::ids::is_owner()) }
 
 /// A path as the running process knows it.
 pub fn seen(path: &[u8]) -> Vec<u8> {
@@ -140,9 +141,6 @@ pub fn seen(path: &[u8]) -> Vec<u8> {
         _ => path.into(),
     }
 }
-
-/// User and group of the running process.
-pub fn ids() -> (u32, u32) { (me().uid, me().gid) }
 
 /// May the running process know of the one with this pid, and send signals?
 pub fn sees(pid: Pid) -> bool {
@@ -210,6 +208,7 @@ pub fn signal_others(signum: u8) -> i64 {
 /// 9: whether one had to end for lack of memory since this was last asked.
 pub fn call(what: u64, text: &str, signum: u64) -> i64 {
     if me().container != 0 { return ENOSYS; }
+    if !super::ids::is_owner() { return EPERM; }
     let result = match what {
         0 => enter(text),
         1 => find(text).ok_or(ESRCH).and_then(join),
@@ -243,7 +242,7 @@ fn join(id: u16) -> Result<i64, i64> {
     if c.root.len() >= me.cwd.len() { return Err(EINVAL); }
     me.cwd[..c.root.len()].copy_from_slice(c.root.as_bytes());
     me.cwd_len = c.root.len();
-    (me.uid, me.gid) = (0, 0);
+    me.ids = super::ids::Ids::new(0, 0);
     me.container = id;
     me.guest = true;
     Ok(0)
@@ -272,7 +271,7 @@ fn enter(text: &str) -> Result<i64, i64> {
         let from = rootfs::follow(from, true)?;
         if rootfs::stat(&from).is_none() { return Err(ENOENT); }
         // Links on the way to it are those of the container.
-        let to = c.inside(&rootfs::walk(to, true, &|p| c.outside(p))?);
+        let to = c.inside(&rootfs::walk(to, true, &|p| c.outside(p), None)?);
         if to == "/" || shared(&to) { return Err(EINVAL); }
         c.mounts.push((to, from));
     }
@@ -280,49 +279,4 @@ fn enter(text: &str) -> Result<i64, i64> {
     if place > 252 { list().pop(); return Err(-11); } // no address is left
     list()[place] = Some(c);
     join(place as u16 + 1).inspect_err(|_| list()[place] = None)
-}
-
-/// `capget`: what the superuser may do beyond others, which is everything.
-/// `header` is a version and a pid; each half of the bits comes as three words.
-pub unsafe fn capabilities(header: u64, out: u64) -> i64 {
-    use crate::kernel::sys::linux::put;
-    const VERSION_3: u32 = 0x2008_0522;
-    if let Err(e) = unsafe { put(header, VERSION_3) } { return e; }
-    let all = if me().uid == 0 { [!0u32, 0x1FF] } else { [0, 0] };
-    if out == 0 { return 0; }
-    unsafe { put(out, [all[0], all[0], 0, all[1], all[1], 0]) }.err().unwrap_or(0)
-}
-
-/// The calls about user ids. Outside of containers there is one user, 1000.
-/// Inside, a process starts as the superuser and can become another one. It is
-/// only the name that changes: nothing is forbidden to anybody.
-pub fn user_call(nr: u64, a: u64, b: u64, c: u64) -> Option<i64> {
-    const SAME: u32 = u32::MAX;
-    let me = me();
-    let set = |id: &mut u32, allowed: bool, new: u64| {
-        let new = new as u32;
-        if new == SAME || new == *id { return 0; }
-        if !allowed { return EPERM; }
-        *id = new;
-        0
-    };
-    let root = me.uid == 0;
-    // Some change the user first and keep the right to change the group.
-    let group = true;
-    Some(match nr {
-        102 | 107 => me.uid as i64,
-        104 | 108 => me.gid as i64,
-        116 => 0, // setgroups
-        105 | 106 | 113 | 114 | 117 | 119 if me.container == 0 => 0,
-        105 => set(&mut me.uid, root, a),
-        106 => set(&mut me.gid, group, a),
-        // Only the effective one, for a while: nothing depends on it here.
-        113 | 114 if a as u32 == SAME => 0,
-        117 | 119 if a as u32 == SAME && c as u32 == SAME => 0,
-        113 => set(&mut me.uid, root, a),
-        114 => set(&mut me.gid, group, a),
-        117 => set(&mut me.uid, root, if a as u32 == SAME { b } else { a }),
-        119 => set(&mut me.gid, group, if a as u32 == SAME { b } else { a }),
-        _ => return None,
-    })
 }

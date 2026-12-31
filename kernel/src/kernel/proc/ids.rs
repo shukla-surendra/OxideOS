@@ -1,0 +1,134 @@
+//! Who a process is: its user and groups, and the calls that change them.
+//!
+//! The machine's owner, user 1000, may do everything: that is whoever sits at the
+//! console or logs in with SSH, and there is no other login. Inside a container the
+//! superuser, 0, may do everything with the container's files. All others are held
+//! to the permissions of files; see `fs/permissions.rs`.
+
+use crate::kernel::fs::EINVAL;
+use crate::kernel::scheduler::{CURRENT_PROC_IDX, SCHED, USER};
+use crate::kernel::sys::linux::{bytes, put};
+
+const EPERM: i64 = -1;
+/// As an argument: leave this one as it is.
+const SAME: u32 = u32::MAX;
+const MAX_GROUPS: usize = 32;
+
+/// Real, effective and saved. The effective one counts; a program can go back to
+/// the others.
+#[derive(Clone, Copy)]
+pub struct Ids {
+    pub user:  [u32; 3],
+    pub group: [u32; 3],
+    /// Further groups.
+    more:      [u32; MAX_GROUPS],
+    count:     usize,
+    /// After giving up being the superuser, the program may still choose its groups, until
+    /// it starts another one: whether it asked for that, and whether it is so.
+    keep:      bool,
+    kept:      bool,
+}
+
+impl Ids {
+    pub const fn new(user: u32, group: u32) -> Self {
+        Self { user: [user; 3], group: [group; 3], more: [0; MAX_GROUPS], count: 0, keep: false, kept: false }
+    }
+    pub fn after_exec(self) -> Self {
+        let own = |i: [u32; 3]| [i[0], i[1], i[1]];
+        Self { user: own(self.user), group: own(self.group), keep: false, kept: false, ..self }
+    }
+    fn groups(&self) -> &[u32] { &self.more[..self.count] }
+    /// `group` is one of its groups. `real`: as the user that started it.
+    pub fn is_in(&self, group: u32, real: bool) -> bool {
+        self.group[!real as usize] == group || self.groups().contains(&group)
+    }
+}
+
+fn mine() -> &'static mut Ids { unsafe { &mut (*(&raw mut SCHED)).tasks[CURRENT_PROC_IDX].ids } }
+
+pub fn current() -> Ids { *mine() }
+
+/// The effective user and group of the running process.
+pub fn effective() -> (u32, u32) { (mine().user[1], mine().group[1]) }
+
+fn may_all(user: u32) -> bool { user == 0 || user == USER && super::container::number() == 0 }
+
+/// May the running process do everything?
+pub fn is_owner() -> bool { may_all(mine().user[1]) }
+/// The same for the user that started it, which is what `access` asks about.
+pub fn is_owner_really() -> bool { may_all(mine().user[0]) }
+
+/// setreuid and setresuid, and the same for groups: real, effective, saved.
+fn change(ids: &mut [u32; 3], new: [u32; 3], free: bool) -> i64 {
+    if !free && new.iter().any(|n| *n != SAME && !ids.contains(n)) { return EPERM; }
+    for (id, n) in ids.iter_mut().zip(new) { if n != SAME { *id = n; } }
+    0
+}
+
+/// The calls about user ids. `None`: it is not one of these.
+pub unsafe fn call(nr: u64, a: u64, b: u64, c: u64) -> Option<i64> {
+    let me = mine();
+    let owner = is_owner();
+    let groups_free = owner || me.kept;
+    let (x, y, z) = (a as u32, b as u32, c as u32);
+    let store = |r: Result<(), i64>| r.err().unwrap_or(0);
+    let result = match nr {
+        102 => me.user[0] as i64,
+        104 => me.group[0] as i64,
+        107 => me.user[1] as i64,
+        108 => me.group[1] as i64,
+        105 | 106 if x == SAME => EINVAL,
+        // setuid, setgid: all three, if one may; else only the effective one
+        105 => change(&mut me.user, if owner { [x; 3] } else { [SAME, x, SAME] }, owner),
+        106 => change(&mut me.group, if groups_free { [x; 3] } else { [SAME, x, SAME] }, groups_free),
+        113 | 114 => {
+            let (ids, free) = if nr == 113 { (&mut me.user, owner) } else { (&mut me.group, groups_free) };
+            let saved = if x != SAME || y != SAME && y != ids[0] { if y != SAME { y } else { ids[1] } } else { SAME };
+            change(ids, [x, y, saved], free)
+        }
+        117 => change(&mut me.user, [x, y, z], owner),
+        119 => change(&mut me.group, [x, y, z], groups_free),
+        118 => store([a, b, c].into_iter().zip(me.user).try_for_each(|(p, id)| unsafe { put(p, id) })),
+        120 => store([a, b, c].into_iter().zip(me.group).try_for_each(|(p, id)| unsafe { put(p, id) })),
+        // getgroups: with no room given, how many there are
+        115 if a == 0 => me.count as i64,
+        115 if (x as usize) < me.count => EINVAL,
+        115 => match unsafe { bytes(b, me.count as u64 * 4) } {
+            Ok(to) => {
+                for (to, id) in to.chunks_exact_mut(4).zip(me.groups()) { to.copy_from_slice(&id.to_ne_bytes()); }
+                me.count as i64
+            }
+            Err(e) => e,
+        },
+        116 if !groups_free => EPERM,
+        116 if a as usize > MAX_GROUPS => EINVAL,
+        116 => match unsafe { bytes(b, a * 4) } {
+            _ if a == 0 => { me.count = 0; 0 }
+            Ok(from) => {
+                for (id, from) in me.more.iter_mut().zip(from.chunks_exact(4)) { *id = u32::from_ne_bytes(from.try_into().unwrap()); }
+                me.count = a as usize;
+                0
+            }
+            Err(e) => e,
+        },
+        _ => return None,
+    };
+    if owner && !is_owner() { me.kept = me.keep; }
+    Some(result)
+}
+
+/// `prctl(PR_SET_KEEPCAPS)`, and the question whether it is set.
+pub fn keep(on: Option<bool>) -> i64 {
+    match on { Some(on) => { mine().keep = on; 0 } None => mine().keep as i64 }
+}
+
+/// `capget`: what the superuser may do beyond others, which is everything.
+/// `header` is a version and a pid; each half of the bits comes as three words.
+pub unsafe fn capabilities(header: u64, out: u64) -> i64 {
+    const VERSION_3: u32 = 0x2008_0522;
+    const CHOOSE_GROUPS: u32 = 1 << 6;
+    if let Err(e) = unsafe { put(header, VERSION_3) } { return e; }
+    let all = if is_owner() { [!0u32, 0x1FF] } else if mine().kept { [CHOOSE_GROUPS, 0] } else { [0, 0] };
+    if out == 0 { return 0; }
+    unsafe { put(out, [all[0], all[0], 0, all[1], all[1], 0]) }.err().unwrap_or(0)
+}

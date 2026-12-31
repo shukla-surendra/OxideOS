@@ -53,7 +53,10 @@ pub fn exec(path: &str, args: &[String], env: &[String]) -> i64 {
     call(59, &[path.as_ptr() as u64, args.as_ptr() as u64, env.as_ptr() as u64])
 }
 
-pub fn set_ids(uid: u32, gid: u32) { call(106, &[gid as u64]); call(105, &[uid as u64]); }
+/// Become another user. False if that did not work: then nothing must run.
+pub fn set_ids(uid: u32, gid: u32, groups: &[u32]) -> bool {
+    call(116, &[groups.len() as u64, groups.as_ptr() as u64]) == 0 && call(106, &[gid as u64]) == 0 && call(105, &[uid as u64]) == 0
+}
 pub fn new_session() { call(112, &[]); }
 
 /// Make the process group the one that Ctrl+C is for, if this is a terminal.

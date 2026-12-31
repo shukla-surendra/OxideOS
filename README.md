@@ -39,6 +39,7 @@ oci run -d --restart --name web -p 80:80 nginx:alpine
 | **Runs on Amazon EC2** | Make an AMI with one command, log in with SSH, set it up with user data. Tried on a `t3.micro`: SSH answers after 17 seconds ([docs](docs/ec2.md)) |
 | **Containers without Docker** | `oci run nginx:alpine`: images from Docker Hub and other registries, private ones too, on x86-64 and ARM64. Ports, volumes, memory limits, names, start at boot ([docs](docs/containers.md)) |
 | **Survives power cuts** | A journal like that of ext3, tested with hundreds of simulated power cuts |
+| **File permissions** | Owner, group and mode count as on Linux: a server in a container that gives up being root is held to them ([docs](docs/filesystem.md#who-may-do-what)) |
 | **Made for clouds** | NVMe disks, Amazon's ENA network card, a filesystem that grows with the disk, and a clean stop when the instance is stopped |
 | **Small** | No desktop, no services besides SSH; the AMI's snapshot takes about 60 MB |
 

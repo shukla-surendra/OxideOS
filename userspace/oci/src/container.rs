@@ -127,6 +127,7 @@ impl Container {
         let c = Self::at(&name);
         if files::exists(&c.dir) { return Err(format!("there is a container {name} already; remove it with: oci rm {name}")); }
         files::make_dirs(&c.root())?;
+        sys::chown(&c.root(), 0, 0);
         let result = image::copy_tree(&image.root(), &c.root())
             .and_then(|()| files::replace(&c.file("settings"), &settings.to_text()));
         if let Err(e) = result { sys::remove_all(&c.dir); return Err(e); }
@@ -301,7 +302,7 @@ impl Container {
     }
 
     fn become_program(&self, settings: &Settings) -> ! {
-        let (uid, gid, home) = user(&settings.user).unwrap_or_else(|e| fail(&e));
+        let (uid, gid, groups, home) = user(&settings.user).unwrap_or_else(|e| fail(&e));
         let mut env: Vec<String> = Vec::new();
         let defaults = [format!("PATH={PATH}"), format!("HOME={home}"), format!("HOSTNAME={}", self.name), "TERM=xterm".into()];
         for e in defaults.iter().chain(&settings.env) {
@@ -311,7 +312,7 @@ impl Container {
         }
         let _ = files::make_dirs(&settings.dir);
         if rt::chdir(&settings.dir) < 0 { fail(&format!("cannot go to the directory {}", settings.dir)); }
-        sys::set_ids(uid, gid);
+        if !sys::set_ids(uid, gid, &groups) { fail(&format!("cannot become user {uid}")); }
 
         let program = &settings.command[0];
         let path = env.iter().find_map(|e| e.strip_prefix("PATH=")).unwrap_or(PATH).to_string();
@@ -353,8 +354,8 @@ fn in_terminal(f: impl FnOnce() -> Never) -> Result<i64, String> {
     }
 }
 
-/// The user `name`, `name:group` or numbers: user id, group id, home.
-fn user(text: &str) -> Result<(u32, u32, String), String> {
+/// The user `name`, `name:group` or numbers: user id, group id, further groups, home.
+fn user(text: &str) -> Result<(u32, u32, Vec<u32>, String), String> {
     let text = if text.is_empty() { "0" } else { text };
     let (name, group) = match text.split_once(':') { Some((u, g)) => (u, Some(g)), None => (text, None) };
     let find = |file: &str, name: &str, field: usize| -> Option<Vec<String>> {
@@ -368,7 +369,13 @@ fn user(text: &str) -> Result<(u32, u32, String), String> {
         Some(g) => find("/etc/group", g, 2).and_then(|e| e[2].parse().ok()).or_else(|| g.parse().ok()).ok_or_else(|| format!("the image has no group {g}"))?,
         None => field(3).and_then(|g| g.parse().ok()).unwrap_or(0),
     };
-    Ok((uid, gid, field(5).filter(|h| !h.is_empty()).unwrap_or_else(|| if uid == 0 { "/root".into() } else { "/".into() })))
+    // Those that name the user, unless the group was chosen. The kernel takes 32.
+    let list = if group.is_none() { files::read_text("/etc/group").unwrap_or_default() } else { String::new() };
+    let known = field(0).unwrap_or_default();
+    let groups = list.lines().map(|l| l.split(':').collect::<Vec<_>>())
+        .filter(|f| f.len() > 3 && !known.is_empty() && f[3].split(',').any(|m| m == known))
+        .filter_map(|f| f[2].parse().ok()).take(32).collect();
+    Ok((uid, gid, groups, field(5).filter(|h| !h.is_empty()).unwrap_or_else(|| if uid == 0 { "/root".into() } else { "/".into() })))
 }
 
 fn valid_name(name: &str) -> bool {

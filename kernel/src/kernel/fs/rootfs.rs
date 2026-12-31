@@ -36,24 +36,30 @@ const ELOOP: i64 = -40;
 /// Turn the absolute `path` into one without `.`, `..`, repeated slashes and
 /// symbolic links, except that a link at its very end stays with `last` unset
 /// (to delete or rename the link itself, say). It need not exist.
-pub fn follow(path: &str, last: bool) -> Result<String, i64> { walk(path, last, &|p| p.into()) }
+pub fn follow(path: &str, last: bool) -> Result<String, i64> { walk(path, last, &|p| p.into(), None) }
 
 /// The same in a container. `place` says where one of its paths without links
-/// really is, and so does the result.
-pub fn walk(path: &str, last: bool, place: &dyn Fn(&str) -> String) -> Result<String, i64> {
+/// really is, and so does the result. `held`: the process must have the right to go through
+/// the directories, except for the first ones, where it is already.
+pub fn walk(path: &str, last: bool, place: &dyn Fn(&str) -> String, held: Option<usize>) -> Result<String, i64> {
     let plain = place(&plain(path));
-    if !ext2::is_ready() { return Ok(plain); }
+    if !ext2::is_ready() && held.is_none() { return Ok(plain); }
     let last = last || path.ends_with('/');
     // `..` after a link means the parent of where the link leads.
     let up = path.split('/').any(|p| p == "..");
-    if !up && !(on_ext2(&plain) && unsafe { ext2::has_link(plain.as_bytes(), last) }) { return Ok(plain); }
+    if held.is_none() && !up && !(on_ext2(&plain) && unsafe { ext2::has_link(plain.as_bytes(), last) }) { return Ok(plain); }
 
     let mut done = String::new(); // free of links; empty is the root
     let mut rest: Vec<String> = path.rsplit('/').map(String::from).collect();
     let mut links = 0;
+    let mut passed = 0;
     while let Some(part) = rest.pop() {
+        if matches!(&part[..], "" | ".") { continue; }
+        if held.is_some_and(|first| passed >= first) {
+            super::permissions::may(&place(if done.is_empty() { "/" } else { &done }), super::permissions::X)?;
+        }
+        passed += 1;
         match &part[..] {
-            "" | "." => continue,
             ".." => { done.truncate(done.rfind('/').unwrap_or(0)); continue; }
             _ => {}
         }

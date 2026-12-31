@@ -11,5 +11,6 @@ pub mod vm;
 pub mod programs;
 pub mod env;
 pub mod container;
+pub mod ids;
 pub mod limits;
 pub mod tty;

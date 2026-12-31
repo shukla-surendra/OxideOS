@@ -166,7 +166,7 @@ pub fn copy_tree(from: &str, to: &str) -> Result<(), String> {
                 files::make_dirs(&new)?;
                 copy_tree(&old, &new)?;
                 if let Some((mode, uid, gid)) = sys::owner(&old) {
-                    if (uid, gid) != (0, 0) { sys::chown(&new, uid, gid); }
+                    sys::chown(&new, uid, gid);
                     if mode != 0o755 { rt::chmod(&new, mode as u16); }
                 }
             }

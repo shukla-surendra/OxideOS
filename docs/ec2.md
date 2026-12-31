@@ -99,8 +99,8 @@ started from that gets a new SSH host key and runs its own user data.
 ## Know the limits
 
 - **Not for untrusted code, nor for secrets that matter.** Nobody has reviewed its security: its
-  network code and its containers were never tested against attackers, and file
-  permissions are not enforced. See [containers.md](containers.md#not-a-wall-against-bad-programs).
+  network code and its containers were never tested against attackers. File permissions
+  are enforced, but whoever logs in with SSH may do everything. See [containers.md](containers.md#not-a-wall-against-bad-programs).
 - **The filesystem has a journal**, so a crash does not damage it. What programs wrote in
   the last two seconds can be lost, unless they waited for the disk, as databases do. Still
   keep backups of a database somewhere else, for example with `pg_dump`. Images made before

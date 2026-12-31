@@ -22,6 +22,7 @@ PROGRAM = r"""
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <netdb.h>
 #include <signal.h>
 #include <stdio.h>
@@ -66,6 +67,32 @@ int main(int argc, char **argv) {
         show("/../../../../etc/outside"); chdir("/"); chdir(".."); show("etc/outside");
         for (int p = 1, hit = 0; p <= 64; p++) if (p != getpid() && !kill(p, 0) && !hit++) printf("sees process %d\n", p);
         printf("escape done\n");
+    } else if (!strcmp(what, "users")) { /* as root: files; then what others may do with them */
+        int st; gid_t g[1] = { 30 };
+        umask(0); mkdir("/work", 0755); chown("/work", 7, 7); mkdir("/work/dark", 0700);
+        close(open("/work/secret", O_WRONLY | O_CREAT, 0600)); close(open("/tmp/roots", O_WRONLY | O_CREAT, 0666));
+        for (int uid = 7; uid <= 1000; uid += 993) {
+            if (!fork()) {
+                struct stat a;
+                setgroups(1, g); setgid(uid); setuid(uid);
+                printf("user %d:", getuid());
+                if (open("/work/secret", O_RDONLY) < 0) printf(" secret");
+                if (chdir("/work/dark") < 0) printf(" dark");
+                if (open("/etc/note", O_WRONLY) < 0) printf(" note");
+                if (unlink("/tmp/roots") < 0) printf(" tmp");
+                if (setuid(0) < 0) printf(" root");
+                printf(" refused, work %s", open("/work/mine", O_WRONLY | O_CREAT | O_EXCL, 0644) >= 0 && !stat("/work/mine", &a) && a.st_uid == uid ? "allowed" : "refused");
+                printf(", tmp %s.\n", open(uid == 7 ? "/tmp/a" : "/tmp/b", O_WRONLY | O_CREAT, 0644) >= 0 ? "allowed" : "refused");
+                return 0;
+            }
+            wait(&st);
+        }
+    } else if (!strcmp(what, "mode")) {
+        if (chmod(argv[2], strtol(argv[3], 0, 8))) perror(argv[2]);
+    } else if (!strcmp(what, "groups")) {
+        gid_t g[32]; int n = getgroups(32, g); printf("groups of %d:%d:", getuid(), getgid());
+        for (int i = 0; i < n; i++) printf(" %d", g[i]);
+        printf(".\n");
     } else if (!strcmp(what, "exit")) {
         return atoi(argv[2]);
     } else if (!strcmp(what, "eat")) {
@@ -221,6 +248,7 @@ def main():
         with open(program, "rb") as f:
             code = f.read()
         base = layer([("bin", None), ("bin/try", code), ("etc", None), ("etc/note", b"first"), ("etc/gone", b"x"),
+                      ("etc/passwd", b"root:x:0:0::/:/bin/try\nweb:x:70:71::/:/bin/try\n"), ("etc/group", b"web:x:71:\ndata:x:80:web\nmore:x:81:a,web\nno:x:82:webs\n"),
                       ("old", None), ("old/a", b"a"), ("srv", None), ("etc/abs", ("link", "/etc/note"))])
         top = layer([("etc/note", b"second"), ("etc/.wh.gone", b""), ("old/.wh..wh..opq", b""), ("old/b", b"b")])
         settings = {"Entrypoint": ["/bin/try"], "Cmd": ["about"], "Env": ["PATH=/bin", "FROM_IMAGE=yes"], "WorkingDir": "/srv"}
@@ -311,6 +339,18 @@ def main():
             run("mkdir /shared")
             run("oci run --rm -v /shared:/data %stry write /data/file kept" % at, "/data/file: kept")
             run("cat /shared/file", "kept")
+
+            step("users and file permissions")
+            run("oci run --rm %stry users" % at, "user 7: secret dark note tmp root refused, work allowed, tmp allowed.",
+                "user 1000: secret dark note tmp root refused, work refused, tmp allowed.")
+            run("oci run --rm -u 7 %stry write /etc/note mine" % at, "/etc/note: Permission denied")
+            run("oci run --rm -u web %stry groups" % at, "groups of 70:71: 80 81.")
+            run("oci run --rm -u 7:8 %stry groups" % at, "groups of 7:8:.")
+            run("echo hidden > /shared/hidden")
+            run("oci run --rm -v /shared:/data %stry mode /data/hidden 600" % at)
+            run("cat /shared/hidden", "hidden")
+            run("oci run --rm -u 7 -v /shared:/data %stry show /data/file /data/hidden" % at, "/data/file: kept", "/data/hidden: Permission denied")
+            run("oci run --rm -u 7 -v /shared:/data %stry write /data/new x" % at, "/data/new: Permission denied")
 
             step("a server in the background")
             run("oci run -d --name web -p 8080:80 %stry serve" % at, "web runs in the background")
