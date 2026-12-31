@@ -132,6 +132,12 @@ pub unsafe fn init() {
 
 // ── Query helpers ───────────────────────────────────────────────────────────
 
+/// Whether there are partitions, but none with FAT16.
+pub unsafe fn lacks_fat16() -> bool {
+    let mbr = &raw const MBR;
+    unsafe { (*mbr).valid && !(*mbr).whole_disk && fat16_lba_offset() == 0 }
+}
+
 /// LBA offset for the FAT16 partition.  Returns `0` for whole-disk FAT.
 pub unsafe fn fat16_lba_offset() -> u32 {
     let mbr = &raw const MBR;
@@ -154,4 +160,26 @@ pub unsafe fn ext2_lba_offset() -> Option<u32> {
         }
     }
     None
+}
+
+/// Let the Linux partition reach to the end of the first disk, which has so many sectors:
+/// a volume may be made larger than the image that is on it. Only for a disk that
+/// `tools/write-mbr.py` signed. Returns the size of the partition.
+pub unsafe fn enlarge(sectors: u64) -> Option<u32> {
+    unsafe {
+        let mbr = &mut *(&raw mut MBR);
+        if !mbr.valid || mbr.whole_disk { return None; }
+        let i = mbr.entries.iter().position(|e| e.partition_type == PTYPE_LINUX)?;
+        let start = mbr.entries[i].start_lba;
+        if mbr.entries.iter().any(|e| e.start_lba > start) { return None; }
+        let size = sectors.min(u32::MAX as u64).checked_sub(start as u64)? as u32;
+        if size > mbr.entries[i].size_sectors {
+            let mut sector = [0u8; 512];
+            if !ata::read_sector(0, 0, &mut sector) || &sector[440..444] != b"OXDE" { return None; }
+            sector[446 + 16 * i + 12..][..4].copy_from_slice(&size.to_le_bytes());
+            if !ata::write_sector(0, 0, &sector) { return None; }
+            mbr.entries[i].size_sectors = size;
+        }
+        Some(mbr.entries[i].size_sectors)
+    }
 }

@@ -15,6 +15,10 @@ help:
 	@echo "  make vm        for VMware or VirtualBox on an Intel/AMD computer"
 	@echo "  make vm-arm    for VMware Fusion on an Apple Silicon Mac"
 	@echo ""
+	@echo "For a server, without the desktop:"
+	@echo "  make server      a disk image that can become an AMI for EC2: docs/ec2.md"
+	@echo "  make run-server  try it in QEMU"
+	@echo ""
 	@echo "Options:"
 	@echo "  GUI=0          with run, run-arm: no desktop, a shell in this terminal"
 	@echo "  SSH_PORT=2222  with run, run-arm: this port here leads to port 22 there"
@@ -267,6 +271,49 @@ $(INSTALL_IMAGE): limine/limine kernel
 	@echo ""
 	@echo "✓  $(INSTALL_IMAGE) ready ($(INSTALL_SIZE_MB) MB)"
 	@echo "   Write it to a USB drive with:  sudo ./install.sh /dev/sdX"
+
+# ── Server image, for EC2 ──────────────────────────────────────────────────
+# `make server`: one disk with the system without the desktop, for a cloud or any other
+# virtual machine with NVMe or IDE disks. docs/ec2.md says how it becomes an AMI.
+# Partition 1 (type EF, 64 MB): Limine and the kernel, for BIOS and UEFI.
+# Partition 2 (type 83, the rest): ext2, mounted at /, with the files of tools/server-root.
+# The file takes only what is in use, but is as large as the disk is to be: OxideOS
+# can't make a file system larger that it runs on.
+SERVER_GB ?= 8
+override SERVER_IMAGE := oxide_os-server.img
+override SERVER_ROOT_START := 133120
+override SERVER_ROOT_SECTORS = $(shell echo $$(($(SERVER_GB) * 2097152 - $(SERVER_ROOT_START))))
+
+.PHONY: server
+server:
+	$(MAKE) KARCH=x86_64 GUI=0 $(SERVER_IMAGE)
+
+$(SERVER_IMAGE): limine/limine kernel
+	$(need_mke2fs)
+	@test $(SERVER_GB) -ge 1 && test $(SERVER_GB) -le 128
+	dd if=/dev/zero of=$@.tmp bs=1048576 count=0 seek=$$(($(SERVER_GB) * 1024)) 2>/dev/null
+	python3 tools/write-mbr.py $@.tmp ef:2048:131072 83:$(SERVER_ROOT_START):$(SERVER_ROOT_SECTORS)
+	./limine/limine bios-install $@.tmp
+	mformat -i $@.tmp@@1M -T 131072 -h 255 -s 63 -c 1 -F -v OXIDEEFI ::
+	mmd -i $@.tmp@@1M ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine
+	mcopy -i $@.tmp@@1M limine/BOOTX64.EFI ::/EFI/BOOT/
+	mcopy -i $@.tmp@@1M limine/limine-bios.sys ::/boot/limine/
+	mcopy -i $@.tmp@@1M tools/limine-server.conf ::/boot/limine/limine.conf
+	mcopy -i $@.tmp@@1M kernel/kernel ::/boot/
+	# With meta_bg the kernel can enlarge the filesystem on a larger volume (ext2::grow).
+	$(MKE2FS) -q -F -t ext2 -O meta_bg,^resize_inode -b 4096 -L OXIDEROOT -E offset=$$(($(SERVER_ROOT_START) * 512)),root_owner=0:0 \
+		-d tools/server-root $@.tmp $$(($(SERVER_ROOT_SECTORS) / 2))k
+	mv $@.tmp $@
+	@echo "✓  $@ is ready. To try it: make run-server. To make an AMI of it: docs/ec2.md"
+
+# As on EC2: an NVMe disk, and nothing else but the serial console. The network card is
+# another one, because QEMU doesn't have EC2's.
+.PHONY: run-server
+run-server:
+	test -f $(SERVER_IMAGE) || $(MAKE) server
+	qemu-system-x86_64 $(MACHINE) -m 2G -display none -serial mon:stdio \
+		-drive if=none,file=$(SERVER_IMAGE),format=raw,id=root -device nvme,drive=root,serial=root,bootindex=1 \
+		$(NETWORK) $(QEMUFLAGS)
 
 # ── Tests ──────────────────────────────────────────────────────────────────
 # They use disks of their own, never yours.

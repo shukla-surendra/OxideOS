@@ -204,6 +204,10 @@ pub static PKG: &[u8] =
 pub static OCI: &[u8] =
     include_bytes!("../../../../userspace/bin/oci.elf");
 
+/// cloud — sets up a server on EC2 at boot.
+pub static CLOUD: &[u8] =
+    include_bytes!("../../../../userspace/bin/cloud.elf");
+
 /// wayland — shows the windows of graphical Linux programs.
 pub static WAYLAND: &[u8] =
     include_bytes!("../../../../userspace/bin/wayland.elf");
@@ -310,6 +314,7 @@ pub fn find(name: &str) -> Option<&'static [u8]> {
         "vmtest"     => Some(VMTEST),
         "pkg"        => Some(PKG),
         "oci"        => Some(OCI),
+        "cloud"      => Some(CLOUD),
         "wayland"    => Some(WAYLAND),
         "waylandtest" => Some(WAYLANDTEST),
         #[cfg(has_lua)]
@@ -352,6 +357,7 @@ pub const NAMES: &[&str] = &[
     "vmtest",
     "pkg",
     "oci",
+    "cloud",
     "wayland",
     "waylandtest",
     "lua",

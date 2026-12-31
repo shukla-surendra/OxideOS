@@ -25,6 +25,10 @@ pub unsafe fn run() -> ! {
 
     let mut shell_pid = unsafe { spawn_shell() };
     crate::kernel::proc::container::start_at_boot();
+    // On EC2: the SSH key and the user data.
+    if crate::kernel::fs::rootfs::stat("/etc/cloud").is_some() && let Some(code) = programs::find("cloud") {
+        let _ = unsafe { scheduler::spawn(code, "cloud") };
+    }
 
     loop {
         unsafe { keyboard::poll(); }

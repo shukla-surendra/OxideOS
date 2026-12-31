@@ -2404,13 +2404,18 @@ pub mod user {
 }
 
 /// Unix time at tick 0, from the RTC on first use. Reading the CMOS for every
-/// call would be slow and would make the clock jump in 1-second steps.
+/// call would be slow and would make the clock jump in 1-second steps. Every ten
+/// minutes it is compared, in case the ticks went wrong, as when a machine was paused.
 pub(super) fn realtime_base(ticks_now: u64) -> u64 {
     use core::sync::atomic::{AtomicU64, Ordering};
     static BASE: AtomicU64 = AtomicU64::new(0);
-    let b = BASE.load(Ordering::Relaxed);
-    if b != 0 { return b; }
+    static CHECKED: AtomicU64 = AtomicU64::new(0);
+    let old = BASE.load(Ordering::Relaxed);
+    if old != 0 && ticks_now.saturating_sub(CHECKED.load(Ordering::Relaxed)) < 60_000 { return old; }
+    CHECKED.store(ticks_now, Ordering::Relaxed);
     let b = crate::kernel::rtc::unix_time().saturating_sub(ticks_now / 100).max(1);
+    // Both count whole seconds, so a difference of one means nothing.
+    if old != 0 && b.abs_diff(old) <= 1 { return old; }
     BASE.store(b, Ordering::Relaxed);
     b
 }

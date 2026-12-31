@@ -117,6 +117,9 @@ fn route(owner: u16, kind: u32, to: IpEndpoint) -> Route {
     let target = match ip.0 {
         _ if own => owner,
         [10, 88, 0, n] if (1..=254).contains(&n) => n as u16 - 1,
+        // EC2's metadata service gives this server's rights to whoever asks, and the user
+        // data. With Docker, containers don't get there by default either.
+        [169, 254, 169, 254] if owner != 0 => return Route::Nowhere,
         _ => return Route::Out,
     };
     match sockets().find(|e| e.is_bound() && e.sock_type == kind && e.owner == target && e.port == to.port && (own || target == owner || !e.private)) {

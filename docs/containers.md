@@ -12,6 +12,8 @@ oci logs web
 oci stop web
 ```
 
+To run them on a server, see [ec2.md](ec2.md).
+
 Tried with `alpine`, `nginx:alpine`, `redis:alpine`, `python:3-alpine`,
 `debian:stable-slim`, `hello-world` and an image from `quay.io`.
 
@@ -121,6 +123,7 @@ A container keeps programs *tidy*, not *locked in*. Only run images you trust.
   ends, the others are ended too.
 - **Users**: programs start as root or the image's user and can change to another,
   but file permissions are not enforced, as everywhere in OxideOS.
+- **EC2**: its metadata service, which hands out the rights of the server, can't be reached.
 - **Calls**: the native calls of OxideOS (windows, the raw kernel interface) are
   refused. There is no seccomp.
 - **Limits**: only on memory (`-m`), and not a wall against malice: what the kernel
@@ -131,7 +134,8 @@ A container keeps programs *tidy*, not *locked in*. Only run images you trust.
 
 - **Network**: no IPv6. All containers are in one network; there are no separate ones.
 - One processor core runs everything.
-- Only public images; there is no `login`. Layers packed with zstd are refused.
+- Private images need `oci login <registry> -u <user>`, which keeps the password in
+  `/var/lib/oci/logins`, readable for every program outside of containers. Layers packed with zstd are refused.
 - No `build`, no compose files, no Kubernetes interface.
 - At most 16 connections wait to be accepted by a server.
 

@@ -9,7 +9,7 @@ Needs the musl cross compiler and e2fsprogs.
 
 Usage: test-oci.py ISO FRESH_EXT2_IMAGE [--log FILE] [--e2fsprogs DIR]
 """
-import argparse, gzip, hashlib, http.server, importlib.util, io, json, os
+import argparse, base64, gzip, hashlib, http.server, importlib.util, io, json, os
 import shutil, socket, subprocess, sys, tarfile, tempfile, threading, time, urllib.request
 
 spec = importlib.util.spec_from_file_location("smoke", os.path.join(os.path.dirname(os.path.abspath(__file__)), "smoke-headless.py"))
@@ -128,7 +128,7 @@ def layer(entries):
 
 
 class Registry(http.server.BaseHTTPRequestHandler):
-    blobs, tags = {}, {}
+    blobs, tags, basic = {}, {}, False
 
     @classmethod
     def blob(cls, data):
@@ -153,8 +153,31 @@ class Registry(http.server.BaseHTTPRequestHandler):
         cls.tags[name] = json.dumps({"schemaVersion": 2, "mediaType": kind + "index.v1+json", "manifests": [other, this]}).encode()
 
     def do_GET(self):
+        # The images `basic` and `bearer` are private, in the two ways that there are; `public` needs a pass.
+        account = "Basic " + base64.b64encode(b"tester:right:one").decode()
+        given, host = self.headers.get("Authorization"), self.headers["Host"]
         parts = self.path.split("/")  # /v2/NAME/manifests|blobs/REFERENCE
         data = kind = None
+        if parts[1].startswith("token"):
+            # As on Docker Hub, everybody gets a pass for a public image, but not with a wrong account.
+            ok = given == account or given is None and "repository:public:pull" in self.path
+            self.send_response(200 if ok else 401)
+            data = json.dumps({"token": "pass" + ("-bearer" if "repository:bearer:pull" in self.path else "-public" if "repository:public:pull" in self.path else "")}).encode() if ok else b"{}"
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if parts[1] == "v2" and parts[2] in ("", "basic", "bearer", "public"):
+            private = {"basic": account, "bearer": "Bearer pass-bearer", "public": "Bearer pass-public", "": account if self.basic else "Bearer pass"}[parts[2]]
+            if given != private:
+                self.send_response(401)
+                basic = parts[2] == "basic" or not parts[2] and self.basic
+                self.send_header("WWW-Authenticate", 'Basic realm="x",service="y"' if basic else 'Bearer realm="http://%s/token",service="here"' % host)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if not parts[2]:
+                data = b"{}"
         if len(parts) == 5 and parts[1] == "v2":
             data = self.blobs.get(parts[4]) or (self.tags.get(parts[2] + ":" + parts[4]) if parts[3] == "manifests" else None)
             if parts[3] == "manifests" and data:
@@ -203,6 +226,8 @@ def main():
         settings = {"Entrypoint": ["/bin/try"], "Cmd": ["about"], "Env": ["PATH=/bin", "FROM_IMAGE=yes"], "WorkingDir": "/srv"}
         Registry.image("try:latest", [base, top], settings)
         Registry.image("damaged:latest", [base, layer([("etc/note", b"third")])], settings, damage=True)
+        for name in "basic", "bearer", "public":
+            Registry.image(name + ":latest", [base], settings)
         # Its links must lead into the image, not to the files of the system.
         Registry.image("evil:latest", [base, layer([("etc2", ("link", "/etc")), ("etc2/planted", b"planted"), ("../../../../etc/climbed", b"x")])], settings)
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Registry)
@@ -257,6 +282,17 @@ def main():
             run("oci pull %sdamaged" % at, "oci: ", without=("Done.",))
             run("oci pull %snowhere" % at, "oci: ")
             run("oci images", "try", without=("damaged", "nowhere"))
+            step("private images")
+            run("oci pull %spublic" % at, "Done.")
+            run("oci pull %sbasic" % at, "oci login", without=("Done.",))
+            run("oci pull %sbearer" % at, "oci login", without=("Done.",))
+            for Registry.basic in True, False:
+                run("oci login %s -u tester -p wrong" % at, "does not accept")
+                run("echo right:one | oci login %s -u tester --password-stdin" % at, "accepts tester")
+            run("oci pull %sbasic" % at, "Done.")
+            run("oci pull %sbearer" % at, "Done.")
+            run("oci logout %s" % at)
+            run("oci pull %sbearer" % at, "oci login", without=("Done.",))
             run("oci run --rm %sevil show /etc/planted" % at)
             run("ls /etc", without=("planted", "climbed"))
 

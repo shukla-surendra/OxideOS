@@ -17,7 +17,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use oxide_archive::files::{self, File, READ};
-use oxide_rt::{self as rt, println};
+use oxide_rt::{self as rt, print, println};
 
 use container::{Container, Settings};
 use image::Image;
@@ -51,6 +51,8 @@ oci - run container images, such as those of Docker Hub
   oci pull <image>       get an image, or its newest version
   oci images             show the images
   oci rmi <image>...     remove images
+  oci login [registry] -u <user>        for private images; asks for the password
+  oci logout [registry]
 
 An image is nginx, nginx:alpine, ghcr.io/owner/name:tag and so on.";
 
@@ -60,6 +62,8 @@ pub extern "C" fn oxide_main() {
     let result = match args.split_first() {
         Some((&"run", rest)) => run(rest),
         Some((&"pull", [name])) => Reference::parse(name).and_then(|r| image::pull(&r)).map(|_| 0),
+        Some((&"login", rest)) => login(rest),
+        Some((&"logout", rest)) if rest.len() < 2 => registry::logout(rest.first().unwrap_or(&"docker.io")).map(|()| 0),
         Some((&"images", [])) => { images(); Ok(0) }
         Some((&"rmi", names)) if !names.is_empty() => each(names, |n| {
             let image = Reference::parse(n).ok().and_then(|r| Image::find(&r)).ok_or_else(|| format!("there is no image {n}"))?;
@@ -175,6 +179,34 @@ fn run(args: &[&str]) -> Result<i64, String> {
     let status = c.run()?;
     if remove { c.remove()?; }
     Ok(status)
+}
+
+/// `--password-stdin`, as Docker has it, only leaves out the question.
+fn login(args: &[&str]) -> Result<i64, String> {
+    let (mut registry, mut user, mut password, mut ask) = ("docker.io", None, None, true);
+    let mut rest = args.iter().copied();
+    while let Some(arg) = rest.next() {
+        match arg {
+            "-u" | "--username" => user = rest.next(),
+            "-p" | "--password" => password = rest.next().map(String::from),
+            "--password-stdin" => ask = false,
+            o if o.starts_with('-') => return Err(format!("there is no option {o}; for help: oci help")),
+            name => registry = name,
+        }
+    }
+    let user = user.ok_or("whose account? As in: oci login ghcr.io -u name")?;
+    let password = match password { Some(p) => p, None => {
+        if ask { print!("Password (it will be seen): "); }
+        let (mut line, mut buf) = (Vec::new(), [0u8; 512]);
+        while !line.contains(&b'\n') {
+            match rt::read(0, &mut buf) { n if n > 0 => line.extend_from_slice(&buf[..n as usize]), _ => break }
+        }
+        String::from_utf8(line).map_err(|_| "the password is not text")?.lines().next().unwrap_or("").into()
+    } };
+    if password.is_empty() { return Err("there was no password".into()); }
+    registry::login(registry, user, &password)?;
+    println!("{registry} accepts {user}");
+    Ok(0)
 }
 
 fn exec(args: &[&str]) -> Result<i64, String> {

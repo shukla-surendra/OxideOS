@@ -30,13 +30,14 @@ OxideOS is a fully preemptive, multi-process operating system written from scrat
 | **GUI desktop** | Compositor, window manager, dock, launcher with search, window overview, wallpapers and accent colours, PS/2 mouse |
 | **Desktop apps** | Settings, Files (file manager), Notepad, Terminal, System Monitor, Calculator, Browser, calendar, notifications, quick settings |
 | **Web browser** | A port of [NetSurf](https://www.netsurf-browser.org/): HTML, CSS, pictures and simple JavaScript over HTTPS ([build it](#web-browser-netsurf)) |
-| **Full TCP/IP stack** | RTL8139 / Intel e1000 / AMD PCnet NIC (auto-detected) + smoltcp — TCP, UDP, ICMP, DHCP (auto), ARP, DNS |
+| **Full TCP/IP stack** | RTL8139 / Intel e1000 / AMD PCnet / Amazon ENA NIC (auto-detected) + smoltcp — TCP, UDP, ICMP, DHCP (auto), ARP, DNS |
 | **Linux syscall ABI** | 80+ syscalls at Linux x86-64 numbers — musl programs just work |
 | **musl libc** | Compile C and C++ programs with `musl-gcc` and run them, static or with shared libraries |
 | **Bash** | Full Bash shell, embedded in the kernel |
 | **Python 3** | CPython 3 interpreter, loaded from the FAT disk at runtime via PATH fallback (not embedded) |
 | **Lua 5.4.7** | Full REPL and script execution, embedded in the kernel |
 | **BusyBox 1.36.1** | 300+ Unix applets — ash, awk, sed, find, gzip, tar, … |
+| **Containers** | `oci run nginx:alpine`: runs images from Docker Hub and other registries, without Docker ([docs](docs/containers.md)), also as a [server image for EC2](docs/ec2.md) |
 | **Installable** | `/bin/install` writes OxideOS to a second disk from inside the OS, or updates it and keeps your files |
 | **Two architectures** | One tree builds for x86-64 and ARM64 — see below |
 
@@ -108,7 +109,7 @@ bash install_dep.sh
 source "$HOME/.cargo/env"
 ```
 
-Then choose one of the [four commands](#commands). `make` alone lists them.
+Then choose one of the [five commands](#commands). `make` alone lists them.
 
 ---
 
@@ -120,6 +121,7 @@ Then choose one of the [four commands](#commands). `make` alone lists them.
 | [`make run-arm`](#make-run-arm) | OxideOS for ARM in a QEMU window | Linux, Mac; fast on an Apple Silicon Mac |
 | [`make vm`](#make-vm) | A virtual machine for **VMware** or **VirtualBox** | An Intel/AMD computer with Linux, Windows or macOS |
 | [`make vm-arm`](#make-vm-arm) | A virtual machine for **VMware Fusion** | An Apple Silicon Mac |
+| [`make server`](docs/ec2.md) | A disk image without the desktop that runs containers, to make an **AMI** of | EC2 (not yet tried there), QEMU |
 
 Each one builds what it needs, so the first time takes several minutes and downloads
 the boot loader. Your files are on a disk of their own: running a

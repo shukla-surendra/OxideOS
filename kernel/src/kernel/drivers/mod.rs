@@ -6,7 +6,8 @@
 //!   timer    — 8253/8254 Programmable Interval Timer
 //!   keyboard — keyboard decode pipeline (cross-arch) + 8042 PS/2 front end (x86)
 //!   mouse    — PS/2 mouse packet decoder + cursor state (cross-arch)
-//!   ata      — ATA/IDE disk controller
+//!   ata      — ATA/IDE disk controller, and the one place for all disks
+//!   nvme     — NVMe disks, as on EC2
 //!   shutdown — ending programs before the machine is switched off
 //!   net/     — network subsystem (PCI, NIC drivers, IP stack)
 //!   sound/   — the sound card, and mixing what programs play
@@ -28,6 +29,8 @@ pub mod keyboard;
 pub mod mouse;
 #[cfg(target_arch = "x86_64")]
 pub mod ata;
+#[cfg(target_arch = "x86_64")]
+pub mod nvme;
 pub mod disk_store;
 pub mod shutdown;
 pub mod net;

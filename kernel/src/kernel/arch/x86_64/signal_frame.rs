@@ -59,7 +59,7 @@ pub unsafe fn enter(task: *mut Task, action: &Action, f: Fault, old_mask: u64) -
         // A function may use 128 bytes below rsp.
         let top = alt.top_for(action.flags, (*c).rsp).unwrap_or((*c).rsp.wrapping_sub(128));
         const FRAME: u64 = size_of::<Frame>() as u64;
-        let fpu = top.wrapping_sub(512) & !63;
+        let fpu = top.wrapping_sub(size_of::<FpuState>() as u64) & !63;
         let at  = (fpu.wrapping_sub(FRAME) & !15).wrapping_sub(8);
         if at > top || !pa::user_can_access(at, top - at) { return false; }
 

@@ -62,6 +62,12 @@ test-syscalls:
 	rustc --edition=2024 --test tests/syscall_core.rs -o /tmp/oxideos-syscall-core-tests
 	/tmp/oxideos-syscall-core-tests
 
+# The driver for EC2's network card, against a card made of software.
+.PHONY: test-ena
+test-ena:
+	rustc --edition=2024 --test tests/ena_core.rs -o /tmp/oxideos-ena-tests
+	/tmp/oxideos-ena-tests
+
 # Remove object files and the final executable.
 .PHONY: clean
 clean:

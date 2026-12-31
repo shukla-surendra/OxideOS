@@ -5,6 +5,7 @@
 //!   rtl8139.rs — RTL8139 Ethernet driver (QEMU)
 //!   e1000.rs   — Intel e1000 driver (VirtualBox/VMware; the only one on ARM)
 //!   pcnet.rs   — AMD PCnet driver (VirtualBox PCnet-FAST III)
+//!   ena.rs     — Amazon ENA driver (EC2); how the card works is in ena_core.rs
 //!   card.rs    — whichever of them there is
 //!   stack.rs   — smoltcp integration (Interface + SocketSet)
 //!   socket.rs  — per-process socket table + syscall implementations
@@ -15,6 +16,10 @@ pub mod rtl8139;
 pub mod e1000;
 #[cfg(target_arch = "x86_64")]
 pub mod pcnet;
+#[cfg(target_arch = "x86_64")]
+pub mod ena;
+#[cfg(target_arch = "x86_64")]
+mod ena_core;
 pub mod card;
 pub mod stack;
 pub mod socket;

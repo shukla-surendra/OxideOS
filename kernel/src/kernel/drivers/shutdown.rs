@@ -27,10 +27,16 @@ pub fn request(restart: bool) {
     }
 }
 
-/// Go on with switching off.
+/// Look at the power button, and go on with switching off.
 pub fn poll() {
     use crate::kernel::{scheduler, timer};
     unsafe {
+        #[cfg(target_arch = "x86_64")]
+        if crate::kernel::arch::x86_64::acpi::power_button() {
+            SERIAL_PORT.write_str("OxideOS: power button\n");
+            // EC2 may press it more than once, which must not cut the first short.
+            if !is_ending() { request(false); }
+        }
         let Some(e) = &mut *(&raw mut ENDING) else { return };
         let late = timer::get_ticks() >= e.until;
         if !e.asked {
