@@ -69,7 +69,7 @@ class Serial:
                 at, kind, name = line.split(" ", 2)
                 if kind in "tT":
                     code.append((int(at, 16), name.replace("kernel::kernel::", "")))
-                found = re.search(r"smp(?:::|\d+)(NEXT|CALLED|OWNER|MORE|CORES)\b", name)
+                found = re.search(r"smp(?:::|\d+)(NEXT|CALLED|OWNER|WAITING|MORE|CORES)\b", name)
                 if found:
                     data[found[1]] = int(at, 16)
         except (OSError, ValueError):
@@ -113,7 +113,10 @@ class Serial:
                             said.append("    stack at %#x: %s" % (rsp, " ".join("%x" % w for w in stack[:48])))
                             calls = [name(w) for w in stack]
                             said.append("    called by: " + ", ".join([c for c in calls if c][:25]))
-                said.append("lock: " + ", ".join("%s %s" % (n, words(data[n], 1, "w")) for n in ("NEXT", "CALLED", "OWNER", "MORE") if n in data))
+                for look in range(2):
+                    if look:
+                        time.sleep(5)
+                    said.append("lock%s: " % (", 5 s later" if look else "") + ", ".join("%s %s" % (n, words(data[n], 1, "w")) for n in ("CALLED", "NEXT", "OWNER", "WAITING", "MORE") if n in data))
                 for core in range(4 if "CORES" in data else 0):
                     said.append("core %d has: %s" % (core, " ".join("%x" % w for w in words(data["CORES"] + 0x180 * core, 48))))
         except (OSError, ValueError, IndexError) as e:
