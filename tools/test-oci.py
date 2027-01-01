@@ -170,6 +170,8 @@ def layer(entries):
 
 class Registry(http.server.BaseHTTPRequestHandler):
     blobs, tags, basic = {}, {}, False
+    # What goes wrong with the next requests whose path has this text, and the `Range` of each of them.
+    trouble, asked = ("", []), []
 
     @classmethod
     def blob(cls, data):
@@ -223,10 +225,40 @@ class Registry(http.server.BaseHTTPRequestHandler):
             data = self.blobs.get(parts[4]) or (self.tags.get(parts[2] + ":" + parts[4]) if parts[3] == "manifests" else None)
             if parts[3] == "manifests" and data:
                 kind = json.loads(data).get("mediaType")
-        self.send_response(200 if data else 404)
+        where, todo = self.trouble
+        what = None
+        if where and where in self.path:
+            self.asked.append(self.headers.get("Range"))
+            what = todo.pop(0) if todo else None
+        if what == "mute":  # takes the request and says nothing
+            time.sleep(60)
+            return
+        if what == "busy":
+            self.send_error(503)
+            return
+        begin, whole = 0, len(data or b"")
+        if data and self.headers.get("Range") and what != "deaf":
+            begin = int(self.headers["Range"].split("=")[1].rstrip("-"))
+            data = data[begin:]
+        self.send_response(404 if data is None else 206 if begin else 200)
+        if begin:
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (begin, whole - 1, whole))
         self.send_header("Content-Type", kind or "application/octet-stream")
         self.send_header("Content-Length", str(len(data or b"")))
         self.end_headers()
+        if what in ("silent", "cut", "trickle"):
+            half = len(data) // 2
+            self.wfile.write(data[:half])
+            self.wfile.flush()
+            try:
+                for i in range(0 if what == "cut" else 90):
+                    if what == "trickle":
+                        self.wfile.write(data[half + i:half + i + 1])
+                    time.sleep(1)
+            except OSError:
+                pass  # the other end had enough
+            self.close_connection = True
+            return
         self.wfile.write(data or b"")
 
     def log_message(self, *a):
@@ -268,6 +300,9 @@ def main():
         settings = {"Entrypoint": ["/bin/try"], "Cmd": ["about"], "Env": ["PATH=/bin", "FROM_IMAGE=yes"], "WorkingDir": "/srv"}
         Registry.image("try:latest", [base, top], settings)
         Registry.image("damaged:latest", [base, layer([("etc/note", b"third")])], settings, damage=True)
+        big = layer([("bin", None), ("bin/try", code), ("noise", os.urandom(1 << 20))])
+        Registry.image("big:latest", [big], settings)
+        blob = "sha256:" + hashlib.sha256(big).hexdigest()
         for name in "basic", "bearer", "public":
             Registry.image(name + ":latest", [base], settings)
         # Its links must lead into the image, not to the files of the system.
@@ -324,6 +359,29 @@ def main():
             run("oci pull %sdamaged" % at, "oci: ", without=("Done.",))
             run("oci pull %snowhere" % at, "oci: ")
             run("oci images", "try", without=("damaged", "nowhere"))
+            step("downloads that break off or stall")
+            def pull(where, *todo, text=(), asked=None, timeout=60):
+                Registry.trouble, Registry.asked = (where, list(todo)), []
+                begun = time.monotonic()
+                run("oci pull %sbig" % at, *text, timeout=timeout)
+                print("oci:   %s: %.0f s, asked for %s" % (" ".join(todo), time.monotonic() - begun, Registry.asked), flush=True)
+                if asked and not asked(Registry.asked):
+                    raise smoke.Failure("%s: asked for %s" % (todo, Registry.asked))
+                run("oci rmi %sbig" % at)
+            resumed = lambda a: len(a) == 2 and a[0] is None and a[1]
+            half = "bytes=%d-" % (len(big) // 2)
+            pull(blob, "cut", text=("trying again", "Done."), asked=lambda a: a == [None, half])
+            pull(blob, "silent", text=("trying again", "Done."), asked=lambda a: a == [None, half])
+            pull(blob, "trickle", text=("trying again", "Done."), asked=resumed)
+            pull(blob, "cut", "deaf", text=("trying again", "Done."))  # does not know `Range`: all of it again
+            pull(blob, "mute", "busy", text=("trying again", "trying again", "Done."))
+            pull("big/manifests", "mute", text=("Done.",))
+            pull("big/manifests", "silent", text=("Done.",))
+            Registry.trouble = (blob, ["busy"] * 9)
+            run("oci pull %sbig" % at, "answered with error 503", without=("Done.",))
+            if len(Registry.trouble[1]) != 5:
+                raise smoke.Failure("it asked %d times" % (9 - len(Registry.trouble[1])))
+            Registry.trouble = ("", [])
             step("private images")
             run("oci pull %spublic" % at, "Done.")
             run("oci pull %sbasic" % at, "oci login", without=("Done.",))

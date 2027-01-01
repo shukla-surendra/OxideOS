@@ -79,11 +79,11 @@ pub fn login(registry: &str, user: &str, password: &str) -> Result<(), String> {
     let url = format!("{}://{host}/v2/", if plain { "http" } else { "https" });
     let account = base64(format!("{user}:{password}").as_bytes());
     let header = format!("Authorization: Basic {account}\r\n");
-    let answer = oxide_net::fetch(&url)?;
+    let answer = oxide_net::fetch_whole(&url, "")?;
     let wrong = || format!("{name} does not accept this name and password");
     match answer.status {
         200 => return Err(format!("{name} lets everybody in; there is no need for an account")),
-        401 if is_basic(&answer.authenticate) => if oxide_net::fetch_with(&url, &header)?.status != 200 { return Err(wrong()) },
+        401 if is_basic(&answer.authenticate) => if oxide_net::fetch_whole(&url, &header)?.status != 200 { return Err(wrong()) },
         401 => { token(&answer.authenticate, "", &header, plain)?.ok_or_else(wrong)?; }
         s => return Err(format!("{name} answered with error {s}")),
     }
@@ -107,7 +107,7 @@ fn is_basic(wanted: &str) -> bool { wanted.to_ascii_lowercase().starts_with("bas
 fn token(wanted: &str, scope: &str, header: &str, plain: bool) -> Result<Option<String>, String> {
     let Some(realm) = quoted(wanted, "realm").filter(|r| wanted.to_ascii_lowercase().starts_with("bearer") && (plain || r.starts_with("https://"))) else { return Ok(None) };
     let sign = if realm.contains('?') { '&' } else { '?' };
-    let answer = oxide_net::fetch_with(&format!("{realm}{sign}service={}{scope}", quoted(wanted, "service").unwrap_or("")), header)?;
+    let answer = oxide_net::fetch_whole(&format!("{realm}{sign}service={}{scope}", quoted(wanted, "service").unwrap_or("")), header)?;
     if answer.status != 200 { return Ok(None); }
     let json = parse(&answer.body)?;
     Ok(json["token"].as_str().or(json["access_token"].as_str()).filter(|t| !t.contains(['\r', '\n'])).map(Into::into))
@@ -167,10 +167,10 @@ impl<'a> Registry<'a> {
 
     fn ask(&mut self, what: &str, which: &str) -> Result<Response, String> {
         let url = self.image.url(what, which);
-        let mut answer = oxide_net::fetch_with(&url, &format!("{ACCEPT}{}", self.pass))?;
+        let mut answer = oxide_net::fetch_whole(&url, &format!("{ACCEPT}{}", self.pass))?;
         if answer.status == 401 {
             self.sign_in(&answer.authenticate)?;
-            answer = oxide_net::fetch_with(&url, &format!("{ACCEPT}{}", self.pass))?;
+            answer = oxide_net::fetch_whole(&url, &format!("{ACCEPT}{}", self.pass))?;
         }
         match answer.status {
             200 => Ok(answer),
@@ -215,17 +215,21 @@ impl<'a> Registry<'a> {
 
     /// Get a layer into the file `path`, and check its hash.
     pub fn layer(&mut self, layer: &Layer, path: &str) -> Result<(), String> {
-        // Passes are good for five minutes.
-        if !self.pass.is_empty() && now().saturating_sub(self.since) > 200 {
-            self.pass.clear();
-            self.ask("manifests", &self.image.version)?;
-        }
+        let url = self.image.url("blobs", &layer.digest);
         let mut file = File::open(path, CREATE)?;
         let mut hash = Sha256::new();
         let (mut done, mut shown) = (0u64, 0);
         // The network gives small pieces; the disk is fastest with large ones.
         let mut waiting: Vec<u8> = Vec::with_capacity(512 * 1024);
-        oxide_net::download_with(&self.image.url("blobs", &layer.digest), &self.pass, &mut |part, total| {
+        let mut pass = || {
+            // Passes are good for five minutes.
+            if !self.pass.is_empty() && now().saturating_sub(self.since) > 200 {
+                self.pass.clear();
+                self.ask("manifests", &self.image.version)?;
+            }
+            Ok(self.pass.clone())
+        };
+        oxide_net::download_with(&url, &mut pass, &mut |part, total| {
             hash.update(part);
             waiting.extend_from_slice(part);
             done += part.len() as u64;

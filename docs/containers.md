@@ -17,6 +17,9 @@ To run them on a server, see [ec2.md](ec2.md).
 Tried with `alpine`, `nginx:alpine`, `redis:alpine`, `python:3-alpine`,
 `debian:stable-slim`, `hello-world` and an image from `quay.io`.
 
+A download that stalls or breaks off goes on where it stopped; after four tries without
+progress `oci` gives up. `pkg` does the same.
+
 ## Commands
 
 ```

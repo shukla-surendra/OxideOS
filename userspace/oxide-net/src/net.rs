@@ -16,7 +16,7 @@ use alloc::vec::Vec;
 
 use embedded_io::{ErrorKind, ErrorType, Read, Write};
 use embedded_tls::blocking::{
-    Aes128GcmSha256, TlsConfig, TlsConnection, TlsContext,
+    Aes128GcmSha256, TlsConfig, TlsConnection, TlsContext, TlsError,
 };
 use oxide_rt::{
     close_socket, connect, dns_resolve, get_time, getpid, recv, send, sleep_ms, socket,
@@ -32,6 +32,12 @@ const MAX_REDIRECTS: usize = 8;
 const TICKS_PER_SEC: u64 = 100;
 const CONNECT_TIMEOUT_S: u64 = 12;
 const IDLE_TIMEOUT_S: u64 = 15;
+/// A connection that gives less than so many bytes in so many seconds of waiting
+/// is as good as dead, even if a few bytes come now and then.
+const SLOW_S: u64 = 30;
+const SLOW_BYTES: usize = 30 * 1024;
+/// How often something is tried without getting any further.
+const TRIES: u32 = 4;
 
 pub const USER_AGENT: &str = "Mozilla/5.0 (OxideOS; x86_64) OxideBrowser/0.2";
 
@@ -173,6 +179,9 @@ fn normalize_path(path: &str) -> String {
 pub struct TcpStream {
     fd: i64,
     timeout_ticks: u64,
+    /// Time spent waiting since the last `SLOW_BYTES` were complete, and what came since.
+    waited: u64,
+    got: usize,
 }
 
 const EAGAIN: i64 = -11;
@@ -192,7 +201,7 @@ impl TcpStream {
             close_socket(fd);
             return Err(format!("Cannot connect to {}:{}", host, port));
         }
-        Ok(Self { fd, timeout_ticks: CONNECT_TIMEOUT_S * TICKS_PER_SEC })
+        Ok(Self { fd, timeout_ticks: CONNECT_TIMEOUT_S * TICKS_PER_SEC, waited: 0, got: 0 })
     }
 }
 
@@ -217,6 +226,13 @@ impl Read for TcpStream {
             if n >= 0 {
                 // Once data flows, later stalls get the (longer) idle timeout.
                 self.timeout_ticks = IDLE_TIMEOUT_S * TICKS_PER_SEC;
+                self.waited += get_time().wrapping_sub(start);
+                self.got += n as usize;
+                if self.got >= SLOW_BYTES {
+                    (self.waited, self.got) = (0, 0);
+                } else if n > 0 && self.waited > SLOW_S * TICKS_PER_SEC {
+                    return Err(ErrorKind::TimedOut);
+                }
                 return Ok(n as usize);
             }
             if n != EAGAIN {
@@ -267,13 +283,32 @@ fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
     if parts.next().is_some() { None } else { Some(out) }
 }
 
-fn io_err(kind: ErrorKind, host: &str) -> String {
-    match kind {
+/// Why something failed, and if it may work when it is tried again.
+struct Failure { why: String, again: bool }
+
+impl From<String> for Failure {
+    fn from(why: String) -> Self { Self { why, again: false } }
+}
+
+impl From<Failure> for String {
+    fn from(f: Failure) -> Self { f.why }
+}
+
+fn passing(why: String) -> Failure { Failure { why, again: true } }
+
+fn io_err(kind: ErrorKind, host: &str) -> Failure {
+    passing(match kind {
         ErrorKind::TimedOut => format!("Connection to {} timed out", host),
         ErrorKind::ConnectionReset => format!("Connection to {} was reset", host),
         _ => format!("Network error talking to {} ({:?})", host, kind),
-    }
+    })
 }
+
+/// Errors of a server that is busy or being repaired.
+fn busy(status: u16) -> bool { status == 408 || status >= 500 }
+
+/// Wait before the next try: 1, 2, 4... seconds.
+fn pause(failed: u32) { sleep_ms(1000 << (failed - 1)); }
 
 // ── Randomness for TLS ────────────────────────────────────────────────────────
 
@@ -314,6 +349,8 @@ pub struct Response {
     pub content_type: String,
     /// With status 401: how to prove who we are (`WWW-Authenticate`).
     pub authenticate: String,
+    /// All of it arrived, as far as the server said how much there is.
+    pub complete: bool,
 }
 
 /// Fetch `url`, following up to `MAX_REDIRECTS` redirects (including
@@ -322,7 +359,27 @@ pub fn fetch(url: &str) -> Result<Response, String> { fetch_with(url, "") }
 
 /// The same with more header lines, each ended by `\r\n`. They may have secrets,
 /// so another server that this one redirects to does not get them.
-pub fn fetch_with(url: &str, headers: &str) -> Result<Response, String> {
+pub fn fetch_with(url: &str, headers: &str) -> Result<Response, String> { Ok(fetch_once(url, headers)?) }
+
+/// The same for programs that need the whole answer: a connection that stalls or
+/// breaks off, or a server that is busy, is tried again.
+pub fn fetch_whole(url: &str, headers: &str) -> Result<Response, String> {
+    let mut failed = 0;
+    loop {
+        let result = fetch_once(url, headers);
+        failed += 1;
+        let again = match &result { Ok(r) => !r.complete || busy(r.status), Err(f) => f.again };
+        if !again || failed == TRIES {
+            return match result {
+                Ok(r) if !r.complete => Err(format!("The answer from {} broke off", r.final_url)),
+                other => Ok(other?),
+            };
+        }
+        pause(failed);
+    }
+}
+
+fn fetch_once(url: &str, headers: &str) -> Result<Response, Failure> {
     let mut current = url.to_string();
     for _ in 0..=MAX_REDIRECTS {
         let u = parse_url(&current).ok_or_else(|| format!("Invalid URL: {}", current))?;
@@ -352,7 +409,7 @@ pub fn fetch_with(url: &str, headers: &str) -> Result<Response, String> {
         if let Some(enc) = head.header(&raw, "content-encoding") {
             let enc = enc.trim().to_ascii_lowercase();
             if enc != "identity" && !enc.is_empty() {
-                return Err(format!("Server sent compressed content ({}), which is not supported", enc));
+                return Err(format!("Server sent compressed content ({}), which is not supported", enc).into());
             }
         }
 
@@ -364,9 +421,10 @@ pub fn fetch_with(url: &str, headers: &str) -> Result<Response, String> {
             trust_note,
             content_type: head.header(&raw, "content-type").unwrap_or("").to_ascii_lowercase(),
             authenticate: head.header(&raw, "www-authenticate").unwrap_or("").to_string(),
+            complete: message_complete(&raw) || head.header(&raw, "content-length").or(head.header(&raw, "transfer-encoding")).is_none(),
         });
     }
-    Err("Too many redirects".to_string())
+    Err("Too many redirects".to_string().into())
 }
 
 /// `headers`, if `u` is on the server that they are meant for.
@@ -389,85 +447,124 @@ fn build_request(u: &Url, headers: &str) -> String {
 }
 
 /// Reads the next part of a response; 0 is the end.
-type Reader<'a> = &'a mut dyn FnMut(&mut [u8]) -> Result<usize, String>;
+type Reader<'a> = &'a mut dyn FnMut(&mut [u8]) -> Result<usize, Failure>;
 
-fn request_plain(u: &Url, headers: &str) -> Result<Vec<u8>, String> {
+fn request_plain(u: &Url, headers: &str) -> Result<Vec<u8>, Failure> {
     with_plain(u, headers, |read| read_response(read))
 }
 
 /// Ask for `u` and let `f` read the response.
-fn with_plain<T>(u: &Url, headers: &str, f: impl FnOnce(Reader) -> Result<T, String>) -> Result<T, String> {
-    let mut tcp = TcpStream::connect(&u.host, u.port)?;
+fn with_plain<T>(u: &Url, headers: &str, f: impl FnOnce(Reader) -> Result<T, Failure>) -> Result<T, Failure> {
+    let mut tcp = TcpStream::connect(&u.host, u.port).map_err(passing)?;
     tcp.write_all(build_request(u, headers).as_bytes()).map_err(|e| io_err(e, &u.host))?;
     f(&mut |buf| tcp.read(buf).map_err(|e| io_err(e, &u.host)))
 }
 
-/// Fetch a file of any size, giving its parts to `sink` as they arrive, with
-/// the total size. An answer that ends early is an error.
-pub fn download(url: &str, sink: &mut dyn FnMut(&[u8], usize) -> Result<(), String>) -> Result<(), String> {
-    download_with(url, "", sink)
+/// Gets the parts of a file as they arrive, with its whole size.
+type Sink<'a> = &'a mut dyn FnMut(&[u8], usize) -> Result<(), String>;
+
+/// Fetch a file of any size. If the connection stalls or breaks off, this goes on
+/// where it stopped; `sink` gets each part once.
+pub fn download(url: &str, sink: Sink) -> Result<(), String> {
+    download_with(url, &mut || Ok(String::new()), sink)
 }
 
-/// The same with more header lines; see `fetch_with`.
-pub fn download_with(url: &str, headers: &str, sink: &mut dyn FnMut(&[u8], usize) -> Result<(), String>) -> Result<(), String> {
+/// The same with more header lines; see `fetch_with`. They are asked for before
+/// each try, because a pass may be too old by then.
+pub fn download_with(url: &str, headers: &mut dyn FnMut() -> Result<String, String>, sink: Sink) -> Result<(), String> {
+    let mut file = Partial { done: 0, size: None, sink };
+    let (mut failed, mut before) = (0, 0);
+    loop {
+        let Err(f) = download_rest(url, &headers()?, &mut file) else { return Ok(()) };
+        // Counts tries that brought next to nothing.
+        if file.done - before > 64 * 1024 { failed = 0; }
+        before = file.done;
+        failed += 1;
+        if !f.again || failed == TRIES { return Err(f.why); }
+        oxide_rt::println!("\n{}; trying again", f.why);
+        pause(failed);
+    }
+}
+
+/// A file that is being downloaded: `done` bytes are in the sink.
+struct Partial<'a> { done: usize, size: Option<usize>, sink: Sink<'a> }
+
+fn download_rest(url: &str, headers: &str, file: &mut Partial) -> Result<(), Failure> {
     let mut current = url.to_string();
     for _ in 0..=MAX_REDIRECTS {
         let u = parse_url(&current).ok_or_else(|| format!("Invalid URL: {}", current))?;
-        let body = |read: Reader| save_body(read, &mut *sink, &u);
-        let headers = headers_for(&u, url, headers);
-        let redirect = if u.https { with_tls(&u, headers, body)?.0 } else { with_plain(&u, headers, body)? };
+        let mut headers = headers_for(&u, url, headers).to_string();
+        if file.done > 0 { headers.push_str(&format!("Range: bytes={}-\r\n", file.done)); }
+        let body = |read: Reader| save_body(read, file, &u);
+        let redirect = if u.https { with_tls(&u, &headers, body)?.0 } else { with_plain(&u, &headers, body)? };
         match redirect {
             None => return Ok(()),
             Some(to) if u.https && !resolve_url(&to, &current).starts_with("https://") =>
-                return Err(format!("{} sends us on to an insecure address", u.host)),
+                return Err(format!("{} sends us on to an insecure address", u.host).into()),
             Some(to) => current = resolve_url(&to, &current),
         }
     }
-    Err("Too many redirects".to_string())
+    Err("Too many redirects".to_string().into())
 }
 
-/// Give the body of a response to `sink`, or return where it redirects to.
-fn save_body(read: Reader, sink: &mut dyn FnMut(&[u8], usize) -> Result<(), String>, u: &Url) -> Result<Option<String>, String> {
+/// Give the body of a response to the file's sink, or return where it redirects to.
+fn save_body(read: Reader, file: &mut Partial, u: &Url) -> Result<Option<String>, Failure> {
     let mut chunk = alloc::vec![0u8; 64 * 1024];
     let mut raw: Vec<u8> = Vec::new();
     let head = loop {
         if let Some(head) = parse_head(&raw) { break head; }
         let n = read(&mut chunk)?;
-        if n == 0 || raw.len() > 64 * 1024 { return Err(format!("{} sent no proper answer", u.host)); }
+        if n == 0 || raw.len() > 64 * 1024 { return Err(passing(format!("{} sent no proper answer", u.host))); }
         raw.extend_from_slice(&chunk[..n]);
     };
-    match head.status {
-        200 => {}
+    let length = || head.header(&raw, "content-length").and_then(|v| v.parse::<usize>().ok())
+        .ok_or_else(|| format!("{} does not say how large the file is", u.host));
+    // Where this answer begins in the file, and how large the file is. A server
+    // that can only send all of it answers 200.
+    let (mut at, size) = match head.status {
+        200 => (0, length()?),
+        206 => head.header(&raw, "content-range").and_then(part_of).filter(|&(from, _)| from == file.done)
+            .ok_or_else(|| format!("{} sent another part than was asked for", u.host))?,
         301 | 302 | 303 | 307 | 308 => {
-            let to = head.header(&raw, "location").ok_or("Redirect without an address")?;
+            let to = head.header(&raw, "location").ok_or("Redirect without an address".to_string())?;
             return Ok(Some(to.to_string()));
         }
-        404 => return Err(format!("{} is not there", u.to_string())),
-        s   => return Err(format!("{} answered with error {}", u.host, s)),
+        404 => return Err(format!("{} is not there", u.to_string()).into()),
+        s   => return Err(Failure { why: format!("{} answered with error {}", u.host, s), again: busy(s) }),
+    };
+    if *file.size.get_or_insert(size) != size { return Err(format!("{} changed while it was downloaded", u.to_string()).into()); }
+    let mut part = &raw[head.body_start..];
+    loop {
+        let n = part.len().min(size - at);
+        let known = file.done.saturating_sub(at).min(n);
+        at += n;
+        if n > known || size == 0 {
+            (file.sink)(&part[known..n], size)?;
+            file.done = at;
+        }
+        if at == size { return Ok(None); }
+        let n = read(&mut chunk)?;
+        if n == 0 { return Err(passing(format!("{} closed the connection too early", u.host))); }
+        part = &chunk[..n];
     }
-    let size: usize = head.header(&raw, "content-length").and_then(|v| v.trim().parse().ok())
-        .ok_or_else(|| format!("{} does not say how large the file is", u.host))?;
-    let first = &raw[head.body_start..];
-    let mut done = first.len().min(size);
-    sink(&first[..done], size)?;
-    while done < size {
-        let n = read(&mut chunk)?.min(size - done);
-        if n == 0 { return Err(format!("{} closed the connection too early", u.host)); }
-        sink(&chunk[..n], size)?;
-        done += n;
-    }
-    Ok(None)
+}
+
+/// `bytes FROM-TO/SIZE`: where a part begins, and the size of the whole file.
+fn part_of(range: &str) -> Option<(usize, usize)> {
+    let (part, size) = range.strip_prefix("bytes ")?.split_once('/')?;
+    let (from, size) = (part.split_once('-')?.0.parse().ok()?, size.parse().ok()?);
+    (from < size).then_some((from, size))
 }
 
 /// Fetch over TLS 1.3, refusing servers whose certificate does not verify.
 /// Returns the raw response and a note on who vouched for the server.
-fn request_tls(u: &Url, headers: &str) -> Result<(Vec<u8>, String), String> {
+fn request_tls(u: &Url, headers: &str) -> Result<(Vec<u8>, String), Failure> {
     with_tls(u, headers, |read| read_response(read))
 }
 
 /// `with_plain` over TLS.
-fn with_tls<T>(u: &Url, headers: &str, f: impl FnOnce(Reader) -> Result<T, String>) -> Result<(T, String), String> {
-    let tcp = TcpStream::connect(&u.host, u.port)?;
+fn with_tls<T>(u: &Url, headers: &str, f: impl FnOnce(Reader) -> Result<T, Failure>) -> Result<(T, String), Failure> {
+    let tcp = TcpStream::connect(&u.host, u.port).map_err(passing)?;
     // A TLS record is at most 16 KiB of plaintext plus overhead.
     let mut read_buf = alloc::vec![0u8; 16640];
     let mut write_buf = alloc::vec![0u8; 4096];
@@ -479,13 +576,17 @@ fn with_tls<T>(u: &Url, headers: &str, f: impl FnOnce(Reader) -> Result<T, Strin
     let mut provider = crate::certs::VerifyingProvider::<Aes128GcmSha256, _>::new(tls_rng(), oxide_rt::unix_time());
     let opened = tls.open(TlsContext::new(&config, &mut provider));
     if let Some(why) = provider.verifier.error.take() {
-        return Err(format!("{}{} is not secure: {}.", CERT_ERROR_PREFIX, u.host, why));
+        return Err(format!("{}{} is not secure: {}.", CERT_ERROR_PREFIX, u.host, why).into());
     }
-    opened.map_err(|e| format!("TLS handshake with {} failed ({:?}). The server may not support TLS 1.3", u.host, e))?;
+    opened.map_err(|e| match e {
+        TlsError::Io(kind) => io_err(kind, &u.host),
+        TlsError::IoError => passing(format!("{} closed the connection", u.host)),
+        e => format!("TLS handshake with {} failed ({:?}). The server may not support TLS 1.3", u.host, e).into(),
+    })?;
     // embedded-tls skips verification steps whose messages never arrive, so
     // insist that both happened before sending anything.
     if !provider.authenticated() {
-        return Err(format!("{}{} is not secure: the server did not prove its identity.", CERT_ERROR_PREFIX, u.host));
+        return Err(format!("{}{} is not secure: the server did not prove its identity.", CERT_ERROR_PREFIX, u.host).into());
     }
     let trust_note = match provider.verifier.verified.as_ref() {
         Some(v) if v.time_checked => format!("verified by {}", v.root),
@@ -494,22 +595,23 @@ fn with_tls<T>(u: &Url, headers: &str, f: impl FnOnce(Reader) -> Result<T, Strin
     };
     tls.write_all(build_request(u, headers).as_bytes())
         .and_then(|_| tls.flush())
-        .map_err(|e| format!("TLS write to {} failed ({:?})", u.host, e))?;
+        .map_err(|e| passing(format!("TLS write to {} failed ({:?})", u.host, e)))?;
     let host = u.host.clone();
     let mut got_any = false;
     let raw = f(&mut |buf| match tls.read(buf) {
         Ok(n) => { if n > 0 { got_any = true; } Ok(n) }
+        Err(TlsError::Io(ErrorKind::TimedOut)) => Err(io_err(ErrorKind::TimedOut, &host)),
         // Many servers just drop the TCP connection instead of sending
         // close_notify; after we have data that is a normal end of body.
         Err(_) if got_any => Ok(0),
-        Err(e) => Err(format!("TLS read from {} failed ({:?})", host, e)),
+        Err(e) => Err(passing(format!("TLS read from {} failed ({:?})", host, e))),
     })?;
     Ok((raw, trust_note))
 }
 
 /// Read until EOF, the size cap, or the message is complete per its headers
 /// (some servers keep the socket open despite `Connection: close`).
-fn read_response(mut read: impl FnMut(&mut [u8]) -> Result<usize, String>) -> Result<Vec<u8>, String> {
+fn read_response(read: Reader) -> Result<Vec<u8>, Failure> {
     let mut raw: Vec<u8> = Vec::with_capacity(64 * 1024);
     let mut chunk = alloc::vec![0u8; 16 * 1024];
     loop {
@@ -525,7 +627,7 @@ fn read_response(mut read: impl FnMut(&mut [u8]) -> Result<usize, String>) -> Re
         if raw.len() >= MAX_RESPONSE || message_complete(&raw) { break; }
     }
     if raw.is_empty() {
-        return Err("Server closed the connection without responding".to_string());
+        return Err(passing("Server closed the connection without responding".to_string()));
     }
     Ok(raw)
 }

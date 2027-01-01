@@ -193,9 +193,24 @@ def main():
             f.write(whole[:whole.rindex(b"\x1f\x8b\x08")] + tar_part([("opt/tampered", b"changed!", 0o644)], end=True))
         shutil.copy(os.path.join(repo.dir, "greet-data-1.0-r0.apk"), os.path.join(repo.dir, "swapped-1-r0.apk"))
 
+        broken = []
+
         class Handler(http.server.SimpleHTTPRequestHandler):
             def __init__(self, *a):
                 super().__init__(*a, directory=served)
+
+            def do_GET(self):
+                # The first download of this one breaks off.
+                if "/libgreet-" in self.path and not broken:
+                    broken.append(1)
+                    with open(self.translate_path(self.path), "rb") as f:
+                        data = f.read()
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data[:len(data) // 2])
+                    return
+                super().do_GET()
 
             def log_message(self, *a):
                 pass
@@ -235,7 +250,7 @@ def main():
             run("pkg info greet", "License: MIT", "Installed: no")
 
             step("installing, with what it needs")
-            run("pkg install greet", "3 packages to install", "setup script was not run", "Done.")
+            run("pkg install greet", "3 packages to install", "trying again", "setup script was not run", "Done.")
             run("greet", "program 1.0, library 1.0, settings 1.0")
             run("/usr/bin/greet-again", "program 1.0")
             run("cat /usr/share/greet/" + LONG, "found the long name")
