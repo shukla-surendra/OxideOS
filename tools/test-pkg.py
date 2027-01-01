@@ -87,7 +87,9 @@ LOADED = r"""
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #define MB (1 << 20)
@@ -104,6 +106,14 @@ int main(int argc, char **argv)
     CHECK(!strcmp(data, "begin") && data[4999] == 0);
     for (int i = 0; i < 3 * MB; i++) CHECK(zeros[i] == 0);
     if (argc > 1) return 7;
+    /* What Python needs to remove a folder, to sleep and to copy a file. */
+    struct stat a, b; struct timespec t, u; int dir = open("/opt", O_RDONLY | O_DIRECTORY);
+    CHECK(!fstat(dir, &a) && !stat("/opt", &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev && a.st_mode == b.st_mode);
+    clock_gettime(CLOCK_MONOTONIC, &t); t.tv_sec++;
+    CHECK(!clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &t, 0) && !clock_gettime(CLOCK_MONOTONIC, &u));
+    CHECK(u.tv_sec >= t.tv_sec && u.tv_sec <= t.tv_sec + 2);
+    clock_gettime(CLOCK_REALTIME, &t); CHECK(!clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &t, 0));
+    CHECK(syscall(SYS_listxattr, "/opt", me, 0) == -1 && errno == EOPNOTSUPP);
     /* The heap is behind it, and no part of it. */
     char *heap = (char *)syscall(SYS_brk, 0);
     CHECK(syscall(SYS_brk, heap + 4 * MB) == (long)heap + 4 * MB && (strstr(me, "mapped") || heap >= zeros + sizeof zeros));
@@ -125,7 +135,7 @@ int main(int argc, char **argv)
     }
     CHECK(m[20 * MB] == 3 && m[32 * MB - 1] == 4);
     for (int i = 20 * MB + 1; i < 32 * MB - 1; i += 4096) CHECK(m[i] == 0);
-    printf("%s: as it should be\n", me);
+    printf("%s: as it should be\n", argv[0]);
     return 0;
 }
 """

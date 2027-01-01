@@ -57,7 +57,6 @@ oci run -d --restart --name web -p 80:80 nginx:alpine
 | **Linux syscall ABI** | 80+ syscalls at Linux x86-64 numbers — musl programs just work |
 | **musl libc** | Compile C and C++ programs with `musl-gcc` and run them, static or with shared libraries |
 | **Bash** | Full Bash shell, embedded in the kernel |
-| **Python 3** | CPython 3 interpreter, loaded from the FAT disk at runtime via PATH fallback (not embedded) |
 | **Lua 5.4.7** | Full REPL and script execution, embedded in the kernel |
 | **BusyBox 1.36.1** | 300+ Unix applets — ash, awk, sed, find, gzip, tar, … |
 | **Installable** | `/bin/install` writes OxideOS to a second disk from inside the OS, or updates it and keeps your files |
@@ -266,7 +265,7 @@ GUI apps:     terminal filemanager notepad sysmon browser textbrowser
 System:       install (live disk installer), pkg (package installer), oci (containers)
 musl/C:       hello_musl musl_test threadtest sharedtest ipctest
               disktest signaltest ptytest waylandtest vmtest coretest
-Interpreters: lua busybox (embedded), python3 (loaded from /disk at runtime)
+Interpreters: lua busybox; Python: pkg install python3
 ```
 
 ### Desktop GUI
@@ -277,7 +276,7 @@ A composited desktop environment:
 - **Dock**, **launcher** (Windows key, type to search) and **overview** — starting programs and switching windows (also Alt+Tab)
 - **Settings** — system, memory, running programs, power, accent colour, wallpaper, dock, brightness, network with a connection test, date and time zone, apps, storage, mouse and shortcuts; kept in `/etc/desktop.conf`
 - **Notepad** — text editor with a menu bar (open/save, find, word wrap, etc.)
-- **Terminal** — runs `sh`, `bash`, coreutils, BusyBox, Lua, and Python 3 (from disk)
+- **Terminal** — runs `sh`, `bash`, coreutils, BusyBox and Lua, and what `pkg` installs, such as Python
 - **File Manager** — browse `/` and `/disk` (FAT16)
 - **System Monitor** (`sysmon`) — live memory, uptime and process stats
 - **Browser** (`browser`) — [NetSurf](#web-browser-netsurf) when it has been built: CSS, pictures (PNG, JPEG, GIF, SVG), forms, cookies and simple JavaScript
@@ -446,27 +445,6 @@ Besides `/`, OxideOS mounts a FAT16 disk at `/disk` if there is one. `make run` 
 ```bash
 make oxide_disk.img                           # once: 4 MB, empty
 mcopy -i oxide_disk.img myfile.txt ::         # seen as /disk/myfile.txt
-```
-
-#### Running CPython 3 from disk
-
-Python 3 is not embedded in the kernel — it ships as a plain ELF on the FAT
-disk and is found via a PATH-style fallback (bare command names are looked
-up as `/disk/<name>` and `/disk/<name>.elf`):
-
-```bash
-cd userspace
-make python3-rebuild   # builds a static musl CPython 3.12 (run once, slow)
-make python3           # copies python onto ../oxide_disk.img as /python3.elf
-cd ..
-make run GUI=0
-```
-
-```
-$ python3
-Python 3.12.9 (main, ...) on oxide
->>> print("Hello from CPython on OxideOS!")
-Hello from CPython on OxideOS!
 ```
 
 ### Root Disk (where your files live)

@@ -44,7 +44,11 @@ VLC 150 MB. The last three together nearly fill a 2 GB disk; Chromium alone fill
 
 Works: text was typed, saved and read back, on the text console. The desktop's own Terminal
 does not know the codes for moving the cursor yet. On the desktop, install `foot` and start
-the editor in it; so far only nano was tried there.
+the editor in it; nano and Python's prompt were tried there.
+
+A first Python program: `pkg install python3 nano`, `nano hello.py`, write it, `Ctrl+O` and
+Enter to save, `Ctrl+X` to leave, `python3 hello.py` to run it. `python3` alone gives the prompt `>>>`;
+in the desktop's Terminal it is the plain one, in `foot` and on the console the one with colours.
 
 ## Commands
 
@@ -56,6 +60,7 @@ the editor in it; so far only nano was tried there.
 | jq | JSON | `pkg install jq` | `jq` |
 | tree | Folders as a tree | `pkg install tree` | `tree` |
 | SQLite | Database | `pkg install sqlite` | `sqlite3 FILE` |
+| Python 3 | Language | `pkg install python3 py3-pip` | `python3`; virtual environments: `python3 -m venv DIR`, then `DIR/bin/pip install NAME` |
 | Lua | Language | `pkg install lua5.4` | `lua5.4` |
 | OpenSSH client | Other computers | `pkg install openssh-client-default openssh-keygen` | `ssh you@server` ([ssh.md](ssh.md)) |
 | Dropbear | Lets you in with SSH | `pkg install dropbear` | `dropbear -R -s` ([ssh.md](ssh.md)) |

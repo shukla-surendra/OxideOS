@@ -408,7 +408,7 @@ ifeq ($(KARCH),aarch64)
 endif
 	rm -rf iso_root
 
-# Not userspace/bin: programs there may have taken long to build (NetSurf, Python).
+# Not userspace/bin: programs there may have taken long to build (NetSurf).
 .PHONY: clean
 clean:
 	$(MAKE) -C kernel clean

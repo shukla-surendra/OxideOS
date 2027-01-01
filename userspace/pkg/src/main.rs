@@ -88,6 +88,9 @@ const BUNDLES: &[Bundle] = &[
         // Where it opens and saves. It cannot show the home directory at first: that is `/`
         // here, and it leaves out the last `/` of a directory.
         settings: Some((".config/user-dirs.dirs", "XDG_DOCUMENTS_DIR=\"/Documents\"\n")) },
+    // It does not start without a font whose letters are all as wide.
+    Bundle { name: "foot", packages: &["foot", "font-dejavu"], link: None, settings: None,
+        then: "Start it from the dock, or from a window of the desktop: foot" },
     // The scripts most people read that are not in the fonts above.
     Bundle { name: "fonts", link: None, settings: None, then: "Programs that are open see them when they are started again.",
         packages: &["font-noto-cjk", "font-noto-arabic", "font-noto-bengali", "font-noto-gujarati", "font-noto-gurmukhi", "font-noto-hebrew",

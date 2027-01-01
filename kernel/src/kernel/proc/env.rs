@@ -14,8 +14,11 @@ const MAX: usize = 64 * 1024;
 
 /// What a program starts with that the kernel starts for this user.
 pub fn defaults(who: &Account) -> Vec<u8> {
+    // The keys are those of Linux's console. The desktop's Terminal cannot move the cursor;
+    // `dumb` makes programs such as Python's prompt do without.
+    let term = if cfg!(feature = "gui") { "dumb" } else { "linux" };
     let mut text: String = format!(
-        "PATH=/bin:/usr/bin:/sbin:/usr/sbin:/usr/local/bin\0HOME={}\0TERM=vt100\0USER={}\0LOGNAME={1}\0SHELL={}\0HOSTNAME=oxideos\0",
+        "PATH=/bin:/usr/bin:/sbin:/usr/sbin:/usr/local/bin\0HOME={}\0TERM={term}\0USER={}\0LOGNAME={1}\0SHELL={}\0HOSTNAME=oxideos\0",
         who.home, who.name, who.shell);
     // Where graphical Linux programs find the `wayland` server.
     if cfg!(feature = "gui") { text.push_str("XDG_RUNTIME_DIR=/tmp\0WAYLAND_DISPLAY=wayland-0\0"); }

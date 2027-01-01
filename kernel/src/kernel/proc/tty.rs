@@ -244,6 +244,11 @@ pub fn is_canonical() -> bool {
     unsafe { TTY.termios.c_lflag & ICANON != 0 }
 }
 
+/// Does a program get `\n` for the Enter key?
+pub fn is_enter_newline() -> bool {
+    unsafe { (*(&raw const TTY)).termios.c_iflag & ICRNL != 0 }
+}
+
 /// Returns `true` if echo is enabled.
 pub fn is_echo() -> bool {
     unsafe { TTY.termios.c_lflag & ECHO != 0 }

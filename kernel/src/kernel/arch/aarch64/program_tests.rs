@@ -288,7 +288,7 @@ programs! {
         "2: .asciz \"/tmp/arm-elf\"\n .balign 4";
     "elf_body", 0:
         "mov x19, #0\n mov x1, sp\n tst x1, #15\n cinc x19, x19, ne"
-        "ldr x1, [sp]\n cmp x1, #1\n cinc x19, x19, ne\n ldr x1, [sp, #8]\n ldrb w1, [x1]\n cmp w1, #97\n cinc x19, x19, ne"
+        "ldr x1, [sp]\n cmp x1, #1\n cinc x19, x19, ne\n ldr x1, [sp, #8]\n ldrb w1, [x1]\n cmp w1, #47\n cinc x19, x19, ne"
         "adr x2, .\n and x2, x2, #0xFFFFFFFFFFFFF000\n add x2, x2, #0x10, lsl #12"
         "ldr x1, [x2]\n cmp x1, #42\n cinc x19, x19, ne\n ldr x1, [x2, #0x2000]\n cmp x1, #0\n cinc x19, x19, ne\n str x2, [x2, #0x2000]\n add x2, x2, #0x10, lsl #12\n ldr x1, [x2]\n cmp x1, #0\n cinc x19, x19, ne"
         "umov x1, v8.d[0]\n cmp x1, #0\n cinc x19, x19, ne\n mrs x1, tpidr_el0\n cmp x1, #0\n cinc x19, x19, ne"

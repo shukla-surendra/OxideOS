@@ -190,6 +190,16 @@ unsafe fn timeout(ptr: u64, scale: i64) -> Result<u64, i64> {
     Ok(if ns == 0 { 0 } else { ns.div_ceil(kobj::TICK_NS) + 1 })
 }
 
+/// Sleep until the clock `clock` shows the time at `ptr`.
+pub(super) unsafe fn sleep_until(clock: u64, ptr: u64) -> i64 {
+    let until = match unsafe { read_time(ptr, 1) } { Ok(t) => t, Err(e) => return e };
+    let now = crate::kernel::timer::nanos();
+    let begin = if clock == 0 { super::syscall::realtime_base(now / kobj::TICK_NS) * 1_000_000_000 } else { 0 };
+    let left = until.saturating_sub(begin).saturating_sub(now);
+    if left > 0 { super::syscall_core::SyscallRuntime::sleep_until_tick(&mut super::syscall::KernelRuntime, unsafe { get_ticks() }.saturating_add(left.div_ceil(kobj::TICK_NS) + 1)); }
+    0
+}
+
 // ── The program's memory ────────────────────────────────────────────────────
 
 pub(in crate::kernel) unsafe fn get<T: Copy>(ptr: u64) -> Result<T, i64> {
@@ -595,6 +605,8 @@ pub(super) unsafe fn ioctl(fd: i32, request: u32, arg: u64) -> Option<i64> {
             Some(n) => unsafe { play(e.raw_fd, n, request, arg) },
             None => unsafe { crate::kernel::ipc::pcm::control(request, arg) },
         }),
+        // Python's prompt asks for the rest of an arrow key with it.
+        (FIONREAD, FdBackend::DevTty) => written(unsafe { put(arg, crate::kernel::stdin::available() as i32) }),
         (_, FdBackend::DevTty) => None,
         // So that `isatty` can tell.
         _ => Some(ENOTTY),

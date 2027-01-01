@@ -1048,7 +1048,8 @@ impl SyscallRuntime for KernelRuntime {
                     }
                 }
                 FdBackend::Dir => {
-                    *out = LinuxStat::fill_dir(600 + fd as u64);
+                    // The same as by its name: programs compare the two before they remove a folder.
+                    *out = super::files::stat(entry.dir_path()).unwrap_or(LinuxStat::fill_dir(600 + fd as u64));
                     0
                 }
                 FdBackend::Internet => {
@@ -1850,11 +1851,11 @@ impl KernelRuntime {
 
     /// exec for native programs: `args` is separated by blanks, or has a NUL
     /// behind each argument; argv[0] is the
-    /// program's name, and the environment is the system's.
+    /// program as it was typed (Python finds its virtual environment by the folder),
+    /// and the environment is the system's.
     fn exec_native(&mut self, path: &[u8], args: &[u8]) -> i64 {
         let path = path.trim_ascii_end();
-        let name = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
-        let mut argv = alloc::vec![name];
+        let mut argv = alloc::vec![path];
         match args.strip_suffix(&[0]) {
             Some(args) => argv.extend(args.split(|&b| b == 0)),
             None => argv.extend(args.split(u8::is_ascii_whitespace).filter(|a| !a.is_empty())),
@@ -1946,15 +1947,7 @@ impl KernelRuntime {
 
         // 2. FAT16
         if abs.starts_with("/disk/") { return Self::read_fat(&abs).map(|b| Binary::Bytes(b.into())); }
-
-        // 3. PATH fallback: bare names (e.g. "python3") are looked up on the
-        // FAT disk as `/disk/<name>` and `/disk/<name>.elf`. This lets large
-        // optional interpreters (CPython, etc.) ship as plain files on the
-        // disk image instead of being baked into the kernel binary.
-        if path.contains('/') { return None; }
-        Self::read_fat(&format!("/disk/{path}"))
-            .or_else(|| Self::read_fat(&format!("/disk/{path}.elf")))
-            .map(|b| Binary::Bytes(b.into()))
+        None
     }
 
     fn read_fat(path: &str) -> Option<alloc::vec::Vec<u8>> {

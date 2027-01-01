@@ -39,8 +39,8 @@ from Alpine's packages; OxideOS has to give them what they need. One step at a t
 2. **Git.** `git clone`, `commit` and `push`, over HTTPS and SSH. When last tried, `git`
    did not find github.com.
 3. **C and C++.** `pkg install build-base`: gcc, make, headers. Then cmake and ninja.
-4. **Python.** Remove the built-in Python 3 (the one on the FAT disk, with what builds it);
-   `pkg install python3` takes its place, with `pip` and virtual environments.
+4. **Python.** Done: `pkg install python3 py3-pip`, with `pip` and virtual environments.
+   Packages that must be compiled wait for step 3.
 5. **Other languages.** Node.js with `npm`, Go, Rust with `cargo`, Java. Each needs a lot
    of memory, threads and small files, so each will show something that is missing.
 6. **Finding mistakes.** `ptrace`, for `gdb` and `strace`, and `inotify`, with which

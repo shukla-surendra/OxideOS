@@ -417,6 +417,9 @@ impl FdTable {
             FdBackend::DevTty  => {
                 if buf.is_empty() { return 0; }
                 return match crate::kernel::stdin::take() {
+                    // Enter is `\n` here. A program that turned that off wants what the key sends:
+                    // nano takes `\n` for Ctrl+J.
+                    Some(b'\n') if !crate::kernel::tty::is_enter_newline() => { buf[0] = b'\r'; 1 }
                     Some(ch) => { buf[0] = ch; 1 }
                     None     => -6,
                 };

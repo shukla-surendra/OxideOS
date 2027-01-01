@@ -117,6 +117,8 @@ pub unsafe fn call(c: &Call) -> Option<i64> {
         306 => KernelRuntime.sync_impl(),
         295 | 296 => vector_at(a as i32, b, d, e as i64, c.call_number() == 296),
         // With flags: those about waiting until it is on the disk change nothing here.
+        // Extended attributes: as on a filesystem without them.
+        188..=199 => kobj::EOPNOTSUPP,
         327 | 328 if c.arg(5) & !0b111 != 0 => kobj::EOPNOTSUPP,
         327 if e as i64 == -1 => KernelRuntime.readv_impl(a as i32, b, d as u32),
         328 if e as i64 == -1 => KernelRuntime.writev_impl(a as i32, b, d as u32),
@@ -172,7 +174,7 @@ fn descriptor(path: &str) -> Option<i32> {
     }
 }
 
-fn stat(path: &str) -> Result<LinuxStat, i64> {
+pub(super) fn stat(path: &str) -> Result<LinuxStat, i64> {
     let mut st = LinuxStat::zeroed();
     if let Some(fd) = descriptor(path) {
         return match KernelRuntime.fstat_impl(fd, &raw mut st as u64) { 0.. => Ok(st), e => Err(e) };

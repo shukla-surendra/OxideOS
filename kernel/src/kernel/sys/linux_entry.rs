@@ -88,8 +88,9 @@ unsafe fn dispatch(c: &Call) -> i64 {
             324 => { crate::kernel::smp::barrier(); SyscallResult::ok(if a == 0 { 0x19 } else { 0 }) }
             59 => SyscallResult::err(super::syscall::linux_execve(a, b, d)),
             35 => handle_syscall(NANOSLEEP, a, 0, 0, 0, 0),
-            // clock_nanosleep(clock, flags, request, _), relative times only
+            // clock_nanosleep(clock, flags, request, _)
             230 if b == 0 => handle_syscall(NANOSLEEP, d, 0, 0, 0, 0),
+            230 => SyscallResult::ok(super::linux::sleep_until(a, d)),
             n if Syscall::from(n) == Syscall::Invalid => {
                 handle_syscall(n, 0, 0, 0, 0, 0); // logs it
                 SyscallResult::err(-38) // ENOSYS
