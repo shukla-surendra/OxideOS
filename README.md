@@ -247,7 +247,7 @@ Working on OxideOS itself? Tests and the rest are in the
 | Filesystem | Access | Mounted at |
 |-----------|--------|-----------|
 | ext2, and ext3 with its journal | Read/write, persistent, symbolic and hard links | `/` (and `/ext2`) |
-| RamFS | Read/write, volatile | `/tmp`, and `/` when no ext2 disk is attached |
+| RamFS | Read/write, volatile | `/` when no ext2 disk is attached |
 | FAT16 | Read/write | `/disk` |
 | procfs | Read-only | `/proc` (`version`, `cpuinfo`, `meminfo`, `uptime`, `mounts`, `net/pnp`) |
 | diskfs | Read-only | `/store` (live view of on-disk records), `/diskinfo` |
@@ -276,7 +276,7 @@ A composited desktop environment:
 - **Dock**, **launcher** (Windows key, type to search) and **overview** — starting programs and switching windows (also Alt+Tab)
 - **Settings** — system, memory, running programs, power, accent colour, wallpaper, dock, brightness, network with a connection test, date and time zone, apps, storage, mouse and shortcuts; kept in `/etc/desktop.conf`
 - **Notepad** — text editor with a menu bar (open/save, find, word wrap, etc.)
-- **Terminal** — runs `sh`, `bash`, coreutils, BusyBox and Lua, and what `pkg` installs, such as Python
+- **Terminal** — runs `sh`, `bash`, coreutils, BusyBox and Lua, and what `pkg` installs, such as Python, git, gcc, Node.js, Go and Rust
 - **File Manager** — browse `/` and `/disk` (FAT16)
 - **System Monitor** (`sysmon`) — live memory, uptime and process stats
 - **Browser** (`browser`) — [NetSurf](#web-browser-netsurf) when it has been built: CSS, pictures (PNG, JPEG, GIF, SVG), forms, cookies and simple JavaScript

@@ -13,7 +13,7 @@ use crate::kernel::fs::{permissions::{self, R, W}, rootfs, EACCES, EEXIST, EINVA
 use crate::kernel::fs::ramfs::{FdBackend, FdEntry};
 use crate::kernel::kobj;
 use super::linux_entry::Call;
-use crate::kernel::vfs::{self, LinuxStat, Resolved, S_IFDIR, S_IFREG};
+use crate::kernel::vfs::{self, LinuxStat, Resolved, S_IFDIR, S_IFIFO, S_IFREG};
 
 const EPERM:      i64 = -1;
 const EFAULT:     i64 = -14;
@@ -67,10 +67,12 @@ pub unsafe fn call(c: &Call) -> Option<i64> {
         match path($ptr) { Some($p) => $body, None => EFAULT }
     } }
     let result = match c.call_number() {
-        2   => with!(a, |p| open_at(None, p, b as u32, d as u32)),
+        2   => open(|| with!(a, |p| open_at(None, p, b as u32, d as u32))),
         85  => with!(a, |p| open_at(None, p, O_CREAT | O_WRONLY | O_TRUNC, b as u32)), // creat
         95  => set_umask(a as u32),
-        257 => with!(b, |p| open_at(dir(a), p, d as u32, e as u32)),
+        257 => open(|| with!(b, |p| open_at(dir(a), p, d as u32, e as u32))),
+        133 => with!(a, |p| make_node(None, p, b as u32)),
+        259 => with!(b, |p| make_node(dir(a), p, d as u32)),
         4   => with!(a, |p| stat_at(None, p, b, true)),
         6   => with!(a, |p| stat_at(None, p, b, false)),
         262 => with!(b, |p| if p.is_empty() && e & AT_EMPTY_PATH != 0 {
@@ -111,7 +113,7 @@ pub unsafe fn call(c: &Call) -> Option<i64> {
         137 => with!(a, |p| match locate(None, p, true) { Ok(p) => space(&p, b), Err(e) => e }),
         138 => match entry(a as i32) {
             Ok(e) if e.backend == FdBackend::Ext2 => space("/", b),
-            Ok(e) => space(if e.backend == FdBackend::Dir { e.dir_path() } else { "/tmp" }, b),
+            Ok(e) => space(if e.backend == FdBackend::Dir { e.dir_path() } else { "/proc" }, b),
             Err(e) => e,
         },
         306 => KernelRuntime.sync_impl(),
@@ -242,6 +244,44 @@ fn own(path: &str, contents: bool) -> i64 {
     copy().err().inspect(|_| unsafe { ext2::unlink(new.as_bytes()); }).unwrap_or(0)
 }
 
+/// `mknod`: files and named pipes. There are no devices to make.
+fn make_node(from: Dir, path: &[u8], mode: u32) -> i64 {
+    let fifo = match mode & S_IFMT { S_IFIFO => true, 0 | S_IFREG => false, _ => return EPERM };
+    let path = match locate(from, path, false) { Ok(p) => p, Err(e) => return e };
+    if stat(&path).is_ok() { return EEXIST; }
+    if fifo && !on_ext2(&path) { return EOPNOTSUPP; }
+    if let Err(e) = permissions::may_make(&path) { return e; }
+    let r = if fifo { unsafe { ext2::make_fifo(path.as_bytes()) } } else { rootfs::touch(&path).err().unwrap_or(0) };
+    if r < 0 { return number(r); }
+    permissions::take(&path);
+    made(&path, mode);
+    0
+}
+
+/// Open something. Whoever opens one end of a named pipe waits for the other end; it has
+/// its descriptor then, and the call is made again.
+fn open(begin: impl FnOnce() -> i64) -> i64 {
+    let fd = match super::linux::waited_with() { 0 => begin(), fd => fd as i64 - 1 };
+    if let Ok(e) = entry(fd as i32) && e.backend == FdBackend::Pipe && crate::kernel::pipe::is_lonely(e.raw_fd) {
+        unsafe { super::linux::wait(None, u64::MAX, fd as usize + 1); }
+    }
+    fd
+}
+
+/// `inotify_add_watch`
+pub fn watch(fd: i32, path: u64, mask: u32) -> i64 {
+    use crate::kernel::fs::watch::{NO_FOLLOW, ONLY_DIR};
+    let Some(path) = (unsafe { user_string(path) }) else { return EFAULT };
+    let found = locate(None, path, mask & NO_FOLLOW == 0).and_then(|p| {
+        let st = stat(&p)?;
+        if mask & ONLY_DIR != 0 && !is_dir(&st) { return Err(ENOTDIR); }
+        permissions::may(&p, R)?;
+        Ok(p)
+    });
+    let id = match entry(fd) { Ok(e) if e.backend == FdBackend::Object => e.raw_fd, Ok(_) => return EINVAL, Err(e) => return e };
+    match (kobj::watcher(id), found) { (None, _) => EINVAL, (_, Err(e)) => e, (Some(w), Ok(p)) => w.add(p, mask) }
+}
+
 fn open_at(from: Dir, path: &[u8], flags: u32, mode: u32) -> i64 {
     const O_CLOEXEC: u32 = 0x8_0000;
     if flags & O_TMPFILE != 0 { return EOPNOTSUPP; }
@@ -265,6 +305,10 @@ fn open_at(from: Dir, path: &[u8], flags: u32, mode: u32) -> i64 {
         None if flags & O_CREAT == 0 => return ENOENT,
         _ => {}
     }
+    if let Some(st) = &found && st.st_mode & S_IFMT == S_IFIFO {
+        if let Err(e) = permissions::may(&path, vfs::wanted(flags & !O_TRUNC)) { return e; }
+        return open_fifo(st.st_ino as u32, flags);
+    }
     if found.is_some() && flags & (O_WRONLY | O_RDWR | O_TRUNC) != 0 {
         if let Err(e) = permissions::may(&path, vfs::wanted(flags)) { return e; }
         let r = own(&path, flags & O_TRUNC == 0);
@@ -275,6 +319,19 @@ fn open_at(from: Dir, path: &[u8], flags: u32, mode: u32) -> i64 {
     if found.is_none() { made(&path, mode); }
     super::linux::set_cloexec(fd as i32, flags & O_CLOEXEC != 0);
     fd
+}
+
+/// An end of the named pipe that is the file with this number.
+fn open_fifo(inode: u32, flags: u32) -> i64 {
+    use crate::kernel::pipe;
+    const O_NONBLOCK: u32 = 0x800;
+    const ENXIO: i64 = -6;
+    // Both ends in one descriptor are not supported.
+    let write = match flags & 3 { 0 => false, O_WRONLY => true, _ => return EINVAL };
+    let waits = flags & O_NONBLOCK == 0;
+    if write && !waits && !pipe::has_reader(inode) { return ENXIO; }
+    let Some(end) = pipe::open_named(inode, write, waits) else { return kobj::ENFILE };
+    super::linux::insert(FdEntry { cloexec: flags & 0x8_0000 != 0, ..FdEntry::new(FdBackend::Pipe, end, write) }, 3)
 }
 
 pub fn stat_at(from: Dir, path: &[u8], out: u64, follow: bool) -> i64 {

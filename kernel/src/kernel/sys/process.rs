@@ -37,6 +37,10 @@ pub unsafe fn call(c: &Call) -> Option<i64> {
         334 => -38,
         125 => ids::capabilities(a, b),
         126 => 0, // capset
+        // setfsuid, setfsgid: return the one from before, and change nothing
+        122 => ids::effective().0 as i64,
+        123 => ids::effective().1 as i64,
+        135 => 0, // personality: the usual one
         // reboot, which is also how to switch off. Two numbers guard against accidents.
         169 if container::number() != 0 || !ids::is_owner() => -1, // EPERM
         169 if a as u32 != 0xFEE1_DEAD => EINVAL,

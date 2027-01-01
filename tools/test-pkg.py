@@ -87,8 +87,14 @@ LOADED = r"""
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <poll.h>
+#include <stdlib.h>
+#include <sys/inotify.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/utsname.h>
 #include <time.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -113,6 +119,31 @@ int main(int argc, char **argv)
     CHECK(!clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &t, 0) && !clock_gettime(CLOCK_MONOTONIC, &u));
     CHECK(u.tv_sec >= t.tv_sec && u.tv_sec <= t.tv_sec + 2);
     clock_gettime(CLOCK_REALTIME, &t); CHECK(!clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &t, 0));
+    /* What compilers and editors need: a name that they know, files in /tmp that are mapped,
+       named pipes, processor time, and word of changes. */
+    char got[100] = ""; struct utsname name; CHECK(!uname(&name) && !strcmp(name.sysname, "Linux"));
+    int f = open("/tmp/mapped", O_RDWR | O_CREAT | O_TRUNC, 0600); CHECK(f >= 0 && !ftruncate(f, 5000));
+    char *p = mmap(0, 5000, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0); CHECK(p != MAP_FAILED);
+    strcpy(p + 4090, "over the edge"); CHECK(!munmap(p, 5000) && pread(f, got, 14, 4090) == 14 && !strcmp(got, "over the edge"));
+    CHECK(!fstat(f, &a) && a.st_mtime > 1700000000); close(f);
+    unlink("/tmp/fifo"); CHECK(!mkfifo("/tmp/fifo", 0600) && !stat("/tmp/fifo", &a) && S_ISFIFO(a.st_mode));
+    CHECK(open("/tmp/fifo", O_WRONLY | O_NONBLOCK) == -1 && errno == ENXIO);
+    for (int round = 0; round < 2; round++) { /* each side waits for the other, once */
+        if (!fork()) { if (round) sleep(1); f = open("/tmp/fifo", O_WRONLY); _exit(write(f, "hello", 5) != 5); }
+        if (!round) sleep(1);
+        f = open("/tmp/fifo", O_RDONLY); CHECK(read(f, got, 99) == 5 && read(f, got, 99) == 0); close(f);
+        CHECK(wait(&status) > 0 && !status);
+    }
+    CHECK(!unlink("/tmp/fifo"));
+    struct rusage used; if (!fork()) { for (volatile long i = 0; i < 60000000; i++); _exit(0); }
+    CHECK(wait4(-1, &status, 0, &used) > 0 && used.ru_utime.tv_sec * 1000000 + used.ru_utime.tv_usec > 0 && used.ru_utime.tv_sec < 100);
+    mkdir("/tmp/watched", 0700); f = inotify_init1(IN_NONBLOCK); CHECK(inotify_add_watch(f, "/tmp/watched", IN_CREATE | IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE) == 1);
+    _Alignas(8) char news[4096]; CHECK(read(f, news, 4096) == -1 && errno == EAGAIN);
+    if (!fork()) { usleep(200000); close(open("/tmp/watched/a", O_WRONLY | O_CREAT, 0600)); rename("/tmp/watched/a", "/tmp/watched/b"); unlink("/tmp/watched/b"); _exit(0); }
+    struct pollfd w = { f, POLLIN }; CHECK(poll(&w, 1, 5000) == 1); wait(0);
+    unsigned want[] = { IN_CREATE, IN_CLOSE_WRITE, IN_MOVED_TO, IN_DELETE }; int n = read(f, news, 4096), i = 0;
+    for (char *at = news; at < news + n; i++) { struct inotify_event *e = (void *)at; CHECK(i < 4 && e->mask == want[i] && !strcmp(e->name, i < 2 ? "a" : "b")); at += sizeof *e + e->len; }
+    CHECK(i == 4 && !rmdir("/tmp/watched")); close(f);
     CHECK(syscall(SYS_listxattr, "/opt", me, 0) == -1 && errno == EOPNOTSUPP);
     /* The heap is behind it, and no part of it. */
     char *heap = (char *)syscall(SYS_brk, 0);

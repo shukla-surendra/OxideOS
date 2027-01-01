@@ -63,6 +63,8 @@ unsafe fn dispatch(c: &Call) -> i64 {
             // OxideOS's own calls start at 400, where Linux has others by now:
             // its pidfd_open is our InstallBegin. Programs that enter here find
             // ours 1000 higher.
+            // io_uring and pidfd_open: programs try them and do well without.
+            425..=427 | 434 => SyscallResult::err(-38),
             n @ 400..1000 => {
                 SERIAL_PORT.write_fmt(format_args!("[sys] no such Linux call: {n}\n"));
                 SyscallResult::err(-38) // ENOSYS
@@ -81,7 +83,8 @@ unsafe fn dispatch(c: &Call) -> i64 {
                 Some(path) => handle_syscall(c.number, a, path.len() as u64, 0, 0, 0),
                 None       => SyscallResult::err(-14), // EFAULT
             },
-            61 => SyscallResult::ok(super::syscall::linux_wait4(a as i32, b, d)),
+            61 => SyscallResult::ok(super::syscall::linux_wait4(a as i32, b, d, e)),
+            63 => SyscallResult::ok(super::syscall::uname(a, true)),
             // membarrier(command): make every thread see memory the same way.
             // Going through the kernel does that. 0 asks what there
             // is: the global, private and register-private commands.

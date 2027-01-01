@@ -184,6 +184,8 @@ pub struct Task {
     pub seat:       bool,
     /// Cycles of the processor that the process had, and the tick at which it began.
     pub cycles:     u64,
+    /// The same of its children that ended and that it waited for.
+    pub children_cycles: u64,
     pub began:      u64,
     /// Bitmask of pending signals (bit N = signal N+1 is pending).
     pub pending_signals: u64,
@@ -257,6 +259,7 @@ impl Task {
             env:        alloc::vec::Vec::new(),
             seat:       false,
             cycles:     0,
+            children_cycles: 0,
             began:      0,
             pending_signals: 0,
             signal_mask: 0,
@@ -424,6 +427,7 @@ pub unsafe fn spawn_with(code: &[u8], name: &str, args: &[&[u8]]) -> Result<Pid,
     (*task).set_exe(name.as_bytes());
     (*task).args                = image.args;
     (*task).cycles              = 0;
+    (*task).children_cycles     = 0;
     (*task).began               = crate::kernel::timer::get_ticks();
     (*task).pending_signals     = 0;
     (*task).signal_mask         = 0;
@@ -1194,6 +1198,7 @@ pub unsafe fn fork_task(
     (*child).env             = (&(*sched).tasks[parent_idx].env).clone();
     (*child).seat            = (*sched).tasks[parent_idx].seat;
     (*child).cycles          = 0;
+    (*child).children_cycles = 0;
     (*child).began           = crate::kernel::timer::get_ticks();
     // Children inherit handlers and blocked signals, but not pending ones, alarm and shm.
     (*child).pending_signals   = 0;
@@ -1244,6 +1249,7 @@ pub unsafe fn spawn_thread(ctx: TaskContext, fs_base: u64, clear_tid: u64) -> Op
     (*thread).container         = 0; // the leader's counts
     (*thread).parent_pid        = 0;
     (*thread).cycles            = 0;
+    (*thread).children_cycles   = 0;
     (*thread).began             = crate::kernel::timer::get_ticks();
     (*thread).pgid              = 0; // the leader's count
     (*thread).sid               = 0;

@@ -82,7 +82,29 @@ pub fn read(buf: &mut [u8]) -> Option<usize> {
 }
 
 /// A byte from the keyboard.
-pub fn typed(ch: u8) { if OPEN.load(core::sync::atomic::Ordering::Relaxed) { push(ch); } }
+pub fn typed(ch: u8) {
+    if !OPEN.load(core::sync::atomic::Ordering::Relaxed) { return; }
+    show(ch);
+    push(ch);
+}
+
+/// On the text console: what is typed while a program reads whole lines appears there, as
+/// on any terminal. The desktop's Terminal does this itself.
+pub fn show(ch: u8) {
+    use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static TYPED: AtomicUsize = AtomicUsize::new(0);
+    if cfg!(feature = "gui") { return; }
+    if !crate::kernel::tty::shows_typing() { TYPED.store(0, Relaxed); return; }
+    let n = TYPED.load(Relaxed);
+    let (text, n): (&[u8], usize) = match ch {
+        b'\n' => (b"\n", 0),
+        8 | 127 if n > 0 => (b"\x08 \x08", n - 1),
+        b' '..=b'~' => (core::slice::from_ref(&ch), n + 1),
+        _ => return,
+    };
+    for b in text { unsafe { crate::kernel::serial::SERIAL_PORT.write_byte(*b); } }
+    TYPED.store(n, Relaxed);
+}
 
 /// Pop one byte. Returns `None` if the buffer is empty.
 pub fn pop() -> Option<u8> {

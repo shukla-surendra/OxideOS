@@ -61,6 +61,9 @@ pub unsafe fn call(c: &Call) -> Option<i64> {
             292 if a as i32 == b as i32 || d & !CLOEXEC != 0 => EINVAL,
             292 => dup_to(fd, b as i32, d & CLOEXEC != 0),
             40 => send_file(fd, b as i32, d, e),
+            // copy_file_range, unless it is to write somewhere else than where the file is
+            326 if e == 0 => send_file(d as i32, fd, b, f),
+            326 => -38,
             41 => socket(a, b, d),
             42 => connect(fd, b, d),
             43 => accept(fd, b, d, 0),
@@ -87,6 +90,11 @@ pub unsafe fn call(c: &Call) -> Option<i64> {
             213 if fd <= 0 => EINVAL,
             213 => install(kobj::epoll(), 0),
             291 => install(kobj::epoll(), a),
+            // inotify_init, inotify_init1, inotify_add_watch, inotify_rm_watch
+            253 => install(kobj::new_watcher(), 0),
+            294 => install(kobj::new_watcher(), a),
+            254 => super::files::watch(fd, b, d as u32),
+            255 => object(fd).map_or_else(|e| e, |id| kobj::watcher(id).map_or(EINVAL, |w| w.remove(b as i32))),
             232 | 281 => epoll_wait(fd, b, d as i32, ms(e as i32)),
             233 => epoll_control(fd, b, d as i32, e),
             270 | 271 => {
@@ -127,6 +135,9 @@ fn resumed() -> Option<Resume> {
         (*(&raw const RESUME)).filter(|r| r.rip == c.pc() && r.rsp == c.stack())
     }
 }
+
+/// What the call noted in `done` when it began to wait; 0 if it did not.
+pub(super) fn waited_with() -> usize { resumed().map_or(0, |r| r.done) }
 
 /// The tick at which a call gives up that may wait for `ticks`.
 fn deadline(ticks: Option<u64>) -> u64 {
@@ -587,7 +598,7 @@ pub(super) unsafe fn ioctl(fd: i32, request: u32, arg: u64) -> Option<i64> {
             Ok(on) => Some(unsafe { fcntl(fd, 4, if on != 0 { NONBLOCK } else { 0 }) }),
             Err(e) => Some(e),
         },
-        (FIONREAD, FdBackend::Object) if kobj::is_socket(e.raw_fd) =>
+        (FIONREAD, FdBackend::Object) if kobj::is_socket(e.raw_fd) || kobj::watcher(e.raw_fd).is_some() =>
             written(unsafe { put(arg, kobj::available(e.raw_fd) as i32) }),
         // FIOASYNC: SIGIO when something arrives. Nobody gets it, but nginx,
         // which sets this for its workers, goes without.

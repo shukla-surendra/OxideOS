@@ -33,25 +33,25 @@ can log in with SSH.
 Write, build, run, debug and publish a program without another computer. The tools come
 from Alpine's packages; OxideOS has to give them what they need. One step at a time:
 
-1. **Terminal and editor.** The desktop's Terminal learns the codes for moving the cursor
-   (or `foot` takes its place), and vim starts, which waits for `timer_create`. Geany,
-   Mousepad, neovim, helix, micro and nano work ([software.md](software.md)).
-2. **Git.** `git clone`, `commit` and `push`, over HTTPS and SSH. When last tried, `git`
-   did not find github.com.
-3. **C and C++.** `pkg install build-base`: gcc, make, headers. Then cmake and ninja.
-4. **Python.** Done: `pkg install python3 py3-pip`, with `pip` and virtual environments.
-   Packages that must be compiled wait for step 3.
-5. **Other languages.** Node.js with `npm`, Go, Rust with `cargo`, Java. Each needs a lot
-   of memory, threads and small files, so each will show something that is missing.
-6. **Finding mistakes.** `ptrace`, for `gdb` and `strace`, and `inotify`, with which
-   editors and development servers notice changed files.
+1. **Terminal and editor.** vim, Neovim, helix, micro, nano, Geany and Mousepad work
+   ([software.md](software.md)). Left: the desktop's Terminal learns the codes for moving
+   the cursor, or `foot` takes its place.
+2. **Git.** Works: clone over HTTPS and SSH, commit, push over SSH. Left: a push to GitHub.
+3. **C and C++.** Works: `pkg install build-base`, cmake and ninja.
+4. **Python.** Works: `pip`, virtual environments, and packages that must be compiled.
+5. **Other languages.** Node.js with `npm`, Go, and Rust with `cargo` work with small
+   projects. Left: Java, and large projects.
+6. **Finding mistakes.** `inotify` is there: programs notice changed files. Left: `ptrace`,
+   for `gdb` and `strace`.
 7. **Databases and services** run in containers already; a project with several of them
    should start with one command, as with Docker Compose.
 8. **A short name for all of it:** `pkg install dev` brings editor, git, C and Python, and
    says how much room it takes. New disks need more than 2 GB for this.
 
+All of this was tried on ARM64 only; x86-64 is left.
+
 VSCodium, which is VS Code, starts, edits and has a working terminal ([vscode.md](vscode.md)). Open:
-extensions, notice of changed files (`inotify`), and Enter in its "Save As" window.
+extensions, and Enter in its "Save As" window.
 Its server part, used from a browser on another computer, may be the shorter way.
 
 **Done when** somebody clones a project from GitHub, changes it in an editor, builds and
@@ -84,8 +84,7 @@ Programs run on all cores ([scheduler.md](scheduler.md#several-cores)). Still to
 
 ### Smaller things
 
-- The text console does not show what is typed at a program's question, such as Python's
-  `input()`; the desktop's Terminal and `foot` do
+- One descriptor for both ends of a named pipe (`O_RDWR`)
 - `/proc`: names of mapped files in `maps`, `environ`, and descriptors 0 to 2 of programs in the console
 - System V shared memory
 - letters other than Latin in the desktop's font (Linux programs bring their own)

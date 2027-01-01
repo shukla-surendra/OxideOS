@@ -11,7 +11,6 @@
 //! | `/ext2/*`    | ext2 (alias of `/`) |
 //! | `/proc/*`    | procfs        |
 //! | `/store/*`   | DiskStore     |
-//! | `/tmp/*`     | RamFS         |
 //! | `/`          | ext2, or RamFS if no ext2 disk is attached |
 
 extern crate alloc;

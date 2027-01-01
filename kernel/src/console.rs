@@ -39,13 +39,13 @@ pub unsafe fn run() -> ! {
             match byte {
                 // Host terminals send CR for Enter and DEL for Backspace;
                 // the shell and the PS/2 path expect LF and BS.
-                b'\r' => stdin::push(b'\n'),
-                0x7F  => stdin::push(8),
+                b'\r' => stdin::typed(b'\n'),
+                0x7F  => stdin::typed(8),
                 CTRL_C => {
                     stdin::push(CTRL_C);
                     unsafe { interrupt_foreground(shell_pid); }
                 }
-                b => stdin::push(b),
+                b => stdin::typed(b),
             }
         }
 

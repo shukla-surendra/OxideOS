@@ -8,7 +8,7 @@ behind the choices.
 ## A real VFS layer, not one hardcoded filesystem
 
 `kernel/src/kernel/fs/vfs.rs` resolves every path to one of several
-independent backends by prefix — ext2 (`/`), RamFS (`/tmp`), FAT16
+independent backends by prefix — ext2 (`/`), RamFS (`/` without a disk), FAT16
 (`/disk`), procfs (`/proc`), a custom record store (`/store`) — rather than
 the kernel committing to a single on-disk format.
 
@@ -39,7 +39,11 @@ RamFS, the boot log says so, and nothing else changes.
   `vfs::resolve` uses it for programs; Notepad and the desktop terminal use
   its whole-file helpers. They used to write to RamFS directly, which would
   have given the desktop and the shell two different root directories.
-- `/tmp` stays in RAM, as on most Unix systems.
+- `/tmp` is on the disk, too, and is emptied at each start. It was in RAM until compilers
+  needed what only the disk has: room, times of files, links and mapped files.
+- `fs/watch.rs` tells programs about changes (`inotify`). `ext2.rs` announces them, so it
+  does not matter who made them; files in RAM and reading are not reported.
+- Named pipes (`mkfifo`) are files that only stand for a pipe of the kernel.
 - First boot creates the standard directories and default `/etc` files.
   Later boots leave existing files alone, except `/etc/version`, which
   describes the running kernel.

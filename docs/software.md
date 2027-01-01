@@ -41,9 +41,10 @@ VLC 150 MB. The last three together nearly fill a 2 GB disk; Chromium alone fill
 | micro | `pkg install micro` | `micro FILE` | Works |
 | Neovim | `pkg install neovim` | `nvim FILE` | Works |
 | Helix | `pkg install helix` | `hx FILE` | Works |
+| vim | `pkg install vim` | `vim FILE` | Wrote a file from a script; not used by hand yet |
 | vi | `pkg install busybox` | `busybox vi FILE` | Works |
 
-Works: text was typed, saved and read back, on the text console. The desktop's own Terminal
+"Works" means: text was typed, saved and read back, on the text console. The desktop's own Terminal
 does not know the codes for moving the cursor yet. On the desktop, install `foot` and start
 the editor in it; nano and Python's prompt were tried there.
 
@@ -69,6 +70,21 @@ in the desktop's Terminal it is the plain one, in `foot` and on the console the 
 All of these work. Bash does not find OxideOS's own commands, such as `ls`
 ([why](packages.md#not-done)).
 
+## For developers
+
+Each was tried with a small project, on ARM64 in QEMU. Use a root disk of 8 GB
+for several of them.
+
+| Tools | Install | What was done |
+|---|---|---|
+| git | `pkg install git` | Clone from GitHub over HTTPS, commit, `gc`; clone and push over SSH (also install `openssh-client-default`) |
+| C, C++ | `pkg install build-base` | Programs with threads and exceptions, built with `make` |
+| cmake, ninja | `pkg install build-base cmake ninja` | A C program |
+| Node.js, npm | `pkg install nodejs npm` | `npm install express`, a server with it, worker threads, `fs.watch` |
+| Go | `pkg install go` | A program with a module from the network |
+| Rust | `pkg install cargo build-base` | A program with a crate from crates.io, `cargo test` |
+| Python, compiled packages | `pkg install python3 py3-pip python3-dev build-base` | `pip install --no-binary :all: markupsafe` |
+
 ## Servers, as containers
 
 These come from Docker Hub, not from `pkg` ([containers.md](containers.md)):
@@ -89,19 +105,18 @@ Take a password of your own for PostgreSQL.
 
 | Program | Package | What happens |
 |---|---|---|
-| vim | `vim` | Installs, but stops at its start. Use Neovim |
-| git | `git` | Starts, but `git clone` did not find github.com |
+| gdb | `gdb` | Starts, but can't run a program: `ptrace` is missing |
+| strace | `strace` | The same |
 | mpv | `mpv` | Stopped after its first pictures; not tried since. Use VLC |
 
-Compilers and most programming languages are untested; they are in the
-[plan](plan.md#3-develop-software-on-oxideos).
+What is next for developers is in the [plan](plan.md#3-develop-software-on-oxideos).
 
 ## Where it was tried
 
 - **x86-64 and ARM, in QEMU:** Chromium
-- **ARM64, in QEMU:** VSCodium
+- **ARM64, in QEMU:** VSCodium, vim, and everything for developers
 - **x86-64, in QEMU:** Geany, NetSurf, wev, the editors for the terminal, and the commands but htop
-- **ARM64, in VMware Fusion:** VLC, LibreOffice, AbiWord, Galculator, foot, htop, git and mpv
+- **ARM64, in VMware Fusion:** VLC, LibreOffice, AbiWord, Galculator, foot, htop and mpv
 - **Both:** Firefox, Mousepad and nano
 - **On Amazon EC2** (x86-64): nginx and PostgreSQL; see [ec2.md](ec2.md)
 

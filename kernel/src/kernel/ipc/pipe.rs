@@ -29,6 +29,10 @@ struct Pipe {
     /// O_NONBLOCK, per end. Shared by every fd that refers to the end, as on Linux.
     write_nonblock: bool,
     read_nonblock:  bool,
+    /// The file that stands for it, if it has a name (`mkfifo`).
+    inode:       u32,
+    /// Somebody opened one end and waits for the other.
+    lonely:      bool,
     /// Counts what happened to the pipe, for edge-triggered epoll.
     version:     u32,
 }
@@ -45,6 +49,8 @@ impl Pipe {
             read_refs:  0,
             write_nonblock: false,
             read_nonblock:  false,
+            inode:      0,
+            lonely:     false,
             version:    0,
         }
     }
@@ -126,6 +132,8 @@ pub unsafe fn alloc() -> Option<(i32, i32)> {
             (*p).write_refs = 1;
             (*p).write_nonblock = false;
             (*p).read_nonblock  = false;
+            (*p).inode  = 0;
+            (*p).lonely = false;
             let read_fd  = PIPE_FD_BASE + (i as i32) * 2;
             let write_fd = read_fd + 1;
             return Some((read_fd, write_fd));
@@ -133,6 +141,38 @@ pub unsafe fn alloc() -> Option<(i32, i32)> {
     }
     None
 }
+
+fn named(inode: u32) -> Option<usize> {
+    unsafe { (*(&raw const PIPES)).iter().position(|p| p.inode == inode && (p.read_open || p.write_open)) }
+}
+
+pub fn has_reader(inode: u32) -> bool { named(inode).is_some_and(|i| unsafe { PIPES[i].read_open }) }
+
+/// Open an end of the pipe that the file `inode` stands for. It lasts as long as somebody
+/// has an end of it open. `waits`: not without the other end; see `is_lonely`.
+pub fn open_named(inode: u32, write: bool, waits: bool) -> Option<i32> {
+    let i = match named(inode) {
+        Some(i) => i,
+        None => {
+            let i = pipe_index(unsafe { alloc() }?.0);
+            let p = unsafe { &mut (*(&raw mut PIPES))[i] };
+            (p.inode, p.read_open, p.write_open, p.read_refs, p.write_refs) = (inode, false, false, 0, 0);
+            i
+        }
+    };
+    let p = unsafe { &mut (*(&raw mut PIPES))[i] };
+    let (open, refs, other) = if write { (&mut p.write_open, &mut p.write_refs, p.read_open) } else { (&mut p.read_open, &mut p.read_refs, p.write_open) };
+    *refs += 1;
+    // Flags belong to an open file, but here to the end. The first who opens it sets them.
+    if !*open { *(if write { &mut p.write_nonblock } else { &mut p.read_nonblock }) = !waits; }
+    *open = true;
+    p.lonely = !other && (p.lonely || waits);
+    p.changed();
+    Some(PIPE_FD_BASE + i as i32 * 2 + write as i32)
+}
+
+/// Whether this end was opened and the other one not since then.
+pub fn is_lonely(fd: i32) -> bool { is_pipe_fd(fd) && unsafe { PIPES[pipe_index(fd)].lonely } }
 
 /// Increment reference count for one end of a pipe (used when dup2'ing or forking).
 pub unsafe fn addref(fd: i32) {

@@ -103,6 +103,8 @@ fn refresh_meminfo() {
     push_str(&mut buf, "MemTotal:     "); push_u64(&mut buf, total_kb); push_str(&mut buf, " kB\n");
     push_str(&mut buf, "MemFree:      "); push_u64(&mut buf, free_kb);  push_str(&mut buf, " kB\n");
     push_str(&mut buf, "MemAvailable: "); push_u64(&mut buf, free_kb);  push_str(&mut buf, " kB\n");
+    // What there is none of. Programs such as cmake look for these lines.
+    push_str(&mut buf, "Buffers:      0 kB\nCached:       0 kB\nSwapCached:   0 kB\nSwapTotal:    0 kB\nSwapFree:     0 kB\n");
     push_str(&mut buf, "MemUsed:      "); push_u64(&mut buf, used_kb);  push_str(&mut buf, " kB\n");
 
     write_proc_file("/proc/meminfo", &buf);
@@ -328,7 +330,7 @@ static mut LOAD: [u64; 3] = [0; 3];
 static mut NEXT_LOAD: u64 = 0;
 
 /// Cycles as hundredths of a second, which Linux counts in, too.
-fn in_ticks(cycles: u64) -> u64 {
+pub fn in_ticks(cycles: u64) -> u64 {
     let (cycles_then, ticks_then) = unsafe { BEGAN };
     let gone = crate::kernel::cpu::cycles().wrapping_sub(cycles_then).max(1);
     let ticks = unsafe { crate::kernel::timer::get_ticks() }.saturating_sub(ticks_then);

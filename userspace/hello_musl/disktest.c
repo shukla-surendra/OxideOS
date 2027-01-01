@@ -102,7 +102,7 @@ static void links(void)
     CHECK(put("hard", "both") && holds("real", "both") && unlink("real") == 0 && holds("hard", "both"));
     CHECK(stat("hard", &a) == 0 && a.st_nlink == 1);
     FAILS(link("d", "d3"), EPERM);
-    FAILS(link("hard", "/tmp/hard"), EXDEV);
+    FAILS(link("hard", "/dev/shm/hard"), EXDEV);
 }
 
 static int by_name(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
@@ -292,7 +292,7 @@ static int stranger(void)
     FAILS(chown("all/mine", 1000, -1), EPERM);
     FAILS(chown("all/mine", -1, 1000), EPERM);
     CHECK(rename("all/mine", "all/moved") == 0 && unlink("all/moved") == 0 && unlink("all/link") == 0 && rmdir("all/dir") == 0);
-    /* files in memory */
+    /* in /tmp, and files in memory */
     FAILS(open("/tmp/disktest.closed", O_RDONLY), EACCES);
     FAILS(unlink("/tmp/disktest.closed"), EPERM);
     CHECK(put("/tmp/disktest.mine", "y") && stat("/tmp/disktest.mine", &a) == 0 && a.st_uid == 2000);

@@ -29,7 +29,7 @@ extern crate alloc;
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 
 use crate::kernel::ata;
-use super::journal::Journal;
+use super::{journal::Journal, watch};
 use crate::kernel::page_cache;
 use crate::kernel::serial::SERIAL_PORT;
 use crate::kernel::fs::{ENOENT, EEXIST, ENOSPC, EACCES, ENOTEMPTY, ENOTDIR, EFBIG, ETXTBSY,
@@ -71,10 +71,12 @@ const SHARED_FL: u32 = 0x2;
 const S_IFREG: u16 = 0x8000;
 const S_IFDIR: u16 = 0x4000;
 const S_IFLNK: u16 = 0xA000;
+const S_IFIFO: u16 = 0x1000;
 
 // Directory entry file_type byte
 const FT_REG:  u8 = 1;
 const FT_DIR:  u8 = 2;
+const FT_FIFO: u8 = 5;
 const FT_LNK:  u8 = 7;
 
 // ── Block group descriptor (32 bytes) ───────────────────────────────────────
@@ -141,7 +143,7 @@ impl Inode {
         if let Some(t) = mtime { self.mtime = t; }
     }
     fn file_type(&self) -> u8 {
-        match self.mode & 0xF000 { S_IFDIR => FT_DIR, S_IFLNK => FT_LNK, S_IFREG => FT_REG, _ => 0 }
+        match self.mode & 0xF000 { S_IFDIR => FT_DIR, S_IFLNK => FT_LNK, S_IFREG => FT_REG, S_IFIFO => FT_FIFO, _ => 0 }
     }
 }
 
@@ -1588,6 +1590,32 @@ fn slot_of(state: &Ext2State, fd: i32) -> Option<usize> {
     (idx < EXT2_FD_COUNT && state.fds[idx].refs > 0).then_some(idx)
 }
 
+/// Where the open files are, for those who watch files. By slot, like `fds`.
+static mut PATHS: Vec<Vec<u8>> = Vec::new();
+
+fn path_of(idx: usize) -> &'static [u8] { unsafe { (&*(&raw const PATHS)).get(idx) }.map_or(&[], |p| p) }
+
+fn note_path(idx: usize, path: &[u8]) {
+    let paths = unsafe { &mut *(&raw mut PATHS) };
+    if paths.len() <= idx { paths.resize(idx + 1, Vec::new()); }
+    paths[idx].clear();
+    paths[idx].extend_from_slice(path);
+}
+
+/// Tell who watches `path` what was done, if it worked.
+fn told(path: &[u8], what: u32, result: i64) -> i64 {
+    if result >= 0 { watch::tell(strip_ext2_prefix(path), what); }
+    result
+}
+
+/// Make a named pipe: a file without contents that only stands for it.
+pub unsafe fn make_fifo(path: &[u8]) -> i64 {
+    let Some(state) = (unsafe { changing() }) else { return ENOENT };
+    let Some((parent, name)) = (unsafe { resolve_parent(state, strip_ext2_prefix(path)) }) else { return ENOENT };
+    let r = unsafe { create_in(state, parent, name, Inode::new(S_IFIFO | 0o644, 1)) };
+    told(path, watch::CREATE, unsafe { finish(state, r.min(0)) })
+}
+
 /// Create a new regular file at `path`. Returns its inode number (> 0) or a
 /// negative error.
 unsafe fn create(state: &mut Ext2State, path: &[u8]) -> i64 {
@@ -1626,6 +1654,7 @@ pub unsafe fn open(path: &[u8], flags: u32) -> i64 {
         let created = unsafe { finish(state, created) };
         if created < 0 { return created; }
         ino = created as u32;
+        watch::tell(path, watch::CREATE);
     }
 
     let mut inode = Inode::zero();
@@ -1639,7 +1668,10 @@ pub unsafe fn open(path: &[u8], flags: u32) -> i64 {
         let r = unsafe { resize_inode(state, ino, &mut inode, 0) };
         let r = unsafe { finish(state, r) };
         if r < 0 { return r; }
+        watch::tell(path, watch::MODIFY);
     }
+    note_path(slot, path);
+    watch::tell(path, watch::OPEN);
 
     state.fds[slot] = Ext2Fd {
         refs:     1,
@@ -1674,7 +1706,10 @@ pub unsafe fn close(fd: i32) -> i64 {
     let Some(idx) = slot_of(state, fd) else { return EBADF };
     state.fds[idx].refs -= 1;
     let ino = state.fds[idx].inode_no;
-    if state.fds[idx].refs == 0 { super::locks::on_last_close(super::ramfs::FdBackend::Ext2, fd); }
+    if state.fds[idx].refs == 0 {
+        super::locks::on_last_close(super::ramfs::FdBackend::Ext2, fd);
+        watch::tell(path_of(idx), if state.fds[idx].writable { watch::CLOSE_WRITE } else { watch::CLOSE_READ });
+    }
     if !is_open(state, ino) {
         // Deleted while open: this was the last user, so free it now.
         let mut inode = Inode::zero();
@@ -1768,7 +1803,7 @@ pub unsafe fn write_at(fd: i32, offset: u64, buf: &[u8]) -> i64 {
     let state = unsafe { &mut *(&raw mut EXT2) };
     let Some(idx) = slot_of(state, fd) else { return EBADF };
     let Ok(offset) = u32::try_from(offset) else { return EFBIG };
-    unsafe { write_inode_at(state, state.fds[idx].inode_no, Some(offset), buf) }.0
+    told(path_of(idx), watch::MODIFY, unsafe { write_inode_at(state, state.fds[idx].inode_no, Some(offset), buf) }.0)
 }
 
 /// Write `buf` to an open ext2 FD at its offset (or at the end, with
@@ -1781,7 +1816,7 @@ pub unsafe fn write_fd(fd: i32, buf: &[u8]) -> i64 {
     if buf.is_empty() { return 0; }
     let (result, end) = unsafe { write_inode_at(state, inode_no, (!append).then_some(offset), buf) };
     if let Some(end) = end { state.fds[idx].offset = end; }
-    result
+    told(path_of(idx), watch::MODIFY, result)
 }
 
 /// Write to a file, at its end if there is no offset. Returns the bytes
@@ -1860,7 +1895,7 @@ pub unsafe fn truncate(fd: i32, length: u64) -> i64 {
     let mut inode = Inode::zero();
     if !unsafe { read_inode(state, ino, &mut inode) } { return EIO; }
     let r = unsafe { resize_inode(state, ino, &mut inode, length as u32) };
-    unsafe { finish(state, r) }
+    told(path_of(idx), watch::MODIFY, unsafe { finish(state, r) })
 }
 
 // ── Metadata ────────────────────────────────────────────────────────────────
@@ -1914,7 +1949,7 @@ unsafe fn edit_inode(path: &[u8], f: impl FnOnce(&mut Inode)) -> i64 {
     if !unsafe { read_inode(state, ino, &mut inode) } { return EIO; }
     f(&mut inode);
     inode.ctime = now();
-    if unsafe { write_inode(state, ino, &inode) && commit(state) } { 0 } else { EIO }
+    told(path, watch::ATTRIB, if unsafe { write_inode(state, ino, &inode) && commit(state) } { 0 } else { EIO })
 }
 
 /// Change permission bits, keeping the file type.
@@ -1935,7 +1970,7 @@ unsafe fn edit_open(fd: i32, f: impl FnOnce(&mut Inode)) -> i64 {
     if !unsafe { read_inode(state, ino, &mut inode) } { return EIO; }
     f(&mut inode);
     inode.ctime = now();
-    if unsafe { write_inode(state, ino, &inode) && commit(state) } { 0 } else { EIO }
+    told(path_of(idx), watch::ATTRIB, if unsafe { write_inode(state, ino, &inode) && commit(state) } { 0 } else { EIO })
 }
 
 pub unsafe fn fchmod(fd: i32, mode: u16) -> i64 {
@@ -2006,7 +2041,7 @@ pub unsafe fn symlink(target: &[u8], path: &[u8]) -> i64 {
         inode.blocks_512 = state.sects_per_block;
     }
     let r = unsafe { create_in(state, parent, name, inode) };
-    unsafe { finish(state, r.min(0)) }
+    told(path, watch::CREATE, unsafe { finish(state, r.min(0)) })
 }
 
 /// Where the symbolic link `path` leads; `None` if it isn't one.
@@ -2062,7 +2097,7 @@ pub unsafe fn link(old: &[u8], new: &[u8]) -> i64 {
         inode.links_count -= 1;
         unsafe { write_inode(state, ino, &inode); }
     }
-    unsafe { finish(state, r) }
+    told(new, watch::CREATE, unsafe { finish(state, r) })
 }
 
 // ── Directory operations ────────────────────────────────────────────────────
@@ -2143,7 +2178,7 @@ pub unsafe fn mkdir(path: &[u8]) -> i64 {
         return unsafe { finish(state, r) };
     }
     unsafe { adjust_links(state, parent, 1); } // the new directory's `..`
-    unsafe { finish(state, 0) }
+    told(path, watch::CREATE | watch::IS_DIR, unsafe { finish(state, 0) })
 }
 
 /// Remove a file, or an empty directory, at `path`. Serves both `unlink`
@@ -2167,11 +2202,17 @@ pub unsafe fn unlink(path: &[u8]) -> i64 {
     } else {
         unsafe { drop_link(state, ino, &mut inode); }
     }
-    unsafe { finish(state, 0) }
+    told(path, watch::DELETE | if inode.is_dir() { watch::IS_DIR } else { 0 }, unsafe { finish(state, 0) })
 }
 
 /// Move `old_path` to `new_path`, replacing an existing file there.
 pub unsafe fn rename(old_path: &[u8], new_path: &[u8]) -> i64 {
+    let r = unsafe { move_entry(old_path, new_path) };
+    if r == 0 && watch::any() { watch::moved(strip_ext2_prefix(old_path), strip_ext2_prefix(new_path), unsafe { is_dir(new_path) }); }
+    r
+}
+
+unsafe fn move_entry(old_path: &[u8], new_path: &[u8]) -> i64 {
     let Some(state) = (unsafe { changing() }) else { return ENOENT };
     let old = strip_ext2_prefix(old_path);
     let new = strip_ext2_prefix(new_path);

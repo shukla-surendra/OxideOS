@@ -5,7 +5,8 @@
 //! kernel code that works on whole files by path (Notepad, the desktop
 //! terminal). Programs go through `vfs` and file descriptors instead.
 //!
-//! `/tmp` is always in RAM. So is `/diskinfo`, which is generated at boot.
+//! `/tmp` is on the disk, too, so that it has room, times of files and links; it is emptied at
+//! each start. `/diskinfo` is in RAM, and generated at boot.
 
 extern crate alloc;
 use alloc::{string::String, vec, vec::Vec};
@@ -19,7 +20,7 @@ use crate::kernel::fs::{EIO, ENOENT, O_CREAT, O_TRUNC, O_WRONLY};
 /// True if `path`, already known not to be under another mount point such as
 /// `/disk` or `/proc`, lives on the ext2 root.
 pub fn on_ext2(path: &str) -> bool {
-    ext2::is_ready() && !under(path, "/tmp") && path != "/diskinfo"
+    ext2::is_ready() && path != "/diskinfo"
 }
 
 /// Mounts that keep their contents in RamFS or have no ext2 presence.
@@ -155,6 +156,11 @@ fn populate() {
     for dir in ["/bin", "/dev", "/disk", "/etc", "/home", "/lib", "/proc", "/store", "/tmp"] {
         unsafe { ext2::mkdir(dir.as_bytes()); }
     }
+    // Not if somebody made it a link to another folder: that one is not ours to empty.
+    if unsafe { ext2::is_dir(b"/tmp") } {
+        empty("/tmp");
+        unsafe { ext2::chmod(b"/tmp", 0o1777); }
+    }
     // Fails if there is one.
     unsafe { ext2::symlink(b"/proc/net/pnp", b"/etc/resolv.conf"); }
     for path in ["/etc/hostname", "/etc/hosts", "/etc/passwd", "/etc/group", "/etc/motd", "/etc/version"] {
@@ -164,6 +170,18 @@ fn populate() {
             None      => false,
         };
         if !keep { let _ = write(path, wanted); }
+    }
+}
+
+/// Delete what is in a folder of the disk.
+fn empty(dir: &str) {
+    let mut found = Vec::new();
+    unsafe { ext2::list_dir(dir.as_bytes(), |name, _, kind| found.push((name.to_vec(), kind))); }
+    for (name, kind) in found {
+        if name == b"." || name == b".." { continue; }
+        let path = [dir.as_bytes(), b"/", &name].concat();
+        if kind == 4 && let Ok(path) = core::str::from_utf8(&path) { empty(path); }
+        unsafe { ext2::unlink(&path); }
     }
 }
 

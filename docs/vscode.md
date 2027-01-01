@@ -25,7 +25,8 @@ Then start it from its icon in the dock, or with `codium`.
 after a restart, and the terminal inside (`Ctrl+Shift+backtick`).
 
 **Does not:** its sandbox, as with [Chromium](chromium.md), so open only folders and
-extensions you trust. Changes that other programs make to open files are not noticed. Enter
+extensions you trust. Enter
 did not confirm the "Save As" window; click Save.
 
-**Not tried:** extensions, debugging, git, x86-64, VMware. It was tried on ARM64 in QEMU.
+**Not tried:** whether it notices changes that other programs make to open files (OxideOS
+reports them now), extensions, debugging, git, x86-64, VMware. It was tried on ARM64 in QEMU.

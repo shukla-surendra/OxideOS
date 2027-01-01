@@ -38,7 +38,7 @@ page is there within 15 seconds of the start; emulated x86-64 takes about a minu
 
 - `--no-sandbox --disable-gpu --no-first-run`
 - `TMPDIR` in the home directory: Chromium makes symbolic links among its temporary files,
-  and `/tmp`, which is in memory, has none
+  and `/tmp` had none when it was in memory
 
 ## What it needed
 

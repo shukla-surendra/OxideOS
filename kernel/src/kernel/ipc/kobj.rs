@@ -16,6 +16,7 @@ use alloc::{boxed::Box, collections::VecDeque, string::String, vec::Vec};
 
 use super::{pcm, pty};
 use crate::kernel::fs::ramfs::{FdBackend, FdEntry};
+use crate::kernel::fs::watch::Watcher;
 use crate::kernel::paging_allocator as pa;
 use crate::kernel::scheduler::wake_event_waiters;
 use crate::kernel::timer::get_ticks;
@@ -85,6 +86,8 @@ enum Kind {
     Sound(Option<usize>),
     /// `signalfd`: the blocked signals that whoever reads takes from its own.
     Signals(u64),
+    /// `inotify`
+    Watcher(Watcher),
 }
 
 static mut OBJECTS: Vec<Option<Object>> = Vec::new();
@@ -207,6 +210,7 @@ pub unsafe fn read(id: Id, buf: &mut [u8]) -> i64 {
         }
         Kind::Pty(n, master) => pty::read(*n, *master, buf),
         Kind::Epoll { .. } => EINVAL,
+        Kind::Watcher(w) => w.read(buf).map_or(EAGAIN, |n| if n == 0 { EINVAL } else { n as i64 }),
         Kind::Sound(_) => EAGAIN, // events of the card, which has none
         Kind::Signals(set) => {
             // struct signalfd_siginfo: who sent it is not noted.
@@ -243,7 +247,7 @@ pub unsafe fn write(id: Id, buf: &[u8]) -> i64 {
             r
         }
         Kind::Pty(n, master) => pty::write(*n, *master, buf),
-        Kind::Timer(_) | Kind::Epoll { .. } | Kind::Sound(_) | Kind::Signals(_) => EINVAL,
+        Kind::Timer(_) | Kind::Epoll { .. } | Kind::Sound(_) | Kind::Signals(_) | Kind::Watcher(_) => EINVAL,
     }
 }
 
@@ -617,6 +621,7 @@ pub fn available(id: Id) -> usize {
     match get(id).map(|o| &o.kind) {
         Some(Kind::Unix(s)) if s.kind == SocketType::Stream => s.queued,
         Some(Kind::Unix(s)) => s.inbox.front().map_or(0, |p| p.data.len()),
+        Some(Kind::Watcher(w)) => w.available(),
         _ => 0,
     }
 }
@@ -734,6 +739,14 @@ pub fn signals(old: Option<Id>, set: u64) -> Result<Id, i64> {
     match get(id).map(|o| &mut o.kind) { Some(Kind::Signals(s)) => *s = set, _ => return Err(EINVAL) }
     changed(id);
     Ok(id)
+}
+
+pub fn new_watcher() -> Result<Id, i64> { create(Kind::Watcher(Watcher::new())) }
+pub fn watcher(id: Id) -> Option<&'static mut Watcher> { match &mut get(id)?.kind { Kind::Watcher(w) => Some(w), _ => None } }
+
+/// Do `f` with each; it returns whether there is something new to read.
+pub fn each_watcher(mut f: impl FnMut(&mut Watcher) -> bool) {
+    for id in 0..objects().len() as Id { if watcher(id).is_some_and(&mut f) { changed(id); } }
 }
 
 pub fn event(count: u64, semaphore: bool) -> Result<Id, i64> { create(Kind::Event { count, semaphore }) }
@@ -1049,6 +1062,7 @@ pub fn readiness(source: Source) -> Readiness {
             bits
         }
         Kind::Sound(None) => 0,
+        Kind::Watcher(w) => if w.has_events() { IN } else { 0 },
         Kind::Signals(set) => {
             let (blocked, count) = crate::kernel::scheduler::blocked_signals();
             version = version.wrapping_add(count);

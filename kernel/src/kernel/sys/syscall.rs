@@ -519,33 +519,7 @@ impl SyscallRuntime for KernelRuntime {
         0
     }
 
-    fn uname_impl(&mut self, buf_ptr: u64) -> i64 {
-        // Linux utsname: 6 fields × 65 bytes each = 390 bytes.
-        // Fields: sysname, nodename, release, version, machine, domainname.
-        if !fillable(buf_ptr, 390) { return EFAULT; }
-        let buf = buf_ptr as *mut u8;
-        let field = 65usize;
-        unsafe {
-            let write_field = |offset: usize, s: &[u8]| {
-                let dst = buf.add(offset);
-                core::ptr::write_bytes(dst, 0, field);
-                let n = s.len().min(field - 1);
-                core::ptr::copy_nonoverlapping(s.as_ptr(), dst, n);
-            };
-            // glibc refuses to run on what it takes for an ancient Linux.
-            let (system, node, release) = match crate::kernel::proc::container::current() {
-                Some(c) => ("Linux", c.host_name(), "6.1.0"),
-                None    => ("OxideOS", "oxideos", "0.1.0"),
-            };
-            write_field(0,         system.as_bytes());
-            write_field(field,     node.as_bytes());
-            write_field(field * 2, release.as_bytes());
-            write_field(field * 3, b"#1 SMP");
-            write_field(field * 4, crate::version::ARCH.as_bytes());
-            write_field(field * 5, b"(none)");
-        }
-        0
-    }
+    fn uname_impl(&mut self, buf_ptr: u64) -> i64 { uname(buf_ptr, false) }
 
     fn clock_gettime_impl(&mut self, clk_id: u64, tp_ptr: u64) -> i64 {
         if !fillable(tp_ptr, 16) { return EFAULT; }
@@ -955,14 +929,15 @@ impl SyscallRuntime for KernelRuntime {
         self.getrlimit_impl(resource, old_ptr)
     }
 
-    fn getrusage_impl(&mut self, _who: i32, buf_ptr: u64) -> i64 {
-        // struct rusage is 144 bytes — zero it out
-        if buf_ptr == 0 { return -22; }
-        if !fillable(buf_ptr, 144) { return EFAULT; }
-        unsafe {
-            core::ptr::write_bytes(buf_ptr as *mut u8, 0, 144);
-        }
-        0
+    fn getrusage_impl(&mut self, who: i32, buf_ptr: u64) -> i64 {
+        use crate::kernel::{procfs::in_ticks, scheduler::SCHED, smp::current_task};
+        let tasks = unsafe { &(*(&raw const SCHED)).tasks };
+        usage(buf_ptr, in_ticks(match who {
+            0  => tasks[current_proc()].cycles,
+            -1 => tasks[current_proc()].children_cycles,
+            1  => tasks[current_task()].cycles,
+            _  => return -22,
+        }))
     }
 
     fn sysinfo_impl(&mut self, buf_ptr: u64) -> i64 {
@@ -2120,15 +2095,58 @@ unsafe fn ended_child(pid: i32) -> Result<Option<usize>, i64> {
 unsafe fn forget_child(slot: usize) {
     let task = unsafe { &raw mut (*(&raw mut crate::kernel::scheduler::SCHED)).tasks[slot] };
     unsafe {
+        (*(&raw mut crate::kernel::scheduler::SCHED)).tasks[current_proc()].children_cycles += (*task).cycles + (*task).children_cycles;
         (*task).state      = crate::kernel::scheduler::TaskState::Empty;
         (*task).pid        = 0;
         (*task).parent_pid = 0;
     }
 }
 
+/// The name and version of the system. `linux`: for a Linux program.
+pub fn uname(buf_ptr: u64, linux: bool) -> i64 {
+    // Linux utsname: 6 fields × 65 bytes each = 390 bytes.
+    // Fields: sysname, nodename, release, version, machine, domainname.
+    if !fillable(buf_ptr, 390) { return EFAULT; }
+    let buf = buf_ptr as *mut u8;
+    let field = 65usize;
+    unsafe {
+        let write_field = |offset: usize, s: &[u8]| {
+            let dst = buf.add(offset);
+            core::ptr::write_bytes(dst, 0, field);
+            let n = s.len().min(field - 1);
+            core::ptr::copy_nonoverlapping(s.as_ptr(), dst, n);
+        };
+        // Linux programs choose by the name what to do; cmake and many build scripts stop
+            // at one that they don't know. glibc refuses to run on what it takes for an ancient Linux.
+        let (system, node, release) = match crate::kernel::proc::container::current() {
+            Some(c) => ("Linux", c.host_name(), "6.1.0"),
+            None if linux => ("Linux", "oxideos", "6.1.0"),
+                None    => ("OxideOS", "oxideos", "0.1.0"),
+        };
+        write_field(0,         system.as_bytes());
+        write_field(field,     node.as_bytes());
+        write_field(field * 2, release.as_bytes());
+        write_field(field * 3, b"#1 SMP");
+        write_field(field * 4, crate::version::ARCH.as_bytes());
+        write_field(field * 5, b"(none)");
+    }
+    0
+}
+
+/// Fill in `struct rusage`: processor time. OxideOS does not tell apart the time in
+/// programs and in the kernel, so all of it counts for the program.
+pub fn usage(ptr: u64, ticks: u64) -> i64 {
+    if !fillable(ptr, 144) { return EFAULT; }
+    unsafe {
+        core::ptr::write_bytes(ptr as *mut u8, 0, 144);
+        (ptr as *mut [u64; 2]).write_unaligned([ticks / 100, ticks % 100 * 10_000]);
+    }
+    0
+}
+
 /// `wait4` as Linux programs call it: returns the child's pid and describes its
 /// end in `*status`. (The native call returns the exit code instead.)
-pub unsafe fn linux_wait4(pid: i32, status: u64, options: u64) -> i64 {
+pub unsafe fn linux_wait4(pid: i32, status: u64, options: u64, used: u64) -> i64 {
     use crate::kernel::scheduler::SCHED;
     const WNOHANG: u64  = 1;
     const EFAULT:  i64  = -14;
@@ -2148,6 +2166,7 @@ pub unsafe fn linux_wait4(pid: i32, status: u64, options: u64) -> i64 {
                     signal => signal as u32,
                 };
                 if status != 0 && !crate::kernel::paging_allocator::put_user_u32(status, word) { return EFAULT; }
+                if used != 0 && usage(used, crate::kernel::procfs::in_ticks(task.cycles + task.children_cycles)) < 0 { return EFAULT; }
                 forget_child(slot);
                 ended as i64
             }

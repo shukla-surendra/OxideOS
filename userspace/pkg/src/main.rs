@@ -335,11 +335,24 @@ const CACHES: [(&str, &str, &[&str]); 4] = [
     ("/usr/share/fonts", "/usr/bin/fc-cache", &["-s", "-f"]),
 ];
 
+const CERTIFICATES: &str = "/usr/share/ca-certificates/mozilla/";
+
+/// Programs look for the certificates of all authorities in one file, by two names.
+fn join_certificates(new: &[disk::Listed]) -> Result<(), String> {
+    let mut all = String::new();
+    for f in new.iter().filter(|f| !f.dir && f.path.starts_with(CERTIFICATES)) { all += &files::read_text(&f.path)?; }
+    files::make_dirs("/etc/ssl/certs")?;
+    files::replace("/etc/ssl/certs/ca-certificates.crt", &all)?;
+    if !files::exists("/etc/ssl/cert.pem") { files::symlink("certs/ca-certificates.crt", "/etc/ssl/cert.pem")?; }
+    Ok(())
+}
+
 /// Make those anew that a changed package has something for.
 fn make_caches(changes: &[Change]) {
     let Ok(text) = files::read_text(disk::INSTALLED) else { return };
     let installed = parse_lists(&[], &text);
     let new: Vec<_> = installed.iter().filter(|p| changes.iter().any(|(c, _)| c.name == p.name)).flat_map(|p| disk::listing(p.record)).collect();
+    if new.iter().any(|f| f.path.starts_with(CERTIFICATES)) && let Err(e) = join_certificates(&new) { println!("  the list of certificates was not made: {e}"); }
     for (dir, program, args) in CACHES {
         if !files::exists(program) || !new.iter().any(|f| f.path.starts_with(dir) || f.path == program) { continue; }
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
