@@ -282,6 +282,10 @@ pub static BROWSER: &[u8] =
 pub static NETSURF: &[u8] =
     include_bytes!("../../../../userspace/bin/netsurf.elf");
 
+/// photos — shows pictures, and makes the small ones in Files and the screenshots (GUI).
+pub static PHOTOS: &[u8] =
+    include_bytes!("../../../../userspace/bin/photos.elf");
+
 /// calculator — four-function desktop calculator (GUI).
 pub static CALCULATOR: &[u8] =
     include_bytes!("../../../../userspace/bin/calculator.elf");
@@ -365,6 +369,7 @@ pub fn find(name: &str) -> Option<&'static [u8]> {
         "browser"    => Some(BROWSER),
         "textbrowser" => Some(BROWSER),
         "calculator" => Some(CALCULATOR),
+        "photos"     => Some(PHOTOS),
         _            => None,
     }
 }
@@ -404,4 +409,5 @@ pub const NAMES: &[&str] = &[
     "browser",
     "textbrowser",
     "calculator",
+    "photos",
 ];

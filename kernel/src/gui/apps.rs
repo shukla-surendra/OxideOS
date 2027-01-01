@@ -48,7 +48,7 @@ const OWN: [App; 18] = [
     example("sysinfo", "System Info", "Prints the time since the start and the memory"),
     example("fib", "Fibonacci", "Prints the first Fibonacci numbers"),
     example("primes", "Primes", "Prints the primes up to 100"),
-    example("counter", "Counter", "Counts from 1 to 9"),
+    app("photos", "Photos", "Look at pictures", Icon::Photos),
     example("countdown", "Countdown", "Counts down from 10"),
     example("spinner", "Spinner", "Turns a line for three seconds"),
     example("filetest", "File Test", "Writes a file and reads it back"),
@@ -115,7 +115,7 @@ pub fn of_window(name: &str) -> Option<&'static str> {
 /// What opens files that are not text: their endings, a part of the program's id, what
 /// follows its command, and what to say when it is not there.
 const OPENERS: [(&[&str], &str, &str, &str); 3] = [
-    (&["pdf", "png", "jpg", "jpeg", "gif", "webp"], "firefox", VIEWER, "Firefox shows these files. In the Terminal: pkg install firefox"),
+    (&["pdf", "webp"], "firefox", VIEWER, "Firefox shows these files. In the Terminal: pkg install firefox"),
     (&["odt", "ods", "odp", "odg", "doc", "docx", "rtf", "xls", "xlsx", "ppt", "pptx"], "libreoffice-startcenter", "",
         "LibreOffice opens these files. In the Terminal: pkg install libreoffice"),
     (&["mp4", "mkv", "webm", "avi", "mov", "mp3", "m4a", "ogg", "opus", "flac", "wav"], "vlc", "", "VLC plays these files. In the Terminal: pkg install vlc"),
@@ -157,8 +157,13 @@ pub fn opener(path: &str) -> Option<Result<(&'static str, String), &'static str>
     Some(Ok((name, format!("{command} {options} '{}'", path.replace('\'', "'\\''")))))
 }
 
-/// In the dock to begin with: the first seven.
-pub const PINNED: i32 = 0b111_1111;
+/// What Photos shows.
+pub fn is_picture(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, e)| ["png", "jpg", "jpeg", "gif", "bmp"].iter().any(|k| e.eq_ignore_ascii_case(k)))
+}
+
+/// In the dock to begin with: the first seven, and Photos.
+pub const PINNED: i32 = 0b10_0000_0111_1111;
 
 pub fn index(id: &str) -> Option<usize> {
     if id.is_empty() { return None; }

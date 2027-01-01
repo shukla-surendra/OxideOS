@@ -25,7 +25,7 @@ use crate::gui::terminal::{self, TerminalApp};
 use crate::gui::theme::{self, BAR_H, TITLE_H};
 use crate::gui::widgets::Window;
 use crate::gui::window_manager::{place, WindowManager, EDGE_BOTTOM, EDGE_LEFT, EDGE_RIGHT, EDGE_TOP};
-use crate::gui::{apps, clipboard, fileops, mouse, wallpapers};
+use crate::gui::{apps, clipboard, fileops, mouse, previews, wallpapers};
 use crate::kernel::keyboard::{self, DesktopKey};
 use crate::kernel::accounts::{self, Account};
 use crate::kernel::proc::ids;
@@ -75,6 +75,11 @@ struct Desktop<'a> {
 
     /// The desktop is locked, or nobody is logged in: only this is on the screen.
     login: Option<Login>,
+    /// A picture of the screen, or of the window in front, is to be taken;
+    take_shot: Option<bool>,
+    /// and this program is writing it to that file.
+    shot: Option<(scheduler::Pid, String)>,
+
     /// The server for the windows of Linux programs, and when to start it again.
     wayland: Option<scheduler::Pid>,
     wayland_start: u64,
@@ -93,7 +98,7 @@ pub unsafe fn run_gui_with_mouse(g: &Graphics) {
         overview: Overview::new(screen), quick: QuickSettings::new(screen.0), calendar: Calendar::new(screen.0),
         popup: None, toasts: Notifications::new(screen.0),
         first_terminal: 0, opened: 0, redraw: true, stale: Vec::new(), clock: String::new(), switching: None,
-        login: None, wayland: None, wayland_start: 0,
+        login: None, take_shot: None, shot: None, wayland: None, wayland_start: 0,
     };
     unsafe { gui_proc::init(wm(), g); }
     if accounts::needed() { d.login = Some(Login::new(screen)); } else { d.begin(accounts::owner()); }
@@ -211,6 +216,7 @@ impl Desktop<'_> {
                 self.redraw = true;
             }
             if self.toasts.tick() { self.redraw = true; }
+            previews::poll();
             for s in &mut self.settings { if s.tick() { self.stale.push(s.window_id()); } }
             let mut new_clock = false;
             if now / 100 != last_second {
@@ -250,11 +256,15 @@ impl Desktop<'_> {
                 for t in &mut self.terminals { t.on_task_exit(pid, code); }
                 unsafe { gui_proc::on_process_exit(pid as u32); }
                 if self.wayland == Some(pid) { self.wayland = None; }
+                previews::ended(pid);
+                if let Some((_, path)) = self.shot.take_if(|s| s.0 == pid) { self.shot_done(path, code == 0); }
                 self.redraw = true;
             }
             // What was typed comes before the answer to it.
             let front = if self.login.is_some() || self.modal() { None } else { wm().get_focused() };
             for t in &mut self.terminals { if (Some(t.window_id()) == front && t.process_pending_input()) | t.poll_task_outputs() { self.stale.push(t.window_id()); } }
+
+            if let Some(window) = self.take_shot.take() { self.screenshot(window); }
 
             // ── Show it ──────────────────────────────────────────────────────
             let was = cursor_drawn;
@@ -352,6 +362,7 @@ impl Desktop<'_> {
             self.window_closed(id);
         }
         self.toasts.clear();
+        previews::forget();
         self.opened = 0;
         for signum in [scheduler::SIGTERM, scheduler::SIGHUP] { scheduler::signal_seat(signum); }
         accounts::set_session(None);
@@ -400,6 +411,8 @@ impl Desktop<'_> {
                 }
             },
             DesktopKey::Launcher => self.bar_part(Part::Launcher),
+            DesktopKey::Screenshot => self.take_shot = Some(false),
+            DesktopKey::WindowShot => self.take_shot = Some(true),
             DesktopKey::NextWindow => {
                 self.close_panels();
                 // The order from before Alt went down: every window has its turn.
@@ -542,7 +555,10 @@ impl Desktop<'_> {
             let outcome = l.click(mx, my);
             return self.login_did(outcome);
         }
-        if self.toasts.click(mx, my) { return; }
+        if let Some(file) = self.toasts.click(mx, my) {
+            if file.is_some() { self.close_panels(); *open_file = file; }
+            return;
+        }
         if let Some(p) = self.popup.take() {
             if let Some(cmd) = p.click(mx, my) { self.command(cmd); }
             return;
@@ -637,7 +653,7 @@ impl Desktop<'_> {
                 (String::from("Open Files"), app("filemanager")), (String::from("Open Terminal"), app("terminal")), line(),
                 (String::from("Next wallpaper"), Some(Cmd::NextWallpaper)),
                 (String::from("Choose wallpaper"), Some(Cmd::Settings(Page::Wallpaper))), line(),
-                (String::from("Show all windows"), Some(Cmd::Overview)), (String::from("Settings"), Some(Cmd::Settings(Page::System))),
+                (String::from("Show all windows"), Some(Cmd::Overview)), (String::from("Take a screenshot"), Some(Cmd::Screenshot)), (String::from("Settings"), Some(Cmd::Settings(Page::System))),
             ], (mx, my), self.screen));
         } else if let Some(id) = content_window_at(wm(), mx, my) {
             if let Some(f) = self.files.iter_mut().find(|f| f.window_id() == id) {
@@ -664,9 +680,10 @@ impl Desktop<'_> {
             Cmd::Show(id) => self.bring_up(id),
             Cmd::Close(id) => { self.close_window(id); }
             Cmd::CloseAll(i) => for id in dock::windows_of(wm(), i) { self.close_window(id); },
-            Cmd::NextWallpaper => prefs::set(Key::Wallpaper, (prefs::get(Key::Wallpaper) + 1) % wallpapers::ALL.len() as i32),
+            Cmd::NextWallpaper => prefs::set(Key::Wallpaper, (prefs::get(Key::Wallpaper) + 1) % wallpapers::count() as i32),
             Cmd::Settings(page) => self.show_settings(page),
             Cmd::Overview => self.show_overview(),
+            Cmd::Screenshot => self.take_shot = Some(false),
             Cmd::Key(id, key) => { self.bring_up(id); terminal::press(key); }
         }
     }
@@ -732,6 +749,10 @@ impl Desktop<'_> {
 
     fn open_file(&mut self, path: &str) {
         self.redraw = true;
+        if let Some(photos) = programs::find("photos").filter(|_| apps::is_picture(path)) {
+            if let Err(e) = unsafe { scheduler::spawn_with(photos, "photos", &[path.as_bytes()]) } { self.toasts.push("Photos", &format!("Could not start: {e}"), true); }
+            return;
+        }
         match apps::opener(path) {
             Some(Ok((name, command))) => return self.start(name, &command),
             Some(Err(missing)) => return self.toasts.push(fileops::file_name(path), missing, true),
@@ -746,6 +767,38 @@ impl Desktop<'_> {
         if let Err(e) = opened {
             if let Some(f) = self.files.iter_mut().find(|f| Some(f.window_id()) == from) { f.show_error(e); }
         }
+    }
+
+    /// Write down what is on the screen, without the pointer. Photos makes a PNG file of it.
+    fn screenshot(&mut self, window: bool) {
+        if self.shot.is_some() { return; }
+        let front = wm().get_focused().filter(|_| window && !self.hides_windows()).and_then(|id| wm().get_window(id));
+        let (x, y, w, h) = front.map_or((0, 0, self.screen.0, self.screen.1), |w| (w.x, w.y, w.width.min(self.screen.0 - w.x), w.height.min(self.screen.1 - w.y)));
+        let k = self.g.scale();
+        let (x, y, w, h, stride) = ((x * k) as usize, (y * k) as usize, (w * k) as usize, (h * k) as usize, (self.screen.0 * k) as usize);
+        let mut data = Vec::with_capacity(8 + w * h * 4);
+        for side in [w, h] { data.extend_from_slice(&(side as u32).to_le_bytes()); }
+        for row in self.g.pixels().chunks_exact(stride).skip(y).take(h) { for p in &row[x..x + w] { data.extend_from_slice(&p.to_le_bytes()); } }
+
+        let own = fileops::own();
+        let (cache, pictures) = (format!("{own}/.cache"), format!("{}/Pictures", fileops::home()));
+        for dir in [&cache, &pictures] { if !fileops::is_dir(dir) { let _ = fileops::mkdir(dir); } }
+        let raw = format!("{cache}/screenshot");
+        let path = fileops::unused_path(&pictures, &format!("Screenshot {}.png", calendar::stamp()));
+        let started = fileops::write(&raw, &data).map_err(fileops::describe)
+            .and_then(|()| programs::find("photos").ok_or("Photos is not in this build"))
+            .and_then(|code| unsafe { scheduler::spawn_with(code, "photos", &[b"--png", raw.as_bytes(), path.as_bytes()]) });
+        match started {
+            Ok(pid) => self.shot = Some((pid, path)),
+            Err(e) => { self.toasts.push("Screenshot", e, true); self.redraw = true; }
+        }
+    }
+
+    fn shot_done(&mut self, path: String, good: bool) {
+        fileops::note_change();
+        if good { self.toasts.push_file("Screenshot", "It is in Pictures. Click to see it", path); }
+        else { self.toasts.push("Screenshot", "It could not be saved", true); }
+        for f in &self.files { self.stale.push(f.window_id()); }
     }
 
     fn show_settings(&mut self, page: Page) {

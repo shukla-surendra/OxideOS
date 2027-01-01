@@ -1280,7 +1280,7 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
         }
         Syscall::GuiControl => {
             let (a, b) = (request.arg3, request.arg4);
-            let title: &[u8] = if !matches!(request.arg2, 0 | 7) || b == 0 { &[] } else {
+            let title: &[u8] = if !matches!(request.arg2, 0 | 7 | 8) || b == 0 { &[] } else {
                 if b > 4096 { return SyscallResult::err(EINVAL); }
                 if let Err(e) = validate_user_range(a, b) { return SyscallResult::err(e); }
                 unsafe { user_bytes(a, b as usize) }

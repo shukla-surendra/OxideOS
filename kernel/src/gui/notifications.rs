@@ -16,7 +16,7 @@ const MOST: usize = 4;
 /// How long one stays, in hundredths of a second.
 const STAY: u64 = 500;
 
-struct Toast { title: String, body: String, bad: bool, until: u64 }
+struct Toast { title: String, body: String, bad: bool, until: u64, open: Option<String> }
 
 pub struct Notifications { screen_w: u64, toasts: Vec<Toast> }
 
@@ -28,7 +28,13 @@ impl Notifications {
         self.toasts.retain(|t| t.title != title);
         if self.toasts.len() == MOST { self.toasts.remove(0); }
         let until = unsafe { timer::get_ticks() } + STAY;
-        self.toasts.push(Toast { title: String::from(title), body: String::from(body), bad, until });
+        self.toasts.push(Toast { title: String::from(title), body: String::from(body), bad, until, open: None });
+    }
+
+    /// One that opens a file when it is clicked.
+    pub fn push_file(&mut self, title: &str, body: &str, path: String) {
+        self.push(title, body, false);
+        if let Some(t) = self.toasts.last_mut() { t.open = Some(path); }
     }
 
     pub fn clear(&mut self) { self.toasts.clear(); }
@@ -49,8 +55,8 @@ impl Notifications {
 
     pub fn has(&self, mx: u64, my: u64) -> bool { self.at(mx, my).is_some() }
 
-    /// A click sends it away.
-    pub fn click(&mut self, mx: u64, my: u64) -> bool { self.at(mx, my).map(|i| self.toasts.remove(i)).is_some() }
+    /// A click sends it away. Gives the file to open, if there is one.
+    pub fn click(&mut self, mx: u64, my: u64) -> Option<Option<String>> { self.at(mx, my).map(|i| self.toasts.remove(i).open) }
 
     pub fn draw(&self, g: &Graphics) {
         for (i, t) in self.toasts.iter().enumerate() {

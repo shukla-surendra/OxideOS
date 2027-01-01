@@ -21,6 +21,9 @@ pub struct Entry {
 /// Bumped by every change made here, so open folder views know to reload.
 static CHANGES: AtomicU32 = AtomicU32::new(0);
 
+/// A program of ours changed something.
+pub fn note_change() { CHANGES.fetch_add(1, Ordering::Relaxed); }
+
 pub fn change_count() -> u32 { CHANGES.load(Ordering::Relaxed) }
 
 fn changed(r: Result<(), i64>) -> Result<(), i64> {

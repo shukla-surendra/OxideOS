@@ -36,6 +36,13 @@ pub fn date_text() -> String {
     format!("{}, {} {} {}", DAYS[weekday(days)], day, MONTHS[month as usize - 1], year)
 }
 
+/// "2027-01-31 16.32.05", for the name of a file.
+pub fn stamp() -> String {
+    let now = local_seconds();
+    let (year, month, day) = civil(now / 86_400);
+    format!("{year}-{month:02}-{day:02} {:02}.{:02}.{:02}", now / 3600 % 24, now / 60 % 60, now % 60)
+}
+
 pub fn now_text() -> String { time_text(local_seconds()) }
 
 /// 0 for Sunday. 1 January 1970 was a Thursday.

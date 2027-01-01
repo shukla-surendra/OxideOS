@@ -1221,6 +1221,50 @@ pub enum GuiControl<'a> {
     Fine,
     /// The name of the program the window belongs to.
     App(&'a str),
+    /// The user's own wallpaper is in its file: show it. Of any window.
+    Wallpaper,
+}
+
+/// What the desktop's own windows are made of. Texts are in lines of 16 units, large ones of
+/// 32; they are centred in `width`, or start at `x` where that is 0.
+#[derive(Clone, Copy)]
+pub enum GuiDraw<'a> {
+    /// A rectangle with round corners.
+    Round { width: u32, height: u32, radius: u32 },
+    Text(&'a str, u32), Bold(&'a str, u32), Large(&'a str, u32),
+    /// A picture in one colour, and its size.
+    Sign(GuiSign, u32),
+}
+
+/// The order is that of `FOR_PROGRAMS` in the kernel's `gui/icons.rs`.
+#[derive(Clone, Copy, PartialEq)]
+pub enum GuiSign { Left, Right, Plus, Minus, Turn, Whole, Picture, Close, Chip, Pulse }
+
+fn gui_draw_call(win: i32, words: [u32; 7], text: &str) -> i64 {
+    let mut b = alloc::vec::Vec::with_capacity(28 + text.len());
+    for w in words { b.extend_from_slice(&w.to_le_bytes()); }
+    b.extend_from_slice(text.as_bytes());
+    unsafe { raw::syscall4(gui_sys::GUI_CONTROL, win as u64, 8, b.as_ptr() as u64, b.len() as u64) }
+}
+
+/// Gives back how wide a text is.
+pub fn gui_draw(win: i32, x: u32, y: u32, color: u32, what: GuiDraw) -> u32 {
+    let (words, text) = match what {
+        GuiDraw::Round { width, height, radius } => ([0, x, y, width, height, radius, color], ""),
+        GuiDraw::Text(t, w)  => ([1, x, y, w, 0, 0, color], t),
+        GuiDraw::Bold(t, w)  => ([2, x, y, w, 0, 0, color], t),
+        GuiDraw::Large(t, w) => ([3, x, y, w, 0, 0, color], t),
+        GuiDraw::Sign(s, size) => ([6, x, y, size, 0, s as u32, color], ""),
+    };
+    gui_draw_call(win, words, text).max(0) as u32
+}
+
+pub fn gui_text_width(win: i32, text: &str) -> u32 { gui_draw_call(win, [4, 0, 0, 0, 0, 0, 0], text).max(0) as u32 }
+pub fn gui_large_width(win: i32, text: &str) -> u32 { gui_draw_call(win, [5, 0, 0, 0, 0, 0, 0], text).max(0) as u32 }
+
+/// The colour that the user chose in Settings.
+pub fn gui_accent() -> u32 {
+    match unsafe { raw::syscall4(gui_sys::GUI_CONTROL, 0, 9, 0, 0) } { r if r > 0 => r as u32, _ => 0xFFDD6031 }
 }
 
 pub fn gui_control(win: i32, what: GuiControl) -> i64 {
@@ -1231,6 +1275,7 @@ pub fn gui_control(win: i32, what: GuiControl) -> i64 {
         GuiControl::Events(fd)   => (3, fd as u64, 0),
         GuiControl::Fine         => (6, 0, 0),
         GuiControl::App(t)       => (7, t.as_ptr() as u64, t.len() as u64),
+        GuiControl::Wallpaper    => (10, 0, 0),
     };
     unsafe { raw::syscall4(gui_sys::GUI_CONTROL, win as u64, what, a, b) }
 }

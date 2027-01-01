@@ -10,7 +10,7 @@ use super::theme::mix;
 
 /// Icons with a coloured tile, for apps.
 #[derive(Clone, Copy, PartialEq)]
-pub enum Icon { Files, Browser, Terminal, Notepad, Settings, Monitor, Calculator, Shell, Edit, Program, Launcher,
+pub enum Icon { Files, Browser, Terminal, Notepad, Settings, Monitor, Calculator, Shell, Edit, Program, Launcher, Photos,
     /// Of an installed program: its number in `set_pictures`, or none but the name.
     Picture(usize), Letter(&'static str) }
 
@@ -47,6 +47,34 @@ impl Picture {
     }
 }
 
+impl Picture {
+    /// As large as it fits into the middle of `area`, but not larger than it is.
+    pub fn draw_in(&self, g: &Graphics, area: super::file_view::Rect) {
+        let k = g.scale() as usize;
+        let (aw, ah) = (area.w as usize * k, area.h as usize * k);
+        let (mut w, mut h) = if self.w * ah > self.h * aw { (aw, self.h * aw / self.w) } else { (self.w * ah / self.h, ah) };
+        if w > self.w * k { (w, h) = (self.w * k, self.h * k); }
+        let (w, h) = (w.max(1), h.max(1));
+        let (left, top) = (area.x as usize * k + (aw - w) / 2, area.y as usize * k + (ah - h) / 2);
+        let range = |i: usize, len: usize, size: usize| { let from = i * len / size; from..((i + 1) * len / size).clamp(from + 1, len.max(from + 1)) };
+        for y in 0..h {
+            for x in 0..w {
+                let (mut sum, mut n) = ([0u32; 4], 0);
+                for sy in range(y, self.h, h) {
+                    for p in &self.pixels[sy * self.w..][range(x, self.w, w)] {
+                        for (i, s) in sum.iter_mut().enumerate() { *s += p >> (8 * i) & 0xFF; }
+                        n += 1;
+                    }
+                }
+                let [b, gr, r, a] = sum.map(|s| s / n);
+                if a == 0 { continue; }
+                let part = |v: u32| (v * 255 / a).min(255); // `blend_px` multiplies by the opacity again
+                g.blend_px((left + x) as u64, (top + y) as u64, part(r) << 16 | part(gr) << 8 | part(b), a as u8);
+            }
+        }
+    }
+}
+
 static mut PICTURES: Vec<Picture> = Vec::new();
 
 pub fn set_pictures(pictures: Vec<Picture>) {
@@ -59,7 +87,11 @@ pub fn set_pictures(pictures: Vec<Picture>) {
 pub enum Sign {
     Logo, Globe, Sun, Power, Windows, Drop, Dock, Clock, Apps, Disk, Chip, Info,
     Right, Left, Check, Close, Minimize, Maximize, Restore, Keyboard, Picture, Pulse, Speaker, Silent, Search, Lock, Leave, People,
+    Plus, Turn, Whole, Camera,
 }
+
+/// By number, for programs: see `GuiDraw::Sign` in oxide-rt.
+pub const FOR_PROGRAMS: [Sign; 10] = [Sign::Left, Sign::Right, Sign::Plus, Sign::Minimize, Sign::Turn, Sign::Whole, Sign::Picture, Sign::Close, Sign::Chip, Sign::Pulse];
 
 /// For a volume in percent.
 pub fn speaker(volume: i32) -> Sign { if volume == 0 || !crate::kernel::drivers::sound::is_present() { Sign::Silent } else { Sign::Speaker } }
@@ -172,6 +204,9 @@ fn icon_parts(icon: Icon) -> ((u32, u32), &'static [Part]) {
         Icon::Program => ((0xFF6D7488, 0xFF3C4152), &[
             (Line(35, 34, 21, 48, 7), W), (Line(21, 48, 35, 62, 7), W), (Line(61, 34, 75, 48, 7), W),
             (Line(75, 48, 61, 62, 7), W), (Line(53, 30, 43, 66, 6), 0xFFBFC5D6)]),
+        Icon::Photos => ((0xFFF27BA8, 0xFF8A4BC9), &[
+            (Box(19, 24, 58, 48, 8), W), (Box(25, 30, 46, 36, 3), 0xFF6FB7F2), (Oval(61, 40, 5, 5), 0xFFFFD75E),
+            (Poly(&[(25, 66), (25, 58), (38, 43), (50, 57), (57, 50), (71, 63), (71, 66)]), 0xFF3E8E6B)]),
         // Not drawn from shapes.
         Icon::Picture(_) | Icon::Letter(_) => ((0, 0), &[]),
         Icon::Launcher => ((0xFF4A4E5E, 0xFF2D303B), &[
@@ -208,6 +243,13 @@ fn sign_parts(sign: Sign) -> &'static [Part] {
             (Line(10, 48, 86, 48, 7), T), (Line(10, 62, 86, 62, 7), T), (Box(20, 20, 56, 56, 8), T), (Box(34, 34, 28, 28, 3), HOLE)],
         Sign::Search => &[(Ring(40, 40, 30, 30, 9), T), (Line(62, 62, 82, 82, 10), T)],
         Sign::Info => &[(Ring(48, 48, 40, 40, 8), T), (Oval(48, 29, 6, 6), T), (Line(48, 46, 48, 68, 9), T)],
+        Sign::Plus => &[(Line(22, 48, 74, 48, 10), T), (Line(48, 22, 48, 74, 10), T)],
+        // An open ring with the point of an arrow at its end.
+        Sign::Turn => &[(Ring(48, 50, 33, 33, 9), T), (Box(50, 10, 40, 38, 0), HOLE), (Poly(&[(46, 4), (70, 22), (46, 40)]), T)],
+        // Four corners.
+        Sign::Whole => &[(Line(17, 17, 36, 17, 9), T), (Line(17, 17, 17, 36, 9), T), (Line(60, 17, 79, 17, 9), T), (Line(79, 17, 79, 36, 9), T),
+            (Line(17, 60, 17, 79, 9), T), (Line(17, 79, 36, 79, 9), T), (Line(79, 60, 79, 79, 9), T), (Line(60, 79, 79, 79, 9), T)],
+        Sign::Camera => &[(Box(8, 24, 80, 56, 10), T), (Box(32, 14, 32, 18, 6), T), (Oval(48, 52, 20, 20), HOLE), (Oval(48, 52, 11, 11), T)],
         Sign::Right => &[(Line(36, 22, 62, 48, 11), T), (Line(62, 48, 36, 74, 11), T)],
         Sign::Left => &[(Line(60, 22, 34, 48, 11), T), (Line(34, 48, 60, 74, 11), T)],
         Sign::Check => &[(Line(18, 50, 39, 71, 12), T), (Line(39, 71, 78, 27, 12), T)],

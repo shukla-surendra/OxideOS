@@ -51,7 +51,7 @@ oci run -d --restart --name web -p 80:80 nginx:alpine
 | **Copy-on-write fork** | Parent/child share refcounted physical frames; private copy made lazily on first write |
 | **Desktop** | Dock, launcher with search, window overview, frosted-glass panels, wallpapers and accent colours, sharp on HiDPI screens |
 | **Accounts** | Passwords, a login and a lock screen, and files that others can't read ([docs](docs/users.md)) |
-| **Desktop apps** | Settings, Files (file manager), Notepad, Terminal, System Monitor, Calculator, Browser, calendar, notifications, quick settings |
+| **Desktop apps** | Settings, Files (file manager), Notepad, Terminal, Photos, System Monitor, Calculator, Browser, calendar, notifications, quick settings |
 | **Web browser** | A port of [NetSurf](https://www.netsurf-browser.org/): HTML, CSS, pictures and simple JavaScript over HTTPS ([build it](#web-browser-netsurf)) |
 | **Full TCP/IP stack** | RTL8139 / Intel e1000 / AMD PCnet / Amazon ENA NIC (auto-detected) + smoltcp — TCP, UDP, ICMP, DHCP (auto), ARP, DNS |
 | **Linux syscall ABI** | 80+ syscalls at Linux x86-64 numbers — musl programs just work |
@@ -261,7 +261,7 @@ Coreutils:    ls cat ps cp mv rm mkdir pwd echo grep wc
               head tail sort sleep kill touch true false
 Network:      wget nc (netcat — TCP/UDP), ping
 Editor:       edit (nano-like)
-GUI apps:     terminal filemanager notepad sysmon browser textbrowser
+GUI apps:     terminal filemanager notepad photos sysmon calculator browser textbrowser
 System:       install (live disk installer), pkg (package installer), oci (containers)
 musl/C:       hello_musl musl_test threadtest sharedtest ipctest
               disktest signaltest ptytest waylandtest vmtest coretest
@@ -277,8 +277,10 @@ A composited desktop environment:
 - **Settings** — system, memory, running programs, power, accent colour, wallpaper, dock, brightness, network with a connection test, date and time zone, apps, storage, mouse and shortcuts; kept in `/etc/desktop.conf`
 - **Notepad** — text editor with a menu bar (open/save, find, word wrap, etc.)
 - **Terminal** — runs `sh`, `bash`, coreutils, BusyBox and Lua, and what `pkg` installs, such as Python, git, gcc, Node.js, Go and Rust
-- **File Manager** — browse `/` and `/disk` (FAT16)
-- **System Monitor** (`sysmon`) — live memory, uptime and process stats
+- **File Manager** — browse `/` and `/disk` (FAT16), with small previews of pictures
+- **Photos** (`photos`) — PNG, JPEG, GIF and BMP: zoom, move, turn, the other pictures of the folder, and "use as wallpaper"
+- **Screenshots** — Print, Windows/Command + Shift + S or the desktop's menu; Alt + Print takes only the window in front. They go to `Pictures`
+- **System Monitor** (`sysmon`) — graphs of processor and memory, and a list of programs that can be ended
 - **Browser** (`browser`) — [NetSurf](#web-browser-netsurf) when it has been built: CSS, pictures (PNG, JPEG, GIF, SVG), forms, cookies and simple JavaScript
 - **Text browser** (`textbrowser`, and `browser` in a build without NetSurf) — text-mode web browser: HTTP/1.1 and HTTPS (TLS 1.3) with certificate verification against the current list of trusted authorities, redirects, links and DuckDuckGo search
 - **Calendar, notifications and quick settings** — behind the clock and the icons at the right of the top bar

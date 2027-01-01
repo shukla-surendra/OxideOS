@@ -24,8 +24,6 @@ can log in with SSH.
 
 ### 2. The kernel on many cores
 
-- On GitHub's small machines, with more virtual cores than real ones, a system sometimes
-  stops right after the start. The tests now say where each core stood.
 - the load test for 24 hours on four cores
 - tries on EC2, in VMware (whose machines are set to one core until then), and on a computer without the old timer chip (PIT)
 - locks for each part of the kernel in place of the one for all of it, first so that
@@ -33,14 +31,16 @@ can log in with SSH.
 
 Programs run on all cores already ([scheduler.md](scheduler.md#several-cores)).
 
-**Done when** all tests pass on GitHub ten times in a row.
+The kernel's lock has no queue any more, so systems on a busy host no longer stand still.
 
-### 3. A picture viewer
+**Done when** all tests pass on GitHub ten times in a row (four so far).
 
-A double click on a PNG, JPEG, GIF, BMP or WebP file in Files opens it: zoom, move, turn, the next
-picture of the folder. Until then Firefox shows pictures.
+### 3. Pictures
 
-**Done when** somebody looks through a folder of photos without installing anything.
+Photos shows PNG, JPEG, GIF and BMP files, and Files shows them small. Left: WebP, which
+needs Firefox so far, and moving pictures that are very large.
+
+**Done when** WebP files open in Photos, too.
 
 ### 4. Develop software on OxideOS
 

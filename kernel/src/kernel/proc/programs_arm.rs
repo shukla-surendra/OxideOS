@@ -22,7 +22,7 @@ programs! {
     "echo": "echo", "grep": "grep", "wc": "wc", "head": "head", "tail": "tail", "sort": "sort",
     "sleep": "sleep", "kill": "kill", "touch": "touch", "true": "true", "false": "false", "forktest": "forktest",
     "login": "login", "passwd": "passwd", "adduser": "adduser", "deluser": "deluser", "su": "su", "calltest": "calltest",
-    "pkg": "pkg", "oci": "oci", "wayland": "wayland", "sysmon": "sysmon", "calculator": "calculator",
+    "pkg": "pkg", "oci": "oci", "wayland": "wayland", "sysmon": "sysmon", "calculator": "calculator", "photos": "photos",
     "browser": "browser", "textbrowser": "browser",
 }
 

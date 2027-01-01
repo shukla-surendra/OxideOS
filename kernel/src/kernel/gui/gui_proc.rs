@@ -623,6 +623,9 @@ pub const CONTROL_SCREEN: u32 = 4; // of any window: width | height << 32 of the
 pub const CONTROL_SCALE:  u32 = 5; // of any window: device pixels for each unit, across and down
 pub const CONTROL_FINE:   u32 = 6; // pictures come in device pixels from now on
 pub const CONTROL_APP:    u32 = 7; // a: address, b: length: the name of the program it belongs to
+pub const CONTROL_DRAW:   u32 = 8; // a: address, b: length: see `draw`
+pub const CONTROL_ACCENT: u32 = 9; // of any window: the colour chosen in Settings
+pub const CONTROL_WALLPAPER: u32 = 10; // of any window: the user's own wallpaper is in its file
 
 pub unsafe fn set_title(pid: u32, window_id: u32, title: &[u8]) -> i64 {
     let Some(slot) = slot_by_pid_and_win(pid, window_id) else { return -9 };
@@ -648,6 +651,34 @@ pub unsafe fn set_app(pid: u32, window_id: u32, name: &[u8]) -> i64 {
     0
 }
 
+/// What the desktop's own windows are made of, for programs. Seven numbers (which, x, y, width,
+/// height, radius, colour) and then a text. Gives back how wide that is.
+pub unsafe fn draw(pid: u32, window_id: u32, what: &[u8]) -> i64 {
+    use crate::gui::icons;
+    let (words, text) = what.split_at(what.len().min(28));
+    let mut n = [0u32; 7];
+    if words.len() < 28 { return -22; }
+    for (n, w) in n.iter_mut().zip(words.as_chunks::<4>().0) { *n = u32::from_le_bytes(*w); }
+    let Ok(text) = core::str::from_utf8(text) else { return -22 };
+    let [which, x, y, w, h, radius, color] = n;
+    if [x, y, w, h].iter().any(|&v| v > 16384) { return -22; }
+    let Some(g) = (unsafe { surface(pid, window_id) }) else { return -9 };
+    unsafe { damage(pid, window_id, 0, 0, u32::MAX, u32::MAX); }
+    let ([x, y, w, h, radius], g) = ([x, y, w, h, radius].map(u64::from), &g);
+    let at_center = |wide: u64| x + w.saturating_sub(wide) / 2;
+    match which {
+        0 => g.fill_smooth_rect(x, y, w, h, radius, color),
+        1 => { let wide = fonts::get_text_width(text); fonts::draw_string(g, at_center(wide), y, text, color); return wide as i64; }
+        2 => { let wide = fonts::bold_width(text); fonts::draw_string_bold(g, at_center(wide), y, text, color); return wide as i64; }
+        3 => { let wide = fonts::large_width(text); fonts::draw_string_large(g, at_center(wide), y, text, color, 32, true); return wide as i64; }
+        4 => return fonts::get_text_width(text) as i64,
+        5 => return fonts::large_width(text) as i64,
+        6 => { let Some(&s) = icons::FOR_PROGRAMS.get(radius as usize) else { return -22 }; icons::sign(g, x, y, w.min(64), s, color); }
+        _ => return -22,
+    }
+    0
+}
+
 /// `events` is the kernel object for `CONTROL_EVENTS`.
 pub unsafe fn control(pid: u32, window_id: u32, what: u32, a: u64, b: u64, events: Option<Id>) -> i64 {
     if unsafe { WM_PTR.is_null() } { return -1; }
@@ -657,6 +688,13 @@ pub unsafe fn control(pid: u32, window_id: u32, what: u32, a: u64, b: u64, event
         return (w | h << 32) as i64;
     }
     if what == CONTROL_SCALE { return scale() as i64; }
+    if what == CONTROL_ACCENT { return crate::gui::theme::accent() as i64; }
+    if what == CONTROL_WALLPAPER {
+        if !crate::kernel::accounts::at_desktop() { return -1; } // EPERM
+        crate::gui::wallpapers::own_changed();
+        unsafe { LAYOUT_CHANGED = true; }
+        return 0;
+    }
     let Some(slot) = slot_by_pid_and_win(pid, window_id) else { return -9 };
     let id = window_id as usize;
     match what {

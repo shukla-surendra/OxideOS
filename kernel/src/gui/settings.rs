@@ -167,6 +167,7 @@ pub struct Settings {
 
 /// The wallpapers in small.
 static mut THUMBS: Vec<Vec<u32>> = Vec::new();
+pub fn forget_thumbs() { unsafe { THUMBS = Vec::new(); } }
 
 /// Used and total bytes.
 pub fn memory() -> (u64, u64) {
@@ -325,7 +326,7 @@ impl Settings {
             }
             Page::Wallpaper => {
                 let columns = (width / (THUMB.0 + THUMB.2)).max(1) as usize;
-                r.extend((0..wallpapers::ALL.len()).step_by(columns).map(|n| Row::Wallpapers(n, columns)));
+                r.extend((0..wallpapers::count()).step_by(columns).map(|n| Row::Wallpapers(n, columns)));
             }
             Page::Dock => {
                 r.push(Row::Choice { label: "Size", key: Key::DockSize, options: &["Small", "Medium", "Large"] });
@@ -457,6 +458,8 @@ impl Settings {
                 r.push(Row::Shortcut("Windows / Command", "Show all programs"));
                 r.push(Row::Shortcut("Alt + Tab", "Go to the next window"));
                 r.push(Row::Shortcut("Windows / Command + L", "Lock the screen"));
+                r.push(Row::Shortcut("Print or Windows + Shift + S", "Take a picture of the screen"));
+                r.push(Row::Shortcut("Alt + Print", "Take a picture of the window in front"));
                 r.push(Row::Shortcut("Escape", "Close a menu or panel"));
                 r.push(Row::Heading("TERMINAL"));
                 r.push(Row::Shortcut("Ctrl + Shift + C or Command + C", "Copy what is selected"));
@@ -467,6 +470,11 @@ impl Settings {
                 r.push(Row::Shortcut("Ctrl + S", "Save"));
                 r.push(Row::Shortcut("Ctrl + F", "Find"));
                 r.push(Row::Shortcut("Ctrl + Z / Ctrl + Y", "Undo and do again"));
+                r.push(Row::Heading("PHOTOS"));
+                r.push(Row::Shortcut("Left / Right", "The picture before or after"));
+                r.push(Row::Shortcut("+ / - or the wheel", "Zoom"));
+                r.push(Row::Shortcut("0 / 1", "All of it / each pixel as it is"));
+                r.push(Row::Shortcut("R", "Turn it"));
             }
         }
         r
@@ -802,8 +810,8 @@ impl Settings {
                 // Only the GUI loop gets here.
                 let thumbs = unsafe { &mut *core::ptr::addr_of_mut!(THUMBS) };
                 let (tw, th, gap) = THUMB;
-                if thumbs.is_empty() { thumbs.extend((0..wallpapers::ALL.len()).map(|i| wallpapers::render(i, tw * g.scale(), th * g.scale()))); }
-                for (n, (name, _)) in wallpapers::ALL.iter().enumerate().skip(*first).take(*columns) {
+                if thumbs.len() != wallpapers::count() { thumbs.clear(); thumbs.extend((0..wallpapers::count()).map(|i| wallpapers::render(i, tw * g.scale(), th * g.scale()))); }
+                for (n, (name, _)) in wallpapers::ALL.iter().enumerate().take(thumbs.len()).skip(*first).take(*columns) {
                     let (x, y) = (r.x + 4 + (n - first) as u64 * (tw + gap), r.y + 6);
                     let cmd = Cmd::Set(Key::Wallpaper, n as i32);
                     let on = prefs::get(Key::Wallpaper) == n as i32;

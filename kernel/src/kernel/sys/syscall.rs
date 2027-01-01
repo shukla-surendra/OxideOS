@@ -1552,6 +1552,7 @@ impl SyscallRuntime for KernelRuntime {
     fn gui_control_impl(&mut self, pid: u64, win_id: u32, what: u32, a: u64, b: u64, title: &[u8]) -> i64 {
         use crate::kernel::gui_proc;
         if what == gui_proc::CONTROL_TITLE { return unsafe { gui_proc::set_title(pid as u32, win_id, title) }; }
+        if what == gui_proc::CONTROL_DRAW { return unsafe { gui_proc::draw(pid as u32, win_id, title) }; }
         if what == gui_proc::CONTROL_APP { return unsafe { gui_proc::set_app(pid as u32, win_id, title) }; }
         let events = if what == gui_proc::CONTROL_EVENTS { object_id(a as i32) } else { None };
         unsafe { gui_proc::control(pid as u32, win_id, what, a, b, events) }

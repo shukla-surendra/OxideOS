@@ -146,10 +146,10 @@ $(CA_ROOTS): oxide-net/certs/update-roots.py
 RUST_TARGET := $(KARCH)-unknown-none
 RUST_PROGRAMS := hello_rust sh terminal ls cat ps cp mkdir pwd wget edit nc rm mv filemanager \
     echo grep wc head tail sort sleep kill touch true false forktest login passwd adduser deluser su calltest install sysmon ping \
-    browser calculator pkg oci cloud wayland
+    browser calculator photos pkg oci cloud wayland
 
 rust-programs: $(BINDIR) $(CA_ROOTS)
-	$(CARGO) +nightly build --release --target $(RUST_TARGET) -p hello-rust -p sh -p terminal -p coreutils -p wget -p edit -p nc -p filemanager -p install -p sysmon -p ping -p browser -p calculator -p pkg -p oci -p cloud -p wayland 2>&1
+	$(CARGO) +nightly build --release --target $(RUST_TARGET) -p hello-rust -p sh -p terminal -p coreutils -p wget -p edit -p nc -p filemanager -p install -p sysmon -p ping -p browser -p calculator -p photos -p pkg -p oci -p cloud -p wayland 2>&1
 	for p in $(RUST_PROGRAMS); do cp target/$(RUST_TARGET)/release/$$p $(BINDIR)/$$p.elf || exit 1; done
 
 clean:

@@ -199,6 +199,8 @@ fn split_label(name: &str, cols: usize) -> (String, String) {
 
 /// An icon for `e` filling an `s`×`s` square.
 pub fn draw_icon(g: &Graphics, x: u64, y: u64, s: u64, dir: &str, e: &Entry) {
+    if s >= 32 && !e.is_dir && super::apps::is_picture(&e.name)
+        && super::previews::draw(g, Rect::new(x, y, s, s), &fileops::join(dir, &e.name), e.size, e.mtime) { return; }
     if e.is_dir { draw_folder(g, x, y, s); } else { draw_file(g, x, y, s, kind(dir, e).1, extension(&e.name)); }
 }
 
@@ -279,13 +281,15 @@ pub fn glyph(g: &Graphics, x: u64, y: u64, which: Glyph, c: u32) {
 
 // ── Places and the path bar ──────────────────────────────────────────────────
 
-pub fn places() -> [(&'static str, String, Glyph); 6] {
+pub fn places() -> [(&'static str, String, Glyph); 7] {
     let own = super::fileops::own();
     [
         ("Home",      super::fileops::home(), Glyph::Home),
         // Where LibreOffice and Firefox save, once they are there.
         ("Documents", format!("{own}/Documents"), Glyph::Folder),
         ("Downloads", format!("{own}/Downloads"), Glyph::Folder),
+        // And screenshots go here.
+        ("Pictures",  format!("{}/Pictures", fileops::home()), Glyph::Folder),
         ("Computer",  "/".into(),     Glyph::Disk),
         ("Temporary", "/tmp".into(),  Glyph::Folder),
         ("FAT disk",  "/disk".into(), Glyph::Disk),

@@ -26,6 +26,7 @@ pub mod notepad;
 pub mod clipboard;
 pub mod fileops;
 pub mod file_view;
+pub mod previews;
 pub mod file_dialog;
 pub mod file_manager;
 pub mod settings;

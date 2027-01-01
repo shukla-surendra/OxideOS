@@ -9,7 +9,7 @@ use super::graphics::Graphics;
 use super::settings::Page;
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Cmd { Launch(usize), Pin(usize), Close(usize), Show(usize), CloseAll(usize), NextWallpaper, Settings(Page), Overview, /// A key for this window.
+pub enum Cmd { Launch(usize), Pin(usize), Close(usize), Show(usize), CloseAll(usize), NextWallpaper, Settings(Page), Overview, Screenshot, /// A key for this window.
     Key(usize, u16) }
 
 pub struct Popup {

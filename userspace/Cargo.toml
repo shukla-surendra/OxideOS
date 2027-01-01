@@ -17,6 +17,7 @@ members = [
     "sysmon",
     "browser",
     "calculator",
+    "photos",
     "pkg",
     "oci",
     "cloud",

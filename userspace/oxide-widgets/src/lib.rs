@@ -25,7 +25,9 @@ use oxide_rt::{
     GuiWindow, GuiEvent,
     gui_fill_rect, gui_draw_text, gui_present, gui_poll_event, gui_get_size,
     clipboard_get, clipboard_set,
+    gui_accent, gui_draw, gui_large_width, gui_text_width, GuiDraw,
 };
+pub use oxide_rt::GuiSign as Sign;
 
 // ── Rect ──────────────────────────────────────────────────────────────────────
 
@@ -97,6 +99,12 @@ impl Theme {
         selection:   0xFF713A2B,
     };
 
+    /// The dark one, with the colour that the user chose in Settings.
+    pub fn of_desktop() -> Self {
+        let accent = gui_accent();
+        Self { accent, progress_fg: accent, input_focus: accent, btn_press: mix(0xFF22242B, accent, 110), selection: mix(0xFF22242B, accent, 120), ..Self::DARK }
+    }
+
     pub const LIGHT: Self = Self {
         bg:          0xFFF6F8FA,
         panel:       0xFFEAECF0,
@@ -114,6 +122,13 @@ impl Theme {
         input_focus: 0xFF0969DA,
         selection:   0xFFBBDEFB,
     };
+}
+
+/// `part` of 256 parts of `b`, the rest `a`.
+pub const fn mix(a: u32, b: u32, part: u32) -> u32 {
+    let low = ((a & 0xFF_00FF) * (256 - part) + (b & 0xFF_00FF) * part) >> 8 & 0xFF_00FF;
+    let high = ((a & 0xFF00) * (256 - part) + (b & 0xFF00) * part) >> 8 & 0xFF00;
+    0xFF00_0000 | low | high
 }
 
 // ── Canvas ────────────────────────────────────────────────────────────────────
@@ -149,6 +164,30 @@ impl Canvas {
     pub fn draw_text(&self, x: u32, y: u32, color: u32, text: &str) {
         gui_draw_text(self.win, x, y, color, text);
     }
+
+    // Smooth, as the desktop's own windows are. Texts are in lines of 16 units, large ones of 32.
+
+    pub fn round(&self, r: Rect, radius: u32, color: u32) {
+        gui_draw(self.win.id, r.x, r.y, color, GuiDraw::Round { width: r.w, height: r.h, radius });
+    }
+    /// A line around it, too.
+    pub fn framed(&self, r: Rect, radius: u32, line: u32, color: u32) {
+        self.round(r, radius, line);
+        self.round(r.inset(1, 1), radius.saturating_sub(1), color);
+    }
+    pub fn text(&self, x: u32, y: u32, color: u32, text: &str) { gui_draw(self.win.id, x, y, color, GuiDraw::Text(text, 0)); }
+    pub fn bold(&self, x: u32, y: u32, color: u32, text: &str) { gui_draw(self.win.id, x, y, color, GuiDraw::Bold(text, 0)); }
+    pub fn large(&self, x: u32, y: u32, color: u32, text: &str) { gui_draw(self.win.id, x, y, color, GuiDraw::Large(text, 0)); }
+    /// Ends at `right`.
+    pub fn text_right(&self, right: u32, y: u32, color: u32, text: &str) { self.text(right.saturating_sub(self.text_width(text)), y, color, text); }
+    /// In the middle of `r`, both ways.
+    pub fn text_centered(&self, r: Rect, color: u32, text: &str) { gui_draw(self.win.id, r.x, r.y + r.h.saturating_sub(17) / 2, color, GuiDraw::Text(text, r.w)); }
+    pub fn bold_centered(&self, r: Rect, color: u32, text: &str) { gui_draw(self.win.id, r.x, r.y + r.h.saturating_sub(17) / 2, color, GuiDraw::Bold(text, r.w)); }
+    pub fn sign_centered(&self, r: Rect, size: u32, color: u32, sign: Sign) {
+        gui_draw(self.win.id, r.x + r.w.saturating_sub(size) / 2, r.y + r.h.saturating_sub(size) / 2, color, GuiDraw::Sign(sign, size));
+    }
+    pub fn text_width(&self, text: &str) -> u32 { gui_text_width(self.win.id, text) }
+    pub fn large_width(&self, text: &str) -> u32 { gui_large_width(self.win.id, text) }
 
     /// Draw a 1-px border around `r`.
     pub fn draw_border(&self, r: Rect, color: u32) {
@@ -192,7 +231,7 @@ impl Label {
     }
 
     pub fn draw(&self, canvas: &Canvas) {
-        canvas.draw_text(self.rect.x, self.rect.y + 2, self.color, self.text);
+        canvas.text(self.rect.x, self.rect.y + 2, self.color, self.text);
     }
 }
 
@@ -262,9 +301,8 @@ impl Button {
             BtnState::Hover   => theme.btn_hover,
             BtnState::Pressed => theme.btn_press,
         };
-        canvas.fill_rect(self.rect, bg);
-        canvas.draw_border(self.rect, theme.border);
-        canvas.draw_text_centered(self.rect, theme.btn_text, self.label);
+        canvas.round(self.rect, 8, bg);
+        canvas.bold_centered(self.rect, theme.btn_text, self.label);
     }
 }
 
@@ -282,17 +320,10 @@ impl ProgressBar {
     pub fn set(&mut self, percent: u32) { self.percent = percent.min(100); }
 
     pub fn draw(&self, canvas: &Canvas, theme: &Theme) {
-        canvas.fill_rect(self.rect, theme.progress_bg);
-        canvas.draw_border(self.rect, theme.border);
-        if self.percent > 0 {
-            let filled_w = self.rect.w.saturating_sub(2) * self.percent / 100;
-            if filled_w > 0 {
-                canvas.fill_rect(
-                    Rect::new(self.rect.x + 1, self.rect.y + 1, filled_w, self.rect.h.saturating_sub(2)),
-                    theme.progress_fg,
-                );
-            }
-        }
+        let r = self.rect;
+        canvas.round(r, r.h / 2, theme.progress_bg);
+        // Never narrower than it is high, or it wouldn't be round.
+        if self.percent > 0 { canvas.round(Rect { w: (r.w * self.percent / 100).max(r.h).min(r.w), ..r }, r.h / 2, theme.progress_fg); }
     }
 }
 
@@ -324,12 +355,9 @@ impl Checkbox {
 
     pub fn draw(&self, canvas: &Canvas, theme: &Theme) {
         let box_rect = Rect::new(self.rect.x, self.rect.y + (self.rect.h.saturating_sub(14)) / 2, 14, 14);
-        canvas.fill_rect(box_rect, theme.input_bg);
-        canvas.draw_border(box_rect, theme.border);
-        if self.checked {
-            canvas.fill_rect(box_rect.inset(3, 3), theme.accent);
-        }
-        canvas.draw_text(self.rect.x + 20, self.rect.y + 2, theme.text, self.label);
+        canvas.framed(box_rect, 4, theme.border, theme.input_bg);
+        if self.checked { canvas.round(box_rect.inset(3, 3), 2, theme.accent); }
+        canvas.text(self.rect.x + 20, self.rect.y + 2, theme.text, self.label);
     }
 }
 
@@ -389,15 +417,13 @@ impl<const N: usize> TextInput<N> {
     }
 
     pub fn draw(&self, canvas: &Canvas, theme: &Theme) {
-        let bg = if self.focused { theme.input_focus } else { theme.input_bg };
-        canvas.fill_rect(self.rect, theme.input_bg);
-        canvas.draw_border(self.rect, if self.focused { theme.input_focus } else { theme.border });
-        let inner = self.rect.inset(4, 3);
-        canvas.draw_text(inner.x, inner.y, theme.text, self.text());
+        canvas.framed(self.rect, 6, if self.focused { theme.input_focus } else { theme.border }, theme.input_bg);
+        let inner = self.rect.inset(8, self.rect.h.saturating_sub(16) / 2);
+        canvas.text(inner.x, inner.y, theme.text, self.text());
         if self.focused {
-            let cursor_x = inner.x + self.len as u32 * 9;
+            let cursor_x = inner.x + canvas.text_width(self.text());
             if cursor_x < self.rect.right() {
-                canvas.fill_rect(Rect::new(cursor_x, inner.y, 2, 14), bg);
+                canvas.fill_rect(Rect::new(cursor_x, inner.y, 2, 16), theme.input_focus);
             }
         }
     }
@@ -462,9 +488,9 @@ impl Scrollbar {
     }
 
     pub fn draw(&self, canvas: &Canvas, theme: &Theme) {
-        canvas.fill_rect(self.rect, theme.panel);
+        canvas.round(self.rect, self.rect.w / 2, theme.panel);
         if self.total > self.visible {
-            canvas.fill_rect(self.thumb_rect(), theme.border);
+            canvas.round(self.thumb_rect(), self.rect.w / 2, theme.border);
         }
     }
 }

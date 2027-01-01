@@ -444,14 +444,19 @@ impl FileManager {
             return;
         };
         let inner = Rect::new(area.x + 16, area.y, area.w - 32, area.h);
-        fv::draw_icon(g, area.x + (area.w - 72) / 2, area.y + 18, 72, &self.view.path, &d.entry);
-        fv::text_centered(g, Rect::new(inner.x, area.y + 100, inner.w, 20), &d.entry.name, fv::TEXT);
+        // A picture gets more room, once it is there.
+        let wide = Rect::new(inner.x, area.y + 16, inner.w, 150);
+        let pictured = !d.entry.is_dir && super::apps::is_picture(&d.entry.name) && area.h > 500
+            && super::previews::draw(g, wide, &d.path, d.entry.size, d.entry.mtime);
+        if !pictured { fv::draw_icon(g, area.x + (area.w - 72) / 2, area.y + 18, 72, &self.view.path, &d.entry); }
+        let more = if pictured { 78 } else { 0 };
+        fv::text_centered(g, Rect::new(inner.x, area.y + 100 + more, inner.w, 20), &d.entry.name, fv::TEXT);
         let size = if d.entry.is_dir { format!("{} item{}", d.items, if d.items == 1 { "" } else { "s" }) }
                    else { fv::size_text(d.entry.size) };
         let facts = [("Type", String::from(fv::kind(&self.view.path, &d.entry).0)), ("Size", size),
                      ("Changed", fv::time_text(d.entry.mtime))];
         for (i, (label, value)) in facts.iter().enumerate() {
-            let y = area.y + 130 + i as u64 * 20;
+            let y = area.y + 130 + more + i as u64 * 20;
             fv::text(g, Rect::new(inner.x, y, 60, 20), label, fv::FAINT);
             fv::text(g, Rect::new(inner.x + 64, y, inner.w - 64, 20), value, fv::DIM);
         }

@@ -9,11 +9,10 @@
 use core::fmt::Write;
 
 use oxide_rt::{clipboard_get, clipboard_set, exit, gui_create, sleep_ms, GuiEvent};
-use oxide_widgets::{Button, Canvas, Rect, Theme};
+use oxide_widgets::{mix, Button, Canvas, Rect, Theme};
 
 const WIN_W: u32 = 320;
 const WIN_H: u32 = 430;
-const CHAR_W: u32 = 8;
 const PAD: u32 = 12;
 const GAP: u32 = 8;
 const DISPLAY_H: u32 = 84;
@@ -100,7 +99,7 @@ enum Op { Add, Sub, Mul, Div }
 
 impl Op {
     fn symbol(self) -> &'static str {
-        match self { Op::Add => "+", Op::Sub => "-", Op::Mul => "x", Op::Div => "/" }
+        match self { Op::Add => "+", Op::Sub => "-", Op::Mul => "×", Op::Div => "÷" }
     }
     fn apply(self, a: f64, b: f64) -> f64 {
         match self {
@@ -122,7 +121,7 @@ struct Calc {
     fresh: bool,
     /// The display shows "Error"; any key starts over.
     error: bool,
-    /// Expression shown above the result, e.g. "12 x" or "12 x 3 =".
+    /// Expression shown above the result, e.g. "12 ×" or "12 × 3 =".
     expr: Buf<64>,
 }
 
@@ -270,11 +269,11 @@ impl Calc {
 enum Key { Digit(u8), Op(Op), Equals, Clear, Back, Percent, Negate }
 
 const KEYPAD: [(&str, Key); 20] = [
-    ("C", Key::Clear), ("<-", Key::Back), ("%", Key::Percent), ("/", Key::Op(Op::Div)),
-    ("7", Key::Digit(b'7')), ("8", Key::Digit(b'8')), ("9", Key::Digit(b'9')), ("x", Key::Op(Op::Mul)),
+    ("C", Key::Clear), ("Del", Key::Back), ("%", Key::Percent), ("÷", Key::Op(Op::Div)),
+    ("7", Key::Digit(b'7')), ("8", Key::Digit(b'8')), ("9", Key::Digit(b'9')), ("×", Key::Op(Op::Mul)),
     ("4", Key::Digit(b'4')), ("5", Key::Digit(b'5')), ("6", Key::Digit(b'6')), ("-", Key::Op(Op::Sub)),
     ("1", Key::Digit(b'1')), ("2", Key::Digit(b'2')), ("3", Key::Digit(b'3')), ("+", Key::Op(Op::Add)),
-    ("+/-", Key::Negate), ("0", Key::Digit(b'0')), (".", Key::Digit(b'.')), ("=", Key::Equals),
+    ("±", Key::Negate), ("0", Key::Digit(b'0')), (".", Key::Digit(b'.')), ("=", Key::Equals),
 ];
 
 fn key_for_char(c: u8) -> Option<Key> {
@@ -305,40 +304,38 @@ fn layout(buttons: &mut [Button; 20], w: u32, h: u32) {
     }
 }
 
+/// The end of `text` that fits into `width`.
+fn tail<'a>(text: &'a str, width: u32, measure: impl Fn(&str) -> u32) -> &'a str {
+    let mut text = text;
+    while measure(text) > width { let mut c = text.chars(); c.next(); text = c.as_str(); }
+    text
+}
+
 fn draw(canvas: &Canvas, theme: &Theme, calc: &Calc, buttons: &[Button; 20]) {
     let w = canvas.width();
     canvas.clear(theme.bg);
 
     // Display: expression (dim) above the current number, both right-aligned.
     let disp = Rect::new(PAD, PAD, w.saturating_sub(PAD * 2), DISPLAY_H);
-    canvas.fill_rect(disp, theme.panel);
-    canvas.draw_border(disp, theme.border);
-    let right = disp.right().saturating_sub(12);
-    let max_chars = (disp.w.saturating_sub(24) / CHAR_W) as usize;
-
-    let expr = calc.expr.as_str();
-    let expr = &expr[expr.len().saturating_sub(max_chars)..];
-    canvas.draw_text(right.saturating_sub(expr.len() as u32 * CHAR_W), disp.y + 14, theme.text_dim, expr);
-
-    let entry = calc.entry.as_str();
-    let entry = &entry[entry.len().saturating_sub(max_chars)..];
+    canvas.round(disp, 12, theme.panel);
+    let (right, wide) = (disp.right().saturating_sub(16), disp.w.saturating_sub(32));
+    let expr = tail(calc.expr.as_str(), wide, |t| canvas.text_width(t));
+    canvas.text_right(right, disp.y + 14, theme.text_dim, expr);
     let color = if calc.error { 0xFFFF8F87 } else { theme.text };
-    canvas.draw_text(right.saturating_sub(entry.len() as u32 * CHAR_W), disp.y + 50, color, entry);
+    let entry = tail(calc.entry.as_str(), wide, |t| canvas.large_width(t));
+    canvas.large(right.saturating_sub(canvas.large_width(entry)), disp.y + 42, color, entry);
 
     for (i, b) in buttons.iter().enumerate() {
         let key = KEYPAD[i].1;
+        let waits = matches!(key, Key::Op(op) if calc.op == Some(op) && calc.fresh);
         // Digits, operators and "=" differ, so the keypad reads at a glance.
         let look = match key {
-            Key::Equals => Theme { btn_normal: theme.accent, btn_hover: 0xFFE77A50, border: theme.accent, ..*theme },
-            Key::Op(_) | Key::Clear => Theme { btn_normal: 0xFF454957, btn_hover: 0xFF545969, border: 0xFF454957, ..*theme },
-            _ => Theme { border: theme.btn_normal, ..*theme },
+            Key::Equals => Theme { btn_normal: theme.accent, btn_hover: mix(theme.accent, 0xFFFFFFFF, 40), ..*theme },
+            Key::Op(_) if waits => Theme { btn_normal: theme.btn_press, btn_hover: theme.btn_press, ..*theme },
+            Key::Op(_) | Key::Clear | Key::Back | Key::Percent => Theme { btn_normal: 0xFF454957, btn_hover: 0xFF545969, ..*theme },
+            _ => *theme,
         };
         b.draw(canvas, &look);
-        if let Some(op) = calc.op {
-            if key == Key::Op(op) && calc.fresh {
-                canvas.draw_border(b.rect, theme.accent);
-            }
-        }
     }
     canvas.present();
 }
@@ -349,7 +346,7 @@ fn draw(canvas: &Canvas, theme: &Theme, calc: &Calc, buttons: &[Button; 20]) {
 pub extern "C" fn oxide_main() {
     let Some(win) = gui_create("Calculator", WIN_W, WIN_H) else { exit(1) };
     let mut canvas = Canvas::new(win);
-    let theme = Theme::DARK;
+    let theme = Theme::of_desktop();
     let mut calc = Calc::new();
     let mut buttons: [Button; 20] = core::array::from_fn(|i| Button::new(Rect::new(0, 0, 0, 0), KEYPAD[i].0));
     let (mut last_w, mut last_h) = (0, 0);

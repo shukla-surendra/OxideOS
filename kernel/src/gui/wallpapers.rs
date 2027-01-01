@@ -3,9 +3,10 @@
 //! again is only a copy.
 
 extern crate alloc;
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 
 use super::file_view::Rect;
+use super::fileops;
 use super::graphics::{corner_hole, Graphics};
 use super::prefs::{self, Key};
 use super::theme::mix;
@@ -17,10 +18,10 @@ pub struct Hills {
     stars: bool,
 }
 
-pub enum Wallpaper { Hills(&'static Hills), Plain(u32, u32), Picture(usize) }
-use Wallpaper::{Hills as H, Picture, Plain};
+pub enum Wallpaper { Hills(&'static Hills), Plain(u32, u32), Picture(usize), Own }
+use Wallpaper::{Hills as H, Own, Picture, Plain};
 
-pub const ALL: [(&str, Wallpaper); 11] = [
+pub const ALL: [(&str, Wallpaper); 12] = [
     ("Ember", H(&Hills { sky: [0xFF17142B, 0xFF5A2B50, 0xFFE27A45], sun: 0xFFFFDDA8, stars: false,
         hills: [0xFFA44E48, 0xFF713648, 0xFF492842, 0xFF2C1D36, 0xFF191427] })),
     ("Tide", H(&Hills { sky: [0xFF0A1A35, 0xFF1F5580, 0xFF93D0CF], sun: 0xFFF6FBE6, stars: false,
@@ -37,7 +38,21 @@ pub const ALL: [(&str, Wallpaper); 11] = [
     ("Blue Pandas", Picture(2)),
     ("Dark Rabbit", Picture(3)),
     ("Light Pandas", Picture(4)),
+    ("My picture", Own),
 ];
+
+/// Where Photos puts the user's own: width and height, then red, green, blue and 255 for each pixel.
+fn own_file() -> String { alloc::format!("{}/.config/wallpaper", fileops::own()) }
+
+/// The last one is there only if the user chose a picture.
+pub fn count() -> usize { ALL.len() - !fileops::stat(&own_file()).is_some_and(|f| !f.0) as usize }
+
+/// There is a new picture of the user's: show it.
+pub fn own_changed() {
+    unsafe { SHOWN = None; }
+    super::settings::forget_thumbs();
+    prefs::set(Key::Wallpaper, ALL.len() as i32 - 1);
+}
 
 /// The picture on the screen: which one, and its pixels.
 static mut SHOWN: Option<(usize, Vec<u32>)> = None;
@@ -173,7 +188,16 @@ pub fn render(which: usize, w: u64, h: u64) -> Vec<u32> {
             let (x, y) = (i as u64 % w, i as u64 / w);
             *px = blend(top, bottom, (y * 65536 / h) as u32, x, y);
         },
-        &Picture(i) => picture(&mut out, w, h, i),
+        &Picture(i) => if let (Some(&(pw, ph)), Some(&data)) = (crate::wallpaper::WALLPAPER_DIMS.get(i), crate::wallpaper::ALL_PIXELS.get(i)) {
+            picture(&mut out, w, h, (pw as u64, ph as u64), data);
+        },
+        Own => match fileops::read(&own_file()).as_deref().and_then(|d| d.split_at_checked(8)) {
+            Some((size, pixels)) => {
+                let side = |at: usize| u32::from_le_bytes([size[at], size[at + 1], size[at + 2], size[at + 3]]) as u64;
+                if side(0) <= 8192 && side(4) <= 8192 { picture(&mut out, w, h, (side(0), side(4)), pixels); }
+            }
+            None => return render(0, w, h),
+        },
     }
     out
 }
@@ -246,10 +270,8 @@ fn hills(out: &mut [u32], w: u64, h: u64, p: &Hills) {
     }
 }
 
-/// One of the pictures built in, filling the screen and cut to its shape.
-fn picture(out: &mut [u32], w: u64, h: u64, which: usize) {
-    let (Some(&(pw, ph)), Some(&data)) = (crate::wallpaper::WALLPAPER_DIMS.get(which), crate::wallpaper::ALL_PIXELS.get(which)) else { return };
-    let (pw, ph) = (pw as u64, ph as u64);
+/// A picture, filling the screen and cut to its shape.
+fn picture(out: &mut [u32], w: u64, h: u64, (pw, ph): (u64, u64), data: &[u8]) {
     if pw == 0 || ph == 0 || data.len() < (pw * ph * 4) as usize { return; }
     // How much of it is seen, in 1/256 of its pixels.
     let (vw, vh) = if pw * h > ph * w { (ph * w * 256 / h, ph * 256) } else { (pw * 256, pw * h * 256 / w) };
