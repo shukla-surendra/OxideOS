@@ -20,6 +20,7 @@ tried here: they may work or not.
 | LibreOffice | Documents, tables, slides | `pkg install libreoffice` | `libreoffice` | Works, also with Word and Excel files |
 | VLC | Video, music | `pkg install vlc` | `vlc` | MP4 and MP3 play, with sound |
 | Geany | Code | `pkg install geany` | `geany` | Opens, takes text |
+| VSCodium (VS Code) | Code | [needs a few steps](vscode.md) | `codium` | Writes and saves files, its terminal works |
 | Mousepad | Text | `pkg install mousepad` | `mousepad` | Opens, takes text |
 | AbiWord | Letters | `pkg install abiword` | `abiword` | Opens; pictures on its buttons were missing when tried |
 | Galculator | Calculator | `pkg install galculator` | `galculator` | Opens |
@@ -80,7 +81,7 @@ These come from Docker Hub, not from `pkg` ([containers.md](containers.md)):
 | Redis | `oci run -d --restart --name cache redis:alpine` |
 | Python | `oci run --rm python:3-alpine python3 --version` |
 | Alpine | `oci run --rm alpine echo hello` |
-| Debian | `oci run --rm debian:stable-slim echo hello` |
+| Debian | `oci run --rm debian:stable-slim echo hello`; `apt-get install` works in it |
 
 Take a password of your own for PostgreSQL.
 
@@ -92,13 +93,13 @@ Take a password of your own for PostgreSQL.
 | git | `git` | Starts, but `git clone` did not find github.com |
 | mpv | `mpv` | Stopped after its first pictures; not tried since. Use VLC |
 
-VS Code was not tried and is unlikely to run: it is made for another C library (glibc).
 Compilers and most programming languages are untested; they are in the
 [plan](plan.md#3-develop-software-on-oxideos).
 
 ## Where it was tried
 
 - **x86-64 and ARM, in QEMU:** Chromium
+- **ARM64, in QEMU:** VSCodium
 - **x86-64, in QEMU:** Geany, NetSurf, wev, the editors for the terminal, and the commands but htop
 - **ARM64, in VMware Fusion:** VLC, LibreOffice, AbiWord, Galculator, foot, htop, git and mpv
 - **Both:** Firefox, Mousepad and nano

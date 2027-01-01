@@ -1558,11 +1558,10 @@ unsafe fn sys_read<R: SyscallRuntime>(
         if r != EBADF && r != crate::kernel::fs::EBADF {
             return if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) };
         }
-        // Fallback: stdin ring buffer (one byte per call).
-        let r = runtime.get_char();
-        if r < 0 { return SyscallResult::err(r); }
-        buf[0] = r as u8;
-        return SyscallResult::ok(1);
+        return match crate::kernel::stdin::read(buf) {
+            Some(n) => SyscallResult::ok(n as i64),
+            None    => SyscallResult::err(-6),
+        };
     }
     let result = runtime.fs_read(fd, buf);
     if result < 0 { SyscallResult::err(result) } else { SyscallResult::ok(result) }

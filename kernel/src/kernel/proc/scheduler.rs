@@ -1014,6 +1014,23 @@ pub unsafe fn kill(pid: Pid) -> bool {
     unsafe { send_signal(pid, SIGKILL) }
 }
 
+/// End a process and all that it started, as far as that still has its parent.
+/// Programs with a session of their own stay, as in `interrupt_foreground`.
+#[allow(dead_code)] // for the desktop's Terminal
+pub fn kill_tree(pid: Pid) {
+    let mut doomed = alloc::vec![pid];
+    let mut at = 0;
+    while let Some(&parent) = doomed.get(at) {
+        for i in slots() {
+            let t = unsafe { &(*(&raw const SCHED)).tasks[i] };
+            if t.leader == i && t.parent_pid == parent && t.sid == session(pid) && !doomed.contains(&t.pid)
+                && !matches!(t.state, TaskState::Empty | TaskState::Dead(_)) { doomed.push(t.pid); }
+        }
+        at += 1;
+    }
+    for pid in doomed { unsafe { kill(pid); } }
+}
+
 /// The call a task was making when it began to wait, by where it returns to and
 /// the stack pointer, the tick at which the call gives up, and how many bytes
 /// it has sent already.

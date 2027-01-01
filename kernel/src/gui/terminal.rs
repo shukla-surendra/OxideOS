@@ -388,6 +388,7 @@ impl TerminalApp {
         // Every key typed at our own prompt also went to stdin. Without this the
         // program would read the command that started it as its first input.
         crate::kernel::stdin::clear();
+        crate::kernel::tty::reset(); // the one before may have been stopped in the middle
         self.passthrough_mode  = true;
         self.fg_pid            = Some(pid);
         self.passthrough_input.clear();
@@ -408,7 +409,7 @@ impl TerminalApp {
                     // Ctrl+C — kill foreground process
                     3 => {
                         if let Some(pid) = self.fg_pid {
-                            unsafe { crate::kernel::scheduler::kill(pid); }
+                            crate::kernel::scheduler::kill_tree(pid);
                             self.push_line(&format!("[pid {}] killed (Ctrl+C)", pid));
                             self.exit_passthrough();
                             changed = true;
@@ -438,9 +439,11 @@ impl TerminalApp {
                         self.passthrough_input.pop();
                         changed = true;
                     }
-                    // Enter/newline: clear echo buffer (newline already sent to stdin)
+                    // Enter: the line becomes part of the output, as on any terminal
                     10 | 13 => {
-                        self.passthrough_input.clear();
+                        let mut line = core::mem::take(&mut self.passthrough_input);
+                        line.push('\n');
+                        if crate::kernel::tty::shows_typing() { self.push_output(line.as_bytes()); }
                         changed = true;
                     }
                     // Printable chars: append to echo buffer for display
@@ -559,17 +562,15 @@ impl TerminalApp {
         let prompt_row_y = text_top + (banner_row + shown) as u64 * LINE_HEIGHT + 2;
 
         if self.passthrough_mode {
-            // A program owns stdin — show dim PID label + typed echo
-            let label: String = match self.fg_pid {
-                Some(p) => format!("[{}] ", p),
-                None    => String::new(),
-            };
-            let label_len = label.len();
-            fonts::mono(graphics, text_x, prompt_row_y, &label, C_DIM);
+            // A program owns stdin. What is typed goes on where its output ends, unless
+            // the program shows that itself or wants it hidden, as for a password.
+            let open = self.history.last().filter(|l| self.line_open && shown > 0 && l.len() < max_cols);
+            let label_len = open.map_or(0, |l| l.len());
+            let prompt_row_y = if open.is_some() { prompt_row_y - LINE_HEIGHT } else { prompt_row_y };
 
             let echo_x    = text_x + label_len as u64 * CHAR_WIDTH;
             let avail     = max_cols.saturating_sub(label_len);
-            let raw       = &self.passthrough_input;
+            let raw       = if crate::kernel::tty::shows_typing() { self.passthrough_input.as_str() } else { "" };
             let eo        = raw.len().saturating_sub(avail);
             let vis_echo  = &raw[eo..];
             fonts::mono(graphics, echo_x, prompt_row_y, vis_echo, C_INPUT);

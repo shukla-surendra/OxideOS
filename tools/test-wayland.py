@@ -169,7 +169,8 @@ try:
     shot = screen("terminal")
     empty = shot(600, 820)
     line = max((y for y in range(240, 820) if any(shot(x, y) != empty for x in range(526, 700))), default=0)
-    check("nothing typed reaches the terminal", line and all(shot(x, y) == empty for x in range(568, 700) for y in range(line - 12, line + 1)), str(line))
+    # Typed keys would stand in a short line below the last, long one of the program.
+    check("nothing typed reaches the terminal", line and any(shot(x, y) != empty for x in range(600, 700) for y in range(line - 12, line + 1)), str(line))
 
     mark(); key("m")
     size = expect("maximize", r"configure (\d+)x(\d+) states 1 4")

@@ -27,6 +27,60 @@ static OPEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::ne
 
 pub fn set_open(open: bool) { OPEN.store(open, core::sync::atomic::Ordering::Relaxed); }
 
+/// Whether the last who wanted something typed did it with `read`, as Linux programs do.
+static AS_FILE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+pub fn note_reader(as_file: bool) { AS_FILE.store(as_file, core::sync::atomic::Ordering::Relaxed); }
+pub fn read_as_file() -> bool { AS_FILE.load(core::sync::atomic::Ordering::Relaxed) }
+
+/// Does a program that reads get whole lines? Not one that takes single keys.
+fn by_line() -> bool { read_as_file() && crate::kernel::tty::is_canonical() }
+
+/// Byte `i` of what is waiting.
+fn waiting(i: usize) -> u8 { unsafe { BUF[(HEAD + i) % BUF_SIZE] } }
+
+/// The length of the first line that is waiting, with its end: Enter or Ctrl+D.
+/// A line that fills the buffer is given out as it is.
+fn first_line() -> Option<usize> {
+    let n = available();
+    (0..n).find(|i| matches!(waiting(*i), b'\n' | 4)).map(|i| i + 1).or((n == BUF_SIZE - 1).then_some(n))
+}
+
+/// Is there something to read?
+pub fn is_ready() -> bool { if by_line() { first_line().is_some() } else { available() > 0 } }
+
+/// For a program that reads the console as a file. `None`: nothing yet; 0: the end.
+pub fn read(buf: &mut [u8]) -> Option<usize> {
+    if buf.is_empty() { return Some(0); }
+    note_reader(true);
+    if !by_line() {
+        // Enter is `\n` here. A program that turned that off wants what the key sends:
+        // nano takes `\n` for Ctrl+J.
+        buf[0] = take().map(|c| if c == b'\n' && !crate::kernel::tty::is_enter_newline() { b'\r' } else { c })?;
+        return Some(1);
+    }
+    if !may_take() { return None; }
+    let len = first_line()?;
+    // Backspace takes back a character, Ctrl+U and Ctrl+C all of the line.
+    let (mut line, mut n) = ([0u8; BUF_SIZE], 0usize);
+    for i in 0..len {
+        match waiting(i) {
+            8 | 127 => n = n.saturating_sub(1),
+            3 | 21 => n = 0,
+            4 => {}
+            c => { line[n] = c; n += 1; }
+        }
+    }
+    // What does not fit stays, in front of what was typed after it.
+    let given = n.min(buf.len());
+    buf[..given].copy_from_slice(&line[..given]);
+    unsafe {
+        HEAD = (HEAD + len - (n - given)) % BUF_SIZE;
+        for (i, c) in line[given..n].iter().enumerate() { BUF[(HEAD + i) % BUF_SIZE] = *c; }
+    }
+    Some(given)
+}
+
 /// A byte from the keyboard.
 pub fn typed(ch: u8) { if OPEN.load(core::sync::atomic::Ordering::Relaxed) { push(ch); } }
 
@@ -41,11 +95,11 @@ pub fn pop() -> Option<u8> {
 }
 
 /// The same for the running process, if that belongs to whoever types there.
-pub fn take() -> Option<u8> {
-    use crate::kernel::{proc::ids, scheduler::{SCHED}};
-    use crate::kernel::smp::current_proc;
-    if !ids::is_owner() && !unsafe { (*(&raw const SCHED)).tasks[current_proc()].seat } { return None; }
-    pop()
+pub fn take() -> Option<u8> { if may_take() { pop() } else { None } }
+
+fn may_take() -> bool {
+    use crate::kernel::{proc::ids, scheduler::SCHED, smp::current_proc};
+    ids::is_owner() || unsafe { (*(&raw const SCHED)).tasks[current_proc()].seat }
 }
 
 /// Discard everything typed so far.

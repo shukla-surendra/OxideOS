@@ -78,6 +78,7 @@ impl SyscallRuntime for KernelRuntime {
             let mut byte = [0];
             return if crate::kernel::pty::read(n, false, &mut byte) == 1 { byte[0] as i64 } else { -6 };
         }
+        crate::kernel::stdin::note_reader(false);
         match crate::kernel::stdin::take() {
             Some(ch) => ch as i64,
             None     => -6, // EAGAIN
@@ -1115,7 +1116,7 @@ impl SyscallRuntime for KernelRuntime {
                 match entry.backend {
                     FdBackend::DevTty => {
                         if (pfd.events & POLLIN) != 0
-                            && crate::kernel::stdin::available() > 0
+                            && crate::kernel::stdin::is_ready()
                         {
                             pfd.revents |= POLLIN;
                         }
@@ -1676,7 +1677,7 @@ fn fd_read_ready(fd: usize) -> bool {
             None    => true, // closed fd is "readable" (returns EOF)
             Some(e) => match e.backend {
                 FdBackend::DevTty =>
-                    crate::kernel::stdin::available() > 0,
+                    crate::kernel::stdin::is_ready(),
                 FdBackend::Pipe if !e.writable =>
                     crate::kernel::pipe::read_ready(e.raw_fd),
                 FdBackend::Object | FdBackend::Internet => {

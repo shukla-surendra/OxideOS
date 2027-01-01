@@ -606,7 +606,7 @@ pub(super) unsafe fn ioctl(fd: i32, request: u32, arg: u64) -> Option<i64> {
             None => unsafe { crate::kernel::ipc::pcm::control(request, arg) },
         }),
         // Python's prompt asks for the rest of an arrow key with it.
-        (FIONREAD, FdBackend::DevTty) => written(unsafe { put(arg, crate::kernel::stdin::available() as i32) }),
+        (FIONREAD, FdBackend::DevTty) => written(unsafe { put(arg, if crate::kernel::stdin::is_ready() { crate::kernel::stdin::available() as i32 } else { 0 }) }),
         (_, FdBackend::DevTty) => None,
         // So that `isatty` can tell.
         _ => Some(ENOTTY),

@@ -1022,7 +1022,7 @@ pub fn readiness(source: Source) -> Readiness {
             return Readiness { bits, version, look_at: next_tick() };
         }
         Source::Terminal => {
-            let bits = if super::stdin::available() > 0 { IN | OUT } else { OUT };
+            let bits = if super::stdin::is_ready() { IN | OUT } else { OUT };
             return Readiness { bits, version: 0, look_at: next_tick() };
         }
         Source::File => return Readiness { bits: IN | OUT, version: 0, look_at: u64::MAX },

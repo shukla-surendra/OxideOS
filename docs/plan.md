@@ -50,7 +50,8 @@ from Alpine's packages; OxideOS has to give them what they need. One step at a t
 8. **A short name for all of it:** `pkg install dev` brings editor, git, C and Python, and
    says how much room it takes. New disks need more than 2 GB for this.
 
-VS Code comes last, if at all: it is made for glibc and needs most of what Chromium does, which runs.
+VSCodium, which is VS Code, starts, edits and has a working terminal ([vscode.md](vscode.md)). Open:
+extensions, notice of changed files (`inotify`), and Enter in its "Save As" window.
 Its server part, used from a browser on another computer, may be the shorter way.
 
 **Done when** somebody clones a project from GitHub, changes it in an editor, builds and
@@ -83,6 +84,8 @@ Programs run on all cores ([scheduler.md](scheduler.md#several-cores)). Still to
 
 ### Smaller things
 
+- The text console does not show what is typed at a program's question, such as Python's
+  `input()`; the desktop's Terminal and `foot` do
 - `/proc`: names of mapped files in `maps`, `environ`, and descriptors 0 to 2 of programs in the console
 - System V shared memory
 - letters other than Latin in the desktop's font (Linux programs bring their own)

@@ -414,16 +414,7 @@ impl FdTable {
             FdBackend::DevNull => return 0,
             FdBackend::DevZero => { buf.fill(0); return buf.len() as i64; }
             FdBackend::DevRandom => return if crate::kernel::random::fill(buf) { buf.len() as i64 } else { super::EIO },
-            FdBackend::DevTty  => {
-                if buf.is_empty() { return 0; }
-                return match crate::kernel::stdin::take() {
-                    // Enter is `\n` here. A program that turned that off wants what the key sends:
-                    // nano takes `\n` for Ctrl+J.
-                    Some(b'\n') if !crate::kernel::tty::is_enter_newline() => { buf[0] = b'\r'; 1 }
-                    Some(ch) => { buf[0] = ch; 1 }
-                    None     => -6,
-                };
-            }
+            FdBackend::DevTty => return crate::kernel::stdin::read(buf).map_or(-6, |n| n as i64),
             FdBackend::Dir => return EISDIR,
             FdBackend::Object => return unsafe { crate::kernel::kobj::read(entry.raw_fd, buf) },
             FdBackend::Internet => return unsafe { crate::kernel::net::socket::sys_recv(entry.raw_fd as i64, buf.as_mut_ptr(), buf.len(), 0) },

@@ -249,6 +249,14 @@ pub fn is_enter_newline() -> bool {
     unsafe { (*(&raw const TTY)).termios.c_iflag & ICRNL != 0 }
 }
 
+/// Is the terminal to show what is typed? Not if the program does that, or wants it
+/// hidden; OxideOS's own programs take single keys and show them themselves.
+#[allow(dead_code)] // the headless build has no Terminal
+pub fn shows_typing() -> bool { is_echo() && is_canonical() && crate::kernel::stdin::read_as_file() }
+
+#[allow(dead_code)]
+pub fn reset() { unsafe { TTY.termios = Termios::DEFAULT; } }
+
 /// Returns `true` if echo is enabled.
 pub fn is_echo() -> bool {
     unsafe { TTY.termios.c_lflag & ECHO != 0 }

@@ -252,7 +252,9 @@ impl Desktop<'_> {
                 if self.wayland == Some(pid) { self.wayland = None; }
                 self.redraw = true;
             }
-            for t in &mut self.terminals { if t.poll_task_outputs() { self.stale.push(t.window_id()); } }
+            // What was typed comes before the answer to it.
+            let front = if self.login.is_some() || self.modal() { None } else { wm().get_focused() };
+            for t in &mut self.terminals { if (Some(t.window_id()) == front && t.process_pending_input()) | t.poll_task_outputs() { self.stale.push(t.window_id()); } }
 
             // ── Show it ──────────────────────────────────────────────────────
             let was = cursor_drawn;
