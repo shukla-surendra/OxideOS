@@ -51,6 +51,8 @@ impl SyscallRuntime for KernelRuntime {
         *info = snapshot_system_info();
     }
 
+    fn tick_after(&self, ns: u64) -> u64 { crate::kernel::timer::tick_after(ns) }
+
     fn sleep_until_tick(&mut self, target_tick: u64) {
         unsafe {
             // If the scheduler is managing the calling task, yield so the
@@ -203,8 +205,7 @@ impl SyscallRuntime for KernelRuntime {
                 if sec < 0 || !(0..1_000_000_000).contains(&nsec) { return Err(-22); }
                 let ticks = (sec as u64).saturating_mul(100).saturating_add((nsec as u64).div_ceil(10_000_000));
                 Ok(if cmd == 0 {
-                    // Part of the current tick is over already.
-                    now.saturating_add(ticks).saturating_add((ticks > 0) as u64)
+                    if ticks == 0 { now } else { crate::kernel::timer::tick_after((sec as u64).saturating_mul(1_000_000_000).saturating_add(nsec as u64)) }
                 } else if op & REALTIME != 0 || cmd == 6 {
                     ticks.saturating_sub(realtime_base(now) * 100)
                 } else { ticks })
@@ -1725,11 +1726,11 @@ impl KernelRuntime {
     // The next three take paths that `vfs::locate` gave.
 
     pub(super) fn chmod_at(path: &str, mode: u16) -> i64 {
-        match permissions::owns(path) { Ok(()) => crate::kernel::vfs::set_mode(path, mode), Err(e) => e }
+        match permissions::owns(path) { Ok(()) => crate::kernel::vfs::set_mode(path, permissions::allowed_mode(path, mode)), Err(e) => e }
     }
 
     pub(super) fn chown_at(path: &str, uid: u32, gid: u32) -> i64 {
-        match permissions::may_chown(path, uid, gid) { Ok(()) => crate::kernel::vfs::set_owner(path, uid, gid), Err(e) => e }
+        match permissions::may_chown(path, uid, gid) { Ok(()) => { permissions::changed(path); crate::kernel::vfs::set_owner(path, uid, gid) } Err(e) => e }
     }
 
     pub(super) fn rename_at(old: &str, new: &str) -> i64 {
@@ -1865,7 +1866,8 @@ impl KernelRuntime {
         let image = match Self::load_program(path, &argv, &mut exe) {
             Ok((binary, argv)) => {
                 let argv: alloc::vec::Vec<&[u8]> = argv.iter().map(|a| &a[..]).collect();
-                unsafe { crate::kernel::proc::image::build_native(&binary, &argv, crate::kernel::env::mine()) }
+                let ids = crate::kernel::proc::ids::current().running(&binary);
+                unsafe { crate::kernel::proc::image::build_native(&binary, &argv, crate::kernel::env::mine(), &ids) }.map(|image| (image, ids))
             }
             Err(e) => return e,
         };
@@ -1965,17 +1967,18 @@ impl KernelRuntime {
         (!buf.is_empty()).then_some(buf)
     }
 
-    /// Replace the current program with `image`. On success this never returns.
+    /// Replace the current program with `image`, whose process is then another user's if
+    /// the program wants that. On success this never returns.
     fn exec_image(
         &mut self, path: &[u8],
-        image: Result<crate::kernel::proc::image::Image, crate::kernel::elf_loader::LoadError>,
+        image: Result<(crate::kernel::proc::image::Image, crate::kernel::proc::ids::Ids), crate::kernel::elf_loader::LoadError>,
         keep_files: bool,
     ) -> i64 {
         use crate::kernel::elf_loader::LoadError;
         use crate::kernel::scheduler::{SCHED, EXIT_PREEMPTED};
         use crate::kernel::paging_allocator as pa;
 
-        let image = match image {
+        let (image, ids) = match image {
             Ok(image) => image,
             Err(e) => {
                 unsafe {
@@ -2018,7 +2021,7 @@ impl KernelRuntime {
             (*task).set_name(path.split(|&b| b == 0).next().and_then(|p| p.rsplit(|&b| b == b'/').next()).unwrap_or(exe));
             (*task).args        = image.args;
             (*task).guest       = false;
-            (*task).ids         = (*task).ids.after_exec();
+            (*task).ids         = ids;
             (*task).first_run   = true;
             (*task).initial_rsp = image.rsp;
             (*task).fd_table.close_on_exec((*task).pid);
@@ -2082,7 +2085,8 @@ pub unsafe fn linux_execve(path: u64, argv: u64, envp: u64) -> i64 {
     let image = match KernelRuntime::load_program(path, &args, &mut exe) {
         Ok((binary, argv)) => {
             let argv: alloc::vec::Vec<&[u8]> = argv.iter().map(|a| &a[..]).collect();
-            unsafe { crate::kernel::proc::image::build(&binary, &argv, &env) }
+            let ids = crate::kernel::proc::ids::current().running(&binary);
+            unsafe { crate::kernel::proc::image::build(&binary, &argv, &env, &ids) }.map(|image| (image, ids))
         }
         Err(e) => return e,
     };
@@ -2485,5 +2489,7 @@ pub fn realtime_base(ticks_now: u64) -> u64 {
     // Both count whole seconds, so a difference of one means nothing.
     if old != 0 && b.abs_diff(old) <= 1 { return old; }
     BASE.store(b, Ordering::Relaxed);
+    #[cfg(target_arch = "aarch64")]
+    crate::kernel::proc::vdso::tell(b);
     b
 }

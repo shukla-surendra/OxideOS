@@ -1295,7 +1295,7 @@ fn is_text(kind: &str) -> bool { TEXT.iter().any(|t| *t == kind) }
 fn rect(a: &mut Args) -> Result<Rect, Malformed> { Ok(Rect::new(a.int()?, a.int()?, a.int()?, a.int()?)) }
 
 fn copy(b: &Buffer) -> Option<Pixels> {
-    let mut p = Pixels::new(b.w, b.h)?;
+    let mut p = Pixels::to_fill(b.w, b.h)?;
     p.opaque = b.opaque;
     b.copy(&mut p, Rect::new(0, 0, b.w, b.h));
     Some(p)

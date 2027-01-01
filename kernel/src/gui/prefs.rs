@@ -60,6 +60,7 @@ fn apply() {
     super::graphics::set_brightness(get(Key::Brightness) as u32);
     sound::set_volume(get(Key::Volume) as u32);
     rtc::set_tz_offset(get(Key::Zone));
+    crate::kernel::proc::zone::tell(get(Key::Zone));
     mouse::set_speed([50, 75, 100, 150, 200][get(Key::PointerSpeed) as usize], on(Key::WheelReversed));
 }
 

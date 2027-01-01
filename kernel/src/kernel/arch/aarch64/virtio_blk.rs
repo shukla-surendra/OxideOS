@@ -4,7 +4,7 @@
 //! machine's 32 virtio-mmio slots for block devices (device ID 2), bring
 //! each one to DRIVER_OK with a single request queue, and issue one
 //! synchronous request at a time — build the three-descriptor chain
-//! (header → 512-byte data → status), publish it, kick the queue, then spin
+//! (header → data → status), publish it, kick the queue, then spin
 //! on the used ring until the device retires it.  Polling matches the rest
 //! of the aarch64 port until the GIC lands; QEMU completes requests in
 //! microseconds, so the spin is short.
@@ -89,7 +89,8 @@ pub struct BlkDev {
     desc: *mut VirtqDesc,
     avail: *mut u8, // flags u16, idx u16, ring[QUEUE_SIZE] u16
     used: *mut u8,  // flags u16, idx u16, ring[QUEUE_SIZE] {id u32, len u32}
-    req: *mut u8,   // request page: header @0, status @16, data @512
+    req: *mut u8,   // request page: header @0, status @16
+    data: *mut u8,  // room for what is transferred, MAX_BYTES
     avail_idx: u16,
     last_used: u16,
     pub capacity: u64, // device size in 512-byte sectors
@@ -98,7 +99,10 @@ pub struct BlkDev {
 // Request-page offsets.
 const REQ_HDR: usize = 0; // 16-byte {type u32, reserved u32, sector u64}
 const REQ_STATUS: usize = 16; // 1-byte status, device-written
-const REQ_DATA: usize = 512; // 512-byte sector buffer
+
+/// Largest transfer in one request. Each one costs an exit to the host, so
+/// one for every sector would take most of the time that a program needs to load.
+const MAX_BYTES: usize = 128 * 1024;
 
 // ── MMIO helpers ─────────────────────────────────────────────────────────────
 
@@ -198,9 +202,10 @@ unsafe fn init_device(base: u64, version: u32, hhdm: u64) -> Option<BlkDev> {
         let ring = crate::kernel::paging_allocator::alloc_dma(ring_total as usize)? as *mut u8;
         let ring_phys = ring as u64 - hhdm;
 
-        // One page holds the request header, status byte and sector buffer.
+        // One page holds the request header and the status byte.
         let req = crate::kernel::paging_allocator::alloc_dma(PAGE_SIZE as usize)? as *mut u8;
         let req_phys = req as u64 - hhdm;
+        let data = crate::kernel::paging_allocator::alloc_dma(MAX_BYTES)? as *mut u8;
 
         let desc = ring as *mut VirtqDesc;
         let avail = ring.add(desc_bytes as usize);
@@ -215,7 +220,7 @@ unsafe fn init_device(base: u64, version: u32, hhdm: u64) -> Option<BlkDev> {
             next: 1,
         });
         desc.add(1).write(VirtqDesc {
-            addr: req_phys + REQ_DATA as u64,
+            addr: data as u64 - hhdm,
             len: 512,
             flags: DESC_F_NEXT | DESC_F_WRITE,
             next: 2,
@@ -257,6 +262,7 @@ unsafe fn init_device(base: u64, version: u32, hhdm: u64) -> Option<BlkDev> {
             avail,
             used,
             req,
+            data,
             avail_idx: 0,
             last_used: 0,
             capacity: (cap_hi << 32) | cap_lo,
@@ -266,9 +272,9 @@ unsafe fn init_device(base: u64, version: u32, hhdm: u64) -> Option<BlkDev> {
 
 // ── Synchronous request path ─────────────────────────────────────────────────
 
-/// Submit one read or write for `lba` and spin until the device retires it.
+/// Submit one read or write of `bytes` from `lba` on and spin until the device retires it.
 /// Returns true when the device reports VIRTIO_BLK_S_OK.
-unsafe fn request(dev: &mut BlkDev, write: bool, lba: u64) -> bool {
+unsafe fn request(dev: &mut BlkDev, write: bool, lba: u64, bytes: usize) -> bool {
     unsafe {
         // Header: {type, reserved, sector}.
         (dev.req.add(REQ_HDR) as *mut u32).write_volatile(if write { BLK_T_OUT } else { BLK_T_IN });
@@ -281,6 +287,7 @@ unsafe fn request(dev: &mut BlkDev, write: bool, lba: u64) -> bool {
         let data_desc = dev.desc.add(1);
         let flags = if write { DESC_F_NEXT } else { DESC_F_NEXT | DESC_F_WRITE };
         core::ptr::addr_of_mut!((*data_desc).flags).write_volatile(flags);
+        core::ptr::addr_of_mut!((*data_desc).len).write_volatile(bytes as u32);
 
         // Publish descriptor 0 (chain head) in the avail ring and kick.
         let qsize = QUEUE_SIZE; // ring was sized with this cap in init_device
@@ -318,23 +325,23 @@ unsafe fn request(dev: &mut BlkDev, write: bool, lba: u64) -> bool {
     }
 }
 
-// ── Transfers, one 512-byte sector at a time (called by disks.rs) ────────────
+// ── Transfers of whole sectors (called by disks.rs) ──────────────────────────
 
 impl BlkDev {
     pub unsafe fn read(&mut self, lba: u64, buf: &mut [u8]) -> bool {
-        unsafe {
-            if !request(self, false, lba) { return false; }
+        buf.chunks_mut(MAX_BYTES).zip((lba..).step_by(MAX_BYTES / 512)).all(|(part, lba)| unsafe {
+            let ok = request(self, false, lba, part.len());
             fence(Ordering::Acquire);
-            core::ptr::copy_nonoverlapping(self.req.add(REQ_DATA), buf.as_mut_ptr(), 512);
-        }
-        true
+            if ok { core::ptr::copy_nonoverlapping(self.data, part.as_mut_ptr(), part.len()); }
+            ok
+        })
     }
 
     pub unsafe fn write(&mut self, lba: u64, buf: &[u8]) -> bool {
-        unsafe {
-            core::ptr::copy_nonoverlapping(buf.as_ptr(), self.req.add(REQ_DATA), 512);
+        buf.chunks(MAX_BYTES).zip((lba..).step_by(MAX_BYTES / 512)).all(|(part, lba)| unsafe {
+            core::ptr::copy_nonoverlapping(part.as_ptr(), self.data, part.len());
             fence(Ordering::Release);
-            request(self, true, lba)
-        }
+            request(self, true, lba, part.len())
+        })
     }
 }

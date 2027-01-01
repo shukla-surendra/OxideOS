@@ -15,27 +15,16 @@ passes its tests. To go on:
 
 1. Read "Open" below; item 1 is the next one.
 2. `make run` (or `make run-arm` on a Mac with Apple's processor) starts the desktop.
-3. The tests: `tools/smoke-headless.py`, `test-accounts.py`, `test-hardware.py`,
+3. The tests: `tools/smoke-headless.py`, `test-accounts.py`, `test-install.py`, `test-hardware.py`,
    `test-wayland.py`, `test-arm.py` and the others in `tools/`. Each says at its top how it
    is used; GitHub runs most of them at every push.
 
 ## Open, in this order
 
-### 1. Log in as yourself
-
-Passwords, `login`, the login and lock screens, `su`, `passwd` and `adduser` are there
-([users.md](users.md)). What is left:
-
-- the installer asks for a name and a password, as the first start of the desktop does
-- SSH for others than the owner: `dropbear` lets in only the user that it runs as
-- programs with the setuid bit, for Linux's own `su` and `sudo`
-
-**Done when** Alice can log in with SSH.
-
-### 2. The kernel on many cores
+### 1. The kernel on many cores
 
 - the load test for 24 hours on four cores
-- tries on EC2, in VMware (whose machines are set to one core until then), and on a computer without the old timer chip (PIT)
+- tries on EC2, in VMware on x86-64 (whose machines are set to one core until then; on ARM four work), and on a computer without the old timer chip (PIT)
 - locks for each part of the kernel in place of the one for all of it, first so that
   drawing the desktop does not hold up programs
 
@@ -45,21 +34,14 @@ The kernel's lock has no queue any more, so systems on a busy host no longer sta
 
 **Done when** all tests pass on GitHub ten times in a row (four so far).
 
-### 3. Pictures
+### 2. Pictures
 
 Photos shows PNG, JPEG, GIF and BMP files, and Files shows them small. Left: WebP, which
 needs Firefox so far, and moving pictures that are very large.
 
 **Done when** WebP files open in Photos, too.
 
-### 4. Videos on YouTube to the end
-
-YouTube stops sending after about 40 seconds, to Firefox and Chromium alike
-([firefox.md](firefox.md#what-does-not)). Find out what it sees here that is different.
-
-**Done when** a film of ten minutes plays through.
-
-### 5. Develop software on OxideOS
+### 3. Develop software on OxideOS
 
 On hold while the kernel comes first.
 
@@ -90,7 +72,7 @@ Its server part, used from a browser on another computer, may be the shorter way
 debugs it and pushes the change, for one project each in C, Python, Node.js and Rust; and
 OxideOS builds one of its own programs on itself.
 
-### 6. More real computers (x86-64)
+### 4. More real computers (x86-64)
 
 - SATA disks, USB keyboards and mice work in QEMU; they have to be tried on real computers
 - USB hubs, and keyboards and mice behind them
@@ -102,13 +84,16 @@ OxideOS builds one of its own programs on itself.
 **Done when** a laptop made after 2015 starts from a USB drive, and keyboard, touchpad or
 mouse, and disk work.
 
-### 7. Harder to attack
+### 5. Harder to attack
 
 - OxideOS's own programs at another address each time; those from packages are already
 - containers as a boundary: today they separate, but are not a protection against an attacker
 
 ### Smaller things
 
+- VMware on ARM starts with 2 GB of memory only: with 3 or 4 GB the boot loader (Limine) finds no configuration
+- waits more exact than the ticks of 10 ms
+- a time zone with summer time
 - One descriptor for both ends of a named pipe (`O_RDWR`)
 - `/proc`: names of mapped files in `maps`, `environ`, and descriptors 0 to 2 of programs in the console
 - System V shared memory
@@ -123,7 +108,9 @@ mouse, and disk work.
 
 | What | How it is now |
 |---|---|
-| Log in as yourself | Passwords (SHA-512, `/etc/shadow`), `login`, a login and a lock screen, Settings > Accounts; Alice can't read what is Bob's ([users.md](users.md)) |
+| Videos on YouTube to the end | A film of ten minutes plays through in Firefox. Programs learn the time zone from Settings, which the first start asks for; with a wrong one YouTube stops ([firefox.md](firefox.md#what-does-not)) |
+| Log in as yourself | Passwords (SHA-512, `/etc/shadow`), `login`, a login and a lock screen, Settings > Accounts; Alice can't read what is Bob's ([users.md](users.md)). The installer asks for name and password, too |
+| SSH for everybody, and `sudo` | Alice logs in with her password or key; programs with the setuid bit run as their owner ([ssh.md](ssh.md), [users.md](users.md#programs-that-run-as-somebody-else)) |
 | A name of your own | The first start asks for it; `usermod -l`, `hostname` and Settings change it later; the home folder and open Terminals follow ([users.md](users.md#your-name-and-your-home-folder)) |
 | Terminal | Colours, full-screen programs such as vim, nano and htop, scrolling back, selecting and copying; the shell has history, Tab, `;`, `&&`, `\|\|`, `<`, `2>` and `*` |
 | All processor cores | Programs and threads run on up to 16 cores, on both; `coretest` ([scheduler.md](scheduler.md#several-cores)) |

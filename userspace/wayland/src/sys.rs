@@ -1,6 +1,7 @@
 //! The system calls of the server: sockets, shared memory, waiting.
 
 use alloc::vec::Vec;
+use core::{cell::UnsafeCell, mem::ManuallyDrop};
 use oxide_rt::linux_call;
 
 pub const EAGAIN: i64 = -11;
@@ -31,11 +32,13 @@ impl Fd {
     /// Pixels from byte offset `at`. What the file doesn't have becomes 0: its
     /// owner may change and shorten it at any time.
     pub fn read_pixels(&self, at: u64, to: &mut [u32]) {
+        // The kernel does nothing else meanwhile, so not a whole screen at once.
+        const MOST: usize = 1 << 20;
         let len = to.len() * 4;
         let start = to.as_mut_ptr() as *mut u8;
         let mut done = 0;
         while done < len {
-            let n = call(17, &[self.0 as u64, start as u64 + done as u64, (len - done) as u64, at + done as u64]);
+            let n = call(17, &[self.0 as u64, start as u64 + done as u64, (len - done).min(MOST) as u64, at + done as u64]);
             if n <= 0 { break; }
             done += n as usize;
         }
@@ -151,13 +154,38 @@ impl Drop for Map {
     fn drop(&mut self) { call(11, &[self.address, self.len as u64]); }
 }
 
+/// The last picture that was dropped. A program that draws needs the same size again for
+/// the next, and the system would take every page away and clear it once more.
+struct Spare(UnsafeCell<Option<Map>>);
+// SAFETY: this program has one thread.
+unsafe impl Sync for Spare {}
+static SPARE: Spare = Spare(UnsafeCell::new(None));
+
+impl Spare {
+    // SAFETY of both: no reference outlives the line.
+    fn take(&self) -> Option<Map> { unsafe { (*self.0.get()).take() } }
+    fn keep(&self, map: Map) { drop(unsafe { (*self.0.get()).replace(map) }); }
+}
+
 /// Pixels of our own, given back to the system when dropped.
-pub struct Pixels { map: Map, pub w: i32, pub h: i32, pub opaque: bool }
+pub struct Pixels { map: ManuallyDrop<Map>, pub w: i32, pub h: i32, pub opaque: bool }
 
 impl Pixels {
     pub fn new(w: i32, h: i32) -> Option<Self> {
-        let len = usize::try_from(w).ok()?.checked_mul(usize::try_from(h).ok()?)?.checked_mul(4)?;
-        Some(Self { map: Map::new(len)?, w, h, opaque: true })
+        Some(Self { map: ManuallyDrop::new(Map::new(Self::bytes(w, h)?)?), w, h, opaque: true })
+    }
+
+    /// The same for somebody who fills in all of it: what is in there is an old picture.
+    pub fn to_fill(w: i32, h: i32) -> Option<Self> {
+        let len = Self::bytes(w, h)?;
+        match SPARE.take().filter(|m| m.len == len) {
+            Some(map) => Some(Self { map: ManuallyDrop::new(map), w, h, opaque: true }),
+            None => Self::new(w, h),
+        }
+    }
+
+    fn bytes(w: i32, h: i32) -> Option<usize> {
+        usize::try_from(w).ok()?.checked_mul(usize::try_from(h).ok()?)?.checked_mul(4)
     }
 
     pub fn get(&self) -> &[u32] {
@@ -169,4 +197,9 @@ impl Pixels {
         // SAFETY: as above, and `self` is borrowed mutably.
         unsafe { core::slice::from_raw_parts_mut(self.map.address as *mut u32, self.map.len / 4) }
     }
+}
+
+impl Drop for Pixels {
+    // SAFETY: nobody uses `map` after this.
+    fn drop(&mut self) { SPARE.keep(unsafe { ManuallyDrop::take(&mut self.map) }); }
 }

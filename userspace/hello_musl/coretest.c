@@ -14,7 +14,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <poll.h>
+#include <sys/auxv.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -302,6 +307,122 @@ static void mutexes(void)
     CHECK(guarded == 4 * 20000);
 }
 
+/* ── The clock, and waits that end when they should ── */
+static long long ns(struct timespec t) { return t.tv_sec * 1000000000ll + t.tv_nsec; }
+static long long asked(clockid_t c) { struct timespec t; CHECK(clock_gettime(c, &t) == 0); return ns(t); }
+/* Past the C library, which may read the clock without the kernel. */
+static long long kernel(clockid_t c) { struct timespec t; CHECK(syscall(SYS_clock_gettime, c, &t) == 0); return ns(t); }
+
+static void *one_clock(void *unused)
+{
+    for (int i = 0; i < 5000; i++) {
+        long long a = asked(CLOCK_MONOTONIC), b = kernel(CLOCK_MONOTONIC), c = asked(CLOCK_MONOTONIC);
+        if (a > b || b > c) { CHECK(!"the clock goes backwards"); return unused; }
+    }
+    return unused;
+}
+
+static void clocks(void)
+{
+    pthread_t t[4];
+    for (int i = 0; i < 4; i++) pthread_create(&t[i], NULL, one_clock, NULL);
+    for (int i = 0; i < 4; i++) pthread_join(t[i], NULL);
+    for (int i = 0; i < 100; i++) {
+        long long a = asked(CLOCK_REALTIME), b = kernel(CLOCK_REALTIME), c = asked(CLOCK_REALTIME);
+        CHECK(a <= b && b <= c);
+    }
+    /* Finer than the ticks of 10 ms: within one of them it goes on. */
+    int steps = 0;
+    long long first = asked(CLOCK_MONOTONIC), last = first, now;
+    while ((now = asked(CLOCK_MONOTONIC)) < first + 50000000) if (now != last) { steps++; last = now; }
+    CHECK(steps > 50);
+#ifdef __aarch64__
+    CHECK(getauxval(AT_SYSINFO_EHDR) != 0);
+#endif
+}
+
+static void waits(void)
+{
+    int fd = eventfd(0, 0);
+    long long longest = 0;
+    for (int i = 0; i < 60; i++) {
+        struct timespec for_10 = { 0, 10000000 };
+        struct pollfd p = { fd, POLLIN, 0 };
+        long long begun = asked(CLOCK_MONOTONIC);
+        if (i % 2) CHECK(nanosleep(&for_10, NULL) == 0); else CHECK(poll(&p, 1, 10) == 0);
+        long long took = asked(CLOCK_MONOTONIC) - begun;
+        CHECK(took >= 10000000);
+        longest += took;
+    }
+    printf("coretest: a wait of 10 ms takes %lld us\n", longest / 60000);
+    close(fd);
+}
+
+/* ── Whoever waits for something is woken by it, and by it alone ── */
+enum { ROUNDS = 400, KINDS = 5 };
+static int there[2], back[2];  /* written at [1], read at [0] */
+static int by_epoll;
+
+static void await(int fd, short what)
+{
+    /* Without end: a wake-up that gets lost is a test that stands still. */
+    if (by_epoll) {
+        int set = epoll_create1(0);
+        struct epoll_event e = { .events = what };
+        CHECK(set >= 0 && epoll_ctl(set, EPOLL_CTL_ADD, fd, &e) == 0 && epoll_wait(set, &e, 1, -1) == 1);
+        close(set);
+    } else {
+        struct pollfd p = { fd, what, 0 };
+        CHECK(poll(&p, 1, -1) == 1);
+    }
+}
+
+static void *answer(void *unused)
+{
+    uint64_t v;
+    for (int i = 0; i < ROUNDS; i++) { await(there[0], POLLIN); CHECK(read(there[0], &v, 8) == 8); CHECK(write(back[1], &v, 8) == 8); }
+    return unused;
+}
+
+static void *drain(void *unused)
+{
+    static char buf[5000];
+    long left = 2000000;
+    while (left > 0) { await(there[0], POLLIN); long n = read(there[0], buf, sizeof buf); if (n <= 0) break; left -= n; }
+    CHECK(left == 0);
+    return unused;
+}
+
+static void wakes(void)
+{
+    for (int kind = 0; kind < 2 * KINDS; kind++) {
+        pthread_t t;
+        by_epoll = kind >= KINDS;
+        switch (kind % KINDS) {
+        case 0: CHECK(pipe(there) == 0 && pipe(back) == 0); break;
+        case 1: there[0] = there[1] = eventfd(0, 0); back[0] = back[1] = eventfd(0, 0); break;
+        case 2: CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, there) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, back) == 0); break;
+        case 3: CHECK(socketpair(AF_UNIX, SOCK_DGRAM, 0, there) == 0 && socketpair(AF_UNIX, SOCK_DGRAM, 0, back) == 0); break;
+        case 4: CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, there) == 0 && pipe(back) == 0); break;
+        }
+        pthread_create(&t, NULL, answer, NULL);
+        for (uint64_t i = 1; i <= ROUNDS; i++) { uint64_t v; CHECK(write(there[1], &i, 8) == 8); await(back[0], POLLIN); CHECK(read(back[0], &v, 8) == 8 && v == i); }
+        pthread_join(t, NULL);
+        /* Full, and then there is room again. */
+        if (kind % KINDS != 1) {
+            static char full[4000];
+            fcntl(there[1], F_SETFL, O_NONBLOCK);
+            pthread_create(&t, NULL, drain, NULL);
+            for (long left = 2000000; left > 0;) {
+                long n = write(there[1], full, left < 4000 ? left : 4000);
+                if (n > 0) left -= n; else { CHECK(errno == EAGAIN); await(there[1], POLLOUT); }
+            }
+            pthread_join(t, NULL);
+        }
+        for (int i = 0; i < 2; i++) { close(there[i]); close(back[i]); }
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "seven")) return 7;
@@ -317,6 +438,9 @@ int main(int argc, char **argv)
     RUN(barriers());
     RUN(sharing());
     RUN(mutexes());
+    RUN(clocks());
+    RUN(waits());
+    RUN(wakes());
     puts(failures ? "coretest: FAILED" : "coretest: ALL OK");
     return failures;
 }

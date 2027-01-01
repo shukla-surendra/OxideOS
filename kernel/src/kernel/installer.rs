@@ -656,7 +656,8 @@ pub unsafe fn do_install(keep_files: bool) -> i64 {
 
         step(3, "step 3 — create ext2 root filesystem");
         let now = crate::kernel::rtc::unix_time() as u32;
-        if !unsafe { mkfs_ext2::format(TARGET_DISK, ROOT_PART_START, root_sectors, now) } { return failed(-7); }
+        let setup = crate::kernel::accounts::planned();
+        if !unsafe { mkfs_ext2::format(TARGET_DISK, ROOT_PART_START, root_sectors, now, setup.as_bytes()) } { return failed(-7); }
     }
 
     step(4, "step 4 — writing boot files");

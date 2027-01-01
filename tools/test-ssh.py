@@ -4,7 +4,9 @@
 Installs Alpine's dropbear with `pkg` (this needs the internet) in the headless
 kernel, starts it, and logs in from this machine with `ssh`: commands and their
 exit status, input and output, and an interactive shell with Ctrl+C. The key is
-made for the test and only in the image.
+made for the test and only in the image. Then Alice gets an account, and logs in with a
+password and with a key of her own; what is not hers must be refused. In the end Linux's
+own `sudo` runs, which needs the setuid bit: for the owner, and not for Alice.
 
 Needs ssh, ssh-keygen and e2fsprogs. To make a fresh image: make smoke-root.img
 
@@ -108,6 +110,51 @@ def logins(ssh):
         raise smoke.Failure("still there: %r" % listing)
 
 
+def others(ssh, by_password, key, console):
+    """Alice logs in, as somebody who is not the computer's owner."""
+    def run(how, command, status=0, output=None, user="alice"):
+        r = subprocess.run(how(user) + [command], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+        check("status of %r (%r)" % (command, r.stdout + r.stderr), r.returncode, status)
+        if output is not None and output not in r.stdout:
+            raise smoke.Failure("output of %r: %r, not %r" % (command, r.stdout, output))
+        return r
+
+    step("Alice logs in with her password")
+    password = by_password("rabbit hole")
+    run(password, "whoami; pwd", output=b"alice\n/home/alice")
+    run(by_password("wrong"), "true", 255)
+    with open(key + ".pub") as f:
+        line = f.read().strip()
+    run(password, "mkdir .ssh && echo '%s' > .ssh/authorized_keys" % line)
+    step("and with a key")
+    mine = lambda user: ssh(key, user)
+    run(mine, "echo $USER in $HOME", output=b"alice in /home/alice")
+    run(mine, "true", 255, user="oxide")
+    run(mine, "true", 255, user="root")
+    step("what is not hers is refused")
+    for command in ("cat /etc/shadow", "cat /home/bob/letter", "touch /etc/new", "hostname wonderland", "kill 1"):
+        r = subprocess.run(mine("alice") + [command], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        if not r.returncode or b"$6$" in r.stdout or b"secret" in r.stdout:
+            raise smoke.Failure("%r was not refused: %r" % (command, r.stdout + r.stderr))
+    t = Terminal(mine("alice") + ["-tt"])
+    try:
+        t.expect(b"$ ", 30)
+        t.type(b"echo in-$USER > /dev/tty\r")
+        t.expect(b"\nin-alice\r\n")
+        t.type(b"exit\r")
+        check("status of the shell", t.proc.wait(15), 0)
+    finally:
+        t.proc.kill()
+
+    step("sudo")
+    console(b"pkg install sudo", b"Done.", 180)
+    # It only heeds rules that are root's.
+    console(b"su root -c \"echo 'oxide ALL=(ALL:ALL) NOPASSWD: ALL' > /etc/sudoers.d/oxide\"", None, 10)
+    owner = lambda user: ssh(os.path.join(os.path.dirname(key), "key"), user)
+    run(owner, "sudo -n /opt/look", output=b"Uid:\t0\t0\t0", user="oxide")
+    run(mine, "sudo -n /opt/look", 1)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("iso")
@@ -127,9 +174,14 @@ def main():
     s = None
     try:
         key = os.path.join(work, "key")
-        for name in (key, key + "-unknown"):
+        for name in (key, key + "-unknown", key + "-alice"):
             subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "test", "-f", name], check=True)
-        commands = "mkdir /.ssh\nwrite %s.pub /.ssh/authorized_keys\n" % key
+        # sudo looks for a file, which OxideOS's own commands are not.
+        script = os.path.join(work, "look")
+        with open(script, "w") as f:
+            f.write("#!/bin/sh\ncat /proc/self/status\ncat /etc/shadow\n")
+        os.chmod(script, 0o755)
+        commands = "mkdir /.ssh\nwrite %s.pub /.ssh/authorized_keys\nmkdir /opt\nwrite %s /opt/look\n" % (key, script)
         subprocess.run([debugfs, "-w", "-f", "-", args.disk], input=commands.encode(), check=True, capture_output=True)
 
         with socket.socket() as free:
@@ -152,18 +204,36 @@ def main():
         step("installing dropbear")
         console(b"pkg update", b"signature verified", 120)
         console(b"pkg install dropbear", b"Done.", 120)
-        console(b"dropbear -R -s", None, 30)
+        step("accounts for Alice and Bob")
+        for user, full, secret in ((b"", b"", b"owner-1"), (b"alice", b" Alice Example", b"rabbit hole"), (b"bob", b"", b"builder")):
+            s.send((b"adduser " + user + full if user else b"passwd") + b"\r")
+            for question in (b"New password: ", b"again: "):
+                s.expect(question, 20, "the question for a password")
+                s.send(secret + b"\r")
+            s.expect(smoke.PROMPT, 20, "the prompt")
+        console(b'su bob -c "echo secret > /home/bob/letter"', None, 20)
+        console(b'su root -c "dropbear -R -w"', None, 30)
 
-        def ssh(key):
+        def ssh(key, user="oxide"):
             return ["ssh", "-F", "/dev/null", "-i", key, "-p", str(port), "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
                     "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=" + os.path.join(work, "known"),
-                    "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=20", "oxide@127.0.0.1"]
+                    "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=20", user + "@127.0.0.1"]
+
+        def by_password(password):
+            tell = os.path.join(work, "tell-" + password.split()[0])
+            with open(tell, "w") as f:
+                f.write("#!/bin/sh\necho '%s'\n" % password)
+            os.chmod(tell, 0o700)
+            return lambda user: ["env", "SSH_ASKPASS=" + tell, "SSH_ASKPASS_REQUIRE=force"] + [
+                "BatchMode=no" if o == "BatchMode=yes" else o for o in ssh("/dev/null", user)[:-1]] + [
+                "-o", "PreferredAuthentications=password", "-o", "NumberOfPasswordPrompts=1", user + "@127.0.0.1"]
 
         step("a key that is not in authorized_keys is refused")
         r = subprocess.run(ssh(key + "-unknown") + ["echo hi"], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
         if r.returncode != 255 or b"Permission denied" not in r.stderr:
             raise smoke.Failure("status %d, %r" % (r.returncode, r.stdout + r.stderr))
         logins(ssh(key))
+        others(ssh, by_password, key + "-alice", console)
         s._read(time.monotonic() + 0.5)  # notices a panic
     except (smoke.Failure, subprocess.TimeoutExpired) as e:
         print("ssh: FAIL: %s (transcript in %s)" % (e, args.log), file=sys.stderr)

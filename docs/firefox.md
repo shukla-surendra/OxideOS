@@ -59,12 +59,13 @@ signs at the right of the bar, or in Settings > Sound.
   Emulated on another kind of processor, the first page takes about 40 seconds, and a
   video shows single pictures until the site gives up. It has not been measured on a
   real x86-64 machine.
-- **YouTube often stops** after 30 to 40 seconds with "Something went wrong", when nobody
-  is signed in. Its server then answers each request for more with 123 bytes and no video;
-  it did so before there was sound, too. Chromium on OxideOS stops at the same place, and a
-  browser on another system in the same network does not, so YouTube treats browsers here
-  differently. Perhaps it takes them for robots. Signing in has not been tried.
-  Sometimes a video plays on. Not tried: being signed in.
+- **YouTube stops after 40 to 50 seconds if the time zone is wrong** ("Something went wrong").
+  Its server compares the browser's time zone with where the connection comes from, or so it
+  seems, and takes a browser with another one for a robot. Choose yours in Settings > Date &
+  time > Time zone; the first start asks for it, too. Measured on 1 January 2027, nobody
+  signed in, each time with a new Firefox: with UTC 4 of 4 stopped, with the right zone
+  0 of 8 in 100 seconds each, and a film of ten minutes played to its end. Until then OxideOS told every program UTC, whatever Settings said.
+  The same Firefox on Alpine Linux stops just so while its zone is UTC.
 - **Firefox's sandbox is off.** It needs seccomp and namespaces, which OxideOS
   doesn't have, and every program that you start may do everything. A page that breaks out of
   Firefox can do anything to the system: don't use it for anything that matters.

@@ -587,6 +587,8 @@ pub trait SyscallRuntime {
     }
 
     fn sleep_until_tick(&mut self, target_tick: u64);
+    /// The tick at which `ns` nanoseconds from now are certainly over.
+    fn tick_after(&self, ns: u64) -> u64 { self.current_ticks().saturating_add(ns.div_ceil(1_000_000_000 / TIMER_HZ)).saturating_add(1) }
     fn exit(&mut self, code: i32) -> !;
 
     // ── stdin ──────────────────────────────────────────────────────────────
@@ -1081,11 +1083,9 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
             if let Err(e) = validate_user_range(request.arg1, 16) { return SyscallResult::err(e); }
             let [secs, nanos] = unsafe { ptr::read_unaligned(request.arg1 as *const [u64; 2]) };
             if secs > i64::MAX as u64 || nanos >= 1_000_000_000 { return SyscallResult::err(EINVAL); }
-            // Never wake early: round up, plus the tick already under way.
-            let ticks = secs.saturating_mul(TIMER_HZ)
-                .saturating_add((nanos * TIMER_HZ).div_ceil(1_000_000_000));
-            if ticks != 0 {
-                let target = runtime.current_ticks().saturating_add(ticks).saturating_add(1);
+            let ns = secs.saturating_mul(1_000_000_000).saturating_add(nanos);
+            if ns != 0 {
+                let target = runtime.tick_after(ns);
                 runtime.sleep_until_tick(target);
             }
             SyscallResult::ok(0)

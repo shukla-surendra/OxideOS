@@ -188,7 +188,7 @@ pub fn node(path: &str) -> Option<Node> {
     let t = task(slot);
     let (name, below) = (parts.next(), parts.next());
     // Where its files are is only for the same user, and for those who may do everything.
-    let mine = ids::is_owner() || ids::current().user[0] == t.ids.user[0];
+    let mine = ids::is_owner() || ids::current().user[0] == t.ids.user[0] && ids::current().user[1] == t.ids.user[1];
     Some(match (name, below) {
         (None, None) => Node::Dir(b"cmdline\ncomm\ncwd\nexe\nfd/\nmaps\nmounts\nstat\nstatm\nstatus\ntask/\n".to_vec()),
         (Some("cmdline"), None) => Node::File(if ended(t) { String::new() } else { String::from_utf8_lossy(&t.args).into_owned() }),

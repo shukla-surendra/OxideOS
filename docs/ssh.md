@@ -51,18 +51,21 @@ pkg update
 pkg install dropbear
 mkdir /.ssh
 echo "ssh-ed25519 AAAA... you" >> /.ssh/authorized_keys
-dropbear -R -s
+su root -c "dropbear -R -s -w"
 ```
 
-`-R` makes a host key when the first login needs it, `-s` refuses passwords. On your
-machine:
+`-R` makes a host key when the first login needs it, `-s` refuses passwords, and `-w` keeps
+out `root`, whom nobody needs here. `su root` is there because only root can let in others
+than itself; without it just you can log in. On your machine:
 
 ```
 ssh -p 2222 oxide@127.0.0.1
 ssh -p 2222 oxide@127.0.0.1 'ls / | wc -l'
 ```
 
-The user is always the computer's owner, `oxide` unless [renamed](users.md#your-name-and-your-home-folder); [others](users.md) can't log in this way yet. The key and the host key stay on the disk, but `dropbear`
+The computer's owner is `oxide` unless [renamed](users.md#your-name-and-your-home-folder). [Others](users.md) log in
+with their own name, and their keys are in `.ssh/authorized_keys` in their home. Without
+`-s`, everybody who has a password can use that, too: then choose good ones. The key and the host key stay on the disk, but `dropbear`
 has to be started again after each boot.
 
 - The shell is OxideOS's own `sh`: it has pipes, `;`, `&&`, `||` and `*`, but no `if` or
@@ -90,4 +93,5 @@ On EC2 all this happens by itself: see [ec2.md](ec2.md).
 | `sh -c`, and `sh` reading descriptor 0 | `ssh host command`, and the shell of a login |
 
 `disktest` and `disktest tty` test the first four without `ssh`, `ptytest` the others.
-`tools/test-ssh.py ISO DISK` installs `dropbear` from the internet and logs in to QEMU.
+`tools/test-ssh.py ISO DISK` installs `dropbear` from the internet and logs in to QEMU,
+as the owner and as somebody else.

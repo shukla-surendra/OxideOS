@@ -10,7 +10,7 @@ use super::graphics::Graphics;
 use super::icons::{self, Sign};
 use super::terminal::{EVENT_ARROW_DOWN, EVENT_ARROW_UP};
 use super::theme;
-use super::{calendar, fonts, wallpapers};
+use super::{calendar, fonts, prefs, settings, wallpapers};
 use crate::kernel::accounts::{self, Account};
 use crate::kernel::fs::{ext2, rootfs};
 use crate::kernel::proc::hostname;
@@ -39,7 +39,7 @@ pub struct Login {
 }
 
 /// Is there once the questions of the first start were answered or put off.
-const DONE: &str = "/etc/setup-done";
+use crate::kernel::accounts::ASKED as DONE;
 
 const CARD: (u64, u64) = (380, 252);
 
@@ -61,11 +61,16 @@ fn set_up(form: &Form) -> Result<(), &'static str> {
     if !accounts::good_name(name) { return Err("The name to log in with needs small letters a to z"); }
     if password != again { return Err("The two passwords are not the same"); }
     if !hostname::good(host) { return Err("The computer's name can have letters, digits and -"); }
+    // Programs learn it too. Websites that find a clock from elsewhere may take a browser for a robot.
+    let place = form.text(5).trim();
+    let zone = settings::zone_named(place);
+    if zone.is_none() && !place.is_empty() { return Err("That place isn't known. Try a larger city, or +5:30"); }
     let said = |r: Result<(), i64>| r.map_err(|e| if e == -17 { "That name is taken by the system" } else { "That could not be saved" });
     let owner = accounts::owner();
     said(accounts::set_full_name(&owner.name, full))?;
     said(accounts::rename(&owner.name, name))?;
     if !password.is_empty() { said(accounts::set_password(name, password))?; }
+    if let Some(zone) = zone { prefs::set(prefs::Key::Zone, zone); prefs::save(); }
     said(hostname::set(host))
 }
 
@@ -83,7 +88,8 @@ impl Login {
     pub fn setup(screen: (u64, u64)) -> Self {
         let mut form = Form::new(String::from("A few questions before you start"), &[("Your name", false),
             ("Name to log in with: also that of your home folder", false), ("Password, or nothing to start without one", true),
-            ("The same again", true), ("Name of this computer", false)], "Start");
+            ("The same again", true), ("Name of this computer", false),
+            ("A large city near you, for the clock, or a time such as +5:30", false)], "Start");
         form.cancel = "Later";
         form.set(4, hostname::get());
         Self { setup: Some((form, false)), ..Self::of(screen, alloc::vec![accounts::owner()], false) }

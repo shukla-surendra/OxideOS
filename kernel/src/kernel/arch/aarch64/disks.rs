@@ -75,8 +75,7 @@ pub unsafe fn read_sectors(idx: usize, lba: u32, count: u32, buf: &mut [u8]) -> 
     let Some(disk) = disk_for(idx, lba, count) else { return false };
     let buf = &mut buf[..count as usize * 512];
     match disk {
-        Disk::Virtio(d) => buf.chunks_exact_mut(512).zip(lba as u64..)
-            .all(|(b, lba)| unsafe { d.read(lba, b) }),
+        Disk::Virtio(d) => unsafe { d.read(lba as u64, buf) },
         Disk::Sata(d) => unsafe { d.read(lba as u64, buf) },
     }
 }
@@ -95,8 +94,7 @@ pub unsafe fn write_sectors(idx: usize, lba: u32, count: u32, buf: &[u8]) -> boo
     let Some(disk) = disk_for(idx, lba, count) else { return false };
     let buf = &buf[..count as usize * 512];
     match disk {
-        Disk::Virtio(d) => buf.chunks_exact(512).zip(lba as u64..)
-            .all(|(b, lba)| unsafe { d.write(lba, b) }),
+        Disk::Virtio(d) => unsafe { d.write(lba as u64, buf) },
         Disk::Sata(d) => unsafe { d.write(lba as u64, buf) },
     }
 }

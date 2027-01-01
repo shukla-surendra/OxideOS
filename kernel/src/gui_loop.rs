@@ -99,6 +99,7 @@ pub unsafe fn run_gui_with_mouse(g: &Graphics) {
         login: None, take_shot: None, shot: None, wayland: None, wayland_start: 0,
     };
     unsafe { gui_proc::init(wm(), g); }
+    accounts::set_up();
     if accounts::needed() { d.login = Some(Login::new(screen)); }
     else if Login::first_start() { d.login = Some(Login::setup(screen)); }
     else { d.begin(accounts::owner()); }

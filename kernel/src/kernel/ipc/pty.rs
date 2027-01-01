@@ -66,13 +66,14 @@ static mut PTYS: Vec<Option<Box<Pty>>> = Vec::new();
 fn ptys() -> &'static mut Vec<Option<Box<Pty>>> { unsafe { &mut *(&raw mut PTYS) } }
 fn get_pty(n: usize) -> Option<&'static mut Pty> { ptys().get_mut(n)?.as_deref_mut() }
 
-/// A new terminal, with its master open. Returns its number.
+/// A new terminal, with its master open. It belongs to whoever opens it. Returns its number.
 pub fn create() -> Result<usize, i64> {
+    let (user, group) = crate::kernel::proc::ids::effective();
     let pty = Some(Box::new(Pty {
         termios: Termios::DEFAULT, winsize: Winsize { ws_row: 0, ws_col: 0, ws_xpixel: 0, ws_ypixel: 0 },
         input: VecDeque::new(), lines: VecDeque::new(), complete: 0, literal: false, output: VecDeque::new(), stopped: false,
         master: true, slaves: 0, used: false, locked: true, session: 0, foreground: 0, version: 0,
-        owner: (0o620, 1000, 1000),
+        owner: (0o620, user, group),
     }));
     let table = ptys();
     if let Some(n) = table.iter().position(|p| p.is_none()) { table[n] = pty; return Ok(n); }

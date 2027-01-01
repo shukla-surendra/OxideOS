@@ -44,11 +44,22 @@ pub extern "C" fn oxide_main() {
         exit(1);
     }
 
+    let mut failed = false;
     for i in pidx..argc() {
         if let Some(p) = arg(i) {
             match parse_u32(p) {
-                Some(pid) => { let _ = kill_signal(pid, sig); }
+                Some(pid) => {
+                    let why: &[u8] = match kill_signal(pid, sig) {
+                        0.. => continue,
+                        -1 => b": that is not yours to end\n",
+                        -3 => b": there is no such program\n",
+                        _ => b": that did not work\n",
+                    };
+                    failed = true;
+                    for part in [b"kill: ", p.as_bytes(), why] { let _ = write(2, part); }
+                }
                 None => {
+                    failed = true;
                     let _ = write(STDOUT, b"kill: invalid pid: ");
                     let _ = write(STDOUT, p.as_bytes());
                     let _ = write(STDOUT, b"\n");
@@ -56,5 +67,5 @@ pub extern "C" fn oxide_main() {
             }
         }
     }
-    exit(0);
+    exit(failed as i32);
 }

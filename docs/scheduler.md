@@ -15,6 +15,12 @@ table. Firefox with a few tabs has over 300 threads.
   process ended (`look_at`). At every other switch only the task that ran last is
   checked: with hundreds of threads, looking at all of them each time took a
   quarter of the processor.
+- A call that waits for descriptors (`poll`, `select`, `epoll_wait`) notes which (`Interest`), and only
+  a change to one of them wakes it. Other waits are still woken by every change, and look again.
+- The timer interrupt comes at the beginning of a tick, on each core a little later than on the
+  one before. Waits end with a tick, so one of 10 ms takes 10 to 20 ms (`timer::tick_after`).
+- The clock is finer than the ticks. On ARM programs read it without a system call, from a
+  page that every program gets (`proc/vdso.rs`).
 - A fixed array means the scheduler's hot path (find the next `Ready` task)
   never allocates and never needs a lock around a resizable structure.
 - The cost is an arbitrary ceiling on concurrent processes and threads. Raising it

@@ -102,7 +102,7 @@ pub unsafe fn call(c: &Call) -> Option<i64> {
         267 => with!(b, |p| read_link(dir(a), p, d, e)),
         90  => with!(a, |p| set_mode(None, p, b as u32)),
         268 | 452 => with!(b, |p| set_mode(dir(a), p, d as u32)),
-        91  => on_file(a as i32, |raw| permissions::owns_open(raw).map_or_else(|e| e, |_| unsafe { ext2::fchmod(raw, b as u16) })),
+        91  => on_file(a as i32, |raw| permissions::owns_open(raw).map_or_else(|e| e, |_| unsafe { ext2::fchmod(raw, permissions::allowed_mode_open(raw, b as u16)) })),
         92  => with!(a, |p| set_owner(None, p, b as u32, d as u32, true)),
         94  => with!(a, |p| set_owner(None, p, b as u32, d as u32, false)),
         260 => with!(b, |p| if p.is_empty() && f & AT_EMPTY_PATH != 0 {
@@ -205,7 +205,7 @@ fn on_ext2(path: &str) -> bool { matches!(vfs::resolve(path), Resolved::Ext2 { .
 /// a directory has got that bit already.
 pub fn made(path: &str, mode: u32) {
     let kept = stat(path).map_or(0, |st| if is_dir(&st) { st.st_mode as u16 & 0o2000 } else { 0 });
-    vfs::set_mode(path, masked(mode) | kept);
+    vfs::set_mode(path, permissions::allowed_mode(path, masked(mode)) | kept);
 }
 
 /// Before the file at `path` is changed: if several containers share it, put a
@@ -525,7 +525,7 @@ fn on_file(fd: i32, f: impl FnOnce(i32) -> i64) -> i64 {
 }
 
 fn own_file(fd: i32, uid: u32, gid: u32) -> i64 {
-    on_file(fd, |raw| permissions::may_chown_open(raw, uid, gid).map_or_else(|e| e, |_| unsafe { ext2::fchown(raw, uid, gid) }))
+    on_file(fd, |raw| permissions::may_chown_open(raw, uid, gid).map_or_else(|e| e, |_| { permissions::changed_open(raw); unsafe { ext2::fchown(raw, uid, gid) } }))
 }
 
 /// `utimensat`. A null `path` means the file `from` itself.

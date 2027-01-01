@@ -746,6 +746,11 @@ pub fn fchmod(fd: i32, mode: u32) -> i64 {
     unsafe { linux(91, fd as u64, mode as u64, 0, 0) }
 }
 
+/// Give an open file to a user and a group.
+pub fn fchown(fd: i32, uid: u32, gid: u32) -> i64 {
+    unsafe { linux(93, fd as u64, uid as u64, gid as u64, 0) }
+}
+
 /// Set when an open file was last changed, in seconds since 1970.
 pub fn set_file_time(fd: i32, seconds: u64) -> i64 {
     let times = [seconds, 0, seconds, 0];

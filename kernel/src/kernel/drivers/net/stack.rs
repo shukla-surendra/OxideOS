@@ -288,7 +288,7 @@ pub unsafe fn poll() {
         let now = timestamp();
         let mut nic = NicDevice;
         introduce(now);
-        if state.iface.poll(now, &mut nic, &mut state.sockets) { crate::kernel::scheduler::wake_event_waiters(); }
+        if state.iface.poll(now, &mut nic, &mut state.sockets) { crate::kernel::scheduler::wake_waiting_for(crate::kernel::scheduler::Interest::INTERNET); }
         finish_closing(state);
 
         // Keep processing DHCP events (renewal, reconfiguration).

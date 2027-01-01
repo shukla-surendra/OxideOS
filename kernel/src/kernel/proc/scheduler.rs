@@ -138,6 +138,8 @@ pub struct Task {
     /// For a task in `TaskState::Futex`: when it came, and its wake-up bits.
     futex_seq:      u64,
     futex_bits:     u32,
+    /// What can end its `TaskState::Event`.
+    interest: Interest,
     /// Deadline of the call the task is making again after `wait_for_event`.
     pub resume:     Option<Resume>,
     /// PID of the parent that fork'd this task; 0 = no parent.
@@ -241,6 +243,7 @@ impl Task {
             clear_tid:  0,
             futex_seq:  0,
             futex_bits: 0,
+            interest:   Interest::ALL,
             resume:     None,
             parent_pid: 0,
             pgid:       0,
@@ -387,14 +390,14 @@ pub unsafe fn spawn_with(code: &[u8], name: &str, args: &[&[u8]]) -> Result<Pid,
     use super::{accounts, env, ids};
     let who = if ids::acting() { accounts::session().cloned() } else { None };
     let (seat, who) = (who.is_some(), who.unwrap_or_else(accounts::owner));
-    let env = env::defaults(&who);
+    let (env, ids) = (env::defaults(&who), who.ids());
     let sched = &raw mut SCHED;
 
     // Find a free slot.
     let slot = free_slot().ok_or("too many programs and threads are running")?;
 
     let argv: alloc::vec::Vec<&[u8]> = core::iter::once(name.as_bytes()).chain(args.iter().copied()).collect();
-    let image = unsafe { super::image::build_native(&super::binary::Binary::Bytes(code.into()), &argv, &env) }.map_err(|e| e.message())?;
+    let image = unsafe { super::image::build_native(&super::binary::Binary::Bytes(code.into()), &argv, &env, &ids) }.map_err(|e| e.message())?;
 
     // Initialise the task slot.
     let pid  = (slot + 1) as Pid;
@@ -426,7 +429,7 @@ pub unsafe fn spawn_with(code: &[u8], name: &str, args: &[&[u8]]) -> Result<Pid,
     (*task).container           = 0;
     (*task).out_of_memory       = false;
     (*task).guest               = false;
-    (*task).ids                 = who.ids();
+    (*task).ids                 = ids;
     (*task).env                 = env;
     (*task).seat                = seat;
     (*task).set_exe(name.as_bytes());
@@ -708,6 +711,8 @@ unsafe fn run_next() -> (bool, Option<(Pid, i64)>) {
             }
         }
         super::timers::tick(now);
+        // Programs that read the clock themselves rely on it that somebody checks it.
+        crate::kernel::syscall::realtime_base(now);
         LOOKED_AT = now;
     } else {
         look_at(current_task(), now);
@@ -1174,6 +1179,7 @@ pub unsafe fn wait_for_event(until: u64, deadline: u64, done: usize, mut ctx: Ta
     ctx.repeat_call();
     (*task).restarting = true;
     (*task).ctx    = ctx;
+    (*task).interest = core::mem::replace(&mut *(&raw mut INTEREST), Interest::ALL);
     (*task).state  = TaskState::Event(until);
     crate::kernel::user_mode::exit_to_kernel(EXIT_SLEEPING)
 }
@@ -1241,11 +1247,37 @@ pub fn any_left() -> bool {
     slots().any(|i| !matches!(unsafe { &(*(&raw const SCHED)).tasks[i] }.state, TaskState::Empty | TaskState::Dead(_)))
 }
 
-/// Something that a task may be waiting for has happened. They all look again:
-/// there are few, and it saves keeping track of who waits for what.
-pub fn wake_event_waiters() {
-    for task in unsafe { (*(&raw mut SCHED)).tasks.iter_mut() } {
-        if let TaskState::Event(_) = task.state { task.state = ready(); }
+/// What a task waits for, or what has changed: a bit for each thing. Several things share
+/// one, so a task may be woken for nothing, but never forgotten.
+#[derive(Clone, Copy)]
+pub struct Interest([u64; 4]);
+
+impl Interest {
+    pub const NONE: Self = Self([0; 4]);
+    pub const ALL: Self = Self([!0; 4]);
+    /// Any internet connection: what arrived is known only for all of them together.
+    pub const INTERNET: Self = Self([1, 0, 0, 0]);
+
+    fn bit(n: u32) -> Self { let mut all = [0; 4]; all[n as usize / 64] = 1 << (n % 64); Self(all) }
+    pub fn object(id: i32) -> Self { Self::bit(1 + id as u32 % 191) }
+    pub fn pipe(index: usize) -> Self { Self::bit(192 + index as u32 % 64) }
+    pub fn add(&mut self, other: Self) { for (a, b) in self.0.iter_mut().zip(other.0) { *a |= b; } }
+    fn meets(&self, other: Self) -> bool { self.0.iter().zip(other.0).any(|(a, b)| a & b != 0) }
+}
+
+/// What the running call waits for, if it goes to sleep in `wait_for_event`.
+static mut INTEREST: Interest = Interest::ALL;
+pub fn waits_only_for(what: Interest) { unsafe { INTEREST = what; } }
+
+/// Something that a task may be waiting for has happened. They all look again.
+pub fn wake_event_waiters() { wake_waiting_for(Interest::ALL); }
+
+/// The same for those that wait for one of these things. A program like a browser has
+/// hundreds of threads that wait, and something changes many thousand times a second.
+pub fn wake_waiting_for(what: Interest) {
+    for i in slots() {
+        let task = unsafe { &mut (*(&raw mut SCHED)).tasks[i] };
+        if matches!(task.state, TaskState::Event(_)) && task.interest.meets(what) { task.state = ready(); }
     }
 }
 

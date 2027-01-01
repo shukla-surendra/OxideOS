@@ -54,8 +54,8 @@ pub const INTID_SPURIOUS: u32 = 1023;
 
 /// An SGI from another core, which is to look what there is.
 pub const INTID_MESSAGE: u32 = 0;
-/// EL1 physical timer — PPI 14, so INTID 16 + 14.
-pub const INTID_TIMER: u32 = 30;
+/// The virtual timer — PPI 11, so INTID 16 + 11.
+pub const INTID_TIMER: u32 = 27;
 /// PL011 UART0 — SPI 1, so INTID 32 + 1.
 pub const INTID_UART: u32 = 33;
 /// virtio-mmio slot 0 — SPI 16, so INTID 32 + 16.  Slot *n* is this + *n*.

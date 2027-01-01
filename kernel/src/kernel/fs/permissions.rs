@@ -15,6 +15,10 @@ pub const R: u32 = 4;
 pub const W: u32 = 2;
 pub const X: u32 = 1;
 
+/// A program with these runs as the user, or group, that it belongs to (`Ids::running`).
+pub const SETUID: u32 = 0o4000;
+pub const SETGID: u32 = 0o2000;
+
 fn stat(path: &str) -> Option<LinuxStat> {
     let mut st = LinuxStat::zeroed();
     if unsafe { vfs::vfs_stat_linux(path, &mut st) } != 0 { return None; }
@@ -110,6 +114,31 @@ pub fn may_chown(path: &str, uid: u32, gid: u32) -> Result<(), i64> {
 pub fn may_chown_open(raw: i32, uid: u32, gid: u32) -> Result<(), i64> {
     unsafe { ext2::fstat(raw) }.map_or(Ok(()), |st| may_give(st.uid, uid, gid))
 }
+
+/// The mode without what makes a program run with the rights of its owner, if it has that.
+fn plain(mode: u32) -> Option<u16> {
+    (mode & 0o170000 == 0o100000 && mode & (SETUID | SETGID) != 0).then_some((mode & 0o1777) as u16)
+}
+
+/// A file gets another owner, or other contents: it is no longer the program that
+/// somebody gave these rights to.
+pub fn changed(path: &str) {
+    if let Some(mode) = stat(path).and_then(|st| plain(st.st_mode)) { vfs::set_mode(path, mode); }
+}
+pub fn changed_open(raw: i32) {
+    if let Some(mode) = unsafe { ext2::fstat(raw) }.and_then(|st| plain(st.mode as u32)) { unsafe { ext2::fchmod(raw, mode); } }
+}
+
+/// What of `mode` a file may get: nobody makes a program for a group that they are not in.
+pub fn allowed_mode(path: &str, mode: u16) -> u16 {
+    if ids::is_owner() || mode as u32 & SETGID == 0 { return mode; }
+    stat(path).map_or(mode, |st| for_group(st.st_gid, mode))
+}
+pub fn allowed_mode_open(raw: i32, mode: u16) -> u16 {
+    if ids::is_owner() { return mode; }
+    unsafe { ext2::fstat(raw) }.map_or(mode, |st| for_group(st.gid, mode))
+}
+fn for_group(gid: u32, mode: u16) -> u16 { if ids::current().is_in(gid, false) { mode } else { mode & !(SETGID as u16) } }
 
 /// Something new at `path` belongs to whoever made it; or to the group of its
 /// directory, if that wants it so (setgid).

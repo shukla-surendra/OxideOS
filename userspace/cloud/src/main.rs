@@ -91,7 +91,7 @@ fn start_ssh() {
         }
         rt::sync();
     }
-    if run(&["dropbear", "-R", "-s"]) { println!("cloud: SSH is ready, for the user {}", owner().0); } else { println!("cloud: the SSH server did not start"); }
+    if run_as(Some("root"), &["dropbear", "-R", "-s", "-w"]) { println!("cloud: SSH is ready, for the user {} and all who have a key in ~/.ssh/authorized_keys", owner().0); } else { println!("cloud: the SSH server did not start"); }
 }
 
 fn user_data(service: &Metadata) -> bool {
@@ -105,11 +105,16 @@ fn user_data(service: &Metadata) -> bool {
 }
 
 /// Run a program to its end, with its output going to the log.
-fn run(command: &[&str]) -> bool {
+fn run(command: &[&str]) -> bool { run_as(None, command) }
+
+/// The same as another user. Only root can let in others than itself.
+fn run_as(user: Option<&str>, command: &[&str]) -> bool {
+    const BECOME: u64 = 1;
     let pid = rt::fork();
     if pid == 0 {
         const APPEND: u32 = 0x1 | 0x40 | 0x400;
         let (nothing, log) = (rt::open("/dev/null", 0), rt::open(LOG, APPEND));
+        if let Some(user) = user && rt::account(BECOME, &[user, ""]) != 0 { rt::exit(126); }
         rt::dup2(nothing, 0);
         for fd in [1, 2] { rt::dup2(log, fd); }
         let args: Vec<String> = command[1..].iter().map(|a| a.to_string()).collect();

@@ -19,7 +19,7 @@ use crate::kernel::kobj::{EAGAIN, EBADF, EINVAL, ENOENT, ENOTCONN, ENOTSOCK, EPE
 use crate::kernel::net::socket as internet;
 use crate::kernel::paging_allocator as pa;
 use crate::kernel::proc::container;
-use crate::kernel::scheduler::{self, Resume, SCHED};
+use crate::kernel::scheduler::{self, Interest, Resume, SCHED};
 use crate::kernel::smp::{current_proc, current_task};
 use crate::kernel::timer::get_ticks;
 use super::linux_entry::Call;
@@ -187,8 +187,11 @@ const TERMINAL_NONBLOCK: i32 = 1;
 
 /// Milliseconds, negative for no limit, as ticks. Part of the current tick is
 /// over already, so there is one more.
+/// The ticks from now until `ns` nanoseconds are over.
+fn ticks_for(ns: u64) -> u64 { crate::kernel::timer::tick_after(ns).saturating_sub(unsafe { get_ticks() }).max(1) }
+
 fn ms(ms: i32) -> Option<u64> {
-    match ms { ..0 => None, 0 => Some(0), _ => Some((ms as u64).div_ceil(10) + 1) }
+    match ms { ..0 => None, 0 => Some(0), _ => Some(ticks_for(ms as u64 * 1_000_000)) }
 }
 
 /// A `timespec`, or a `timeval` if a unit of its second half is `scale`
@@ -201,7 +204,7 @@ unsafe fn read_time(ptr: u64, scale: i64) -> Result<u64, i64> {
 
 unsafe fn timeout(ptr: u64, scale: i64) -> Result<u64, i64> {
     let ns = unsafe { read_time(ptr, scale)? };
-    Ok(if ns == 0 { 0 } else { ns.div_ceil(kobj::TICK_NS) + 1 })
+    Ok(if ns == 0 { 0 } else { ticks_for(ns) })
 }
 
 /// Sleep until the clock `clock` shows the time at `ptr`.
@@ -210,7 +213,7 @@ pub(super) unsafe fn sleep_until(clock: u64, ptr: u64) -> i64 {
     let now = crate::kernel::timer::nanos();
     let begin = if clock == 0 { super::syscall::realtime_base(now / kobj::TICK_NS) * 1_000_000_000 } else { 0 };
     let left = until.saturating_sub(begin).saturating_sub(now);
-    if left > 0 { super::syscall_core::SyscallRuntime::sleep_until_tick(&mut super::syscall::KernelRuntime, unsafe { get_ticks() }.saturating_add(left.div_ceil(kobj::TICK_NS) + 1)); }
+    if left > 0 { super::syscall_core::SyscallRuntime::sleep_until_tick(&mut super::syscall::KernelRuntime, crate::kernel::timer::tick_after(left)); }
     0
 }
 
@@ -1059,8 +1062,10 @@ unsafe fn set_option(fd: i32, level: u64, option: u64, value: u64, len: u64) -> 
     let Some(options) = kobj::socket_options(id) else { return ENOTSOCK };
     match option {
         SO_RCVTIMEO | SO_SNDTIMEO if len < 16 => EINVAL,
-        SO_RCVTIMEO | SO_SNDTIMEO => match unsafe { timeout(value, 1_000) } {
-            Ok(ticks) => {
+        SO_RCVTIMEO | SO_SNDTIMEO => match unsafe { read_time(value, 1_000) } {
+            Ok(ns) => {
+                // For waits that begin at any time within a tick.
+                let ticks = if ns == 0 { 0 } else { ns.div_ceil(kobj::TICK_NS) + 1 };
                 if option == SO_RCVTIMEO { options.receive_timeout = ticks } else { options.send_timeout = ticks }
                 0
             }
@@ -1207,8 +1212,11 @@ unsafe fn internet_receive(socket: i64, data: Buffers, address: u64, len_ptr: u6
 // ── Waiting for many ────────────────────────────────────────────────────────
 
 /// There is nothing to report: wait, or if the time is over say so.
+/// Only what was looked at since `kobj::watch_from_here` ends the wait.
 unsafe fn nothing_yet(ticks: Option<u64>, look_at: u64) -> i64 {
+    scheduler::waits_only_for(kobj::watched());
     unsafe { wait(ticks, look_at, 0); }
+    scheduler::waits_only_for(Interest::ALL); // it did not wait
     0
 }
 
@@ -1221,6 +1229,7 @@ unsafe fn poll(fds: u64, count: u64, ticks: Option<u64>) -> i64 {
     if count > 0 && !unsafe { pa::user_can_write(fds, count * size_of::<PollFd>() as u64) } { return EFAULT; }
     let mut look_at = u64::MAX;
     let mut ready = 0;
+    kobj::watch_from_here();
     for i in 0..count {
         let at = (fds + i * size_of::<PollFd>() as u64) as *mut PollFd;
         let mut p = unsafe { at.read_unaligned() };
@@ -1254,6 +1263,7 @@ unsafe fn select(count: u64, reads: u64, writes: u64, excepts: u64, ticks: Optio
     let mut answer = [[0u64; WORDS]; 3];
     let mut look_at = u64::MAX;
     let mut ready = 0;
+    kobj::watch_from_here();
     for fd in 0..count as usize {
         let (w, bit) = (fd / 64, 1u64 << (fd % 64));
         if (asked[0][w] | asked[1][w] | asked[2][w]) & bit == 0 { continue; }
@@ -1268,9 +1278,7 @@ unsafe fn select(count: u64, reads: u64, writes: u64, excepts: u64, ticks: Optio
             }
         }
     }
-    if ready == 0 {
-        unsafe { wait(ticks, look_at, 0); }
-    }
+    if ready == 0 { unsafe { nothing_yet(ticks, look_at); } }
     for (set, &ptr) in answer.iter().zip(&sets) {
         if ptr == 0 { continue; }
         for w in 0..words { let _ = unsafe { put(ptr + w as u64 * 8, set[w]) }; }
@@ -1303,6 +1311,7 @@ unsafe fn epoll_wait(fd: i32, events: u64, max: i32, ticks: Option<u64>) -> i64 
     let max = (max as u64).min(1024);
     if !unsafe { pa::user_can_write(events, max * EPOLL_EVENT) } { return EFAULT; }
     let mut found = Vec::new();
+    kobj::watch_from_here();
     let look_at = kobj::epoll_collect(id, max as usize, &mut found);
     for (i, &(bits, data)) in found.iter().enumerate() {
         let at = events + i as u64 * EPOLL_EVENT;

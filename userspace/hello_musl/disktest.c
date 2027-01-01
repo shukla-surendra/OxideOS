@@ -17,6 +17,8 @@
 #include <stdlib.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <stdint.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
@@ -344,6 +346,84 @@ static void permissions(void)
     CHECK(holds("family/file", "y") && put("family/file", "z"));
     close(s);
     CHECK(shm_unlink("/disktest") == 0 && unlink("/tmp/disktest.closed") == 0 && chdir("..") == 0);
+}
+
+/* A program in a file that ends with what this call returns, such as getuid. */
+static int asks(const char *path, int call)
+{
+#ifdef __aarch64__
+    enum { MACHINE = 183 };
+    uint32_t code[] = { 0xD2800008 | call << 5, 0xD4000001, 0xD2800008 | SYS_exit << 5, 0xD4000001 };
+#else
+    enum { MACHINE = 62 };
+    unsigned char code[] = { 0xB8, call, 0, 0, 0, 0x0F, 5, 0x89, 0xC7, 0xB8, SYS_exit, 0, 0, 0, 0x0F, 5 };
+#endif
+    enum { AT = 0x400000, HEAD = 64 + 56 };
+    struct { unsigned char id[16]; uint16_t type, machine; uint32_t version; uint64_t entry, segments, sections;
+        uint32_t flags; uint16_t size, each, count, rest[3];
+        uint32_t load, rights; uint64_t offset, at, physical, in_file, in_memory, align; } head = {
+        { 0x7F, 'E', 'L', 'F', 2, 1, 1 }, 2, MACHINE, 1, AT + HEAD, 64, 0, 0, 64, 56, 1, { 0 },
+        1, 5, 0, AT, AT, HEAD + sizeof code, HEAD + sizeof code, 4096 };
+    _Static_assert(sizeof head == HEAD, "the head of a program");
+    int f = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    int good = write(f, &head, HEAD) == HEAD && write(f, code, sizeof code) == sizeof code;
+    return close(f) == 0 && good;
+}
+
+static int answer(const char *path)
+{
+    int status;
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) { execl(path, path, (char *)0); _exit(255); }
+    return waitpid(child, &status, 0) == child && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static int all_bits(const char *path)
+{
+    struct stat a;
+    return stat(path, &a) == 0 ? (int)(a.st_mode & 07777) : -1;
+}
+
+static int starts_them(void)
+{
+    enum { ME = 2000 & 255, MY_GROUP = 2001 & 255 };
+    CHECK(answer("./plain") == ME);
+    CHECK(answer("./euid") == 77 && answer("./uid") == ME);
+    CHECK(answer("./egid") == 78 && answer("./gid") == MY_GROUP);
+    CHECK(answer("./not-egid") == MY_GROUP); /* the group may not run it */
+    /* what it starts has only what it has itself */
+    CHECK(geteuid() == 2000);
+    FAILS(setuid(77), EPERM);
+    /* whoever changes the program takes that away */
+    int f = open("writable", O_WRONLY);
+    CHECK(f >= 0 && close(f) == 0 && all_bits("writable") == 0777);
+    CHECK(chmod("mine", 06755) == 0 && all_bits("mine") == 04755); /* not in that group */
+    CHECK(prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 0);
+    FAILS(prctl(PR_SET_NO_NEW_PRIVS, 0, 0, 0, 0), EINVAL);
+    CHECK(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1);
+    CHECK(answer("./euid") == ME && answer("./egid") == MY_GROUP);
+    return 0;
+}
+
+/* Programs that run as their owner, whoever starts them. */
+static void setuid_programs(void)
+{
+    CHECK(mkdir("setuid", 0755) == 0 && chdir("setuid") == 0);
+    CHECK(asks("plain", SYS_geteuid) && asks("euid", SYS_geteuid) && asks("uid", SYS_getuid));
+    CHECK(asks("egid", SYS_getegid) && asks("gid", SYS_getgid) && asks("not-egid", SYS_getegid));
+    CHECK(put("writable", "x") && put("mine", "x"));
+    const char *all[] = { "plain", "euid", "uid", "egid", "gid", "not-egid", "writable" };
+    for (int i = 0; i < 7; i++) CHECK(chown(all[i], 77, 78) == 0);
+    CHECK(chown("mine", 2000, 78) == 0);
+    CHECK(chmod("euid", 04755) == 0 && chmod("uid", 04755) == 0 && chmod("egid", 02755) == 0 && chmod("gid", 02755) == 0);
+    CHECK(chmod("not-egid", 02745) == 0 && chmod("writable", 06777) == 0);
+    CHECK(as(2000, 2001, starts_them));
+    /* another owner: no longer */
+    CHECK(all_bits("euid") == 04755 && chown("euid", 79, -1) == 0 && all_bits("euid") == 0755);
+    int f = open("egid", O_RDONLY);
+    CHECK(fchown(f, 79, 79) == 0 && all_bits("egid") == 0755 && close(f) == 0);
+    CHECK(chdir("..") == 0);
 }
 
 static void big_files(void)
@@ -760,6 +840,7 @@ int main(int argc, char **argv)
         RUN(new_files());
         RUN(user());
         RUN(permissions());
+        RUN(setuid_programs());
         RUN(big_files());
         RUN(space());
         RUN(nameless());

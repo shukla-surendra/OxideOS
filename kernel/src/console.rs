@@ -23,6 +23,7 @@ pub unsafe fn run() -> ! {
         SERIAL_PORT.write_str("Type 'help' for shell commands. Ctrl+C interrupts the running program.\n\n");
     }
 
+    accounts::set_up();
     let mut shell_pid = unsafe { spawn_shell() };
     crate::kernel::proc::container::start_at_boot();
     // On EC2: the SSH key and the user data.

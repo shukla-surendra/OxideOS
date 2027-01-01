@@ -2,6 +2,7 @@
 use crate::kernel::serial::SERIAL_PORT;
 use crate::kernel::interrupts::TIMER_TICKS;
 use core::arch::asm;
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 pub unsafe fn init(freq_hz: u32) {
     // PIT base frequency is ~1.193182 MHz (same in 64-bit)
@@ -63,8 +64,41 @@ pub unsafe fn get_ticks() -> u64 {
     unsafe { (&raw const TIMER_TICKS).read_volatile() }
 }
 
-/// Nanoseconds since the start, as exact as the ticks are.
-pub fn nanos() -> u64 { unsafe { TIMER_TICKS * 10_000_000 } }
+const TICK_NS: u64 = 10_000_000;
+
+/// The processor's own counter at the last tick, and how far it gets in one.
+static TICK_AT: AtomicU64 = AtomicU64::new(0);
+static PER_TICK: AtomicU64 = AtomicU64::new(0);
+
+/// The interrupt for a tick has come, and is about to be counted as number `tick`.
+pub fn mark(tick: u64) {
+    /// A tick and its counter to measure from.
+    static FROM: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let now = crate::kernel::arch::cpu::cycles();
+    let [from, at] = [FROM[0].load(Relaxed), FROM[1].load(Relaxed)];
+    if from == 0 || now <= at || tick <= from {
+        // The first, or the counter began anew, as after a pause of the machine.
+        FROM[0].store(tick, Relaxed);
+        FROM[1].store(now, Relaxed);
+    } else {
+        PER_TICK.store((now - at) / (tick - from), Relaxed);
+    }
+    TICK_AT.store(now, Relaxed);
+}
+
+/// Nanoseconds since the start: the ticks, and how much of the next is over by the
+/// processor's counter. Never less than it said before, also to another core.
+pub fn nanos() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let (ticks, at, per) = (unsafe { get_ticks() }, TICK_AT.load(Relaxed), PER_TICK.load(Relaxed));
+    let over = crate::kernel::arch::cpu::cycles().saturating_sub(at);
+    let part = if per == 0 { 0 } else { (over.min(per) * TICK_NS / per).min(TICK_NS - 1) };
+    let now = ticks * TICK_NS + part;
+    LAST.fetch_max(now, Relaxed).max(now)
+}
+
+/// The first tick at which `ns` nanoseconds from now are over.
+pub fn tick_after(ns: u64) -> u64 { nanos().saturating_add(ns).div_ceil(TICK_NS) }
 
 // Additional 64-bit specific timer functions
 

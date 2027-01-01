@@ -219,7 +219,9 @@ unsafe fn end_if_told(frame: *const InterruptFrame) {
 /// has expired, saves context and calls scheduler::preempt() which never
 /// returns, so the PIC is told before.
 unsafe fn handle_timer_interrupt(frame: *mut InterruptFrame) {
-    TIMER_TICKS += super::acpi::ticks_passed();
+    let ticks = TIMER_TICKS + super::acpi::ticks_passed();
+    crate::kernel::timer::mark(ticks);
+    TIMER_TICKS = ticks;
 
     // Minimal early-boot logging; suppress noisy per-tick serial spam.
     if TIMER_TICKS <= 5 {

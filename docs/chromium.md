@@ -26,7 +26,8 @@ page is there within 15 seconds of the start; emulated x86-64 takes about a minu
 
 ## What does not
 
-- **YouTube often stops** after about 40 seconds, [as in Firefox](firefox.md#what-does-not).
+- **YouTube stops** after about 40 seconds if the time zone in Settings is wrong, [as in Firefox](firefox.md#what-does-not).
+  With the right one it was tried in Firefox only.
 - Its very first start once left a page half loaded. It was fine after starting it again.
 - **Its sandbox is off.** It needs seccomp and namespaces, which OxideOS doesn't have.
   Chromium says so in a bar above the page. A page that breaks out of it can do anything that

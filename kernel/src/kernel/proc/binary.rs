@@ -22,6 +22,12 @@ impl Binary<'_> {
         (file >= 0).then(|| Binary::File { file: file as i32, len: unsafe { ext2::size_of(file as i32) } })
     }
 
+    /// Mode, user and group of a file on the disk.
+    pub fn owner(&self) -> Option<(u32, u32, u32)> {
+        let Binary::File { file, .. } = self else { return None };
+        unsafe { ext2::fstat(*file) }.map(|st| (st.mode as u32, st.uid, st.gid))
+    }
+
     pub fn len(&self) -> u64 { match self { Binary::Bytes(b) => b.len() as u64, Binary::File { len, .. } => *len } }
 
     /// `len` bytes from `at`, if there are as many. For little: they are copied into the

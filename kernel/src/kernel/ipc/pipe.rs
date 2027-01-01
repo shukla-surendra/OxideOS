@@ -8,6 +8,7 @@
 extern crate alloc;
 use alloc::vec::Vec;
 use super::kobj::{self, Source};
+use crate::kernel::scheduler::{self, Interest};
 
 pub const PIPE_FD_BASE: i32 = 80;
 const PIPE_COUNT: usize = 256;
@@ -66,7 +67,8 @@ impl Pipe {
     /// Something changed: whoever waits for the pipe should look again.
     fn changed(&mut self) {
         self.version = self.version.wrapping_add(1);
-        crate::kernel::scheduler::wake_event_waiters();
+        let index = (self as *const Pipe as usize - &raw const PIPES as usize) / size_of::<Pipe>();
+        scheduler::wake_waiting_for(Interest::pipe(index));
     }
 
     /// One end was closed for good.
@@ -98,6 +100,9 @@ pub fn read_ready(raw_fd: i32) -> bool {
     let idx = pipe_index(raw_fd);
     unsafe { !PIPES[idx].is_empty() || PIPES[idx].write_refs == 0 }
 }
+
+/// What to wait for, for something to happen to this pipe.
+pub fn interest(fd: i32) -> Interest { if is_pipe_fd(fd) { Interest::pipe(pipe_index(fd)) } else { Interest::NONE } }
 
 /// Bytes that can be read now.
 pub fn available(fd: i32) -> usize {

@@ -126,7 +126,19 @@ WARNING: ALL existing data on the target disk will be permanently erased!
 Type YES to continue, anything else to abort:
 ```
 
-Type `YES` and press Enter. It takes a few seconds in a VM:
+Type `YES` and press Enter. Then it asks who the computer will belong to. Just Enter at the
+first question leaves that for later: the system starts without a password, and the desktop
+asks at its first start.
+
+```
+Name to log in with (small letters): robin
+Your full name, or nothing: Robin Example
+Password, or nothing to start without one:
+The same again:
+Name of this computer [oxideos]: nest
+```
+
+It takes a few seconds in a VM:
 
 ```
 Installing OxideOS...

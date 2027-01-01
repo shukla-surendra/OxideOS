@@ -193,6 +193,8 @@ vm-arm:
 	grep -q '^sata0:0\.' $(VM_ARM)/oxide_os.vmx || grep '^sata0:0\.' tools/vmware-arm.vmx >> $(VM_ARM)/oxide_os.vmx
 	grep -q '^ethernet0\.' $(VM_ARM)/oxide_os.vmx || grep '^ethernet0\.' tools/vmware-arm.vmx >> $(VM_ARM)/oxide_os.vmx
 	grep -q '^sound\.' $(VM_ARM)/oxide_os.vmx || grep '^sound\.' tools/vmware-arm.vmx >> $(VM_ARM)/oxide_os.vmx
+	@# Without this, the machine's clock is set to the Mac's local time instead of UTC
+	grep -q '^rtc\.diffFromUTC' $(VM_ARM)/oxide_os.vmx || grep '^rtc\.diffFromUTC' tools/vmware-arm.vmx >> $(VM_ARM)/oxide_os.vmx
 	grep -q '^gui\.fitGuest' $(VM_ARM)/oxide_os.vmx || grep '^gui\.fitGuest' tools/vmware-arm.vmx >> $(VM_ARM)/oxide_os.vmx
 	@if [ ! -f $(VM_ARM)/files-flat.vmdk ]; then \
 		set -e; echo "Creating the machine's disk"; \
@@ -340,6 +342,7 @@ test-x86:
 	python3 tools/test-journal.py oxide_os-x86_64-headless.iso
 	python3 tools/test-accounts.py oxide_os-x86_64-headless.iso --log smoke-accounts.log
 	python3 tools/test-calls.py oxide_os-x86_64-headless.iso
+	python3 tools/test-install.py oxide_os-x86_64-headless.iso --log smoke-install.log
 	rm -f smoke-root.img
 
 # Runs test programs on several emulated processors and, on an Apple Silicon Mac, on the

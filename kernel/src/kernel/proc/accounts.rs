@@ -146,14 +146,20 @@ pub fn check(name: &str, password: &str) -> Result<Account, i64> {
     }
 }
 
-pub fn set_password(name: &str, password: &str) -> Result<(), i64> {
+pub fn set_password(name: &str, password: &str) -> Result<(), i64> { keep_hash(name, &hash(password)?) }
+
+/// What to keep of a new password.
+fn hash(password: &str) -> Result<String, i64> {
     if password.is_empty() || password.len() > 256 || password.contains(['\0', '\n']) { return Err(EINVAL); }
-    if find(name).is_none() { return Err(ENOENT); }
     let mut salt = [0u8; 16];
     // It is no secret; it only has to be another one each time.
     if !random::fill(&mut salt) { for (i, b) in salt.iter_mut().enumerate() { *b = (crate::kernel::cpu::cycles() >> (i % 5 * 3)) as u8; } }
     let salt: String = salt.iter().map(|b| sha512::LETTERS[*b as usize % 64] as char).collect();
-    let hash = sha512::crypt(password.as_bytes(), &format!("$6${salt}$")).ok_or(EINVAL)?;
+    sha512::crypt(password.as_bytes(), &format!("$6${salt}$")).ok_or(EINVAL)
+}
+
+fn keep_hash(name: &str, hash: &str) -> Result<(), i64> {
+    if find(name).is_none() { return Err(ENOENT); }
     let (mut lines, old) = without(SHADOW, name);
     let days = unsafe { crate::kernel::syscall::realtime_base(timer::get_ticks()) } / 86_400;
     let line = format!("{name}:{hash}:{days}:0:99999:7:::");
@@ -174,9 +180,11 @@ pub fn good_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_".contains(&b))
 }
 
+fn good_full(full: &str) -> bool { full.len() <= 100 && !full.contains([':', ',', '\n', '\0']) }
+
 /// A new account with a home of its own.
 pub fn add(name: &str, full: &str, password: &str) -> Result<Account, i64> {
-    if !good_name(name) || full.len() > 100 || full.contains([':', ',', '\n', '\0']) || password.is_empty() { return Err(EINVAL); }
+    if !good_name(name) || !good_full(full) || password.is_empty() { return Err(EINVAL); }
     if !needed() { return Err(EPERM); }
     let groups = text(GROUP);
     if find(name).is_some() || groups.lines().any(|l| l.split(':').next() == Some(name)) { return Err(EEXIST); }
@@ -287,7 +295,7 @@ fn move_home(who: &Account, new: &str) -> Result<String, i64> {
 }
 
 pub fn set_full_name(name: &str, full: &str) -> Result<(), i64> {
-    if full.len() > 100 || full.contains([':', ',', '\n', '\0']) { return Err(EINVAL); }
+    if !good_full(full) { return Err(EINVAL); }
     let (mut lines, old) = without(PASSWD, name);
     let (at, line) = old.ok_or(ENOENT)?;
     let mut parts: Vec<&str> = line.split(':').collect();
@@ -295,6 +303,50 @@ pub fn set_full_name(name: &str, full: &str) -> Result<(), i64> {
     parts[4] = full;
     lines.insert(at, parts.join(":"));
     store(PASSWD, &join(lines), 0o644)
+}
+
+// ── The owner of a new system ────────────────────────────────────────────────
+
+/// Made by the installer on the new disk: what `plan` noted.
+const SETUP: &str = "/etc/oxide-setup";
+/// There once the owner was asked for their name.
+pub const ASKED: &str = "/etc/setup-done";
+
+/// For the disk that will be installed next: name, full name, password (only its hash) and
+/// name of the computer, a line each.
+static mut PLANNED: String = String::new();
+
+/// Note who will own the system that is installed next; with an empty name, nobody yet.
+/// Without a password it asks nobody.
+fn plan(name: &str, full: &str, password: &str, host: &str) -> Result<(), i64> {
+    planned();
+    if name.is_empty() { return Ok(()); }
+    if name == "root" { return Err(EEXIST); }
+    if !good_name(name) || !good_full(full) || !hostname::good(host) { return Err(EINVAL); }
+    let hash = if password.is_empty() { String::new() } else { hash(password)? };
+    unsafe { PLANNED = format!("{name}\n{full}\n{hash}\n{host}\n"); }
+    Ok(())
+}
+
+/// What the installer writes to the new disk as `SETUP`; empty if nobody was asked.
+pub fn planned() -> String { unsafe { core::mem::take(&mut *(&raw mut PLANNED)) } }
+
+/// At the start: if the installer asked for the owner's name, give it to them now. The
+/// power may fail at any point of this; then the next start does it again.
+pub fn set_up() {
+    let text = text(SETUP);
+    if text.is_empty() { return; }
+    let mut lines = text.lines();
+    let mut next = || lines.next().unwrap_or("");
+    let (name, full, hash, host) = (next(), next(), next(), next());
+    let all = || {
+        if hash.starts_with("$6$") { keep_hash(&owner().name, hash)?; }
+        set_full_name(&owner().name, full)?;
+        rename(&owner().name, name)?;
+        hostname::set(host)
+    };
+    if all().is_err() { unsafe { crate::kernel::serial::SERIAL_PORT.write_str("accounts: what the installer asked for could not be set\n"); } }
+    ids::as_system(|| { let _ = rootfs::write(ASKED, b""); let _ = rootfs::remove(SETUP); });
 }
 
 // ── Who sits at the desktop ──────────────────────────────────────────────────
@@ -316,7 +368,7 @@ pub fn at_desktop() -> bool { session().is_some_and(|s| s.user == ids::effective
 /// Make the running process one of `who`, with their home and environment.
 fn become_user(who: &Account) {
     let task = unsafe { &mut (*(&raw mut SCHED)).tasks[current_proc()] };
-    task.ids = who.ids();
+    task.ids = who.ids().limited_as(&task.ids);
     let term = env::get(b"TERM").map(Vec::from);
     task.env = env::defaults(who);
     if let Some(term) = term { env::set(b"TERM", &term); }
@@ -334,10 +386,12 @@ fn become_user(who: &Account) {
 /// 7: remove the owner's password. 8: change the full name of NAME.
 /// 9: give NAME another name to log in with, and a home of that name.
 /// 10: name this computer NAME.
+/// 11: the system that is installed next belongs to NAME, with their full name, a password
+/// or none, and a name for that computer. Without a NAME, to nobody yet.
 pub fn call(what: u64, text: &str) -> i64 {
     let mut parts = text.split('\0');
     let mut next = || parts.next().unwrap_or("");
-    let (name, second, third) = (next(), next(), next());
+    let (name, second, third, fourth) = (next(), next(), next(), next());
     let owner = ids::is_owner();
     let done = |r: Result<(), i64>| r.err().unwrap_or(0);
     match what {
@@ -355,12 +409,13 @@ pub fn call(what: u64, text: &str) -> i64 {
         8 => done(set_full_name(name, second)),
         5 => needed() as i64,
         6 => has_password(name) as i64,
-        3 | 4 | 7 | 9 | 10 if !owner => EPERM,
+        3 | 4 | 7 | 9..=11 if !owner => EPERM,
         3 => done(add(name, second, third).map(|_| ())),
         4 => done(remove(name)),
         7 => done(remove_password()),
         9 => done(rename(name, second)),
         10 => done(hostname::set(name)),
+        11 => done(plan(name, second, third, fourth)),
         _ => EINVAL,
     }
 }

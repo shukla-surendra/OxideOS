@@ -1,7 +1,7 @@
 # Users and passwords
 
 The first start of the desktop from a disk asks for your name, a password and a name for
-the computer. With "Later", or without a password, OxideOS starts without asking anybody.
+the computer; the [installer](installation.md) asks the same. With "Later", or without a password, OxideOS starts without asking anybody.
 Once the owner has a password it asks who you are, on the console and on the desktop, and
 other people can get accounts.
 
@@ -27,6 +27,8 @@ other people can get accounts.
 | `su alice`, `su alice -c "ls"` | go on as somebody else, or run one command |
 | `exit` | log out |
 
+Everybody can log in [with SSH](ssh.md#logging-in-to-oxideos), too, with a password or a key of their own.
+
 ## Your name and your home folder
 
 The Terminal shows `name@computer:folder`. To change it: `usermod -l` and `hostname`, or the
@@ -48,6 +50,27 @@ Everybody else:
 
 The switch-off buttons on the login screen work for everybody who sits at the computer.
 
+## Programs that run as somebody else
+
+A program on the disk with the setuid or setgid bit runs as the user or group that it
+belongs to, whoever starts it, as on Linux. So Linux's own `sudo` works:
+
+```
+pkg install sudo
+su root -c "echo 'alice ALL=(ALL:ALL) ALL' > /etc/sudoers.d/alice"
+```
+
+Then Alice can write `sudo PROGRAM`, with her own password. `sudo` heeds only rules that
+belong to root, hence `su root`. It finds programs that are files, which OxideOS's own
+commands, such as `cat`, are not: `pkg install busybox` brings those.
+
+The bits are gone once a file gets another owner, or when somebody other than the computer's
+owner opens it for writing. They do nothing for scripts, and in programs that asked for it
+(`PR_SET_NO_NEW_PRIVS`), as browsers do.
+
+Files from packages belong to root. Those installed before 1 January 2027 belong to the
+computer's owner: if `sudo` complains, `pkg remove` and `pkg install` its package again.
+
 ## How it works
 
 - Hashes are SHA-512-crypt (`$6$`) in `/etc/shadow`, which only the system reads. They are
@@ -57,6 +80,9 @@ The switch-off buttons on the login screen work for everybody who sits at the co
   (`kernel/src/kernel/proc/accounts.rs`).
 - The desktop is a part of the kernel, but does its work on files as the person who is
   logged in (`act_as` in `proc/ids.rs`).
+- Which user a program runs as is decided when it starts (`Ids::running` in `proc/ids.rs`).
+- The installer leaves the name and the password's hash in `/etc/oxide-setup` on the new
+  disk, which only the system reads. The first start makes the account of it and deletes it.
 
 ## Tests
 
@@ -64,9 +90,10 @@ The switch-off buttons on the login screen work for everybody who sits at the co
 gives people and computer other names.
 `tools/test-calls.py` runs `calltest` as a user who is not the owner: every system call,
 with addresses that are not the program's. The kernel must refuse them and go on.
+`tools/test-install.py` installs with a name and a password, and logs in to the new system.
+`tools/test-ssh.py` logs in as Alice over SSH, and runs `sudo`. `disktest` tries setuid programs.
 
 ## Not there yet
 
-- SSH for others than the owner
-- setuid programs, and so Linux's own `su` and `sudo`
+- Linux's own `su`: untried, as OxideOS has one
 - encryption: whoever has the disk can read it in another computer

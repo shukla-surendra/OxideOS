@@ -75,9 +75,13 @@ unsafe fn control(option: u64, arg: u64) -> i64 {
         let task = &raw mut (*(&raw mut SCHED)).tasks[current_task()];
         match option {
             // Signal when the parent ends (not sent), dumpable, timer slack,
-            // no new privileges, may be traced by
-            1 | 4 | 29 | 38 | 0x5961_6d61 => 0,
-            3 | 39 => 1,
+            // may be traced by
+            1 | 4 | 29 | 0x5961_6d61 => 0,
+            3 => 1,
+            // No new privileges
+            38 if arg != 1 => EINVAL,
+            38 => ids::limit(),
+            39 => ids::limited(),
             2 => put(arg, 0i32).err().unwrap_or(0), // signal when the parent ends: none
             30 => 50_000,
             // The name of the thread.

@@ -7,6 +7,7 @@ use crate::kernel::arch::signal_frame::SIGTRAMP_BYTES;
 use crate::kernel::paging_allocator as pa;
 use super::binary::Binary;
 use super::elf_loader::{self, LoadError};
+use super::ids::Ids;
 use super::mmap::{Access, Backing, LIMIT, MmapTable};
 use super::scheduler::{
     HEAP_START, PAGE_SIZE, USER_CODE_ADDR, USER_STACK_SIZE,
@@ -46,21 +47,21 @@ pub struct Image {
 }
 
 /// Load `code`, an ELF file or a flat binary, into a new address space, with a
-/// stack holding `args` and `env`. Nothing is left behind when that fails.
-pub unsafe fn build(code: &Binary, args: &[&[u8]], env: &[&[u8]]) -> Result<Image, LoadError> {
+/// stack holding `args` and `env`, for a process that is `ids`. Nothing is left behind when that fails.
+pub unsafe fn build(code: &Binary, args: &[&[u8]], env: &[&[u8]], ids: &Ids) -> Result<Image, LoadError> {
     if code.len() == 0 { return Err(LoadError::Invalid("empty file")); }
     let cr3 = unsafe { pa::create_user_page_table() }.ok_or(LoadError::NoMemory)?;
-    let image = unsafe { fill(cr3, code, args, env) };
+    let image = unsafe { fill(cr3, code, args, env, ids) };
     if image.is_err() { unsafe { pa::free_user_page_table(cr3); } }
     image
 }
 
 /// `build` with the system's environment variables.
-pub unsafe fn build_native(code: &Binary, args: &[&[u8]], env: &[u8]) -> Result<Image, LoadError> {
-    unsafe { build(code, args, &super::env::list(env)) }
+pub unsafe fn build_native(code: &Binary, args: &[&[u8]], env: &[u8], ids: &Ids) -> Result<Image, LoadError> {
+    unsafe { build(code, args, &super::env::list(env), ids) }
 }
 
-unsafe fn fill(cr3: u64, code: &Binary, args: &[&[u8]], env: &[&[u8]]) -> Result<Image, LoadError> {
+unsafe fn fill(cr3: u64, code: &Binary, args: &[&[u8]], env: &[&[u8]], ids: &Ids) -> Result<Image, LoadError> {
     let mut mmap = MmapTable::new();
     // Everything is mapped writable: the kernel fills it in through the same
     // mapping, and it faults on read-only pages like a program does.
@@ -104,16 +105,19 @@ unsafe fn fill(cr3: u64, code: &Binary, args: &[&[u8]], env: &[&[u8]]) -> Result
     const AT_EUID:   u64 = 12;
     const AT_GID:    u64 = 13;
     const AT_EGID:   u64 = 14;
+    const AT_SECURE: u64 = 23;
     #[cfg(target_arch = "aarch64")]
     const AT_HWCAP:  u64 = 16;
-    let ids = super::ids::current();
     let [uid, gid] = [ids.user, ids.group].map(|i| i.map(u64::from));
     program.aux.extend([
         (AT_PAGESZ, PAGE_SIZE as u64), (AT_UID, uid[0]), (AT_EUID, uid[1]), (AT_GID, gid[0]), (AT_EGID, gid[1]),
+        (AT_SECURE, ids.raised() as u64),
     ]);
     // What the CPU can do. On x86 programs ask it themselves.
     #[cfg(target_arch = "aarch64")]
     program.aux.push((AT_HWCAP, crate::kernel::arch::fpu::abilities()));
+    #[cfg(target_arch = "aarch64")]
+    if let Some(at) = super::vdso::add(&mut mmap) { program.aux.push((33, at)); } // AT_SYSINFO_EHDR
     let mut random = [0u8; 16];
     let random = crate::kernel::random::fill(&mut random).then_some(random);
     // glibc's dynamic linker needs the stack that the ABI promises: a multiple

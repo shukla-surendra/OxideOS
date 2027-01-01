@@ -63,7 +63,8 @@ Enter to save, `Ctrl+X` to leave, `python3 hello.py` to run it. `python3` alone 
 | Python 3 | Language | `pkg install python3 py3-pip` | `python3`; virtual environments: `python3 -m venv DIR`, then `DIR/bin/pip install NAME` |
 | Lua | Language | `pkg install lua5.4` | `lua5.4` |
 | OpenSSH client | Other computers | `pkg install openssh-client-default openssh-keygen` | `ssh you@server` ([ssh.md](ssh.md)) |
-| Dropbear | Lets you in with SSH | `pkg install dropbear` | `dropbear -R -s` ([ssh.md](ssh.md)) |
+| Dropbear | Lets you in with SSH | `pkg install dropbear` | `su root -c "dropbear -R -s -w"` ([ssh.md](ssh.md)) |
+| sudo | One command as root | `pkg install sudo` | `sudo PROGRAM`, after [a rule for you](users.md#programs-that-run-as-somebody-else) |
 
 All of these work. Bash does not find OxideOS's own commands, such as `ls`
 ([why](packages.md#not-done)).
@@ -107,7 +108,7 @@ Take a password of your own for PostgreSQL.
 | strace | `strace` | The same |
 | mpv | `mpv` | Stopped after its first pictures; not tried since. Use VLC |
 
-What is next for developers is in the [plan](plan.md#5-develop-software-on-oxideos).
+What is next for developers is in the [plan](plan.md#3-develop-software-on-oxideos).
 
 ## Where it was tried
 

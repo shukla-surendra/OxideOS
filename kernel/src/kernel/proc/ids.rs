@@ -4,7 +4,8 @@
 //! superuser, 0, may do everything with the container's files. All others are held
 //! to the permissions of files; see `fs/permissions.rs`. Who there is: `accounts.rs`.
 
-use crate::kernel::fs::EINVAL;
+use super::binary::Binary;
+use crate::kernel::fs::{EINVAL, permissions::{SETGID, SETUID}};
 use crate::kernel::scheduler::{SCHED, USER};
 use crate::kernel::smp::{self, current_proc};
 use crate::kernel::sys::linux::{bytes, fillable, put};
@@ -27,16 +28,31 @@ pub struct Ids {
     /// it starts another one: whether it asked for that, and whether it is so.
     keep:      bool,
     kept:      bool,
+    /// No program that it starts may have more rights than it has (`PR_SET_NO_NEW_PRIVS`).
+    /// For good, and for its children.
+    limited:   bool,
 }
 
 impl Ids {
     pub const fn new(user: u32, group: u32) -> Self {
-        Self { user: [user; 3], group: [group; 3], more: [0; MAX_GROUPS], count: 0, keep: false, kept: false }
+        Self { user: [user; 3], group: [group; 3], more: [0; MAX_GROUPS], count: 0, keep: false, kept: false, limited: false }
     }
-    pub fn after_exec(self) -> Self {
-        let own = |i: [u32; 3]| [i[0], i[1], i[1]];
-        Self { user: own(self.user), group: own(self.group), keep: false, kept: false, ..self }
+    /// Who the process is once it runs the program `file`. One with the setuid or setgid
+    /// bit runs as the user or group that it belongs to, whoever starts it.
+    pub fn running(self, file: &Binary) -> Self {
+        let (mut user, mut group) = (self.user[1], self.group[1]);
+        if !self.limited && let Some((mode, uid, gid)) = file.owner() {
+            if mode & SETUID != 0 { user = uid; }
+            // Without the right for the group to run it, the bit means something else.
+            if mode & (SETGID | 0o010) == SETGID | 0o010 { group = gid; }
+        }
+        Self { user: [self.user[0], user, user], group: [self.group[0], group, group], keep: false, kept: false, ..self }
     }
+    /// Whether the program has other rights than the user that started it. Then it must
+    /// not listen to them in everything: libraries leave out LD_PRELOAD, say.
+    pub fn raised(&self) -> bool { self.user[0] != self.user[1] || self.group[0] != self.group[1] }
+    /// The same limits as `other`.
+    pub fn limited_as(self, other: &Self) -> Self { Self { limited: self.limited || other.limited, ..self } }
     /// Be in one more group.
     pub fn join(&mut self, group: u32) {
         if self.count < MAX_GROUPS && !self.is_in(group, false) { self.more[self.count] = group; self.count += 1; }
@@ -150,6 +166,10 @@ pub unsafe fn call(nr: u64, a: u64, b: u64, c: u64) -> Option<i64> {
 pub fn keep(on: Option<bool>) -> i64 {
     match on { Some(on) => { mine().keep = on; 0 } None => mine().keep as i64 }
 }
+
+/// `prctl(PR_SET_NO_NEW_PRIVS)`, and the question whether it is set.
+pub fn limit() -> i64 { mine().limited = true; 0 }
+pub fn limited() -> i64 { mine().limited as i64 }
 
 /// `capget`: what the superuser may do beyond others, which is everything.
 /// The computer's owner may do it all as well, but not as user 0, and is not told: bwrap

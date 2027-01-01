@@ -62,6 +62,13 @@ fn place(path: &str) -> Option<String> {
     if bad { None } else { Some(format!("/{path}")) }
 }
 
+/// Mode, user and group that an entry gets here. Packages are the system's: a number that
+/// people have is not for them, and then no program runs with the rights of its owner.
+fn rights(entry: &Entry) -> (u32, u32, u32) {
+    const PEOPLE: u32 = 1000;
+    if entry.uid < PEOPLE && entry.gid < PEOPLE { (entry.mode, entry.uid, entry.gid) } else { (entry.mode & 0o1777, 0, 0) }
+}
+
 pub struct Unpacked {
     /// Lines for the database.
     pub record: String,
@@ -92,7 +99,9 @@ fn unpack_to(from: &str, offset: u64, package: &Package, old: Option<&Package>, 
         if entry.kind == Kind::Dir {
             if !files::is_dir(&path) {
                 files::make_dirs(&path)?;
-                rt::chmod(&path, entry.mode as u16);
+                let (mode, uid, gid) = rights(&entry);
+                rt::chown(&path, uid, gid);
+                rt::chmod(&path, mode as u16);
                 added.push(path.clone());
             }
             dirs.entry(path[1..].to_string()).or_default().0 = entry.mode;
@@ -131,7 +140,8 @@ fn unpack_to(from: &str, offset: u64, package: &Package, old: Option<&Package>, 
         let files = &mut dirs.entry(dir.trim_start_matches('/').to_string()).or_insert((0o755, String::new())).1;
         files.push_str(&format!("R:{name}\n"));
         let usual = if entry.kind == Kind::Link { 0o777 } else { 0o644 };
-        if entry.mode != usual { files.push_str(&format!("a:0:0:{:o}\n", entry.mode)); }
+        let (mode, uid, gid) = rights(&entry);
+        if (mode, uid, gid) != (usual, 0, 0) { files.push_str(&format!("a:{uid}:{gid}:{mode:o}\n")); }
         files.push_str(&format!("Z:{sum}\n"));
     }
     let mut record = String::new();
@@ -168,7 +178,9 @@ fn write_entry(tar: &mut Tar, entry: &Entry, new: &str, buf: &mut [u8]) -> Resul
                 if let Some(h) = &mut hash { h.update(&buf[..n]); }
                 file.write(&buf[..n])?;
             }
-            file.finish(entry.mode, entry.time)?;
+            let (mode, uid, gid) = rights(entry);
+            rt::fchown(file.fd, uid, gid); // first: it takes away setuid
+            file.finish(mode, entry.time)?;
             Ok(checksum(&match hash { Some(h) => h.finalize().into(), None => entry.sha1.unwrap() }))
         }
     }

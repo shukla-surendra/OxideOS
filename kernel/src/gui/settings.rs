@@ -90,6 +90,35 @@ const ZONES: [(i32, &str); 28] = [
     (540, "Tokyo, Seoul"), (570, "Adelaide, Darwin"), (600, "Sydney, Brisbane"), (720, "Auckland, Fiji"),
 ];
 
+/// More places that somebody may type, by their zones.
+const CITIES: [(i32, &str); 12] = [
+    (-480, "San Francisco, San Diego, Seattle, Las Vegas"), (-360, "Dallas, Houston, Austin"),
+    (-300, "Washington, Boston, Miami, Atlanta, Montreal, Bogota"), (-180, "Rio de Janeiro, Brasilia, Montevideo"),
+    (0, "Dublin, Reykjavik, Greenwich, UTC"), (60, "Madrid, Rome, Amsterdam, Brussels, Vienna, Zurich, Stockholm, Oslo, Copenhagen, Warsaw, Prague, Budapest"),
+    (120, "Helsinki, Kyiv, Kiev, Bucharest, Jerusalem, Cape Town"), (180, "Riyadh, Baghdad, Kuwait, Doha"),
+    (300, "Lahore, Islamabad"), (330, "Kolkata, Chennai, Bengaluru, Bangalore, Hyderabad, Pune, Ahmedabad, Lucknow, Jaipur"),
+    (420, "Ho Chi Minh City"), (480, "Shanghai, Hong Kong, Taipei, Manila, Kuala Lumpur"),
+];
+
+/// The zone that somebody means: with a place, or a time such as `+5:30`.
+pub fn zone_named(text: &str) -> Option<i32> {
+    let text = text.trim().to_ascii_lowercase();
+    let time = text.strip_prefix("utc").or(text.strip_prefix("gmt")).unwrap_or(&text).trim();
+    if let Some(rest) = time.strip_prefix(['+', '-']) {
+        let (h, m) = rest.split_once(':').unwrap_or((rest, "0"));
+        let (h, m) = (h.parse::<u32>().ok().filter(|&h| h <= 14)?, m.parse::<u32>().ok().filter(|&m| m < 60)?);
+        let minutes = (h * 60 + m) as i32;
+        let (least, most) = prefs::range(Key::Zone);
+        return Some(if time.starts_with('-') { -minutes } else { minutes }).filter(|z| (least..=most).contains(z));
+    }
+    if text.len() < 3 { return None; }
+    let place = |exact: bool| ZONES.iter().chain(&CITIES).find(|z| z.1.split(", ").any(|p| {
+        let p = p.to_ascii_lowercase();
+        if exact { p == text } else { p.starts_with(&text) }
+    })).map(|z| z.0);
+    place(true).or_else(|| place(false))
+}
+
 fn zone_text(minutes: i32) -> String {
     let m = minutes.unsigned_abs();
     format!("UTC{}{:02}:{:02}", if minutes < 0 { '-' } else { '+' }, m / 60, m % 60)

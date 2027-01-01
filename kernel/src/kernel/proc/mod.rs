@@ -7,6 +7,9 @@ pub mod image;
 pub mod user_mode;
 pub mod signals;
 pub mod timers;
+pub mod zone;
+#[cfg(target_arch = "aarch64")]
+pub mod vdso;
 pub mod mmap;
 pub mod vm;
 #[cfg_attr(target_arch = "aarch64", path = "programs_arm.rs")]

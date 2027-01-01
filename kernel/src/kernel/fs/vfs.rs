@@ -141,6 +141,8 @@ pub unsafe fn vfs_open(path: &str, flags: u32) -> i64 {
     let new = flags & O_CREAT != 0 && unsafe { vfs_stat_linux(path, &mut LinuxStat::zeroed()) } != 0;
     let allowed = if new { permissions::may_make(path) } else { permissions::may(path, wanted(flags)) };
     if let Err(e) = allowed { return e; }
+    // Who may write to a program must not get its owner's rights that way.
+    if !new && wanted(flags) & permissions::W != 0 && !crate::kernel::proc::ids::is_owner() { permissions::changed(path); }
     let fd = unsafe { open(path, flags) };
     if new && fd >= 0 { permissions::take(path); }
     fd

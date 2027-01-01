@@ -18,7 +18,7 @@ use super::{pcm, pty};
 use crate::kernel::fs::ramfs::{FdBackend, FdEntry};
 use crate::kernel::fs::watch::Watcher;
 use crate::kernel::paging_allocator as pa;
-use crate::kernel::scheduler::wake_event_waiters;
+use crate::kernel::scheduler::{wake_event_waiters, wake_waiting_for, Interest};
 use crate::kernel::timer::get_ticks;
 
 // ── Error numbers (Linux's) ─────────────────────────────────────────────────
@@ -147,7 +147,7 @@ pub fn release(id: Id) {
 /// Something happened to the object: whoever waits for it should look.
 fn changed(id: Id) {
     if let Some(o) = get(id) { o.version = o.version.wrapping_add(1); }
-    wake_event_waiters();
+    wake_waiting_for(Interest::object(id));
 }
 
 pub fn is_nonblock(id: Id) -> bool { get(id).is_some_and(|o| o.nonblock) }
@@ -437,6 +437,7 @@ pub fn connect(id: Id, key: &[u8]) -> i64 {
     socket.join(end, other.peer_by);
     pending.push_back(end);
     changed(target);
+    changed(id);
     0
 }
 
@@ -606,7 +607,10 @@ pub fn receive(id: Id, out: &mut [&mut [u8]], peek: bool) -> Result<Message, i64
                     if s.peer == Some(id) && i as Id != id { *version = version.wrapping_add(1); }
                 }
             },
-            _ => if let Some(peer) = socket.peer.and_then(get) { peer.version = peer.version.wrapping_add(1); }
+            _ => {
+                if let Some(peer) = socket.peer { changed(peer); }
+                return Ok(message);
+            }
         }
         wake_event_waiters();
     }
@@ -1022,7 +1026,22 @@ pub struct Readiness {
     pub look_at: u64,
 }
 
+/// What was asked for its readiness since `watch_from_here`.
+static mut WATCHED: Interest = Interest::NONE;
+/// A call begins to look at the things that it may have to wait for.
+pub fn watch_from_here() { unsafe { WATCHED = Interest::NONE; } }
+/// These were all.
+pub fn watched() -> Interest { unsafe { WATCHED } }
+
 pub fn readiness(source: Source) -> Readiness {
+    let watched = match source {
+        Source::Object(id) => Interest::object(id),
+        Source::Pipe(end) => super::pipe::interest(end),
+        Source::Internet(_) => Interest::INTERNET,
+        // These are looked at again at the next tick, or never change.
+        Source::Terminal | Source::File => Interest::NONE,
+    };
+    unsafe { (*(&raw mut WATCHED)).add(watched); }
     let next_tick = || unsafe { get_ticks() } + 1;
     let id = match source {
         Source::Object(id) => id,
@@ -1057,6 +1076,8 @@ pub fn readiness(source: Source) -> Readiness {
         }
         Kind::Memory(_) => IN | OUT,
         Kind::Pty(n, master) => {
+            // A terminal's two ends are two objects, and it knows neither.
+            unsafe { (*(&raw mut WATCHED)).add(Interest::ALL); }
             let (bits, changes) = pty::readiness(*n, *master);
             version = version.wrapping_add(changes);
             bits
@@ -1148,6 +1169,7 @@ pub fn epoll_change(id: Id, change: Change, fd: i32, on: Source, events: u32, da
 /// Collect up to `max` reports, as events and the watch's `data`, and return
 /// the tick at which to look again if there are none.
 pub fn epoll_collect(id: Id, max: usize, out: &mut Vec<(u32, u64)>) -> u64 {
+    unsafe { (*(&raw mut WATCHED)).add(Interest::object(id)); } // for changes to the set
     let Some(Object { kind: Kind::Epoll { watches, next }, .. }) = get(id) else { return u64::MAX };
     let count = watches.len();
     let first = *next;
