@@ -57,6 +57,7 @@ pub fn populate() {
     let _ = fs.create_dir("/proc/sys/kernel");
     let _ = fs.write_file("/proc/sys/kernel/overflowuid", b"65534\n");
     let _ = fs.write_file("/proc/sys/kernel/overflowgid", b"65534\n");
+    let _ = fs.write_file("/proc/sys/kernel/randomize_va_space", b"2\n");
 }
 
 fn cpuinfo() -> String {
@@ -248,6 +249,7 @@ fn open_file(t: &Task, fd: usize) -> Option<String> {
 /// The letter for what a process does, by all its threads.
 fn state(slot: usize) -> (char, &'static str) {
     if ended(task(slot)) { return ('Z', "zombie"); }
+    if scheduler::is_stopped(slot) { return ('T', "stopped"); }
     let runs = scheduler::slots().any(|i| (i == slot || task(i).leader == slot) && matches!(task(i).state, TaskState::Ready | TaskState::Running));
     if runs { ('R', "running") } else { ('S', "sleeping") }
 }
@@ -305,18 +307,14 @@ fn maps(slot: usize) -> String {
     let mut s = String::new();
     // A program that isn't position-independent, and its heap, are not in the table.
     for (start, end, [write, execute]) in unsafe { crate::kernel::paging_allocator::ranges(t.cr3, 0, crate::kernel::proc::mmap::BASE) } {
-        let name = match start {
-            scheduler::USER_SIGTRAMP => "[sigpage]".into(),
-            _ if execute => seen(t.exe()),
-            _ => String::new(),
-        };
+        let name = if execute { seen(t.exe()) } else { String::new() };
         let _ = writeln!(s, "{start:08x}-{end:08x} r{}{}p 00000000 00:00 0 {name}", if write { 'w' } else { '-' }, if execute { 'x' } else { '-' });
     }
     for r in t.mmap.regions() {
         let (page, shared) = match r.backing { Backing::Anonymous => (0, false), Backing::File { page, shared, .. } | Backing::Memory { page, shared, .. } => (page, shared) };
         let yes = |on: bool, c: char| if on { c } else { '-' };
         let _ = writeln!(s, "{:08x}-{:08x} {}{}{}{} {:08x} 00:00 0 {}", r.start, r.end, yes(r.access.any, 'r'), yes(r.access.write, 'w'), yes(r.access.execute, 'x'),
-            if shared { 's' } else { 'p' }, page * 4096, if r.end == crate::kernel::proc::mmap::LIMIT { "[stack]" } else { "" });
+            if shared { 's' } else { 'p' }, page * 4096, if r.end == t.mmap.stack_end { "[stack]" } else if r.start == t.mmap.sigpage { "[sigpage]" } else { "" });
     }
     s
 }

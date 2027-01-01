@@ -315,6 +315,7 @@ unsafe fn handle_mouse_interrupt() {
 /// the byte between the status check and the data read, which would feed a
 /// stale byte into the packet decoder and desynchronise it.
 pub unsafe fn poll_mouse_data() -> bool {
+    if crate::kernel::keyboard::is_absent() { return false; }
     let mut processed = false;
 
     loop {
@@ -416,6 +417,9 @@ pub unsafe fn init_mouse_system(screen_width: u64, screen_height: u64) {
 
     *controller_ptr = Some(PS2Mouse::new());
     *cursor_ptr = Some(MouseCursor::new());
+
+    // Without that controller, the mouse is on USB.
+    if crate::kernel::keyboard::is_absent() { return; }
 
     // Initialize the PS/2 mouse hardware
     if let Some(ref mut mouse) = (*controller_ptr).as_mut() {

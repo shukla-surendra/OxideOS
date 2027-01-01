@@ -337,6 +337,7 @@ test-x86:
 	python3 tools/smoke-headless.py oxide_os-x86_64-headless.iso --log smoke-persist.log --root-disk smoke-root.img
 	$(dir $(MKE2FS))e2fsck -p smoke-root.img || [ $$? -le 1 ]
 	$(dir $(MKE2FS))e2fsck -fn smoke-root.img
+	python3 tools/test-hardware.py oxide_os-x86_64-headless.iso --e2fsprogs "$(dir $(MKE2FS))" --log smoke-hardware.log
 	python3 tools/test-journal.py oxide_os-x86_64-headless.iso
 	python3 tools/test-accounts.py oxide_os-x86_64-headless.iso --log smoke-accounts.log
 	python3 tools/test-calls.py oxide_os-x86_64-headless.iso

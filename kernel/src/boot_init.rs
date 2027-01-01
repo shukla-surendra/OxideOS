@@ -77,9 +77,9 @@ pub unsafe fn init_memory_and_fs(
     crate::kernel::arch::x86_64::apic::ensure_timer();
 
     ata::init_all();
-    // Not on NVMe: a volume that is attached to a server is not ours to format.
+    // Only the disks of virtual machines: others are not ours to format.
     for disk in [0, 3] {
-        if ata::is_present_at(disk) && !ata::is_nvme(disk) { unsafe { disk_store::mount(disk); } }
+        if ata::is_ide(disk) { unsafe { disk_store::mount(disk); } }
     }
 
     mbr::init();
@@ -91,6 +91,7 @@ pub unsafe fn init_memory_and_fs(
 
     net::init();
     crate::kernel::drivers::sound::init();
+    crate::kernel::drivers::xhci::init();
 }
 
 // ── Allocator smoke-test ──────────────────────────────────────────────────────

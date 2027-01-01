@@ -1,12 +1,12 @@
 //! OxideOS Shell — minimal userspace shell using fork/exec/waitpid.
 //!
 //! Features:
-//!   - Built-in commands: echo, cd, pwd, clear, help, export, jobs, fg, exit
+//!   - Built-in commands: echo, cd, pwd, clear, help, export, jobs, fg, bg, exit
 //!   - External commands: any name in the built-in program registry
 //!   - Output redirects: cmd > file, cmd >> file
 //!   - Pipelines: cmd1 | cmd2 | ... | cmdN (up to 8 stages)
 //!   - Environment variables: $VAR expansion, export VAR=val
-//!   - Job control: cmd &, jobs, fg N
+//!   - Job control: cmd &, Ctrl+Z, jobs, fg N, bg N
 //!   - sh -c COMMAND, sh FILE, and commands from a pipe: no prompt, and the exit
 //!     status is that of the last command
 //!   - Lines that begin with # are comments
@@ -20,7 +20,7 @@ mod parse;
 use alloc::string::String;
 use alloc::vec::Vec;
 use oxide_rt::{
-    arg, argc, exit, fork, waitpid, exec_argv, sleep_ms, getpid, getpgrp, setpgid, sigaction, sig, SIG_DFL, SIG_IGN,
+    arg, argc, exit, fork, exec_argv, sleep_ms, getpid, getpgrp, setpgid, sigaction, sig, SIG_DFL, SIG_IGN,
     print_str, print_bytes, open, read, write, close, dup2, pipe,
     setenv, getenv_bytes, chdir, getcwd, ioctl, Termios,
 };
@@ -128,57 +128,84 @@ fn plain_line(buf: &mut [u8]) -> Option<usize> {
     }
 }
 
-// ── Job table ─────────────────────────────────────────────────────────────────
+// ── Jobs ──────────────────────────────────────────────────────────────────────
 
-const MAX_JOBS: usize = 8;
+/// Programs that run in the background or are stopped. From a terminal, they are a process
+/// group with the number of the first one.
+struct Job { group: u32, pids: Vec<u32>, name: String, stopped: bool, status: i64 }
 
-struct JobTable {
-    pids:  [u32; MAX_JOBS],
-    names: [[u8; 32]; MAX_JOBS],
-    nlens: [u8; MAX_JOBS],
-    count: usize,
+/// What `wait4` said: nothing new, stopped, goes on, or ended with a status.
+enum News { None, Stopped, GoesOn, Ended(i64) }
+
+const WNOHANG: u64 = 1;
+const WUNTRACED: u64 = 2;
+const WCONTINUED: u64 = 8;
+
+fn wait_for(pid: u32, options: u64) -> News {
+    let mut word = 0u32;
+    loop {
+        match unsafe { oxide_rt::linux_call(61, [pid as u64, &raw mut word as u64, options, 0, 0, 0]) } {
+            0 => return News::None,
+            -4 => continue, // EINTR
+            ..0 => return News::Ended(1),
+            _ => {}
+        }
+        return match word {
+            0xFFFF => News::GoesOn,
+            w if w & 0xFF == 0x7F => News::Stopped,
+            w if w & 0x7F != 0 => News::Ended(128 + (w & 0x7F) as i64),
+            w => News::Ended((w >> 8 & 0xFF) as i64),
+        };
+    }
 }
 
-impl JobTable {
-    const fn new() -> Self {
-        Self {
-            pids:  [0; MAX_JOBS],
-            names: [[0u8; 32]; MAX_JOBS],
-            nlens: [0; MAX_JOBS],
-            count: 0,
-        }
-    }
+impl Job {
+    fn new(pids: Vec<u32>, name: String) -> Self { Self { group: pids[0], pids, name, stopped: false, status: 0 } }
 
-    fn add(&mut self, pid: u32, name: &[u8]) -> usize {
-        if self.count >= MAX_JOBS { return 0; }
-        let idx = self.count;
-        self.pids[idx] = pid;
-        let n = name.len().min(31);
-        self.names[idx][..n].copy_from_slice(&name[..n]);
-        self.nlens[idx] = n as u8;
-        self.count += 1;
-        idx + 1 // 1-based job number
-    }
-
-    fn remove_pid(&mut self, pid: u32) {
-        for i in 0..self.count {
-            if self.pids[i] == pid {
-                // Shift remaining jobs down.
-                for j in i..self.count - 1 {
-                    self.pids[j]  = self.pids[j + 1];
-                    self.names[j] = self.names[j + 1];
-                    self.nlens[j] = self.nlens[j + 1];
-                }
-                self.count -= 1;
-                return;
+    /// Note what is new. Returns whether all its programs ended. With `wait`, only then or
+    /// when it is stopped.
+    fn look(&mut self, wait: bool) -> bool {
+        let options = if wait { WUNTRACED } else { WNOHANG | WUNTRACED | WCONTINUED };
+        while let Some(&pid) = self.pids.first() {
+            match wait_for(pid, options) {
+                News::None => return false,
+                News::GoesOn => self.stopped = false,
+                News::Stopped => { self.stopped = true; return false; }
+                // The last one's status counts.
+                News::Ended(status) => { self.pids.remove(0); self.status = status; }
             }
         }
+        true
     }
 
-    fn get_by_num(&self, n: usize) -> Option<u32> {
-        if n == 0 || n > self.count { return None; }
-        Some(self.pids[n - 1])
+    fn go_on(&mut self) {
+        self.stopped = false;
+        unsafe { oxide_rt::linux_call(62, [-(self.group as i64) as u64, sig::SIGCONT as u64, 0, 0, 0, 0]); }
     }
+
+    fn show(&self, number: usize, state: &str) { print_str(&alloc::format!("[{number}] {}  {state}  {}\n", self.group, self.name)); }
+}
+
+/// Wait for a job in front, and keep it if it was stopped.
+fn run_in_front(mut job: Job, jobs: &mut Vec<Job>, interactive: bool) {
+    let ended = job.look(true);
+    if interactive { set_foreground(getpgrp()); }
+    if ended { return set_status(job.status); }
+    set_status(128 + 20); // SIGTSTP
+    print_str("\n");
+    job.show(jobs.len() + 1, "Stopped");
+    jobs.push(job);
+}
+
+/// Say which jobs ended since the last time.
+fn tell_ended(jobs: &mut Vec<Job>) {
+    let mut number = 0;
+    jobs.retain_mut(|job| {
+        number += 1;
+        let ended = job.look(false);
+        if ended { job.show(number, "Done"); }
+        !ended
+    });
 }
 
 // ── Variables ─────────────────────────────────────────────────────────────────
@@ -209,21 +236,23 @@ fn exec_words(words: &[String]) -> ! {
 // Runs commands as a pipeline.
 // If `final_out_fd >= 0` it replaces stdout of the last stage.
 //
-// With `jobs`, the shell is used from a terminal: every pipeline is a process
-// group of its own, and Ctrl+C is for the one that the shell waits for.
+// If the shell is used from a terminal, every pipeline is a process group of its own, and
+// Ctrl+C and Ctrl+Z are for the one that the shell waits for.
+
+const TERMINAL_SIGNALS: [u32; 5] = [sig::SIGINT, sig::SIGQUIT, 20, 21, 22]; // and TSTP, TTIN, TTOU
 
 /// After `fork`, in the child: be in the job's group, whose number is that of
-/// the first process (0: this is the first), and stop for Ctrl+C.
-fn join_job(jobs: bool, group: u32, foreground: bool) {
-    if !jobs { return; }
+/// the first process (0: this is the first), and heed the keys again.
+fn join_job(interactive: bool, group: u32, foreground: bool) {
+    if !interactive { return; }
     setpgid(0, group);
     if foreground { set_foreground(if group == 0 { getpid() } else { group }); }
-    for signum in [sig::SIGINT, sig::SIGQUIT] { sigaction(signum, SIG_DFL); }
+    for signum in TERMINAL_SIGNALS { sigaction(signum, SIG_DFL); }
 }
 
-fn run_pipeline(commands: &[Vec<String>], final_out_fd: i32, jobs: bool) -> i64 {
+fn run_pipeline(commands: &[Vec<String>], final_out_fd: i32, jobs: &mut Vec<Job>, interactive: bool, background: bool) {
     let n = commands.len().min(8);
-    if n == 0 { return 0; }
+    if n == 0 { return set_status(0); }
 
     // Allocate n-1 pipes.
     let mut pipe_rd = [-1i32; 7];
@@ -236,12 +265,12 @@ fn run_pipeline(commands: &[Vec<String>], final_out_fd: i32, jobs: bool) -> i64 
         pipe_wr[i] = w;
     }
 
-    let mut child_pids = [0u32; 8];
+    let mut children: Vec<u32> = Vec::new();
 
     for i in 0..n {
         let pid = fork();
         if pid == 0 {
-            join_job(jobs, child_pids[0], true);
+            join_job(interactive, children.first().copied().unwrap_or(0), !background);
             // ── Child: wire stdin/stdout ──────────────────────────────────────
             if i > 0        { dup2(pipe_rd[i - 1], 0); }
             if i < n - 1    { dup2(pipe_wr[i],     1); }
@@ -256,9 +285,9 @@ fn run_pipeline(commands: &[Vec<String>], final_out_fd: i32, jobs: bool) -> i64 
 
             exec_words(&commands[i]);
         } else if pid > 0 {
-            child_pids[i] = pid as u32;
+            children.push(pid as u32);
             // Both do it, as either may run first.
-            if jobs { setpgid(pid as u32, child_pids[0]); }
+            if interactive { setpgid(pid as u32, children[0]); }
         } else {
             print_str("sh: fork failed\n");
         }
@@ -271,13 +300,16 @@ fn run_pipeline(commands: &[Vec<String>], final_out_fd: i32, jobs: bool) -> i64 
     }
     if final_out_fd >= 0 { close(final_out_fd); }
 
-    // Wait for all children. The last one's status counts.
-    let mut status = 1;
-    for i in 0..n {
-        status = if child_pids[i] > 0 { waitpid(child_pids[i]) } else { 1 };
-    }
-    if jobs { set_foreground(getpgrp()); }
-    status
+    if children.is_empty() { return set_status(1); }
+    let name = commands.iter().map(|words| words.join(" ")).collect::<Vec<_>>().join(" | ");
+    start_job(Job::new(children, name), jobs, interactive, background);
+}
+
+fn start_job(job: Job, jobs: &mut Vec<Job>, interactive: bool, background: bool) {
+    if !background { return run_in_front(job, jobs, interactive); }
+    print_str(&alloc::format!("[{}] {}\n", jobs.len() + 1, job.group));
+    jobs.push(job);
+    set_status(0);
 }
 
 // ── Built-in: help ────────────────────────────────────────────────────────────
@@ -289,8 +321,9 @@ fn print_help() {
     print_str("  pwd                  print working directory\n");
     print_str("  export VAR=val       set environment variable\n");
     print_str("  clear                scroll screen\n");
-    print_str("  jobs                 list background jobs\n");
+    print_str("  jobs                 list background and stopped jobs\n");
     print_str("  fg [N]               bring job N to foreground\n");
+    print_str("  bg [N]               let stopped job N go on in the background\n");
     print_str("  help                 this message\n");
     print_str("  poweroff, reboot     switch off or start again, after programs have ended\n");
     print_str("  exit [N]             quit the shell, with exit status N\n");
@@ -345,7 +378,7 @@ fn working_directory() -> String {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn oxide_main() {
-    let mut jobs = JobTable::new();
+    let mut jobs: Vec<Job> = Vec::new();
 
     // sh -c COMMAND, maybe among other options, as in `sh -lc COMMAND`.
     let options = (1..argc()).filter_map(arg).take_while(|a| a.starts_with('-')).count();
@@ -370,14 +403,15 @@ pub extern "C" fn oxide_main() {
 
     let interactive = terminal().is_some();
     if interactive {
-        // Ctrl+C is for the programs. They get the usual again in `join_job`.
-        for signum in [sig::SIGINT, sig::SIGQUIT] { sigaction(signum, SIG_IGN); }
+        // Ctrl+C and Ctrl+Z are for the programs. They get the usual again in `join_job`.
+        for signum in TERMINAL_SIGNALS { sigaction(signum, SIG_IGN); }
         print_str("\nOxideOS Shell v0.3\n");
         print_str("Type 'help' for available commands.\n\n");
     }
 
     let mut line_buf = [0u8; 1024];
     loop {
+        if interactive { tell_ended(&mut jobs); }
         // A program may have changed the settings for good.
         let line = match terminal() {
             Some(settings) if interactive => edit_line(&mut line_buf, settings),
@@ -403,7 +437,7 @@ fn read_file(path: &str) -> Option<String> {
 }
 
 /// Run one line of commands and note its exit status.
-fn run_line(text: &str, jobs: &mut JobTable, interactive: bool) {
+fn run_line(text: &str, jobs: &mut Vec<Job>, interactive: bool) {
     if text.trim_start().starts_with('#') { return; }
     let line = match parse::parse(text, &variable) {
         Ok(line) => line,
@@ -427,7 +461,7 @@ fn run_line(text: &str, jobs: &mut JobTable, interactive: bool) {
 
     // ── Pipeline: 2 or more stages → run_pipeline ─────────────────────────
     if line.commands.len() > 1 {
-        set_status(run_pipeline(&line.commands, redir_fd, interactive));
+        run_pipeline(&line.commands, redir_fd, jobs, interactive, background);
         return;
     }
 
@@ -504,50 +538,28 @@ fn run_line(text: &str, jobs: &mut JobTable, interactive: bool) {
             }
         }
 
-        // jobs — list background jobs
         "jobs" => {
-            if jobs.count == 0 {
-                print_str("(no background jobs)\n");
-            } else {
-                for i in 0..jobs.count {
-                    let mut nbuf = [0u8; 12];
-                    let jn = fmt_u32((i + 1) as u32, &mut nbuf);
-                    let mut pbuf = [0u8; 12];
-                    let pn = fmt_u32(jobs.pids[i], &mut pbuf);
-                    print_str("[");
-                    print_bytes(jn);
-                    print_str("] ");
-                    print_bytes(pn);
-                    print_str("  ");
-                    print_bytes(&jobs.names[i][..jobs.nlens[i] as usize]);
-                    print_str("\n");
-                }
-            }
+            tell_ended(jobs);
+            for (i, job) in jobs.iter().enumerate() { job.show(i + 1, if job.stopped { "Stopped" } else { "Running" }); }
         }
 
-        // fg [N] — wait for background job N (default: last job)
-        "fg" => {
-            let jnum = if args.is_empty() {
-                jobs.count
+        // fg [N], bg [N] — let a job go on, in front or in the background; the last one if no number
+        "fg" | "bg" => {
+            let n = if args.is_empty() { jobs.len() } else { parse_u32(args.trim_start_matches('%').as_bytes()).unwrap_or(0) as usize };
+            if n == 0 || n > jobs.len() {
+                write(2, alloc::format!("{cmd}: no such job\n").as_bytes());
+                set_status(1);
+            } else if cmd == "bg" {
+                jobs[n - 1].go_on();
+                jobs[n - 1].show(n, "Running");
+                set_status(0);
             } else {
-                parse_u32(args.as_bytes()).unwrap_or(0) as usize
-            };
-            match jobs.get_by_num(jnum) {
-                Some(pid) => {
-                    let mut nbuf = [0u8; 12];
-                    let pn = fmt_u32(pid, &mut nbuf);
-                    print_str("fg: pid ");
-                    print_bytes(pn);
-                    print_str("\n");
-                    if interactive { set_foreground(pid); }
-                    set_status(waitpid(pid));
-                    if interactive { set_foreground(getpgrp()); }
-                    jobs.remove_pid(pid);
-                }
-                None => {
-                    print_str("fg: no such job\n");
-                    set_status(1);
-                }
+                let mut job = jobs.remove(n - 1);
+                print_str(&job.name);
+                print_str("\n");
+                if interactive { set_foreground(job.group); }
+                job.go_on();
+                run_in_front(job, jobs, interactive);
             }
         }
 
@@ -562,8 +574,8 @@ fn run_line(text: &str, jobs: &mut JobTable, interactive: bool) {
             }
         }
 
-        // External program: fork → exec → waitpid (or background).
-        prog => {
+        // External program: fork → exec → wait (or background).
+        _ => {
             let pid = fork();
             if pid == 0 {
                 join_job(interactive, 0, !background);
@@ -572,19 +584,7 @@ fn run_line(text: &str, jobs: &mut JobTable, interactive: bool) {
             } else if pid > 0 {
                 if redir_fd >= 0 { close(redir_fd); }
                 if interactive { setpgid(pid as u32, 0); }
-                if background {
-                    let jn = jobs.add(pid as u32, prog.as_bytes());
-                    let mut nbuf1 = [0u8; 12];
-                    let mut nbuf2 = [0u8; 12];
-                    print_str("[");
-                    print_bytes(fmt_u32(jn as u32, &mut nbuf1));
-                    print_str("] ");
-                    print_bytes(fmt_u32(pid as u32, &mut nbuf2));
-                    print_str("\n");
-                } else {
-                    set_status(waitpid(pid as u32));
-                    if interactive { set_foreground(getpgrp()); }
-                }
+                start_job(Job::new(alloc::vec![pid as u32], words.join(" ")), jobs, interactive, background);
             } else {
                 if redir_fd >= 0 { close(redir_fd); }
                 print_str("sh: fork failed\n");
@@ -596,7 +596,7 @@ fn run_line(text: &str, jobs: &mut JobTable, interactive: bool) {
     if redirected {
         // With no fd 1 entry to restore, closing it goes back to the console.
         if had_stdout { dup2(SAVED_STDOUT, 1); close(SAVED_STDOUT); } else { close(1); }
-    } else if redir_fd >= 0 && matches!(cmd, "cd" | "export" | "fg") {
+    } else if redir_fd >= 0 && matches!(cmd, "cd" | "export" | "fg" | "bg") {
         // Built-ins with no output to redirect.
         close(redir_fd);
     }

@@ -22,13 +22,29 @@ Passwords, `login`, the login and lock screens, `su`, `passwd` and `adduser` are
 **Done when** a new computer asks for a name and a password at its first start, and Alice
 can log in with SSH.
 
-### 2. Stop and continue programs
+### 2. The kernel on many cores
 
-`Ctrl+Z`, `bg`, `SIGSTOP`, `SIGCONT`, and `SIGPIPE`. `jobs`, `fg` and `&` work.
+- On GitHub's small machines, with more virtual cores than real ones, a system sometimes
+  stops right after the start. The tests now say where each core stood.
+- the load test for 24 hours on four cores
+- tries on EC2, in VMware (whose machines are set to one core until then), and on a computer without the old timer chip (PIT)
+- locks for each part of the kernel in place of the one for all of it, first so that
+  drawing the desktop does not hold up programs
 
-**Done when** `Ctrl+Z` stops `htop`, `ps` shows it as `T`, and `fg` brings it back.
+Programs run on all cores already ([scheduler.md](scheduler.md#several-cores)).
 
-### 3. Develop software on OxideOS
+**Done when** all tests pass on GitHub ten times in a row.
+
+### 3. A picture viewer
+
+A double click on a PNG, JPEG, GIF, BMP or WebP file in Files opens it: zoom, move, turn, the next
+picture of the folder. Until then Firefox shows pictures.
+
+**Done when** somebody looks through a folder of photos without installing anything.
+
+### 4. Develop software on OxideOS
+
+On hold while the kernel comes first.
 
 Write, build, run, debug and publish a program without another computer. The tools come
 from Alpine's packages; OxideOS has to give them what they need. One step at a time:
@@ -58,29 +74,22 @@ Its server part, used from a browser on another computer, may be the shorter way
 debugs it and pushes the change, for one project each in C, Python, Node.js and Rust; and
 OxideOS builds one of its own programs on itself.
 
-### 4. More real computers (x86-64)
+### 5. More real computers (x86-64)
 
-- SATA disks (AHCI) and USB keyboards and mice (xHCI). Both drivers exist for ARM64
-  only; they have to move to the shared part. x86-64 has IDE, NVMe and PS/2.
+- SATA disks, USB keyboards and mice work in QEMU; they have to be tried on real computers
+- USB hubs, and keyboards and mice behind them
+- USB drives: after the start, OxideOS can't read the one it came from
+- touchpads that are neither PS/2 nor USB (I2C), as in most newer laptops
 - virtio disk and network cards for x86-64 clouds and virtual machines other than Amazon's
 - the first start asks for time zone, account and network
 
 **Done when** a laptop made after 2015 starts from a USB drive, and keyboard, touchpad or
 mouse, and disk work.
 
-### 5. Harder to attack
+### 6. Harder to attack
 
-- programs, libraries and stacks at another address each time (ASLR)
+- OxideOS's own programs at another address each time; those from packages are already
 - containers as a boundary: today they separate, but are not a protection against an attacker
-
-### Several cores, what is left
-
-Programs run on all cores ([scheduler.md](scheduler.md#several-cores)). Still to do:
-
-- the load test for 24 hours on four cores
-- tries on EC2, in VMware (whose machines are set to one core until then), and on a computer without the old timer chip (PIT)
-- locks for each part of the kernel in place of the one for all of it, first so that
-  drawing the desktop does not hold up programs
 
 ### Smaller things
 
@@ -88,7 +97,9 @@ Programs run on all cores ([scheduler.md](scheduler.md#several-cores)). Still to
 - `/proc`: names of mapped files in `maps`, `environ`, and descriptors 0 to 2 of programs in the console
 - System V shared memory
 - letters other than Latin in the desktop's font (Linux programs bring their own)
-- a picture viewer (Firefox shows them until then), and dragging files between windows
+- dragging files between windows
+- the desktop's Terminal: after `bg`, `fg` can't bring a program back to the front
+- stopping a program in the background that writes to the terminal (`SIGTTOU`, `stty tostop`)
 - `ls -l` of OxideOS's own `ls` does not show where links lead
 
 ## Done
@@ -97,11 +108,14 @@ Programs run on all cores ([scheduler.md](scheduler.md#several-cores)). Still to
 |---|---|
 | Log in as yourself | Passwords (SHA-512, `/etc/shadow`), `login`, a login and a lock screen, Settings > Accounts; Alice can't read what is Bob's ([users.md](users.md)) |
 | All processor cores | Programs and threads run on up to 16 cores, on both; `coretest` ([scheduler.md](scheduler.md#several-cores)) |
+| Stop and continue programs | `Ctrl+Z`, `fg`, `bg`, `jobs`, `SIGSTOP`, `SIGCONT`, `SIGPIPE`, in the console, the Terminal and over SSH ([scheduler.md](scheduler.md#signals)) |
+| Random addresses | Stack, heap, libraries and programs from packages are elsewhere at each start ([memory.md](memory.md)) |
+| SATA disks, USB keyboards and mice | On both; disks with another system on them are left alone ([installation.md](installation.md)) |
 | System calls refuse bad addresses | `calltest` makes every call with addresses that are not the program's; the kernel goes on ([users.md](users.md)) |
 | Files survive a restart | `/` is ext2 with a journal, a cache, symbolic and hard links; tested with thousands of simulated power cuts ([filesystem.md](filesystem.md)) |
 | Honest `ps`, `top` and `htop` | `/proc/PID` with state, arguments, memory, processor time, threads and open files, `/proc/stat`, `/proc/loadavg`. A container sees its own programs only |
 | File permissions | Owner, group and mode count as on Linux ([filesystem.md](filesystem.md#who-may-do-what)) |
-| Fast disks | NVMe on both, DMA for IDE, SATA and virtio on ARM64 |
+| Fast disks | NVMe on both, DMA for IDE, SATA on both, virtio on ARM64 |
 | Memory | Loading on demand, mapped files, a page cache, limits for containers, no execution of data, read-only memory stays read-only ([memory.md](memory.md)) |
 | Desktop | One clipboard for all, smooth fonts, resizing, Settings, Files, Notepad, Calculator, System Monitor |
 | Linux programs | Shared libraries, threads, signals, timers, `epoll`, Unix sockets, terminals |

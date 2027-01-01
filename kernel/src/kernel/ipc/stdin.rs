@@ -84,6 +84,7 @@ pub fn read(buf: &mut [u8]) -> Option<usize> {
 /// A byte from the keyboard.
 pub fn typed(ch: u8) {
     if !OPEN.load(core::sync::atomic::Ordering::Relaxed) { return; }
+    if crate::kernel::tty::suspends(ch) { return; }
     show(ch);
     push(ch);
 }

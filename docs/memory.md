@@ -70,7 +70,7 @@ System calls run with interrupts off and can't be interrupted by reading a disk
 halfway, so buffers given to them are brought in when they are checked
 (`validate_user_range`, `user_can_access`).
 
-The stack is a region of 8 MB below `0x7F00_0000_0000`, filled in the same way.
+The stack is a region of 8 MB somewhere in the 16 GB below `0x7F00_0000_0000`, filled in the same way.
 
 What a program may do with a page is enforced: nothing (`PROT_NONE`), not write, not
 execute. Each page remembers in its entry (`LOCKED`) that the program is not to write to
@@ -105,6 +105,14 @@ SIGSEGV.
 The linker recognises a library it already has by `st_dev` and `st_ino`, so
 `fstat` must give every file its own pair. `$ORIGIN` in a library path comes
 from `readlink("/proc/self/exe")`.
+
+### Random addresses
+
+Whoever finds a mistake in a program must not also know where everything is. At each start,
+`proc/image.rs` picks where things go: programs that may be anywhere (1 TB from `0x5500_0000_0000`),
+libraries and what `mmap` gives (1 TB from `0x7A00_0000_0000`), the stack, the page that signal
+handlers return to, and the heap. Programs linked to a fixed address stay there, as OxideOS's
+own do. `fork` keeps the addresses, `exec` picks new ones.
 
 ## When memory runs out
 

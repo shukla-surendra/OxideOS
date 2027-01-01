@@ -6,7 +6,7 @@
 use super::syscall::handle_syscall;
 use super::syscall_core::{Syscall, SyscallResult};
 use crate::kernel::paging_allocator::user_can_access;
-use crate::kernel::proc::{container, signals, vm};
+use crate::kernel::proc::{container, scheduler::{self, SIGPIPE}, signals, vm};
 use crate::kernel::serial::SERIAL_PORT;
 use crate::kernel::user_mode::TaskContext;
 use crate::kernel::smp::syscall_ctx;
@@ -46,8 +46,20 @@ pub unsafe fn enter(mut c: Call) -> i64 {
         *syscall_ctx() = Some(c.ctx);
         let result = dispatch(&c);
         *syscall_ctx() = None;
+        if result == -32 && breaks_pipe(&c) { scheduler::send_signal_to_thread(scheduler::current_ids().0, SIGPIPE); }
         signals::after_call(&c.ctx, result);
         result
+    }
+}
+
+/// Is this a write that ends the program, if nobody is left to read and it says nothing else?
+fn breaks_pipe(c: &Call) -> bool {
+    const MSG_NOSIGNAL: u64 = 0x4000;
+    match c.number {
+        1 | 20 | 40 => true, // write, writev, sendfile
+        44 | 307 => c.args[3] & MSG_NOSIGNAL == 0, // sendto, sendmmsg
+        46 => c.args[2] & MSG_NOSIGNAL == 0, // sendmsg
+        _ => false,
     }
 }
 

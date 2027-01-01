@@ -102,15 +102,24 @@ mod holds {
 }
 
 /// Dropping the table gives up its holds.
-pub struct MmapTable { regions: Vec<Region> }
+pub struct MmapTable {
+    regions: Vec<Region>,
+    /// Where the search for a free address begins: another one in every process, so that
+    /// nobody can tell where things are.
+    pub from: u64,
+    /// The page with the code that returns from a signal handler.
+    pub sigpage: u64,
+    /// End of the first thread's stack.
+    pub stack_end: u64,
+}
 
 impl MmapTable {
-    pub const fn new() -> Self { Self { regions: Vec::new() } }
+    pub const fn new() -> Self { Self { regions: Vec::new(), from: BASE, sigpage: 0, stack_end: LIMIT } }
 
     /// The same regions for a forked process.
     pub fn duplicate(&self) -> Self {
         for r in &self.regions { holds::add(r.backing); }
-        Self { regions: self.regions.clone() }
+        Self { regions: self.regions.clone(), ..*self }
     }
 
     pub fn regions(&self) -> &[Region] { &self.regions }
@@ -122,15 +131,18 @@ impl MmapTable {
         self.regions.get(self.first_after(addr)).filter(|r| r.start <= addr).copied()
     }
 
-    /// The lowest free address with room for `pages` pages.
+    /// The lowest free address with room for `pages` pages, if possible one after `from`.
     pub fn find_free(&self, pages: u64) -> Option<u64> {
         let len = pages.checked_mul(PAGE).filter(|&l| l > 0)?;
-        let mut start = BASE;
-        for r in &self.regions {
-            if r.start - start >= len { break; }
-            start = r.end;
-        }
-        (start.checked_add(len)? <= LIMIT).then_some(start)
+        let first_after = |from: u64| {
+            let mut start = from;
+            for r in &self.regions[self.first_after(from)..] {
+                if r.start.saturating_sub(start) >= len { break; }
+                start = r.end;
+            }
+            (start.checked_add(len)? <= LIMIT).then_some(start)
+        };
+        first_after(self.from).or_else(|| first_after(BASE))
     }
 
     /// Whether `pages` pages at `addr` are inside the area and all free.
@@ -286,6 +298,16 @@ mod tests {
         assert_eq!(ranges(&t), [(1, 2), (2, 4), (6, 8), (8, 9)]);
         t.remove(0, u64::MAX);
         assert!(t.regions().is_empty());
+    }
+
+    #[test]
+    fn search_begins_elsewhere() {
+        let mut t = MmapTable::new();
+        t.from = LIMIT - 4 * PAGE;
+        assert_eq!(t.place(3, NONE, Backing::Anonymous), Some(LIMIT - 4 * PAGE));
+        assert_eq!(t.find_free(1), Some(LIMIT - PAGE));
+        assert_eq!(t.place(2, NONE, Backing::Anonymous), Some(BASE)); // no room behind
+        assert_eq!(t.duplicate().from, t.from);
     }
 
     #[test]

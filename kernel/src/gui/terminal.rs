@@ -11,7 +11,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::kernel::{keyboard, syscall, timer};
-use crate::kernel::scheduler::Pid;
+use crate::kernel::scheduler::{self, Pid};
 use crate::kernel::fs::rootfs;
 
 use super::fonts;
@@ -51,8 +51,8 @@ const SCROLL_AMOUNT: usize = 5;
 
 // ── Tab-completion word list ───────────────────────────────────────────────
 const COMMANDS: &[&str] = &[
-    "about", "cat", "cd", "clear", "cls", "diskinfo", "echo",
-    "help", "history", "kill", "ls", "mkdir", "pid",
+    "about", "bg", "cat", "cd", "clear", "cls", "diskinfo", "echo", "fg",
+    "help", "history", "jobs", "kill", "ls", "mkdir", "pid",
     "ps", "pwd", "reboot", "record", "rm", "run", "sh", "shutdown", "sysinfo",
     "terminal", "ticks", "touch", "uptime", "version", "write",
 ];
@@ -214,6 +214,8 @@ pub struct TerminalApp {
     passthrough_mode: bool,
     /// PID of the currently-running foreground program, if any.
     fg_pid:           Option<Pid>,
+    /// Programs that Ctrl+Z stopped here.
+    stopped:          Vec<Pid>,
     /// Characters typed while a program is running (for visual echo only).
     passthrough_input: String,
     /// The last line of the history is output that may go on.
@@ -250,6 +252,7 @@ impl TerminalApp {
             cwd:              crate::kernel::accounts::session().map_or("/".into(), |s| s.home.clone()),
             passthrough_mode: false,
             fg_pid:           None,
+            stopped:          Vec::new(),
             passthrough_input: String::new(),
             line_open:         false,
             unfinished:        Vec::new(),
@@ -391,6 +394,7 @@ impl TerminalApp {
         crate::kernel::tty::reset(); // the one before may have been stopped in the middle
         self.passthrough_mode  = true;
         self.fg_pid            = Some(pid);
+        crate::kernel::tty::set_foreground(pid); // it is the first of a group of its own
         self.passthrough_input.clear();
     }
 
@@ -403,6 +407,12 @@ impl TerminalApp {
     /// Handle what was typed; to be called for the terminal in front only.
     pub fn process_pending_input(&mut self) -> bool {
         let mut changed = false;
+        if let Some(pid) = self.fg_pid && self.passthrough_mode && scheduler::is_stopped_pid(pid) {
+            self.exit_passthrough();
+            self.stopped.push(pid);
+            self.push_line(&format!("[pid {pid}] stopped; fg lets it go on, bg does so in the background"));
+            changed = true;
+        }
         while let Some(event) = dequeue_event() {
             if self.passthrough_mode {
                 match event {
@@ -986,10 +996,12 @@ impl TerminalApp {
                 self.push_line("  sh &               - shell in background");
                 self.push_line("  ps                 - show all tasks");
                 self.push_line("  kill <pid>         - terminate a task");
+                self.push_line("  jobs | fg | bg     - programs stopped with Ctrl+Z");
                 self.push_line("Navigation:");
                 self.push_line("  Left/Right         - move cursor in input");
                 self.push_line("  PgUp/PgDn          - scroll history");
                 self.push_line("  Ctrl+C             - kill foreground program");
+                self.push_line("  Ctrl+Z             - stop it for now");
             }
 
             "clear" | "cls" => self.history.clear(),
@@ -1137,6 +1149,25 @@ impl TerminalApp {
                     any = true;
                 }
                 if !any { self.push_line("no tasks"); }
+            }
+
+            "jobs" | "fg" | "bg" => {
+                self.stopped.retain(|&pid| scheduler::is_stopped_pid(pid));
+                let list: Vec<String> = self.stopped.iter().map(|pid| format!("[pid {pid}] stopped")).collect();
+                let pid = match parts.next().map(|s| s.parse::<Pid>()) {
+                    Some(Ok(pid)) => self.stopped.iter().copied().find(|&p| p == pid),
+                    Some(Err(_)) => None,
+                    None => self.stopped.last().copied(),
+                };
+                match pid {
+                    _ if name == "jobs" => for line in &list { self.push_line(line); },
+                    None => self.push_line(&format!("{name}: no such stopped program")),
+                    Some(pid) => {
+                        self.stopped.retain(|&p| p != pid);
+                        if name == "fg" { self.enter_passthrough(pid); }
+                        unsafe { scheduler::signal_group(pid, scheduler::SIGCONT); }
+                    }
+                }
             }
 
             "kill" => {

@@ -464,8 +464,8 @@ debugfs -w -R "write myfile.txt home/myfile.txt" oxide_ext2.img
 
 ### ATA Disk and QEMU Machine Types
 
-On x86-64, OxideOS drives IDE disks (port `0x1F0`, with DMA) and NVMe disks. SATA (AHCI) works on ARM64
-only, so with QEMU's `-M q35` attach the disk as IDE or NVMe:
+On x86-64, OxideOS drives IDE disks (port `0x1F0`, with DMA), SATA (AHCI) and NVMe disks. QEMU's
+`-M q35` has no IDE; its disks are SATA:
 
 | QEMU flag | Chipset | IDE at 0x1F0? | Use case |
 |-----------|---------|--------------|----------|
@@ -515,7 +515,7 @@ This is the traditional "boot from CD, install to disk" workflow.
 
 1. **Settings → Storage**
 2. Click the CD icon → *Choose a disk file* → select `oxide_os-x86_64.iso`
-3. Ensure the controller type is **IDE** (not SATA) for compatibility
+3. Ensure the controller type is **IDE**: the installer looks for the disk there
 
 **Step 3 — Configure boot order**
 
@@ -615,7 +615,9 @@ See [docs/plan.md](docs/plan.md) for the full feature roadmap. Key upcoming mile
 - [x] Per-process procfs: `ps`, `top` and `htop` show what runs
 - [x] Copy-on-write fork
 - [x] ext2 write support, with a journal
-- [ ] Stopping programs with `Ctrl+Z` (`jobs` and `fg` work)
+- [x] Stopping programs with `Ctrl+Z`, and `jobs`, `fg` and `bg`
+- [x] SATA disks, USB keyboards and mice, on both processors
+- [x] Random addresses for programs (ASLR)
 - [x] Shared memory (`memfd`, shared `mmap`; System V `shm` calls are missing)
 - [x] Package installer
 - [x] Wayland display support for Linux programs (drawn by the processor; no OpenGL)

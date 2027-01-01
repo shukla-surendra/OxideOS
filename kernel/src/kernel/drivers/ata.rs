@@ -17,7 +17,7 @@
 //!             VMware IDE adapter (set controller to IDE in VM settings).
 
 use core::arch::asm;
-use super::nvme;
+use super::{ahci, nvme};
 use crate::kernel::serial::SERIAL_PORT;
 
 // ── Status / command bits ─────────────────────────────────────────────────
@@ -79,10 +79,46 @@ pub struct AtaDisk {
 // ── Global disk table ─────────────────────────────────────────────────────
 
 pub static mut DISKS: [Option<AtaDisk>; 4] = [None, None, None, None];
-/// NVMe disks take the positions that no ATA disk has.
-static mut NVME: [Option<nvme::Disk>; 4] = [None, None, None, None];
+/// Disks behind other controllers take the positions that no IDE disk has.
+static mut OTHERS: [Option<Other>; 4] = [None, None, None, None];
 
-fn nvme_at(idx: usize) -> Option<&'static mut nvme::Disk> { unsafe { (*(&raw mut NVME)).get_mut(idx)?.as_mut() } }
+enum Other { Nvme(nvme::Disk), Sata(ahci::Port) }
+
+fn other_at(idx: usize) -> Option<&'static mut Other> { unsafe { (*(&raw mut OTHERS)).get_mut(idx)?.as_mut() } }
+
+impl Other {
+    fn sectors(&self) -> u64 { match self { Self::Nvme(d) => d.sectors, Self::Sata(d) => d.sectors } }
+    fn has(&self, lba: u32, count: u32) -> bool { lba as u64 + count as u64 <= self.sectors() }
+    unsafe fn read(&mut self, lba: u64, buf: &mut [u8]) -> bool { unsafe { match self { Self::Nvme(d) => d.read(lba, buf), Self::Sata(d) => d.read(lba, buf) } } }
+    unsafe fn write(&mut self, lba: u64, buf: &[u8]) -> bool { unsafe { match self { Self::Nvme(d) => d.write(lba, buf), Self::Sata(d) => d.write(lba, buf) } } }
+    unsafe fn flush(&mut self) -> bool { unsafe { match self { Self::Nvme(d) => d.flush(), Self::Sata(d) => d.flush() } } }
+
+    /// Is it OxideOS's? Either `tools/write-mbr.py` signed it, or it or one of its partitions
+    /// has our files.
+    unsafe fn is_ours(&mut self) -> bool {
+        let mut first = [0u8; 512];
+        if !unsafe { self.read(0, &mut first) } { return false; }
+        let mut third = [0u8; 512];
+        if &first[440..444] == b"OXDE" || unsafe { self.read(2, &mut third) } && is_our_ext2(&third) { return true; }
+        first[510..] == [0x55, 0xAA] && first[446..510].chunks(16).any(|entry| {
+            let lba = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as u64;
+            let mut block = [0u8; 512];
+            entry[4] == 0x83 && unsafe { self.read(lba + 2, &mut block) } && is_our_ext2(&block)
+        })
+    }
+}
+
+/// The first half of an ext2 superblock: is it one that OxideOS or its Makefile made? They
+/// give it a name.
+fn is_our_ext2(superblock: &[u8; 512]) -> bool { superblock[56..58] == [0x53, 0xEF] && superblock[120..].starts_with(b"OXIDE") }
+
+/// May the files at sector `lba` of disk `idx` become ours? Real computers have disks with
+/// other systems on them, which are not to be touched.
+pub unsafe fn may_be_root(idx: usize, lba: u32) -> bool {
+    let mut block = [0u8; 512];
+    if other_at(idx).is_none() { return true; }
+    unsafe { lba > 0 && read_sector(idx, 0, &mut block) && &block[440..444] == b"OXDE" || read_sector(idx, lba + 2, &mut block) && is_our_ext2(&block) }
+}
 
 // ── Port helpers ──────────────────────────────────────────────────────────
 
@@ -263,26 +299,25 @@ pub unsafe fn init_all() {
         probe_disk(1, PRIMARY_IO,   PRIMARY_CTRL,   true);  // primary slave
         probe_disk(2, SECONDARY_IO, SECONDARY_CTRL, false); // secondary master
         probe_disk(3, SECONDARY_IO, SECONDARY_CTRL, true);  // secondary slave
-        find_nvme();
+        ahci::find(|disk| add(Other::Sata(disk)));
+        nvme::find(|disk| add(Other::Nvme(disk)));
     }
 }
 
-/// The first is the one that `tools/write-mbr.py` signed, because `mbr` and `rootfs`
-/// look there: with more than one volume, EC2 does not promise an order.
-unsafe fn find_nvme() {
+/// The first is the one that OxideOS starts from, because `mbr` and `rootfs` look there:
+/// with more than one, nobody promises an order.
+unsafe fn add(mut disk: Other) {
     unsafe {
-        nvme::find(|mut disk| {
-            let mut first = [0u8; 512];
-            let ours = disk.read(0, &mut first) && &first[440..444] == b"OXDE";
-            let free = |&i: &usize| DISKS[i].is_none() && nvme_at(i).is_none();
-            let Some(mut slot) = [0, 3, 1, 2].into_iter().find(free) else { return };
-            if ours && slot != 0 && DISKS[0].is_none() {
-                (*(&raw mut NVME)).swap(0, slot);
-                slot = 0;
-            }
-            SERIAL_PORT.write_fmt(format_args!("[nvme] disk{slot}: {} MB{}\n", disk.sectors / 2048, if ours { ", OxideOS" } else { "" }));
-            NVME[slot] = Some(disk);
-        });
+        let ours = disk.is_ours();
+        let free = |&i: &usize| DISKS[i].is_none() && other_at(i).is_none();
+        let Some(mut slot) = [0, 3, 1, 2].into_iter().find(free) else { return };
+        if ours && slot != 0 && DISKS[0].is_none() && !other_at(0).is_some_and(|first| first.is_ours()) {
+            (*(&raw mut OTHERS)).swap(0, slot);
+            slot = 0;
+        }
+        SERIAL_PORT.write_fmt(format_args!("[{}] disk{slot}: {} MB{}\n", if let Other::Nvme(_) = disk { "nvme" } else { "sata" },
+            disk.sectors() / 2048, if ours { ", OxideOS" } else { "" }));
+        OTHERS[slot] = Some(disk);
     }
 }
 
@@ -322,8 +357,8 @@ pub unsafe fn write_sector(idx: usize, lba: u32, buf: &[u8; 512]) -> bool {
 /// Read `count` consecutive sectors from disk `idx` into `buf`.
 /// `buf` must be at least `count * 512` bytes.
 pub unsafe fn read_sectors(idx: usize, lba: u32, count: u32, buf: &mut [u8]) -> bool {
-    if let Some(disk) = nvme_at(idx) {
-        return lba as u64 + count as u64 <= disk.sectors && unsafe { disk.read(lba as u64, &mut buf[..count as usize * 512]) };
+    if let Some(disk) = other_at(idx) {
+        return disk.has(lba, count) && unsafe { disk.read(lba as u64, &mut buf[..count as usize * 512]) };
     }
     let Some(disk) = (unsafe { disk_for(idx, lba, count) }) else { return false };
     let buf = &mut buf[..count as usize * 512];
@@ -334,8 +369,8 @@ pub unsafe fn read_sectors(idx: usize, lba: u32, count: u32, buf: &mut [u8]) -> 
 /// Write `count` consecutive sectors to disk `idx` from `buf`. They are safe
 /// from a power cut only after a `flush`.
 pub unsafe fn write_sectors(idx: usize, lba: u32, count: u32, buf: &[u8]) -> bool {
-    if let Some(disk) = nvme_at(idx) {
-        return lba as u64 + count as u64 <= disk.sectors && unsafe { disk.write(lba as u64, &buf[..count as usize * 512]) };
+    if let Some(disk) = other_at(idx) {
+        return disk.has(lba, count) && unsafe { disk.write(lba as u64, &buf[..count as usize * 512]) };
     }
     let Some(disk) = (unsafe { disk_for(idx, lba, count) }) else { return false };
     disk.unflushed = true;
@@ -346,7 +381,7 @@ pub unsafe fn write_sectors(idx: usize, lba: u32, count: u32, buf: &[u8]) -> boo
 
 /// Make the drive store what it has only in its cache so far.
 pub unsafe fn flush(idx: usize) -> bool {
-    if let Some(disk) = nvme_at(idx) { return unsafe { disk.flush() }; }
+    if let Some(disk) = other_at(idx) { return unsafe { disk.flush() }; }
     let Some(disk) = (unsafe { (*(&raw mut DISKS)).get_mut(idx).and_then(|d| d.as_mut()) }) else { return false };
     if !disk.unflushed { return true; }
     let ok = unsafe {
@@ -549,10 +584,12 @@ impl AtaDisk {
 /// Returns `true` if disk `idx` (0-3) was detected.
 pub fn is_present_at(idx: usize) -> bool {
     if idx >= 4 { return false; }
-    unsafe { DISKS[idx].is_some() || is_nvme(idx) }
+    unsafe { DISKS[idx].is_some() || other_at(idx).is_some() }
 }
 
-pub fn is_nvme(idx: usize) -> bool { nvme_at(idx).is_some() }
+/// Is it at one of the four old positions, as in QEMU? The others are on real computers
+/// and servers.
+pub fn is_ide(idx: usize) -> bool { unsafe { (*(&raw const DISKS))[idx].is_some() } }
 
 /// Returns how many disks were detected across all four positions.
 pub fn disk_count() -> usize {
@@ -561,6 +598,6 @@ pub fn disk_count() -> usize {
 
 /// Returns a human-readable description of disk `idx`.
 pub fn disk_info(idx: usize) -> Option<(u64, bool, bool)> {
-    if let Some(disk) = nvme_at(idx) { return Some((disk.sectors, false, true)); }
+    if let Some(disk) = other_at(idx) { return Some((disk.sectors(), false, true)); }
     unsafe { DISKS[idx].as_ref().map(|d| (d.sectors, d.slave, d.lba48)) }
 }

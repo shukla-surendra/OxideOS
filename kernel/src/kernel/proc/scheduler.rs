@@ -38,7 +38,6 @@ pub fn slots() -> core::ops::Range<usize> { 0..unsafe { USED } }
 pub(super) const PAGE_SIZE: usize = 4096;
 /// Where flat binaries go; most programs linked at a fixed address do too.
 pub(super) const USER_CODE_ADDR: u64 = 0x0040_0000;
-pub(super) const USER_STACK_TOP: u64 = super::mmap::LIMIT;
 /// How far it can grow; Linux has the same limit.
 pub const USER_STACK_SIZE: u64 = 8 << 20;
 
@@ -106,9 +105,11 @@ pub const SIGALRM: u8 = 14;
 pub const SIGKILL: u8 = 9;
 pub const SIGTERM: u8 = 15;
 pub const SIGCHLD: u8 = 17;
+pub const SIGPIPE: u8 = 13;
 pub const SIGCONT: u8 = 18;
 pub const SIGSTOP: u8 = 19;
 pub const SIGTSTP: u8 = 20;
+pub const SIGTTIN: u8 = 21;
 
 // Below the `mmap` area is what has a fixed address: the program, if it was linked at one,
 // and behind it the heap. They end where the kernel's own pages begin.
@@ -118,8 +119,6 @@ pub(super) const HEAP_START: u64 = 0x0100_0000;
 pub const FIXED_END: u64 = 0xF_0000_0000;
 /// Shared memory segments (`shm.rs`).
 pub const SHM_START: u64 = FIXED_END;
-/// The page with the code that returns from a signal handler, in every process.
-pub const USER_SIGTRAMP: u64 = super::mmap::BASE - PAGE_SIZE as u64;
 
 pub struct Task {
     pub state:      TaskState,
@@ -186,6 +185,10 @@ pub struct Task {
     pub cycles:     u64,
     /// The same of its children that ended and that it waited for.
     pub children_cycles: u64,
+    /// The signal that stopped the process; 0: it is not stopped. For the first thread.
+    pub stopped_by: u8,
+    /// It was stopped or goes on, and its parent was not told by `wait` yet.
+    pub stop_news: bool,
     pub began:      u64,
     /// Bitmask of pending signals (bit N = signal N+1 is pending).
     pub pending_signals: u64,
@@ -260,6 +263,8 @@ impl Task {
             seat:       false,
             cycles:     0,
             children_cycles: 0,
+            stopped_by: 0,
+            stop_news:  false,
             began:      0,
             pending_signals: 0,
             signal_mask: 0,
@@ -273,7 +278,7 @@ impl Task {
             fault: None,
             restarting: false,
             shm_attaches: [const { crate::kernel::shm::ShmAttach::empty() }; crate::kernel::shm::MAX_ATTACH],
-            initial_rsp: USER_STACK_TOP - 16,
+            initial_rsp: 0,
             mmap:       MmapTable::new(),
             fpu:        FpuState::new(),
         }
@@ -428,6 +433,7 @@ pub unsafe fn spawn_with(code: &[u8], name: &str, args: &[&[u8]]) -> Result<Pid,
     (*task).args                = image.args;
     (*task).cycles              = 0;
     (*task).children_cycles     = 0;
+    ((*task).stopped_by, (*task).stop_news) = (0, false);
     (*task).began               = crate::kernel::timer::get_ticks();
     (*task).pending_signals     = 0;
     (*task).signal_mask         = 0;
@@ -527,6 +533,7 @@ unsafe fn end_process(proc: usize, code: i64) -> (Pid, i64) {
     let task  = &raw mut (*sched).tasks[proc];
     smp::evict(proc);
     (*task).state = TaskState::Dead(code);
+    (*task).stopped_by = 0;
     LOOK_AT_ALL = true;
     drop_threads(proc);
     if (*task).sid == (*task).pid { crate::kernel::pty::leave((*task).sid); }
@@ -536,6 +543,14 @@ unsafe fn end_process(proc: usize, code: i64) -> (Pid, i64) {
         (*task).cr3 = 0;
     }
     super::container::process_ended(proc);
+    // Nobody is left who could let the jobs go on that it had stopped: they end, unless they
+    // chose not to.
+    for i in slots() {
+        let child = &(*sched).tasks[i];
+        if child.parent_pid != (*task).pid || !is_stopped(i) || child.pgid == (*task).pgid || has_keeper(i) { continue; }
+        let group = child.pgid;
+        for signum in [SIGHUP, SIGCONT] { signal_group(group, signum); }
+    }
     // Nobody will ask for its children, and who gets this pid next is not their parent.
     for i in slots() {
         if (*sched).tasks[i].parent_pid == (*task).pid { (*sched).tasks[i].parent_pid = 0; }
@@ -555,7 +570,13 @@ pub unsafe fn finish_killed(proc: usize) {
 /// Some task could run right now, so the main loop should come straight back
 /// instead of idling until the next interrupt.
 pub fn has_more_to_run() -> bool {
-    unsafe { slots().any(|i| (*(&raw const SCHED)).tasks[i].state == TaskState::Ready) }
+    slots().any(|i| unsafe { can_run(i) })
+}
+
+/// Ready, and not of a stopped process.
+unsafe fn can_run(i: usize) -> bool {
+    let tasks = unsafe { &(*(&raw const SCHED)).tasks };
+    tasks[i].state == TaskState::Ready && tasks[tasks[i].leader].stopped_by == 0
 }
 
 /// Close the files of the task in slot `idx`, which has ended.
@@ -574,6 +595,7 @@ unsafe fn close_files(idx: usize) {
 /// to each other must not wait for a frame every time.
 /// Returns `Some((pid, exit_code))` when a process ends, else `None`.
 pub unsafe fn tick() -> Option<(Pid, i64)> {
+    crate::kernel::tty::suspend_if_asked();
     if let Some(ended) = (*(&raw mut ENDED)).pop_front() { return Some(ended); }
     turns()
 }
@@ -677,7 +699,7 @@ unsafe fn run_next() -> (bool, Option<(Pid, i64)>) {
 
     // Round-robin: find the next Ready task starting after `current`.
     let start  = (*sched).current + 1;
-    let is_ready = |&i: &usize| (*sched).tasks[i].state == TaskState::Ready;
+    let is_ready = |&i: &usize| can_run(i);
     let Some(idx) = (start..USED).find(is_ready).or_else(|| (0..start.min(USED)).find(is_ready)) else {
         return (false, None);
     };
@@ -699,6 +721,8 @@ unsafe fn run(idx: usize) -> Option<(Pid, i64)> {
             smp::end();
             return Some(end_process(proc, 128 + signum as i64));
         }
+        // One that it had blocked until now may have stopped it.
+        if (*sched).tasks[proc].stopped_by != 0 { smp::end(); return None; }
     }
     (*sched).tasks[idx].restarting = false;
 
@@ -783,7 +807,7 @@ pub unsafe fn slice_is_over() -> bool {
 /// A signal came for the running program, from another core. It is told before it goes on.
 pub fn is_wanted() -> bool {
     let task = unsafe { &(*(&raw const SCHED)).tasks[current_task()] };
-    smp::is_running() && task.state == TaskState::Running && task.pending_signals & !task.signal_mask != 0
+    smp::is_running() && task.state == TaskState::Running && (task.pending_signals & !task.signal_mask != 0 || is_stopped(task.leader))
 }
 
 /// Let the next program run, after `slice_is_over`. The interrupt controller must
@@ -847,11 +871,13 @@ pub unsafe fn send_signal(pid: Pid, signum: u8) -> bool {
         (*sched).tasks[proc].state = TaskState::Dead(128 + signum as i64);
         LOOK_AT_ALL = true;
         (*sched).tasks[proc].killed_by = signum;
+        (*sched).tasks[proc].stopped_by = 0;
         drop_threads(proc);
         close_files(proc);
         return true;
     }
 
+    if signum == SIGCONT { go_on(proc); }
     // One that waits for just this, or else any that lets the signal through.
     let open = live_threads(proc).find(|&t| (*sched).tasks[t].awaits & bit(signum) != 0)
         .or_else(|| live_threads(proc).find(|&t| (*sched).tasks[t].signal_mask & bit(signum) == 0));
@@ -859,9 +885,70 @@ pub unsafe fn send_signal(pid: Pid, signum: u8) -> bool {
     true
 }
 
+// ── Stopping ────────────────────────────────────────────────────────────────
+//
+// The threads of a stopped process keep their state, also what they wait for; they only
+// don't get their turn.
+
+pub fn is_stopped(proc: usize) -> bool { unsafe { (*(&raw const SCHED)).tasks[proc].stopped_by != 0 } }
+
+#[allow(dead_code)] // for the desktop's Terminal
+pub fn is_stopped_pid(pid: Pid) -> bool { unsafe { find_live(pid) }.is_some_and(is_stopped) }
+
+/// Is there somebody who could let it go on: a parent of the same session, but of another
+/// group, as a shell is? What the console and the desktop start has no parent.
+fn has_keeper(proc: usize) -> bool {
+    let tasks = unsafe { &(*(&raw const SCHED)).tasks };
+    let (group, session) = (tasks[proc].pgid, tasks[proc].sid);
+    slots().filter(|&i| tasks[i].leader == i && tasks[i].pgid == group && tasks[i].sid == session).any(|i| {
+        unsafe { find_live(tasks[i].parent_pid) }.is_some_and(|p| tasks[p].pgid != group && tasks[p].sid == session)
+    })
+}
+
+/// Stop the process in slot `proc`. Only SIGSTOP does that if nobody could let it go on.
+pub unsafe fn stop(proc: usize, signum: u8) {
+    let task = &raw mut (*(&raw mut SCHED)).tasks[proc];
+    let started_by_us = (*task).parent_pid == 0 && (*task).sid == 0;
+    if (*task).stopped_by != 0 || signum != SIGSTOP && !started_by_us && !has_keeper(proc) { return; }
+    (*task).stopped_by = signum;
+    for t in live_threads(proc) { smp::nudge(t); }
+    tell_parent(proc);
+}
+
+unsafe fn go_on(proc: usize) {
+    let task = &raw mut (*(&raw mut SCHED)).tasks[proc];
+    for t in live_threads(proc) { (*(&raw mut SCHED)).tasks[t].pending_signals &= !signals::STOPPING; }
+    if (*task).stopped_by == 0 { return; }
+    (*task).stopped_by = 0;
+    wake_event_waiters(); // such as one that may read from its terminal now
+    smp::more_to_run();
+    tell_parent(proc);
+}
+
+unsafe fn tell_parent(proc: usize) {
+    let task = &raw mut (*(&raw mut SCHED)).tasks[proc];
+    (*task).stop_news = true;
+    let Some(parent) = find_live((*task).parent_pid) else { return };
+    if (*(&raw const SCHED)).tasks[parent].signal_actions[SIGCHLD as usize].flags & signals::SA_NOCLDSTOP == 0 {
+        send_signal((*task).parent_pid, SIGCHLD);
+    }
+}
+
+/// The running process reads from its terminal without being in front. `Some`: it may not
+/// at all, as nobody could put it there; else it was stopped, or has a handler to run.
+pub unsafe fn reads_from_behind() -> Option<i64> {
+    let (proc, task) = (current_proc(), current_task());
+    let tasks = &(*(&raw const SCHED)).tasks;
+    if tasks[task].signal_mask & bit(SIGTTIN) != 0 || tasks[proc].signal_actions[SIGTTIN as usize].handler == signals::SIG_IGN
+        || !has_keeper(proc) { return Some(-5); } // EIO
+    signal_group(tasks[proc].pgid, SIGTTIN);
+    None
+}
+
 /// End the process in slot `proc` the next time it is its turn, as the kernel may
 /// be at work for it now.
 pub unsafe fn end_soon(proc: usize) {
+    (*(&raw mut SCHED)).tasks[proc].stopped_by = 0;
     if let Some(t) = live_threads(proc).next() {
         (*(&raw mut SCHED)).tasks[t].signal_mask &= !bit(SIGKILL);
         queue_signal(t, SIGKILL);
@@ -975,6 +1062,11 @@ unsafe fn queue_signal(i: usize, signum: u8) {
         if (*task).awaits & bit(signum) != 0 && matches!((*task).state, TaskState::Event(_)) { (*task).state = ready(); }
         return;
     }
+    let proc = (*task).leader;
+    if bit(signum) & signals::STOPPING != 0 {
+        (*task).pending_signals &= !bit(SIGCONT);
+        if (*sched).tasks[proc].signal_actions[signum as usize].handler == signals::SIG_DFL { stop(proc, signum); return; }
+    }
     // Only a signal that does something interrupts a wait.
     if (*sched).tasks[(*task).leader].signal_actions[signum as usize].ignores(signum) { return; }
     (*task).pending_signals |= bit(signum);
@@ -1067,7 +1159,7 @@ pub fn ask_all_to_end() -> bool {
         let t = unsafe { &(*(&raw const SCHED)).tasks[i] };
         if t.leader != i || t.container != 0 || matches!(t.state, TaskState::Empty | TaskState::Dead(_)) { continue; }
         any = true;
-        for signum in [SIGTERM, SIGHUP] { unsafe { send_signal(t.pid, signum); } }
+        for signum in [SIGTERM, SIGHUP, SIGCONT] { unsafe { send_signal(t.pid, signum); } }
     }
     any
 }
@@ -1199,6 +1291,7 @@ pub unsafe fn fork_task(
     (*child).seat            = (*sched).tasks[parent_idx].seat;
     (*child).cycles          = 0;
     (*child).children_cycles = 0;
+    ((*child).stopped_by, (*child).stop_news) = (0, false);
     (*child).began           = crate::kernel::timer::get_ticks();
     // Children inherit handlers and blocked signals, but not pending ones, alarm and shm.
     (*child).pending_signals   = 0;
@@ -1250,6 +1343,7 @@ pub unsafe fn spawn_thread(ctx: TaskContext, fs_base: u64, clear_tid: u64) -> Op
     (*thread).parent_pid        = 0;
     (*thread).cycles            = 0;
     (*thread).children_cycles   = 0;
+    ((*thread).stopped_by, (*thread).stop_news) = (0, false);
     (*thread).began             = crate::kernel::timer::get_ticks();
     (*thread).pgid              = 0; // the leader's count
     (*thread).sid               = 0;

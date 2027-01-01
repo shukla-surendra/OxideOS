@@ -238,6 +238,13 @@ The installer only writes to the disk at the secondary slave position. If you on
 - **VirtualBox:** Make sure you have two storage devices — the ISO (optical) and the blank HDD. The HDD must be attached to an IDE controller, not SATA.
 - **QEMU:** Use `-drive file=...,if=ide,index=3` (secondary slave) for the blank disk — not `index=2`, since QEMU's `-cdrom` boot path auto-attaches at secondary master. `index=0` is reserved for `oxide_disk.img`.
 
+### Disks with another system on them
+
+On SATA and NVMe disks, OxideOS uses only what it made itself: a disk that it starts from, or an
+ext2 file system that it or its tools created (named `OXIDE…`). Others it neither
+mounts nor writes to, even if they are empty. Only the installer does, after you typed `YES`:
+compare the size that it shows with that of the disk you mean.
+
 ### "The second disk holds the files of the system you are running now"
 
 `make run` attaches `oxide_ext2.img`, your root disk, where the installer looks

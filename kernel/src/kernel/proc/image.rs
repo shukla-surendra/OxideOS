@@ -7,13 +7,30 @@ use crate::kernel::arch::signal_frame::SIGTRAMP_BYTES;
 use crate::kernel::paging_allocator as pa;
 use super::binary::Binary;
 use super::elf_loader::{self, LoadError};
-use super::mmap::{Access, Backing, MmapTable};
+use super::mmap::{Access, Backing, LIMIT, MmapTable};
 use super::scheduler::{
-    HEAP_START, PAGE_SIZE, USER_CODE_ADDR, USER_SIGTRAMP, USER_STACK_SIZE, USER_STACK_TOP,
+    HEAP_START, PAGE_SIZE, USER_CODE_ADDR, USER_STACK_SIZE,
 };
 
 /// Most that arguments and environment may take of the stack.
 const MAX_STRINGS: usize = 64 * 1024;
+
+/// Position-independent programs are somewhere behind the first address, libraries and
+/// what `mmap` gives behind the second: 2^28 pages each. The stack ends up to 2^22 pages
+/// before the end. The heap begins up to 2^20 pages behind its first possible place, but
+/// only 2^13 behind a program with a fixed address, which can be very large.
+const PROGRAMS:  u64 = 0x5500_0000_0000;
+const LIBRARIES: u64 = 0x7A00_0000_0000;
+
+/// Some number of pages below 2^`bits`, in bytes.
+fn distance(bits: u32) -> u64 {
+    let mut random = [0u8; 8];
+    if !crate::kernel::random::fill(&mut random) {
+        // Not safe from somebody who measures the time, but better than always the same.
+        random = crate::kernel::arch::cpu::cycles().wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes();
+    }
+    (u64::from_le_bytes(random) & ((1 << bits) - 1)) * PAGE_SIZE as u64
+}
 
 /// A complete address space that no task owns yet.
 pub struct Image {
@@ -54,22 +71,31 @@ unsafe fn fill(cr3: u64, code: &Binary, args: &[&[u8]], env: &[&[u8]]) -> Result
     // The stack gets its memory as it grows, but for what is filled in here.
     let filled = MAX_STRINGS / PAGE_SIZE + 1;
     let pages  = USER_STACK_SIZE / PAGE_SIZE as u64;
-    if !mmap.insert(USER_STACK_TOP - USER_STACK_SIZE, pages, Access::DATA, Backing::Anonymous) { return Err(LoadError::NoMemory); }
-    map(USER_STACK_TOP - (filled * PAGE_SIZE) as u64, filled, false)?;
-    map(USER_SIGTRAMP, 1, true)?;
-    unsafe {
-        pa::copy_to_region_in(cr3, USER_SIGTRAMP, SIGTRAMP_BYTES);
-        pa::set_access(cr3, USER_SIGTRAMP, USER_SIGTRAMP + PAGE_SIZE as u64, true, false, true);
-    }
+    let top = LIMIT - distance(22);
+    if !mmap.insert(top - USER_STACK_SIZE, pages, Access::DATA, Backing::Anonymous) { return Err(LoadError::NoMemory); }
+    mmap.stack_end = top;
+    map(top - (filled * PAGE_SIZE) as u64, filled, false)?;
+    let libraries = LIBRARIES + distance(28);
+    mmap.from = PROGRAMS + distance(28);
 
     let mut program = if elf_loader::is_elf(code) {
-        unsafe { elf_loader::load_in(code, cr3, &mut mmap)? }
+        unsafe { elf_loader::load_in(code, cr3, &mut mmap, libraries)? }
     } else {
         map(USER_CODE_ADDR, (code.len() as usize).div_ceil(PAGE_SIZE), true)?;
         code.each_piece(0, code.len(), |at, bytes| unsafe { pa::copy_to_region_in(cr3, USER_CODE_ADDR + at, bytes) })
             .ok_or(LoadError::Invalid("the file can't be read"))?;
         elf_loader::Loaded { start: USER_CODE_ADDR, aux: Vec::new(), fixed_end: USER_CODE_ADDR + code.len() }
     };
+
+    // After the program, which may want an address of its own.
+    mmap.from = libraries;
+    let sigpage = mmap.place(1, Access::ALL, Backing::Anonymous).ok_or(LoadError::NoMemory)?;
+    mmap.sigpage = sigpage;
+    map(sigpage, 1, true)?;
+    unsafe {
+        pa::copy_to_region_in(cr3, sigpage, SIGTRAMP_BYTES);
+        super::vm::set_rights(cr3, &mut mmap, sigpage, sigpage + PAGE_SIZE as u64, Access { any: true, write: false, execute: true });
+    }
 
     // Linux numbers. Without the user ids musl takes the program for one that
     // runs with raised rights, and ignores LD_LIBRARY_PATH.
@@ -95,20 +121,22 @@ unsafe fn fill(cr3: u64, code: &Binary, args: &[&[u8]], env: &[&[u8]]) -> Result
     // those on ARM, where the CPU refuses any other stack.
     const AT_BASE: u64 = 7;
     let called = cfg!(target_arch = "x86_64") && !program.aux.iter().any(|a| a.0 == AT_BASE) && super::container::current().is_none();
-    let (rsp, stack) = initial_stack(args, env, program.aux, random, called).ok_or(LoadError::TooManyArguments)?;
+    // There is room for this in the last of the filled pages.
+    let (rsp, stack) = initial_stack(top - (distance(20) >> 12 & 0xFE0), args, env, program.aux, random, called).ok_or(LoadError::TooManyArguments)?;
     unsafe { pa::copy_to_region_in(cr3, rsp, &stack); }
     let args = args.iter().flat_map(|a| a.iter().copied().chain([0])).collect();
-    Ok(Image { cr3, entry: program.start, rsp, heap: program.fixed_end.next_multiple_of(PAGE_SIZE as u64).max(HEAP_START), mmap, args })
+    let heap = program.fixed_end.next_multiple_of(PAGE_SIZE as u64).max(HEAP_START) + distance(if program.fixed_end == 0 { 20 } else { 13 });
+    Ok(Image { cr3, entry: program.start, rsp, heap, mmap, args })
 }
 
-/// What a program finds on its stack (System V AMD64 ABI): the stack pointer
-/// and the bytes from there up. `None` if the strings are too long.
+/// What a program finds on its stack (System V AMD64 ABI), which ends at `top`: the stack
+/// pointer and the bytes from there up. `None` if the strings are too long.
 ///
 ///   argc, argv[0..argc], NULL, envp[..], NULL    one 64-bit word each
 ///   auxiliary vector: (type, value) pairs, ended by (0, 0)
 ///   16 random bytes, if there are any, then the NUL-terminated strings
 fn initial_stack(
-    args: &[&[u8]], env: &[&[u8]], mut aux: Vec<(u64, u64)>, random: Option<[u8; 16]>, called: bool,
+    top: u64, args: &[&[u8]], env: &[&[u8]], mut aux: Vec<(u64, u64)>, random: Option<[u8; 16]>, called: bool,
 ) -> Option<(u64, Vec<u8>)> {
     const AT_RANDOM: u64 = 25;
     if random.is_some() { aux.push((AT_RANDOM, 0)); } // its address follows
@@ -119,7 +147,7 @@ fn initial_stack(
     let used    = words * 8 + random.len() + strings;
     if used > MAX_STRINGS { return None; }
     let total = used.next_multiple_of(16) + if called { 8 } else { 0 };
-    let rsp   = USER_STACK_TOP - total as u64;
+    let rsp   = top - total as u64;
 
     if let Some(last) = aux.last_mut().filter(|a| a.0 == AT_RANDOM) { last.1 = rsp + words as u64 * 8; }
     aux.push((0, 0));

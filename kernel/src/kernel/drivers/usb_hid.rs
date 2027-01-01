@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 
 use crate::kernel::interrupts::{MOUSE_CONTROLLER, MOUSE_CURSOR, SCREEN_DIMENSIONS};
 use crate::kernel::keyboard::process_scancode;
+use crate::kernel::timer;
 
 /// Key repeat, in 10 ms ticks. USB keyboards leave repeating to the host.
 const REPEAT_DELAY: u64 = 50;
@@ -71,7 +72,7 @@ impl Hid {
     /// Repeat a key that is being held down.
     pub unsafe fn repeat_keys(&mut self) -> bool {
         let Hid::Keyboard { repeat: Some((key, due)), .. } = self else { return false };
-        let now = unsafe { super::timer::get_ticks() };
+        let now = unsafe { timer::get_ticks() };
         if now < *due { return false; }
         *due = now + REPEAT_INTERVAL;
         unsafe { send_key(*key, true) };
@@ -103,7 +104,7 @@ unsafe fn keyboard_report(old: &[u8; 8], new: &[u8; 8], repeat: &mut Option<(u8,
             send_key(key, true);
             // Caps, Scroll and Num Lock toggle, so they must not repeat.
             if !matches!(key, 0x39 | 0x47 | 0x53) {
-                *repeat = Some((key, super::timer::get_ticks() + REPEAT_DELAY));
+                *repeat = Some((key, timer::get_ticks() + REPEAT_DELAY));
             }
         }
     }

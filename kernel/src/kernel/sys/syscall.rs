@@ -2074,21 +2074,40 @@ pub unsafe fn linux_execve(path: u64, argv: u64, envp: u64) -> i64 {
 
 const ECHILD: i64 = -10;
 
-/// The slot of a child that has ended. `None`: they all still run. `pid` is
-/// which one; process groups are not told apart, so 0 and below mean any.
-unsafe fn ended_child(pid: i32) -> Result<Option<usize>, i64> {
+/// What a parent is told about a child: how it ended, which signal stopped it, or that it goes on.
+enum News { Ended, Stopped(u8), GoesOn }
+
+const WSTOPPED:   u64 = 2;
+const WCONTINUED: u64 = 8;
+
+/// A child with news of the kinds in `options`; that it ended always counts. `None`: there
+/// is none yet. `pid` says which children: -1 all, 0 those of the caller's process group,
+/// below that those of the group `-pid`.
+unsafe fn child_with_news(pid: i32, options: u64) -> Result<Option<(usize, News)>, i64> {
     use crate::kernel::scheduler::{SCHED, slots, TaskState};
-    let me = KernelRuntime.current_pid() as crate::kernel::scheduler::Pid;
-    let mut any = false;
+    let (me, my_group, _) = crate::kernel::scheduler::current_ids();
+    let group = match pid { 0 => Some(my_group), ..-1 => Some(pid.unsigned_abs() as crate::kernel::scheduler::Pid), _ => None };
+    let (mut any, mut stop) = (false, None);
     for slot in slots() {
         let task = unsafe { &(*(&raw const SCHED)).tasks[slot] };
-        let wanted = task.leader == slot && task.parent_pid == me && task.state != TaskState::Empty
-            && (pid <= 0 || task.pid as i32 == pid);
-        any |= wanted;
-        // One that still has its memory is about to be cleaned up.
-        if wanted && task.cr3 == 0 && matches!(task.state, TaskState::Dead(_)) { return Ok(Some(slot)); }
+        if task.leader != slot || task.parent_pid != me || task.state == TaskState::Empty
+            || pid > 0 && task.pid as i32 != pid || group.is_some_and(|g| task.pgid != g) { continue; }
+        any = true;
+        match task.state {
+            // One that still has its memory is about to be cleaned up.
+            TaskState::Dead(_) => if task.cr3 == 0 { return Ok(Some((slot, News::Ended))); },
+            _ if !task.stop_news => {}
+            _ if task.stopped_by != 0 => if options & WSTOPPED != 0 { stop = stop.or(Some((slot, News::Stopped(task.stopped_by)))); },
+            _ => if options & WCONTINUED != 0 { stop = stop.or(Some((slot, News::GoesOn))); },
+        }
     }
-    if any { Ok(None) } else { Err(ECHILD) }
+    if any { Ok(stop) } else { Err(ECHILD) }
+}
+
+/// The caller was told.
+unsafe fn told_of(slot: usize, news: &News) {
+    if let News::Ended = news { unsafe { forget_child(slot); } }
+    else { unsafe { (*(&raw mut crate::kernel::scheduler::SCHED)).tasks[slot].stop_news = false; } }
 }
 
 /// Forget the child in `slot`, which was waited for.
@@ -2117,11 +2136,11 @@ pub fn uname(buf_ptr: u64, linux: bool) -> i64 {
             core::ptr::copy_nonoverlapping(s.as_ptr(), dst, n);
         };
         // Linux programs choose by the name what to do; cmake and many build scripts stop
-            // at one that they don't know. glibc refuses to run on what it takes for an ancient Linux.
+        // at one that they don't know. glibc refuses to run on what it takes for an ancient Linux.
         let (system, node, release) = match crate::kernel::proc::container::current() {
             Some(c) => ("Linux", c.host_name(), "6.1.0"),
             None if linux => ("Linux", "oxideos", "6.1.0"),
-                None    => ("OxideOS", "oxideos", "0.1.0"),
+            None    => ("OxideOS", "oxideos", "0.1.0"),
         };
         write_field(0,         system.as_bytes());
         write_field(field,     node.as_bytes());
@@ -2151,59 +2170,68 @@ pub unsafe fn linux_wait4(pid: i32, status: u64, options: u64, used: u64) -> i64
     const WNOHANG: u64  = 1;
     const EFAULT:  i64  = -14;
     unsafe {
-        match ended_child(pid) {
+        match child_with_news(pid, options) {
             Err(e) => e,
             Ok(None) if options & WNOHANG != 0 => 0,
             Ok(None) => {
                 wait_and_restart_syscall();
                 -11 // EAGAIN: could not wait
             }
-            Ok(Some(slot)) => {
+            Ok(Some((slot, news))) => {
                 let task = &(*(&raw const SCHED)).tasks[slot];
-                let (ended, code) = (task.pid, task.state.exit_code().unwrap_or(0));
-                let word = match task.killed_by {
-                    0      => (code as u32 & 0xFF) << 8,
-                    signal => signal as u32,
+                let (child, code) = (task.pid, task.state.exit_code().unwrap_or(0));
+                let word = match news {
+                    News::Stopped(signal) => (signal as u32) << 8 | 0x7F,
+                    News::GoesOn => 0xFFFF,
+                    News::Ended if task.killed_by != 0 => task.killed_by as u32,
+                    News::Ended => (code as u32 & 0xFF) << 8,
                 };
                 if status != 0 && !crate::kernel::paging_allocator::put_user_u32(status, word) { return EFAULT; }
                 if used != 0 && usage(used, crate::kernel::procfs::in_ticks(task.cycles + task.children_cycles)) < 0 { return EFAULT; }
-                forget_child(slot);
-                ended as i64
+                told_of(slot, &news);
+                child as i64
             }
         }
     }
 }
 
-/// `waitid(which, id, info, options)`. Only children that end are reported.
+/// `waitid(which, id, info, options)`
 pub unsafe fn linux_waitid(which: u64, id: i32, info: u64, options: u64) -> i64 {
-    use crate::kernel::scheduler::{SCHED, SIGCHLD};
+    use crate::kernel::scheduler::{SCHED, SIGCHLD, SIGCONT};
     const WNOHANG: u64 = 1;
     const WEXITED: u64 = 4;
     const WNOWAIT: u64 = 0x100_0000;
-    if which > 2 || options & WEXITED == 0 { return -22; }
-    let pid = if which == 1 { id } else { 0 };
+    if which > 2 || options & (WEXITED | WSTOPPED | WCONTINUED) == 0 { return -22; }
+    let pid = match which { 0 => -1, 1 => id, _ => -id };
     unsafe {
-        let (slot, fields) = match ended_child(pid) {
+        let found = match child_with_news(pid, options) {
+            // Not asked for ends: the next time it looks, one may have been stopped.
+            Ok(Some((_, News::Ended))) if options & WEXITED == 0 => Ok(None),
+            other => other,
+        };
+        let (told, fields) = match found {
             Err(e) => return e,
             Ok(None) if options & WNOHANG != 0 => (None, [0; 7]),
             Ok(None) => {
                 wait_and_restart_syscall();
                 return -11;
             }
-            Ok(Some(slot)) => {
+            Ok(Some((slot, news))) => {
                 let task = &(*(&raw const SCHED)).tasks[slot];
-                let (code, status) = match task.killed_by {
-                    0      => (1, task.state.exit_code().unwrap_or(0) as i32 & 0xFF), // CLD_EXITED
-                    signal => (2, signal as i32),                                     // CLD_KILLED
+                let (code, status) = match news {
+                    News::Stopped(signal) => (5, signal as i32), // CLD_STOPPED
+                    News::GoesOn => (6, SIGCONT as i32),         // CLD_CONTINUED
+                    News::Ended if task.killed_by != 0 => (2, task.killed_by as i32), // CLD_KILLED
+                    News::Ended => (1, task.state.exit_code().unwrap_or(0) as i32 & 0xFF), // CLD_EXITED
                 };
                 // si_signo, si_errno, si_code, padding, si_pid, si_uid, si_status
-                (Some(slot), [SIGCHLD as i32, 0, code, 0, task.pid as i32, 1000, status])
+                (Some((slot, news)), [SIGCHLD as i32, 0, code, 0, task.pid as i32, 1000, status])
             }
         };
         if info != 0 {
             if let Err(e) = super::linux::put(info, fields) { return e; }
         }
-        if let Some(slot) = slot.filter(|_| options & WNOWAIT == 0) { forget_child(slot); }
+        if let Some((slot, news)) = told.filter(|_| options & WNOWAIT == 0) { told_of(slot, &news); }
         0
     }
 }

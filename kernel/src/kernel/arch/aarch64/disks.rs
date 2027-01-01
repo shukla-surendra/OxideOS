@@ -5,7 +5,8 @@
 //! the first one found is 0, the second is 3 (where x86 keeps a whole-disk
 //! ext2 root), then 1 and 2.
 
-use super::{ahci, virtio_blk};
+use super::virtio_blk;
+use crate::kernel::drivers::ahci;
 use crate::kernel::serial::SERIAL_PORT;
 
 pub enum Disk {
@@ -24,7 +25,7 @@ fn disks() -> &'static mut [Option<Disk>; 4] {
 pub unsafe fn init() {
     unsafe {
         virtio_blk::init();
-        ahci::init();
+        ahci::find(|disk| add(Disk::Sata(disk)));
     }
     if disk_count() == 0 { unsafe { SERIAL_PORT.write_str("disks: none found\n") }; }
 }
@@ -66,7 +67,7 @@ pub unsafe fn read_sector(idx: usize, lba: u32, buf: &mut [u8; 512]) -> bool {
 }
 
 pub unsafe fn write_sector(idx: usize, lba: u32, buf: &[u8; 512]) -> bool {
-    unsafe { write_sectors(idx, lba, 1, buf) }
+    unsafe { write_sectors(idx, lba, 1, buf) && flush(idx) }
 }
 
 /// Read `count` consecutive sectors into `buf` (at least count * 512 bytes).
@@ -76,13 +77,18 @@ pub unsafe fn read_sectors(idx: usize, lba: u32, count: u32, buf: &mut [u8]) -> 
     match disk {
         Disk::Virtio(d) => buf.chunks_exact_mut(512).zip(lba as u64..)
             .all(|(b, lba)| unsafe { d.read(lba, b) }),
-        Disk::Sata(d) => buf.chunks_mut(ahci::MAX_BYTES).zip((lba as u64..).step_by(ahci::MAX_BYTES / 512))
-            .all(|(b, lba)| unsafe { d.read(lba, b) }),
+        Disk::Sata(d) => unsafe { d.read(lba as u64, buf) },
     }
 }
 
-/// The drivers wait for the disk to store every write.
-pub unsafe fn flush(_idx: usize) -> bool { true }
+/// Make the disk store what it has only in its cache so far. virtio's driver does not
+/// let it have a cache.
+pub unsafe fn flush(idx: usize) -> bool {
+    match disks().get_mut(idx).and_then(|d| d.as_mut()) {
+        Some(Disk::Sata(d)) => unsafe { d.flush() },
+        _ => true,
+    }
+}
 
 /// Write `count` consecutive sectors from `buf` (at least count * 512 bytes).
 pub unsafe fn write_sectors(idx: usize, lba: u32, count: u32, buf: &[u8]) -> bool {
@@ -91,7 +97,6 @@ pub unsafe fn write_sectors(idx: usize, lba: u32, count: u32, buf: &[u8]) -> boo
     match disk {
         Disk::Virtio(d) => buf.chunks_exact(512).zip(lba as u64..)
             .all(|(b, lba)| unsafe { d.write(lba, b) }),
-        Disk::Sata(d) => buf.chunks(ahci::MAX_BYTES).zip((lba as u64..).step_by(ahci::MAX_BYTES / 512))
-            .all(|(b, lba)| unsafe { d.write(lba, b) }),
+        Disk::Sata(d) => unsafe { d.write(lba as u64, buf) },
     }
 }

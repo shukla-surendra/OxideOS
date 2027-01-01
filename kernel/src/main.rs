@@ -322,7 +322,7 @@ unsafe extern "C" fn kmain() -> ! {
     unsafe {
         kernel::keyboard::init();
         kernel::arch::aarch64::virtio_input::init();
-        kernel::arch::aarch64::xhci::init();
+        kernel::drivers::xhci::init();
     }
 
     // ── Stage 4.5: Storage (polled) + filesystems ──────────────────────────

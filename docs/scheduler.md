@@ -122,4 +122,8 @@ start, whatever sent the signal.
   handles it; otherwise it ends the program.
 - `exec` resets handlers; `fork` copies them.
 
-Not done: stopping and continuing (`Ctrl+Z`, `SIGSTOP`), and `SIGPIPE`.
+- `SIGSTOP`, `Ctrl+Z` and the like stop a whole process (`stopped_by`): none of its threads
+  runs until `SIGCONT`. The parent is told, and `waitpid` with `WUNTRACED` and `WCONTINUED` sees it.
+- The shell says which process group is in front (`TIOCSPGRP`). `Ctrl+C` and `Ctrl+Z` go to
+  that one, and a group in the background that reads from the terminal is stopped (`SIGTTIN`).
+- Writing to a pipe or connection that nobody reads gives `SIGPIPE`.

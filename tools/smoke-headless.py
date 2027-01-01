@@ -25,10 +25,13 @@ Usage: smoke-headless.py ISO [--log FILE] [--qemu BIN] [--nic MODEL] [--boot-tim
 
 import re
 import argparse
+import bisect
 import os
 import select
+import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 PROMPT = b"$ "
@@ -43,12 +46,56 @@ class Serial:
     """The QEMU process plus everything it has written so far."""
 
     def __init__(self, cmd, log_path):
+        self.monitor = None
+        if "-monitor" not in cmd:
+            self.monitor = tempfile.mktemp(prefix="oxmon")
+            cmd = cmd + ["-monitor", "unix:%s,server=on,wait=off" % self.monitor]
         self.proc = subprocess.Popen(
             cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, bufsize=0)
         self.buf = b""
         self.pos = 0  # everything before this has already been matched
         self.log = open(log_path, "wb")
+
+    def where(self):
+        """Where each core is in the kernel, three times: what to ask when nothing happens any more."""
+        if not self.monitor or self.proc.poll() is not None:
+            return ""
+        names = []
+        kernel = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "kernel", "kernel")
+        try:
+            for line in subprocess.run(["nm", "-C", kernel], capture_output=True, text=True).stdout.splitlines():
+                at, kind, name = line.split(" ", 2)
+                if kind in "tT":
+                    names.append((int(at, 16), name))
+        except (OSError, ValueError):
+            pass
+        names.sort()
+        said = []
+        try:
+            with socket.socket(socket.AF_UNIX) as s:
+                s.connect(self.monitor)
+                s.settimeout(1)
+                for _ in range(3):
+                    s.sendall(b"info registers -a\n")
+                    text = b""
+                    try:
+                        while True:
+                            text += s.recv(65536)
+                    except socket.timeout:
+                        pass
+                    for core, part in enumerate(re.split(r"CPU#\d+", text.decode(errors="replace"))[1:]):
+                        at = re.search(r"RIP=([0-9a-f]+) RFL=([0-9a-f]+).*?HLT=(\d)", part, re.S)
+                        if not at:
+                            continue
+                        rip, flags = int(at[1], 16), int(at[2], 16)
+                        n = bisect.bisect(names, (rip, "~")) - 1
+                        name = "%s+%#x" % (names[n][1], rip - names[n][0]) if rip >> 47 and n >= 0 else "a program" if not rip >> 47 else "?"
+                        said.append("core %d: %#x %s%s%s" % (core, rip, name, ", waits" if at[3] == "1" else "", "" if flags & 0x200 else ", interrupts off"))
+                    said.append("")
+        except OSError as e:
+            said.append("no answer from QEMU's monitor: %s" % e)
+        return "\n".join(said)
 
     def _read(self, deadline):
         remaining = deadline - time.monotonic()
@@ -76,8 +123,8 @@ class Serial:
                 self.pos = idx + len(needle)
                 return
             if time.monotonic() >= deadline:
-                raise Failure("timed out after %ss waiting for %s (%r)"
-                              % (timeout, what, needle.decode(errors="replace")))
+                raise Failure("timed out after %ss waiting for %s (%r)\n%s"
+                              % (timeout, what, needle.decode(errors="replace"), self.where()))
             self._read(deadline)
 
     def expect_echo(self, line, timeout):
@@ -87,7 +134,8 @@ class Serial:
         deadline = time.monotonic() + timeout
         while not (found := echo.search(self.buf, self.pos)):
             if time.monotonic() >= deadline:
-                raise Failure("timed out after %ss waiting for the echo of the command (%r)" % (timeout, line.decode(errors="replace")))
+                raise Failure("timed out after %ss waiting for the echo of the command (%r)\n%s"
+                              % (timeout, line.decode(errors="replace"), self.where()))
             self._read(deadline)
         self.pos = found.end()
 
@@ -101,6 +149,8 @@ class Serial:
         if self.proc.poll() is None:
             self.proc.kill()
             self.proc.wait()
+        if self.monitor and os.path.exists(self.monitor):
+            os.remove(self.monitor)
         self.log.close()
 
 
@@ -245,7 +295,7 @@ def run(args):
         s.expect(PROMPT, 15, "prompt after Ctrl+C with threads")
 
         step("terminal: a program waits for a key, Ctrl+C ends the wait")
-        for key, output in ((b"k", b"disktest: ALL OK"), (b"\x03", None)):
+        for key, output in ((b"k\r", b"disktest: ALL OK"), (b"\x03", None)):
             s.send(b"disktest tty\r")
             s.expect(b"through a copy", 10, "output through a copy of stdout")
             s.expect(b"press k", 10, "disktest asking for a key")
@@ -254,6 +304,24 @@ def run(args):
             if output:
                 s.expect(output, 10, "disktest to get the key")
             s.expect(PROMPT, 10, "prompt after disktest")
+
+        step("Ctrl+Z stops a program, fg and bg let it go on")
+        s.send(b"sleep 300\r")
+        time.sleep(1)
+        s.send(b"\x1a")
+        s.expect(b"Stopped  sleep 300", 10, "the shell saying that it stopped")
+        s.expect(PROMPT, 10, "prompt after Ctrl+Z")
+        s.send(b"bg\r")
+        s.expect(b"Running  sleep 300", 10, "the shell letting it go on")
+        s.expect(PROMPT, 10, "prompt after bg")
+        s.send(b"\x03")  # not for what is in the background
+        s.send(b"jobs\r")
+        s.expect(b"Running  sleep 300", 10, "the list of jobs")
+        s.expect(PROMPT, 10, "prompt after jobs")
+        s.send(b"fg\r")
+        time.sleep(1)
+        s.send(b"\x03")
+        s.expect(PROMPT, 10, "prompt after Ctrl+C")
 
         step("ps lists all programs, with their arguments")
         s.send(b"sleep 47 &\r")

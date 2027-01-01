@@ -13,15 +13,12 @@
 //!   [x] rtc.rs          PL031 real-time clock         (x86: CMOS in drivers/rtc)
 //!   [x] psci.rs         PSCI power off / reset        (x86: power)
 //!   [x] virtio_input.rs virtio-mmio mouse+keyboard    (x86: 8042 in drivers/keyboard + gui/mouse)
-//!   [x] xhci.rs, usb_hid.rs  USB keyboard + pointer  (x86: none)
-//!   [x] ahci.rs         SATA disks
 //!   [x] disks.rs        the ata.rs API over both kinds of disk
 //!   [x] virtio_blk.rs   virtio-mmio block device      (x86: ATA PIO in drivers/ata)
 //!   [x] gic.rs, gicv3.rs  interrupt controller        (x86: pic)
 //!
 //! See docs/arm/ for the full porting plan and design notes.
 
-pub mod ahci;
 pub mod cores;
 pub mod cpu_setup;
 pub mod disks;
@@ -41,8 +38,6 @@ pub mod signal_frame;
 pub mod timer;
 #[cfg(feature = "program-tests")]
 pub mod program_tests;
-pub mod usb_hid;
 pub mod user_mode;
 pub mod virtio_blk;
 pub mod virtio_input;
-pub mod xhci;

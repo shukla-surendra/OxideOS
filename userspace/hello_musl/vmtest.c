@@ -422,8 +422,40 @@ static void avx(void)
 static void avx(void) {}
 #endif
 
-int main(void)
+/* Every start finds the stack, the heap and what mmap gives at other addresses. */
+static void addresses(void)
 {
+    enum { RUNS = 6 };
+    unsigned long seen[RUNS][3];
+    for (int run = 0; run < RUNS; run++) {
+        int ends[2];
+        CHECK(pipe(ends) == 0);
+        if (fork() == 0) {
+            dup2(ends[1], 1);
+            execl("/proc/self/exe", "vmtest", "addresses", (char *)NULL);
+            _exit(1);
+        }
+        close(ends[1]);
+        CHECK(read(ends[0], seen[run], sizeof seen[run]) == sizeof seen[run]);
+        close(ends[0]);
+        wait(NULL);
+        for (int before = 0; before < run; before++)
+            for (int n = 0; n < 3; n++) CHECK(seen[run][n] != seen[before][n]);
+    }
+}
+
+static int say_addresses(void)
+{
+    unsigned long mine[3] = {
+        (unsigned long)mine & ~4095ul, (unsigned long)syscall(SYS_brk, 0),
+        (unsigned long)mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0),
+    };
+    return write(1, mine, sizeof mine) != sizeof mine;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && !strcmp(argv[1], "addresses")) return say_addresses();
     setvbuf(stdout, NULL, _IONBF, 0);
     signal(SIGSEGV, fault);
     signal(SIGBUS, fault);
@@ -440,6 +472,7 @@ int main(void)
     RUN(threads());
     RUN(internet_sockets());
     RUN(avx());
+    RUN(addresses());
     puts(failures ? "vmtest: FAILED" : "vmtest: ALL OK");
     return failures != 0;
 }

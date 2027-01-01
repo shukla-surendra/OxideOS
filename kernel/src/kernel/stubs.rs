@@ -26,7 +26,7 @@ pub mod interrupts {
     /// Drain pending virtio-input events (mouse *and* keyboard — one queue
     /// drain services every device).  Returns true if anything arrived.
     pub unsafe fn poll_mouse_data() -> bool {
-        use crate::kernel::arch::aarch64::{virtio_input, xhci};
+        use crate::kernel::{arch::aarch64::virtio_input, drivers::xhci};
         unsafe { virtio_input::poll() | xhci::poll() }
     }
 }

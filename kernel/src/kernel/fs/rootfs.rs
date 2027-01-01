@@ -122,16 +122,16 @@ fn making(path: &str, make: impl FnOnce() -> Result<(), i64>) -> Result<(), i64>
 
 /// Find an ext2 root and mount it: a whole disk (the secondary slave first,
 /// where the Makefile attaches it), else a Linux partition on the first disk. The
-/// other way round if that is an NVMe disk, as on a server: further disks have data
-/// then.
+/// other way round if that is an NVMe or SATA disk, as on servers and real computers:
+/// further disks have data then.
 /// Call after `RAMFS`, the disks and `mbr` are initialised.
 pub unsafe fn mount() {
-    let whole = || [3, 0, 1, 2].into_iter().any(|d| ata::is_present_at(d) && unsafe { ext2::init(d, 0) });
-    let partition = || unsafe { mbr::ext2_lba_offset() }.is_some_and(|lba| lba > 0 && unsafe { ext2::init(0, lba) });
     #[cfg(target_arch = "x86_64")]
-    let from_disk = ata::is_nvme(0);
+    let (from_disk, may) = (ata::is_present_at(0) && !ata::is_ide(0), |d, lba| unsafe { ata::may_be_root(d, lba) });
     #[cfg(not(target_arch = "x86_64"))]
-    let from_disk = false;
+    let (from_disk, may) = (false, |_, _| true);
+    let whole = || [3, 0, 1, 2].into_iter().any(|d| ata::is_present_at(d) && may(d, 0) && unsafe { ext2::init(d, 0) });
+    let partition = || unsafe { mbr::ext2_lba_offset() }.is_some_and(|lba| lba > 0 && may(0, lba) && unsafe { ext2::init(0, lba) });
     let mounted = if from_disk { partition() || whole() } else { whole() || partition() };
     // A larger EBS volume than the image was made for.
     if from_disk && ext2::can_grow() && let Some((sectors, ..)) = ata::disk_info(0) && let Some(size) = unsafe { mbr::enlarge(sectors) } {

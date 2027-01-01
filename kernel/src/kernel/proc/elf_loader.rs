@@ -263,8 +263,9 @@ impl Access {
 
 /// Load the ELF program `data`, and its dynamic linker if it needs one, into
 /// the address space `cr3`. `area` keeps track of that program's `mmap` area.
+/// The dynamic linker and what it loads go to `libraries`, or behind it.
 /// After an error the address space is only good for throwing away.
-pub unsafe fn load_in(data: &Binary, cr3: u64, area: &mut MmapTable) -> Result<Loaded, LoadError> {
+pub unsafe fn load_in(data: &Binary, cr3: u64, area: &mut MmapTable, libraries: u64) -> Result<Loaded, LoadError> {
     // Linux numbers
     const AT_PHDR:  u64 = 3;
     const AT_PHENT: u64 = 4;
@@ -279,6 +280,7 @@ pub unsafe fn load_in(data: &Binary, cr3: u64, area: &mut MmapTable) -> Result<L
     };
 
     let bias  = unsafe { program.map(cr3, area)? };
+    area.from = libraries;
     let entry = program.ehdr.e_entry.wrapping_add(bias);
     let fixed_end = match program.extent()? { (first, pages) if program.ehdr.e_type == ET_EXEC && first < BASE => first + pages * PAGE_SIZE, _ => 0 };
     let mut aux = vec![(AT_ENTRY, entry)];

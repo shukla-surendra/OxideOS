@@ -65,7 +65,7 @@ ssh -p 2222 oxide@127.0.0.1 'ls / | wc -l'
 The user is always `oxide`, the computer's owner; [others](users.md) can't log in this way yet. The key and the host key stay on the disk, but `dropbear`
 has to be started again after each boot.
 
-- The shell is OxideOS's own `sh`: no `;`, `&&` or `if`, and Ctrl+Z does nothing.
+- The shell is OxideOS's own `sh`: no `;`, `&&` or `if`. Ctrl+Z, `fg` and `bg` work.
   `sh FILE` runs a script of such commands.
 - `pkg install bash` or `busybox` also installs busybox's `/bin/sh`, and logins get that
   one from then on. It has the full language, but neither it nor `bash` finds

@@ -7,7 +7,7 @@
 //! address leads to `rt_sigreturn`, which puts the registers back.
 
 use crate::kernel::arch::signal_frame::{self, enter};
-use super::scheduler::{EXIT_SLEEPING, NSIG, SCHED, TaskState, USER_SIGTRAMP};
+use super::scheduler::{EXIT_SLEEPING, NSIG, SCHED, TaskState, Task};
 use crate::kernel::smp::{current_proc, current_task};
 use crate::kernel::paging_allocator as pa;
 use crate::kernel::sys::linux_entry::Call;
@@ -24,6 +24,10 @@ const SIGSTOP: u8 = 19;
 /// They can be neither blocked nor handled.
 pub const UNSTOPPABLE: u64 = bit(SIGKILL) | bit(SIGSTOP);
 
+/// Those that stop a process if it does nothing else about them.
+pub const STOPPING: u64 = bit(SIGSTOP) | bit(20) | bit(21) | bit(22); // TSTP, TTIN, TTOU
+
+pub const SA_NOCLDSTOP: u64 = 1;
 const SA_ONSTACK:   u64 = 0x0800_0000;
 const SA_RESTART:   u64 = 0x1000_0000;
 const SA_NODEFER:   u64 = 0x4000_0000;
@@ -45,23 +49,25 @@ impl Action {
     pub const DEFAULT: Self = Self { handler: SIG_DFL, flags: 0, restorer: 0, mask: 0 };
 
     /// For OxideOS's own programs, which only name a function.
-    pub fn native(handler: u64) -> Self { Self { handler, flags: SA_RESTART, restorer: USER_SIGTRAMP, mask: 0 } }
+    pub fn native(handler: u64) -> Self { Self { handler, flags: SA_RESTART, restorer: 0, mask: 0 } }
 
     /// What a new program starts with: handlers are gone, "ignore" stays.
     pub fn after_exec(self) -> Self {
         Self { handler: if self.handler == SIG_IGN { SIG_IGN } else { SIG_DFL }, ..Self::DEFAULT }
     }
 
-    /// Would `signum` do nothing? Stopping a process is not supported, so the
-    /// signals for that do nothing either.
+    /// Would `signum` do nothing?
     pub fn ignores(&self, signum: u8) -> bool {
         match self.handler {
             SIG_IGN => true,
-            SIG_DFL => matches!(signum, 17..=23 | 28), // CHLD, CONT, STOP, TSTP, TTIN, TTOU, URG, WINCH
+            SIG_DFL => matches!(signum, 17 | 18 | 23 | 28), // CHLD, CONT, URG, WINCH
             _ => false,
         }
     }
 }
+
+/// Where a handler returns to if the program names nothing itself.
+pub unsafe fn sigpage(task: *const Task) -> u64 { unsafe { (&raw const SCHED.tasks[(*task).leader]).as_ref_unchecked().mmap.sigpage } }
 
 /// `stack_t`: where handlers with SA_ONSTACK run.
 #[repr(C)]
@@ -102,6 +108,11 @@ pub unsafe fn deliver(idx: usize) -> Option<u8> {
             (*task).pending_signals &= !bit(signum);
             let action = (*proc).signal_actions[signum as usize];
             if action.ignores(signum) { continue; }
+            if action.handler == SIG_DFL && bit(signum) & STOPPING != 0 {
+                super::scheduler::stop((*task).leader, signum);
+                if (*proc).stopped_by != 0 { return None; }
+                continue;
+            }
             if action.handler == SIG_DFL { return Some(signum); }
             if action.flags & SA_RESETHAND != 0 { (*proc).signal_actions[signum as usize] = Action::DEFAULT; }
 
@@ -142,7 +153,7 @@ unsafe fn yield_with(ctx: TaskContext, state: TaskState) -> ! {
 pub unsafe fn after_call(ctx: &TaskContext, result: i64) {
     unsafe {
         let task = &raw const (*(&raw const SCHED)).tasks[current_task()];
-        if (*task).pending_signals & !(*task).signal_mask != 0 && (*task).state == TaskState::Running {
+        if ((*task).pending_signals & !(*task).signal_mask != 0 || super::scheduler::is_stopped((*task).leader)) && (*task).state == TaskState::Running {
             yield_with({ let mut c = *ctx; c.set_result(result); c }, TaskState::Ready);
         }
     }

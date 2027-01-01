@@ -98,6 +98,11 @@ unsafe fn spawn_shell() -> Option<Pid> {
 /// Ctrl+C interrupts what was started here, but not the shell, nor what has a
 /// session of its own: containers in the background, logins over the network.
 unsafe fn interrupt_foreground(shell_pid: Option<Pid>) {
+    // The shell says what is in front. Jobs in the background go on.
+    if let Some(group) = crate::kernel::tty::foreground() {
+        unsafe { scheduler::signal_group(group, scheduler::SIGINT); }
+        return;
+    }
     for task in scheduler::task_infos().iter() {
         let alive = !matches!(task.state, TaskState::Empty | TaskState::Dead(_));
         if alive && task.pid != 0 && Some(task.pid) != shell_pid && scheduler::session(task.pid) == 0 {

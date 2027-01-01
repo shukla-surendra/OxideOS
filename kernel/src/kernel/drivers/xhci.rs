@@ -13,8 +13,11 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{fence, Ordering};
 
+use super::net::pci::{self, PciDevice};
 use super::usb_hid::{self, Hid};
-use super::{pci, timer};
+use super::wait;
+use crate::kernel::arch::cpu;
+use crate::kernel::paging_allocator as pa;
 use crate::kernel::serial::SERIAL_PORT;
 
 macro_rules! log {
@@ -25,7 +28,12 @@ fn print(args: core::fmt::Arguments) {
     unsafe { SERIAL_PORT.write_fmt(args) }
 }
 
-const PCI_CLASS_XHCI: u32 = 0x0C_03_30;
+/// PCI class and subclass of USB controllers, and the programming interfaces of two kinds.
+const SERIAL_BUS: u8 = 0x0C;
+const USB: u8 = 0x03;
+const XHCI: u32 = 0x30;
+const EHCI: u32 = 0x20;
+const INTEL: u16 = 0x8086;
 
 // Operational registers.
 const USBCMD: u64 = 0x00;
@@ -96,11 +104,11 @@ impl Trb {
 /// Zeroed memory the controller can reach by physical address.
 unsafe fn dma(bytes: usize) -> *mut u8 {
     // Page alignment satisfies every structure's alignment and boundary rule.
-    unsafe { crate::kernel::paging_allocator::alloc_dma(bytes) }.expect("xhci: out of memory") as *mut u8
+    unsafe { pa::alloc_dma(bytes) }.expect("xhci: out of memory") as *mut u8
 }
 
 fn phys<T>(p: *mut T) -> u64 {
-    p as u64 - pci::hhdm()
+    p as u64 - pa::get_hhdm_offset()
 }
 
 /// A ring we produce into; its last TRB links back to the first.
@@ -195,34 +203,44 @@ unsafe fn w64(addr: u64, v: u64) {
     unsafe { w32(addr, v as u32); w32(addr + 4, (v >> 32) as u32); }
 }
 
-/// Poll `done` for up to `ms` milliseconds.
-fn wait(ms: u64, mut done: impl FnMut() -> bool) -> bool {
-    let end = unsafe { timer::get_ticks() } + ms / 10 + 1;
-    loop {
-        if done() { return true; }
-        if unsafe { timer::get_ticks() } > end { return false; }
-        core::hint::spin_loop();
+fn delay(ms: u64) { wait(ms, || false); }
+
+fn interface(dev: &PciDevice) -> u32 { pci::read32(dev.bus, dev.dev, dev.func, 0x08) >> 8 & 0xFF }
+
+/// Intel's chipsets of about 2012 to 2015 have an older USB 2 controller, too, which has
+/// the ports until they are switched over. The second register of each pair says which can be.
+fn take_ports_over(dev: &PciDevice) {
+    if dev.vendor != INTEL || !pci::of_class(SERIAL_BUS, USB).any(|d| d.vendor == INTEL && interface(&d) == EHCI) { return; }
+    for (switch, possible) in [(0xD8, 0xDC), (0xD0, 0xD4)] {
+        pci::write32(dev.bus, dev.dev, dev.func, switch, pci::read32(dev.bus, dev.dev, dev.func, possible));
     }
 }
 
-fn delay(ms: u64) { wait(ms, || false); }
+/// Programs, and on x86 the interrupts of older keyboards and mice, use the same state.
+fn undisturbed<T>(f: impl FnOnce() -> T) -> T {
+    let irq = cpu::irq_save();
+    let result = f();
+    cpu::irq_restore(irq);
+    result
+}
 
 /// Start every xHCI controller and the input devices attached to it.
 pub unsafe fn init() {
     unsafe {
-        pci::for_each(PCI_CLASS_XHCI, |f| {
-            f.enable();
-            let bar = f.bar(0);
-            log!("xhci: controller {:#x} at {bar:#x}\n", f.read(0));
-            let Some(regs) = pci::mmio(bar, 0x1_0000) else {
-                log!("xhci: registers are above 4 GB, skipping\n");
-                return;
+        for dev in pci::of_class(SERIAL_BUS, USB).filter(|dev| interface(dev) == XHCI) {
+            let Some((base, size)) = dev.mem_bar(0) else { continue };
+            dev.enable_bus_mastering();
+            log!("xhci: controller {:04x}:{:04x} at {base:#x}\n", dev.vendor, dev.device);
+            let regs = match pa::map_mmio(base, size.min(0x1_0000)) {
+                Ok(regs) => regs as u64,
+                Err(why) => { log!("xhci: {why}\n"); continue; }
             };
+            take_ports_over(&dev);
             if let Some(mut c) = Controller::start(regs) {
                 c.scan_ports();
                 (*(&raw mut CONTROLLERS)).push(c);
             }
-        });
+        }
     }
 }
 
@@ -234,7 +252,7 @@ pub unsafe fn poll() -> bool {
             while let Some(ev) = c.next_event() { any |= c.handle_event(ev); }
             if core::mem::take(&mut c.ports_changed) { c.scan_ports(); }
             for d in &mut c.devices {
-                for e in &mut d.endpoints { any |= e.hid.repeat_keys(); }
+                for e in &mut d.endpoints { any |= undisturbed(|| e.hid.repeat_keys()); }
             }
         }
     }
@@ -257,6 +275,8 @@ impl Controller {
                 if cap & 0xFF == 1 {
                     w32(ext, cap | 1 << 24);
                     wait(1000, || r32(ext) & 1 << 16 == 0);
+                    // And it is not to be called for what happens there any more.
+                    w32(ext + 4, r32(ext + 4) & 0x000E_1FEE | 0xE000_0000);
                 }
                 let step = (cap >> 8 & 0xFF) << 2;
                 if step == 0 { break; }
@@ -358,7 +378,7 @@ impl Controller {
     unsafe fn detach(&mut self, index: usize) {
         let mut d = self.devices.remove(index);
         log!("xhci: port {} disconnected\n", d.port);
-        for e in &mut d.endpoints { unsafe { e.hid.release_all() }; }
+        for e in &mut d.endpoints { undisturbed(|| unsafe { e.hid.release_all() }); }
         // The rings are leaked: the controller may still be reading them.
         unsafe { self.command(0, TRB_DISABLE_SLOT | (d.slot as u32) << 24) };
     }
@@ -556,7 +576,7 @@ impl Controller {
     unsafe fn ring_doorbell(&self, slot: u8, target: u8) {
         fence(Ordering::SeqCst);
         unsafe {
-            core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+            cpu::device_fence();
             w32(self.doorbells + slot as u64 * 4, target as u32);
         }
     }
@@ -627,7 +647,7 @@ impl Controller {
                 let len = e.report_len.saturating_sub((ev.status & 0xFF_FFFF) as usize);
                 unsafe {
                     let report = core::slice::from_raw_parts(e.buffers.add(index * REPORT_MAX), len);
-                    e.hid.report(report);
+                    undisturbed(|| e.hid.report(report));
                     e.queue();
                 }
                 let slot = d.slot;

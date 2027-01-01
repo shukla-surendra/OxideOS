@@ -172,10 +172,10 @@ def main():
             step("first boot: SSH and nginx, as the metadata service says")
             begun = time.monotonic()
             machine = Machine(work, disk, args)
-            machine.expect("cloud: instance i-0000000000000001, for the first time", 60)
-            machine.expect("cloud: SSH is ready", 180)
+            machine.expect("instance i-0000000000000001, for the first time", 60)
+            machine.expect("SSH is ready", 180)
             step("SSH after %d s" % (time.monotonic() - begun))
-            machine.expect("cloud: the user data is done", 300)
+            machine.expect("the user data is done", 300)
             machine.page("Welcome to nginx")
             step("website after %d s" % (time.monotonic() - begun))
             if machine.ssh("cat /from-user-data") != "first\n":
@@ -204,7 +204,7 @@ def main():
 
             step("second boot: everything is back")
             machine = Machine(work, disk, args)
-            machine.expect("cloud: SSH is ready", 60)
+            machine.expect("SSH is ready", 60)
             if "for the first time" in machine.shown() or "running the user data" in machine.shown():
                 raise Failure("it was set up a second time")
             machine.page("Welcome to nginx")  # with the known host key, or ssh fails below
@@ -222,7 +222,7 @@ def main():
                 old = f.read()
             os.rename(os.path.join(work, "known"), os.path.join(work, "known-before"))
             machine = Machine(work, disk, args)
-            machine.expect("cloud: the user data is done", 60)
+            machine.expect("the user data is done", 60)
             if machine.ssh("cat /from-user-data") != "second\n":
                 raise Failure("the new user data did not run")
             with open(os.path.join(work, "known")) as f:

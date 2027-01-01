@@ -4,7 +4,8 @@
 use super::fpu::FpuState;
 use crate::kernel::paging_allocator as pa;
 use crate::kernel::proc::signals::{Action, AltStack, Fault, get};
-use crate::kernel::scheduler::{Task, USER_SIGTRAMP};
+use crate::kernel::proc::signals::sigpage;
+use crate::kernel::scheduler::Task;
 use crate::kernel::user_mode::TaskContext;
 
 /// Trampoline machine code. When a signal handler of a program that brings none
@@ -69,7 +70,7 @@ pub unsafe fn enter(task: *mut Task, action: &Action, f: Fault, old_mask: u64) -
         info[2] = f.address;                // si_addr
         let r = *c;
         (at as *mut Frame).write_unaligned(Frame {
-            return_to: if action.restorer != 0 { action.restorer } else { USER_SIGTRAMP },
+            return_to: if action.restorer != 0 { action.restorer } else { sigpage(task) },
             context: UserContext {
                 flags: 0, link: 0, stack: alt,
                 r8: r.r8, r9: r.r9, r10: r.r10, r11: r.r11, r12: r.r12, r13: r.r13, r14: r.r14, r15: r.r15,

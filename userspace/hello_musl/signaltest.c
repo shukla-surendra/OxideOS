@@ -12,6 +12,7 @@
 #include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/signalfd.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <sys/syscall.h>
@@ -429,6 +430,99 @@ static void pieces(void)
     close(f);
 }
 
+/* The letter for a process's state in /proc. */
+static char state_of(pid_t pid)
+{
+    char path[40], text[300] = "";
+    snprintf(path, sizeof path, "/proc/%d/stat", pid);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    (void)!fread(text, 1, sizeof text - 1, f);
+    fclose(f);
+    char *end = strrchr(text, ')');
+    return end ? end[2] : 0;
+}
+
+static void *count_up(void *at) { for (;;) ++*(volatile long *)at; return NULL; }
+
+/* Stopped programs stand still, and go on where they were. */
+static void stopping(void)
+{
+    volatile long *n = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    int status = 0;
+    siginfo_t info;
+    for (int threads = 1; threads <= 3; threads += 2) {
+        pid_t child = fork();
+        if (!child) {
+            pthread_t t;
+            setpgid(0, 0);
+            for (int i = 1; i < threads; i++) pthread_create(&t, NULL, count_up, (void *)&n[i]);
+            count_up((void *)&n[0]);
+        }
+        usleep(200000);
+        CHECK(waitpid(child, &status, WNOHANG | WUNTRACED | WCONTINUED) == 0);
+        CHECK(kill(child, threads == 1 ? SIGSTOP : SIGTSTP) == 0 && waitpid(child, &status, WUNTRACED) == child);
+        CHECK(WIFSTOPPED(status) && WSTOPSIG(status) == (threads == 1 ? SIGSTOP : SIGTSTP) && state_of(child) == 'T');
+        usleep(50000); /* until the other cores have heard of it */
+        long before[3] = { n[0], n[1], n[2] };
+        usleep(200000);
+        CHECK(before[0] > 0 && before[0] == n[0] && before[1] == n[1] && before[2] == n[2]);
+        CHECK(waitpid(child, &status, WNOHANG | WUNTRACED) == 0); /* told once */
+        CHECK(kill(child, SIGTERM) == 0);
+        usleep(50000);
+        CHECK(waitpid(child, &status, WNOHANG) == 0);             /* comes when it goes on */
+        CHECK(kill(child, SIGCONT) == 0 && waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
+    }
+    pid_t child = fork();
+    if (!child) { setpgid(0, 0); struct timespec t = { 0, 300000000 }; _exit(nanosleep(&t, NULL) ? 1 : 7); }
+    usleep(50000);
+    CHECK(kill(child, SIGSTOP) == 0 && waitid(P_PID, child, &info, WSTOPPED) == 0 && info.si_code == CLD_STOPPED && info.si_status == SIGSTOP);
+    usleep(500000);
+    CHECK(state_of(child) == 'T' && kill(child, SIGCONT) == 0);
+    CHECK(waitpid(child, &status, WCONTINUED) == child && (WIFCONTINUED(status) || WIFEXITED(status)));
+    if (WIFCONTINUED(status)) CHECK(waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 7); /* its sleep was not cut short */
+
+    if (!(child = fork())) { raise(SIGSTOP); _exit(5); }
+    CHECK(waitpid(child, &status, WUNTRACED) == child && WIFSTOPPED(status) && kill(child, SIGCONT) == 0);
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 5);
+    /* blocked: when it is let through */
+    if (!(child = fork())) {
+        sigset_t set;
+        setpgid(0, 0); sigemptyset(&set); sigaddset(&set, SIGTSTP);
+        sigprocmask(SIG_BLOCK, &set, NULL); raise(SIGTSTP); n[0] = -1;
+        sigprocmask(SIG_UNBLOCK, &set, NULL); _exit(6);
+    }
+    CHECK(waitpid(child, &status, WUNTRACED) == child && WIFSTOPPED(status) && n[0] == -1);
+    CHECK(kill(child, SIGKILL) == 0 && waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+    /* its handler goes before, and nobody else could let this one go on */
+    if (!(child = fork())) { count = 0; on(SIGTSTP, counter, 0); raise(SIGTSTP); _exit(count); }
+    CHECK(waitpid(child, &status, WUNTRACED) == child && WIFEXITED(status) && WEXITSTATUS(status) == 1);
+    if (!(child = fork())) { setsid(); raise(SIGTSTP); _exit(8); }
+    CHECK(waitpid(child, &status, WUNTRACED) == child && WIFEXITED(status) && WEXITSTATUS(status) == 8);
+    munmap((void *)n, 4096);
+}
+
+/* Writing where nobody reads any more. */
+static void broken_pipe(void)
+{
+    int status;
+    for (int kind = 0; kind < 4; kind++) {
+        pid_t child = fork();
+        if (!child) {
+            int p[2];
+            if (kind & 1) { CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, p)); int t = p[0]; p[0] = p[1]; p[1] = t; } else CHECK(!pipe(p));
+            close(p[0]);
+            if (kind & 1) _exit(kind & 2 ? send(p[1], "x", 1, MSG_NOSIGNAL) == -1 && errno == EPIPE ? 9 : 1 : write(p[1], "x", 1));
+            if (kind & 2) signal(SIGPIPE, SIG_IGN);
+            _exit(write(p[1], "x", 1) == -1 && errno == EPIPE ? 9 : 1);
+        }
+        CHECK(waitpid(child, &status, 0) == child);
+        if (kind & 2) CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 9);
+        else CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGPIPE);
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1) return child();
@@ -441,6 +535,8 @@ int main(int argc, char **argv)
     RUN(crashes());
     RUN(interrupted());
     RUN(children());
+    RUN(stopping());
+    RUN(broken_pipe());
     RUN(through_exec("/bin/signaltest"));
     RUN(threads());
     RUN(registers_kept());

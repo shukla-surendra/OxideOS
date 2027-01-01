@@ -1,22 +1,24 @@
 //! SATA disks through an AHCI controller, polled, one command at a time.
 //!
-//! VMware Fusion's virtual disks are SATA. Each port has a **command list** in
+//! Most PCs of the last fifteen years have one, and VMware's virtual disks are SATA. Each port has a **command list** in
 //! memory; a command points at a table holding the ATA command (a "FIS") and
 //! the memory to transfer. Data goes through one buffer per port, so callers
 //! can use memory the controller couldn't reach directly.
 //!
 //! CD-ROM drives sit on the same controller and are skipped.
 
-use core::sync::atomic::{fence, Ordering};
-
-use super::disks::{self, Disk};
-use super::{pci, timer};
+use super::net::pci;
+use super::wait;
+use crate::kernel::arch::cpu;
+use crate::kernel::paging_allocator as pa;
 use crate::kernel::serial::SERIAL_PORT;
 
-const PCI_CLASS_AHCI: u32 = 0x01_06_01;
+/// PCI class and subclass.
+const STORAGE: u8 = 0x01;
+const SATA: u8 = 0x06;
 
 /// Largest transfer in one command.
-pub const MAX_BYTES: usize = 64 * 1024;
+const MAX_BYTES: usize = 64 * 1024;
 
 // Controller registers.
 const GHC: u64 = 0x04;
@@ -65,17 +67,19 @@ pub struct Port {
     page: *mut u8,
     data: *mut u8,
     pub sectors: u64,
+    /// Something was written since the last flush.
+    unflushed: bool,
 }
 
-/// Find the disks on every AHCI controller.
-pub unsafe fn init() {
+/// Find the disks on every controller. Needs the heap.
+pub unsafe fn find(mut found: impl FnMut(Port)) {
     unsafe {
-        pci::for_each(PCI_CLASS_AHCI, |f| {
-            f.enable();
-            let bar = f.bar(5);
-            let Some(regs) = pci::mmio(bar, 0x1100) else {
-                SERIAL_PORT.write_fmt(format_args!("ahci: registers at {bar:#x} are not mapped, skipping\n"));
-                return;
+        for dev in pci::of_class(STORAGE, SATA) {
+            let Some((base, size)) = dev.mem_bar(5) else { continue };
+            dev.enable_bus_mastering();
+            let regs = match pa::map_mmio(base, size.min(0x1100)) {
+                Ok(regs) => regs as u64,
+                Err(why) => { SERIAL_PORT.write_fmt(format_args!("ahci: registers at {base:#x}: {why}\n")); continue; }
             };
             let ghc = (regs + GHC) as *mut u32;
             ghc.write_volatile((ghc.read_volatile() | GHC_AHCI_ENABLE) & !GHC_INTERRUPTS);
@@ -88,27 +92,18 @@ pub unsafe fn init() {
             }
             wait(50, || false);
             for port in ports() {
-                if let Some(p) = Port::open(port) { disks::add(Disk::Sata(p)); }
+                if let Some(p) = Port::open(port) { found(p); }
             }
-        });
+        }
     }
 }
 
 unsafe fn dma(bytes: usize) -> *mut u8 {
-    unsafe { crate::kernel::paging_allocator::alloc_dma(bytes) }.expect("ahci: out of memory") as *mut u8
+    unsafe { pa::alloc_dma(bytes) }.expect("ahci: out of memory") as *mut u8
 }
 
 fn phys(p: *mut u8) -> u64 {
-    p as u64 - pci::hhdm()
-}
-
-fn wait(ms: u64, done: impl Fn() -> bool) -> bool {
-    let end = unsafe { timer::get_ticks() } + ms / 10 + 1;
-    while !done() {
-        if unsafe { timer::get_ticks() } > end { return false; }
-        core::hint::spin_loop();
-    }
-    true
+    p as u64 - pa::get_hhdm_offset()
 }
 
 impl Port {
@@ -126,7 +121,7 @@ impl Port {
             // Nothing connected, or no link.
             if ((regs + SSTS) as *const u32).read_volatile() & 0xF != 3 { return None; }
 
-            let mut port = Port { regs, page: dma(4096), data: dma(MAX_BYTES), sectors: 0 };
+            let mut port = Port { regs, page: dma(4096), data: dma(MAX_BYTES), sectors: 0, unflushed: false };
             port.stop();
             for (reg, off) in [(CLB, LIST), (FB, RECEIVED_FIS)] {
                 let at = phys(port.page.add(off));
@@ -200,14 +195,13 @@ impl Port {
             header.add(1).write_volatile(0);
             header.add(2).write_volatile(table as u32);
             header.add(3).write_volatile((table >> 32) as u32);
-            fence(Ordering::SeqCst);
-            core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+            cpu::device_fence();
 
             self.write_reg(IS, !0);
             self.write_reg(CI, 1);
             let failed = || self.read_reg(IS) & IS_FATAL != 0;
             let finished = wait(10_000, || self.read_reg(CI) & 1 == 0 || failed());
-            fence(Ordering::SeqCst);
+            cpu::device_fence();
             if finished && !failed() && self.read_reg(TFD) & TFD_ERROR == 0 { return true; }
 
             SERIAL_PORT.write_fmt(format_args!("ahci: command {command:#x} at sector {lba} failed, status {:#x}\n",
@@ -218,22 +212,27 @@ impl Port {
         }
     }
 
-    /// Read whole sectors; `buf` is at most `MAX_BYTES`.
+    /// Read whole sectors.
     pub unsafe fn read(&mut self, lba: u64, buf: &mut [u8]) -> bool {
-        unsafe {
-            if !self.command(READ_DMA_EXT, lba, buf.len(), false) { return false; }
-            core::ptr::copy_nonoverlapping(self.data, buf.as_mut_ptr(), buf.len());
-        }
-        true
+        buf.chunks_mut(MAX_BYTES).zip((lba..).step_by(MAX_BYTES / 512)).all(|(part, lba)| unsafe {
+            let ok = self.command(READ_DMA_EXT, lba, part.len(), false);
+            if ok { core::ptr::copy_nonoverlapping(self.data, part.as_mut_ptr(), part.len()); }
+            ok
+        })
     }
 
-    /// Write whole sectors; `buf` is at most `MAX_BYTES`. Returns once the disk
-    /// has committed them, like the x86 driver.
+    /// Write whole sectors. They are safe from a power cut only after a `flush`.
     pub unsafe fn write(&mut self, lba: u64, buf: &[u8]) -> bool {
-        unsafe {
-            core::ptr::copy_nonoverlapping(buf.as_ptr(), self.data, buf.len());
-            self.command(WRITE_DMA_EXT, lba, buf.len(), true)
-                && self.command(FLUSH_CACHE_EXT, 0, 0, false)
-        }
+        self.unflushed = true;
+        buf.chunks(MAX_BYTES).zip((lba..).step_by(MAX_BYTES / 512)).all(|(part, lba)| unsafe {
+            core::ptr::copy_nonoverlapping(part.as_ptr(), self.data, part.len());
+            self.command(WRITE_DMA_EXT, lba, part.len(), true)
+        })
+    }
+
+    /// Make the disk store what it has only in its cache so far.
+    pub unsafe fn flush(&mut self) -> bool {
+        if self.unflushed { self.unflushed = !unsafe { self.command(FLUSH_CACHE_EXT, 0, 0, false) }; }
+        !self.unflushed
     }
 }

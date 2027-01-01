@@ -16,6 +16,9 @@
 //! ring is still raw. Programs that call TCSETS to set raw mode will find
 //! they are already effectively in raw mode.
 
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use crate::kernel::scheduler::{self, Pid};
+
 use crate::kernel::serial::SERIAL_PORT;
 
 // ── ioctl request numbers (matching Linux) ────────────────────────────────
@@ -150,6 +153,31 @@ struct TtyState {
     winsize: Winsize,
 }
 
+/// The process group in front, for Ctrl+C and Ctrl+Z; 0 if none was named.
+static FOREGROUND: AtomicU32 = AtomicU32::new(0);
+/// Ctrl+Z was pressed. The keyboard's interrupt only notes it.
+static SUSPEND: AtomicBool = AtomicBool::new(false);
+
+pub fn set_foreground(group: Pid) { FOREGROUND.store(group as u32, Relaxed); }
+
+/// The process group in front, if there still is one.
+pub fn foreground() -> Option<Pid> {
+    let group = FOREGROUND.load(Relaxed) as Pid;
+    scheduler::group_exists(group, 0).then_some(group)
+}
+
+/// Whether this key stops the program in front, which does not get it then.
+pub fn suspends(key: u8) -> bool {
+    let t = unsafe { &(*(&raw const TTY)).termios };
+    let yes = t.c_lflag & ISIG != 0 && key != 0 && key == t.c_cc[VSUSP] && FOREGROUND.load(Relaxed) != 0;
+    if yes { SUSPEND.store(true, Relaxed); }
+    yes
+}
+
+pub fn suspend_if_asked() {
+    if SUSPEND.swap(false, Relaxed) && let Some(group) = foreground() { unsafe { scheduler::signal_group(group, scheduler::SIGTSTP); } }
+}
+
 static mut TTY: TtyState = TtyState { termios: Termios::DEFAULT, winsize: DEFAULT_WINSIZE };
 
 // ── Public ioctl handler ──────────────────────────────────────────────────
@@ -229,8 +257,11 @@ pub unsafe fn ioctl(fd: i32, request: u64, arg: u64) -> i64 {
             0
         }
 
-        // TIOCSPGRP — set foreground process group (stub: accept and ignore)
-        TIOCSPGRP => 0,
+        // TIOCSPGRP — say which process group is in front
+        TIOCSPGRP => match unsafe { crate::kernel::proc::signals::get::<u32>(arg) } {
+            Ok(group) => { set_foreground(group as Pid); 0 }
+            Err(e) => e,
+        },
 
         _ => {
             // Unknown ioctl — not supported

@@ -38,6 +38,7 @@ included. For development there are also:
 | `make test` | All tests: `test-x86`, then `test-arm` |
 | `make test-x86` | Boots without the desktop, uses the serial shell, checks that files survive a power cut |
 | `python3 tools/test-server.py` | The server image for EC2, after `make server`; needs the internet |
+| `python3 tools/test-hardware.py ISO --e2fsprogs DIR` | A PC as they are built now: SATA disks, USB keyboard and mouse, and that disks of other systems stay as they are. Part of `test-x86` |
 | `python3 tools/test-journal.py ISO` | Simulated power cuts while files are written: is the filesystem whole, and are the files right? Part of `test-x86` |
 | `python3 tools/soak.py --hours 24` | The server image under load for as long as you like: answers, databases, memory, filesystem |
 | `make -C kernel test-ena` | The driver for EC2's network card, against a card made of software |
@@ -189,9 +190,7 @@ The pre-built image is functionally equivalent to a freshly-installed disk. It i
 
 ### "ATA: no disk" in serial output
 
-The ATA disk requires legacy IDE mode (`-M pc`). On q35 + UEFI, the IDE controller is in native PCI mode and `0x1F0` returns `0xFF`.
-
-- `make run` uses `-M pc`; do so, too, if you start QEMU yourself. On q35, `if=ide` means AHCI, which the driver doesn't support
+There is no IDE controller, as on q35 and newer computers. Their disks appear as `[sata]` or `[nvme]` instead.
 
 ### Kernel panic / BSOD
 

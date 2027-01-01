@@ -156,7 +156,13 @@ pub fn read(n: usize, master: bool, buf: &mut [u8]) -> i64 {
     match get_pty(n) {
         None => EBADF,
         Some(p) if master => p.read_master(buf),
-        Some(p) => p.read_slave(buf),
+        Some(p) => {
+            let (_, group, session) = scheduler::current_ids();
+            if p.session == session && session != 0 && p.foreground != 0 && p.foreground != group {
+                return unsafe { scheduler::reads_from_behind() }.unwrap_or(EAGAIN);
+            }
+            p.read_slave(buf)
+        }
     }
 }
 

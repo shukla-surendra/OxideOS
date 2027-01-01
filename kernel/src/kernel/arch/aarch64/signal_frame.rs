@@ -7,7 +7,8 @@ use core::mem::offset_of;
 use super::fpu::FpuState;
 use crate::kernel::paging_allocator as pa;
 use crate::kernel::proc::signals::{Action, AltStack, Fault, get};
-use crate::kernel::scheduler::{Task, USER_SIGTRAMP};
+use crate::kernel::proc::signals::sigpage;
+use crate::kernel::scheduler::Task;
 use crate::kernel::user_mode::TaskContext;
 
 /// Where a handler returns to if the program names no place itself.
@@ -92,7 +93,7 @@ pub unsafe fn enter(task: *mut Task, action: &Action, f: Fault, old_mask: u64) -
         (*c).x[1] = at;
         (*c).x[2] = at + UCONTEXT;
         (*c).x[29] = caller;
-        (*c).x[30] = if action.flags & SA_RESTORER != 0 && action.restorer != 0 { action.restorer } else { USER_SIGTRAMP };
+        (*c).x[30] = if action.flags & SA_RESTORER != 0 && action.restorer != 0 { action.restorer } else { sigpage(task) };
         (*c).sp = at;
         (*c).pc = action.handler;
         true
