@@ -69,8 +69,9 @@ class Serial:
                 at, kind, name = line.split(" ", 2)
                 if kind in "tT":
                     code.append((int(at, 16), name.replace("kernel::kernel::", "")))
-                elif "::smp::" in name:
-                    data[name.split("::smp::")[1].split(".")[0].split(" ")[0]] = int(at, 16)
+                found = re.search(r"smp(?:::|\d+)(NEXT|CALLED|OWNER|MORE|CORES)\b", name)
+                if found:
+                    data[found[1]] = int(at, 16)
         except (OSError, ValueError):
             pass
         code.sort()
@@ -108,7 +109,9 @@ class Serial:
                         said.append("core %d: %#x %s%s%s" % (core, rip, name(rip) or "a program", ", waits" if at[4] == "1" else "", "" if flags & 0x200 else ", interrupts off"))
                         if look and name(rip):
                             ask("cpu %d" % core)
-                            calls = [name(w) for w in words(rsp, 400)]
+                            stack = words(rsp, 400)
+                            said.append("    stack at %#x: %s" % (rsp, " ".join("%x" % w for w in stack[:48])))
+                            calls = [name(w) for w in stack]
                             said.append("    called by: " + ", ".join([c for c in calls if c][:25]))
                 said.append("lock: " + ", ".join("%s %s" % (n, words(data[n], 1, "w")) for n in ("NEXT", "CALLED", "OWNER", "MORE") if n in data))
                 for core in range(4 if "CORES" in data else 0):

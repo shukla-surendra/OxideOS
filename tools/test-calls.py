@@ -7,7 +7,7 @@ machines at a time.
 
 Usage: test-calls.py ISO [--jobs N] [--log PREFIX]
 """
-import argparse, concurrent.futures, importlib.util, os, sys
+import argparse, concurrent.futures, importlib.util, os, subprocess, sys
 
 spec = importlib.util.spec_from_file_location("smoke", os.path.join(os.path.dirname(os.path.abspath(__file__)), "smoke-headless.py"))
 smoke = importlib.util.module_from_spec(spec)
@@ -53,5 +53,12 @@ with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
 for _, text in results:
     print(text)
 ok = all(r[0] for r in results)
+if not ok and os.environ.get("CI"):
+    # What the compiler there made of the lock, for the addresses above.
+    kernel = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "kernel", "kernel")
+    for name in ["3smp4lock", "3smp6unlock", "3smp4rest", "3smp5enter", "3smp5leave", "3smp9leave_for", "isr_common_handler", "isr_common_stub", "resume_user_context_trampoline"]:
+        names = [l.split()[-1] for l in subprocess.run(["nm", kernel], capture_output=True, text=True).stdout.splitlines() if l.endswith(name) or name + "." in l]
+        for n in names:
+            print(subprocess.run(["objdump", "-d", "--no-show-raw-insn", "--disassemble=" + n, kernel], capture_output=True, text=True).stdout[:9000])
 print("PASS" if ok else "FAILED")
 sys.exit(not ok)
