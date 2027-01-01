@@ -58,43 +58,63 @@ class Serial:
         self.log = open(log_path, "wb")
 
     def where(self):
-        """Where each core is in the kernel, three times: what to ask when nothing happens any more."""
+        """Where each core is in the kernel, twice, how it got there, and who has the
+        kernel's lock: what to ask when nothing happens any more."""
         if not self.monitor or self.proc.poll() is not None:
             return ""
-        names = []
         kernel = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "kernel", "kernel")
+        code, data = [], {}
         try:
             for line in subprocess.run(["nm", "-C", kernel], capture_output=True, text=True).stdout.splitlines():
                 at, kind, name = line.split(" ", 2)
                 if kind in "tT":
-                    names.append((int(at, 16), name))
+                    code.append((int(at, 16), name.replace("kernel::kernel::", "")))
+                elif "::smp::" in name:
+                    data[name.split("::smp::")[1].split(".")[0].split(" ")[0]] = int(at, 16)
         except (OSError, ValueError):
             pass
-        names.sort()
+        code.sort()
+        end = max((at for at, _ in code), default=0) + 0x1000
+
+        def name(at):
+            n = bisect.bisect(code, (at, "~")) - 1
+            return "%s+%#x" % (code[n][1], at - code[n][0]) if n >= 0 and at < end else None
+
         said = []
         try:
             with socket.socket(socket.AF_UNIX) as s:
                 s.connect(self.monitor)
-                s.settimeout(1)
-                for _ in range(3):
-                    s.sendall(b"info registers -a\n")
+                s.settimeout(5)
+
+                def ask(line):
                     text = b""
-                    try:
-                        while True:
-                            text += s.recv(65536)
-                    except socket.timeout:
-                        pass
-                    for core, part in enumerate(re.split(r"CPU#\d+", text.decode(errors="replace"))[1:]):
-                        at = re.search(r"RIP=([0-9a-f]+) RFL=([0-9a-f]+).*?HLT=(\d)", part, re.S)
+                    s.sendall(line.encode() + b"\n")
+                    while not text.endswith(b"(qemu) "):
+                        text += s.recv(65536)
+                    return text.decode(errors="replace").split("\n", 1)[-1]
+
+                def words(at, count, size="g"):
+                    lines = ask("x /%d%sx %#x" % (count, size, at)).splitlines()
+                    return [int(w, 16) for l in lines if ": " in l for w in l.split(": ")[1].split() if w.startswith("0x")]
+
+                while not s.recv(65536).endswith(b"(qemu) "):
+                    pass
+                for look in range(2):
+                    for core, part in enumerate(re.split(r"CPU#\d+", ask("info registers -a"))[1:]):
+                        at = re.search(r"RSP=([0-9a-f]+).*?RIP=([0-9a-f]+) RFL=([0-9a-f]+).*?HLT=(\d)", part, re.S)
                         if not at:
                             continue
-                        rip, flags = int(at[1], 16), int(at[2], 16)
-                        n = bisect.bisect(names, (rip, "~")) - 1
-                        name = "%s+%#x" % (names[n][1], rip - names[n][0]) if rip >> 47 and n >= 0 else "a program" if not rip >> 47 else "?"
-                        said.append("core %d: %#x %s%s%s" % (core, rip, name, ", waits" if at[3] == "1" else "", "" if flags & 0x200 else ", interrupts off"))
-                    said.append("")
-        except OSError as e:
-            said.append("no answer from QEMU's monitor: %s" % e)
+                        rsp, rip, flags = (int(x, 16) for x in at.groups()[:3])
+                        said.append("core %d: %#x %s%s%s" % (core, rip, name(rip) or "a program", ", waits" if at[4] == "1" else "", "" if flags & 0x200 else ", interrupts off"))
+                        if look and name(rip):
+                            ask("cpu %d" % core)
+                            calls = [name(w) for w in words(rsp, 400)]
+                            said.append("    called by: " + ", ".join([c for c in calls if c][:25]))
+                said.append("lock: " + ", ".join("%s %s" % (n, words(data[n], 1, "w")) for n in ("NEXT", "CALLED", "OWNER", "MORE") if n in data))
+                for core in range(4 if "CORES" in data else 0):
+                    said.append("core %d has: %s" % (core, " ".join("%x" % w for w in words(data["CORES"] + 0x180 * core, 48))))
+        except (OSError, ValueError, IndexError) as e:
+            said.append("QEMU's monitor: %r" % e)
         return "\n".join(said)
 
     def _read(self, deadline):
