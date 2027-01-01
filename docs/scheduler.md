@@ -57,6 +57,11 @@ Programs and threads run on up to 16 processor cores at the same time. The
 kernel does not: whoever enters it takes one lock (`kernel/smp.rs`), and waits if
 another core has it. So the rest of the kernel can go on as if there was one core.
 
+Cores that wait for the lock don't queue: when it is free, any of them may take it, and one
+that just comes lets the others go first for a moment. With a queue, a virtual machine on a
+busy host nearly stood still: the core whose turn it was often was not running just then, and
+nobody else could go on.
+
 - **What each core has for itself** is in `smp::Core`: the running task, its time
   slice, the stack for system calls. `GS` (x86-64) or `TPIDR_EL1` (ARM64) points to it.
 - **There is one list of tasks.** A core that has nothing to do takes the next one that

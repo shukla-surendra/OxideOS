@@ -104,20 +104,30 @@ pub fn syscall_ctx() -> *mut Option<TaskContext> { &raw mut this().syscall_ctx }
 
 // ── The lock ────────────────────────────────────────────────────────────────
 
-// Whoever comes takes a number, and it is their turn when it is called. The first core has
-// the lock from the start.
-static NEXT: AtomicU32 = AtomicU32::new(1);
-static CALLED: AtomicU32 = AtomicU32::new(0);
-/// The core that has it, counted from 1.
+// When it is free, any core that waits may take it. There is no queue: in a virtual machine
+// the one whose turn it is may not be running just then, and all others would wait for it.
+// On a busy host that happens at nearly every turn, and the machine stands still.
+
+/// The core that has it, counted from 1; 0 if it is free. The first core has it from the start.
 static OWNER: AtomicUsize = AtomicUsize::new(1);
+/// How many wait.
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+/// How long a core that comes lets those go first who wait already. So one that is in and
+/// out of the kernel all the time doesn't keep the others out.
+const POLITE: u32 = 64;
 
 fn held() -> bool { OWNER.load(Relaxed) == this().id + 1 }
 
 /// Interrupts must be masked: one would wait for the lock behind us.
 fn lock() {
     let me = this();
-    let number = NEXT.fetch_add(1, Relaxed);
-    while CALLED.load(Acquire) != number {
+    let take = || OWNER.load(Relaxed) == 0 && OWNER.compare_exchange(0, me.id + 1, Acquire, Relaxed).is_ok();
+    for _ in 0..POLITE {
+        if WAITING.load(Relaxed) == 0 { break; }
+        cpu::spin_hint();
+    }
+    WAITING.fetch_add(1, Relaxed);
+    while !take() {
         if me.asked.load(Acquire) {
             unsafe { page_table::switch(hardware::no_program()); }
             me.left = me.inside.swap(0, Relaxed);
@@ -126,7 +136,7 @@ fn lock() {
         }
         cpu::spin_hint();
     }
-    OWNER.store(me.id + 1, Relaxed);
+    WAITING.fetch_sub(1, Relaxed);
     me.inside.store(0, Relaxed);
     let left = core::mem::take(&mut me.left);
     let stays = left != 0 && !me.evicted.load(Relaxed);
@@ -144,8 +154,7 @@ pub fn kernel_unmapped() { this().knows = UNMAPPED.fetch_add(1, Relaxed).wrappin
 
 fn unlock() {
     if MORE.swap(false, Relaxed) { wake_one(); }
-    OWNER.store(0, Relaxed);
-    CALLED.store(CALLED.load(Relaxed).wrapping_add(1), Release);
+    OWNER.store(0, Release);
 }
 
 /// What `enter` found.
