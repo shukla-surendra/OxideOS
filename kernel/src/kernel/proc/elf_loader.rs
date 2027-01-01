@@ -25,6 +25,8 @@ const ET_DYN:      u16 = 3;
 /// Programs for this processor: x86-64 or AArch64.
 const MACHINE:     u16 = if cfg!(target_arch = "aarch64") { 183 } else { 62 };
 const PT_LOAD:     u32 = 1;
+const PF_X:        u32 = 1;
+const PF_W:        u32 = 2;
 const PT_INTERP:   u32 = 3;
 /// End of the half of the address space that belongs to programs.
 const USER_END:    u64 = 1 << 47;
@@ -137,7 +139,8 @@ impl<'a> Elf<'a> {
     ///
     /// Segments often share a page at their boundary (the end of the code and
     /// the start of the constants, say), so the whole range is mapped in one
-    /// go, writable and executable.
+    /// go, writable and executable. When it is filled, every page gets the rights of the
+    /// segments in it.
     unsafe fn map(&self, cr3: u64, area: &mut MmapTable) -> Result<u64, LoadError> {
         let first = self.segments().map(|p| p.p_vaddr & !(PAGE_SIZE - 1)).min()
             .ok_or(LoadError::Invalid("nothing to load"))?;
@@ -162,6 +165,18 @@ impl<'a> Elf<'a> {
                 core::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
                 code_written(dst as u64, src.len() as u64);
             });
+            let rights = |page: u64| {
+                let at = first + page * PAGE_SIZE;
+                let flags = self.segments().filter(|p| p.p_vaddr < at + PAGE_SIZE && p.p_vaddr + p.p_memsz > at).fold(0, |all, p| all | p.p_flags);
+                Access { any: true, write: flags & PF_W != 0, execute: flags & PF_X != 0 }
+            };
+            let mut from = 0;
+            for page in 1..=pages {
+                let same = rights(from);
+                if page < pages && rights(page) == same { continue; }
+                super::vm::set_rights(cr3, area, base + from * PAGE_SIZE, base + page * PAGE_SIZE, same);
+                from = page;
+            }
         }
         Ok(bias)
     }

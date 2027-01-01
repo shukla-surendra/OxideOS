@@ -150,7 +150,7 @@ pub unsafe fn shmat(
     for i in 0..pages as u64 {
         let frame = phys + i * PAGE_SIZE;
         pa::hold_frame(frame);
-        if !unsafe { pa::map_page(cr3, vaddr + i * PAGE_SIZE, frame, pa::PageKind::Shared, false) } {
+        if !unsafe { pa::map_page(cr3, vaddr + i * PAGE_SIZE, frame, pa::PageKind::Shared, true, false) } {
             pa::release_frame(frame);
             unsafe { pa::unmap_range(cr3, vaddr, end); }
             return -12; // ENOMEM

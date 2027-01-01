@@ -302,13 +302,13 @@ fn maps(slot: usize) -> String {
     let t = task(slot);
     let mut s = String::new();
     // A program that isn't position-independent, and its heap, are not in the table.
-    for (start, end, execute) in unsafe { crate::kernel::paging_allocator::ranges(t.cr3, 0, crate::kernel::proc::mmap::BASE) } {
+    for (start, end, [write, execute]) in unsafe { crate::kernel::paging_allocator::ranges(t.cr3, 0, crate::kernel::proc::mmap::BASE) } {
         let name = match start {
             scheduler::USER_SIGTRAMP => "[sigpage]".into(),
             _ if execute => seen(t.exe()),
             _ => String::new(),
         };
-        let _ = writeln!(s, "{start:08x}-{end:08x} rw{}p 00000000 00:00 0 {name}", if execute { 'x' } else { '-' });
+        let _ = writeln!(s, "{start:08x}-{end:08x} r{}{}p 00000000 00:00 0 {name}", if write { 'w' } else { '-' }, if execute { 'x' } else { '-' });
     }
     for r in t.mmap.regions() {
         let (page, shared) = match r.backing { Backing::Anonymous => (0, false), Backing::File { page, shared, .. } | Backing::Memory { page, shared, .. } => (page, shared) };

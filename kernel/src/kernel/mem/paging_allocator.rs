@@ -715,7 +715,7 @@ pub unsafe fn cow_fork_user_page_table(src_cr3: u64) -> Option<u64> {
             let frames = &mut (*ALLOCATOR.inner.get()).frame_allocator;
             let Some(copy) = make_entry(dst, virt, true, frames) else { complete = false; return };
             frames.inc_refcount(entry.frame());
-            if !entry.is_shared() && entry.is_writable() {
+            if !entry.is_shared() && !entry.is_cow() {
                 *entry = entry.as_cow();
                 page_table::flush(virt);
             }
@@ -834,7 +834,7 @@ unsafe fn leaf_entry_current(virt: u64) -> Option<&'static mut Entry> {
 pub unsafe fn put_user_u32(addr: u64, value: u32) -> bool {
     if addr % 4 != 0 || addr >= USER_END { return false; }
     let Some(entry) = (unsafe { user_entry(addr) }) else { return false };
-    if !entry.is_user() || !(entry.is_writable() || entry.is_cow()) { return false; }
+    if !entry.is_user() || entry.is_locked() { return false; }
     unsafe { (addr as *mut u32).write_volatile(value); }
     true
 }
@@ -866,13 +866,18 @@ pub unsafe fn shared_frame_at(virt: u64) -> Option<u64> {
 
 /// True if the running program may use all of these bytes: they are mapped, for
 /// it and not only for the kernel.
-pub unsafe fn user_can_access(addr: u64, len: u64) -> bool {
+pub unsafe fn user_can_access(addr: u64, len: u64) -> bool { unsafe { user_has(addr, len, false) } }
+
+/// True if it may write to all of them, too. To be asked before the kernel does so for it.
+pub unsafe fn user_can_write(addr: u64, len: u64) -> bool { unsafe { user_has(addr, len, true) } }
+
+unsafe fn user_has(addr: u64, len: u64, write: bool) -> bool {
     let Some(end) = addr.checked_add(len) else { return false };
     if addr < 4096 || end > USER_END { return false; }
     let mut page = addr & !0xFFF;
     while page < end {
         match unsafe { user_entry(page) } {
-            Some(entry) if entry.is_user() => {}
+            Some(entry) if entry.is_user() && !(write && entry.is_locked()) => {}
             _ => return false,
         }
         page += 4096;
@@ -917,18 +922,18 @@ pub enum PageKind {
     CopyOnWrite,
     /// Writing changes it for everyone, forks included.
     Shared,
-    /// Like `Shared`, but the program is not to write. If the kernel does so for
-    /// it, a copy is made.
+    /// Like `Shared`, but the program is not to write.
     SharedForReading,
 }
 
 /// Map `frame` at `virt` in the page table `cr3`, where nothing is mapped yet.
 /// The caller's hold on the frame goes to the page table. False if there is no
 /// memory for tables.
-pub unsafe fn map_page(cr3: u64, virt: u64, frame: u64, kind: PageKind, execute: bool) -> bool {
-    let mut entry = Entry::user(frame, matches!(kind, PageKind::Private | PageKind::Shared), execute);
+pub unsafe fn map_page(cr3: u64, virt: u64, frame: u64, kind: PageKind, write: bool, execute: bool) -> bool {
+    let mut entry = Entry::user(frame, true, execute);
     if matches!(kind, PageKind::CopyOnWrite | PageKind::SharedForReading) { entry.set_cow(); }
     if matches!(kind, PageKind::Shared | PageKind::SharedForReading) { entry.set_shared(); }
+    entry.set_access(true, write, execute);
     if execute { page_table::code_written(frame + DIRECT_MAP, 4096); }
     unsafe { set_leaf(cr3, virt, entry) }
 }
@@ -965,13 +970,16 @@ unsafe fn for_entries(cr3: u64, start: u64, end: u64, mut f: impl FnMut(u64, &mu
 }
 
 /// The memory in the range, as pieces with the same rights: start, end, and whether
-/// it may be executed.
-pub unsafe fn ranges(cr3: u64, start: u64, end: u64) -> alloc::vec::Vec<(u64, u64, bool)> {
-    let mut list = alloc::vec::Vec::<(u64, u64, bool)>::new();
+/// it may be written and executed.
+pub unsafe fn ranges(cr3: u64, start: u64, end: u64) -> alloc::vec::Vec<(u64, u64, [bool; 2])> {
+    let mut list = alloc::vec::Vec::<(u64, u64, [bool; 2])>::new();
     unsafe {
-        for_entries(cr3, start, end, |at, entry| match list.last_mut() {
-            Some(last) if last.1 == at && last.2 == entry.is_executable() => last.1 = at + 4096,
-            _ => list.push((at, at + 4096, entry.is_executable())),
+        for_entries(cr3, start, end, |at, entry| {
+            let rights = [!entry.is_locked(), entry.is_executable()];
+            match list.last_mut() {
+                Some(last) if last.1 == at && last.2 == rights => last.1 = at + 4096,
+                _ => list.push((at, at + 4096, rights)),
+            }
         });
     }
     list
@@ -983,7 +991,7 @@ pub unsafe fn memory_in(cr3: u64, start: u64, end: u64, file: bool, others: u16)
     let mut bytes = 0;
     unsafe {
         for_entries(cr3, start, end, |_, entry| {
-            if file && (!entry.is_writable() || entry.is_shared()) { return; }
+            if file && (entry.is_cow() || entry.is_shared()) { return; }
             bytes += 4096 / frame_holds(entry.frame()).saturating_sub(others).max(1) as u64;
         });
     }
@@ -1004,13 +1012,13 @@ pub unsafe fn unmap_range(cr3: u64, start: u64, end: u64) {
 }
 
 /// Set what the program may do with the pages that are present in the range:
-/// nothing at all, or read and write, and run code there if `execute`.
-pub unsafe fn set_access(cr3: u64, start: u64, end: u64, access: bool, execute: bool) {
+/// nothing at all, or read, and also write and run code there.
+pub unsafe fn set_access(cr3: u64, start: u64, end: u64, access: bool, write: bool, execute: bool) {
     unsafe {
         for_entries(cr3, start, end, |virt, entry| {
             smp::step_out(cr3);
             if access && execute { page_table::code_written(entry.frame() + DIRECT_MAP, 4096); }
-            entry.set_access(access, execute);
+            entry.set_access(access, write, execute);
             page_table::flush(virt);
         });
     }
@@ -1048,9 +1056,19 @@ pub unsafe fn move_pages(cr3: u64, start: u64, end: u64, to: u64) {
 /// the page is copy-on-write, give the program its own copy: true, and the
 /// instruction can be tried again. False for any other page, or without memory
 /// for the copy.
-pub unsafe fn try_resolve_cow_fault(fault_addr: u64) -> bool {
+///
+/// The kernel asks `user_can_write` before it writes for a program. Should it have
+/// forgotten (`by_kernel`), it gets its way: that is better than to stop everything.
+pub unsafe fn try_resolve_cow_fault(fault_addr: u64, by_kernel: bool) -> bool {
     if fault_addr >= USER_END { return false; }
     let Some(entry) = (unsafe { find_entry(page_table::current(), fault_addr) }) else { return false };
+    if entry.is_locked() {
+        if !by_kernel { return false; }
+        SERIAL_PORT.write_fmt(format_args!("[memory] the kernel wrote to read-only memory of a program at {fault_addr:#x}\n"));
+        smp::step_out(page_table::current());
+        entry.set_access(entry.is_user(), true, entry.is_executable());
+        page_table::flush(fault_addr);
+    }
     if entry.note_write() {
         page_table::flush(fault_addr);
         return true;

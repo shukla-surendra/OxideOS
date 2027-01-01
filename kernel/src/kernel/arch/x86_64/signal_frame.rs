@@ -61,7 +61,7 @@ pub unsafe fn enter(task: *mut Task, action: &Action, f: Fault, old_mask: u64) -
         const FRAME: u64 = size_of::<Frame>() as u64;
         let fpu = top.wrapping_sub(size_of::<FpuState>() as u64) & !63;
         let at  = (fpu.wrapping_sub(FRAME) & !15).wrapping_sub(8);
-        if at > top || !pa::user_can_access(at, top - at) { return false; }
+        if at > top || !pa::user_can_write(at, top - at) { return false; }
 
         let mut info = [0u64; 16];
         info[0] = f.signum as u64;          // si_signo, si_errno

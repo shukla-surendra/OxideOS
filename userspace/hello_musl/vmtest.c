@@ -81,6 +81,92 @@ static void reservations(void)
     munmap(lazy, 16UL << 30);
 }
 
+/* What is set to read-only stays as it is, whoever tries: this program, a system call
+ * on its behalf, or the other side of a fork. Chromium makes sure of that as it starts. */
+static const char constant[2 * PAGE] = "constant";
+static char data[3 * PAGE] __attribute__((aligned(4096))) = "data";
+static int keeps(char *p)
+{
+    int pipe_[2], ok;
+    char was = *p;
+    if (!FAULTS(*(volatile char *)p = 'x')) return 0;
+    if (pipe(pipe_) || write(pipe_[1], "xy", 2) != 2) return 0;
+    ok = read(pipe_[0], p, 1) == -1 && errno == EFAULT
+      && syscall(SYS_prlimit64, 0, RLIMIT_NPROC, 0, p) == -1 && errno == EFAULT
+      && syscall(SYS_fstat, pipe_[0], p) == -1 && errno == EFAULT
+      && syscall(SYS_getcwd, p, 64) == -1 && errno == EFAULT
+      && write(pipe_[1], p, 1) == 1 && *(volatile char *)p == was;
+    close(pipe_[0]); close(pipe_[1]);
+    return ok;
+}
+static void read_only_memory(void)
+{
+    char *p = mmap(NULL, 4 * PAGE, RW, ANON, -1, 0);
+    strcpy(p, "one"); strcpy(p + PAGE, "two");
+    CHECK(mprotect(p, PAGE, PROT_READ) == 0 && mprotect(p + 2 * PAGE, PAGE, PROT_READ) == 0);
+    CHECK(keeps(p) && keeps(p + 2 * PAGE) && !strcmp(p, "one")); /* used before, and not */
+    p[PAGE] = 'T'; p[3 * PAGE] = 'x';
+
+    /* A fork keeps the rights. When one side may write again, the other sees nothing of it. */
+    int status;
+    pid_t child = fork();
+    if (child == 0) {
+        int ok = keeps(p) && mprotect(p, PAGE, RW) == 0 && strcpy(p, "child") && !strcmp(p, "child");
+        _exit(ok ? 0 : 1);
+    }
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+    CHECK(keeps(p) && !strcmp(p, "one"));
+    CHECK(mprotect(p, PAGE, RW) == 0 && strcpy(p, "again") && !strcmp(p, "again"));
+    child = fork(); /* now it is copy-on-write, and then closed */
+    if (child == 0) { sleep(1); _exit(strcmp(p, "again") != 0); }
+    CHECK(mprotect(p, PAGE, PROT_READ) == 0 && keeps(p) && mprotect(p, PAGE, RW) == 0 && strcpy(p, "mine"));
+    CHECK(waitpid(child, &status, 0) == child && status == 0 && !strcmp(p, "mine"));
+    munmap(p, 4 * PAGE);
+
+    /* Which pages have memory? */
+    unsigned char there[3] = { 9, 9, 9 };
+    p = mmap(NULL, 3 * PAGE, RW, ANON, -1, 0);
+    p[PAGE] = 1;
+    CHECK(mincore(p, 3 * PAGE, there) == 0 && !(there[0] & 1) && (there[1] & 1) && !(there[2] & 1));
+    CHECK(munmap(p + 2 * PAGE, PAGE) == 0 && mincore(p, 3 * PAGE, there) == -1 && errno == ENOMEM);
+    CHECK(mincore(p, (size_t)-1, there) == -1 && errno == ENOMEM);
+    munmap(p, 2 * PAGE);
+
+    /* The program itself, its data and its heap */
+    CHECK(keeps((char *)constant) && !strcmp(constant, "constant") && keeps((char *)(uintptr_t)read_only_memory));
+    strcpy(data + PAGE, "middle");
+    CHECK(mprotect(data + PAGE, PAGE, PROT_READ) == 0 && keeps(data + PAGE));
+    data[0] = 'D'; data[2 * PAGE] = 'x';
+    CHECK(mprotect(data + PAGE, PAGE, RW) == 0 && strcpy(data + PAGE, "Middle"));
+
+    /* A file in memory that is opened again, for reading only */
+    int f = memfd_create("ro", MFD_CLOEXEC), again;
+    char path[40];
+    snprintf(path, sizeof path, "/proc/self/fd/%d", f);
+    CHECK(f >= 0 && ftruncate(f, PAGE) == 0 && (again = open(path, O_RDONLY | O_CLOEXEC)) >= 0);
+    CHECK((fcntl(again, F_GETFL) & O_ACCMODE) == O_RDONLY && (fcntl(f, F_GETFL) & O_ACCMODE) == O_RDWR);
+    CHECK(mmap(NULL, PAGE, RW, MAP_SHARED, again, 0) == MAP_FAILED && errno == EACCES && write(again, "x", 1) == -1);
+    char *w = mmap(NULL, PAGE, RW, MAP_SHARED, f, 0), *r = mmap(NULL, PAGE, PROT_READ, MAP_SHARED, again, 0);
+    CHECK(w != MAP_FAILED && r != MAP_FAILED && r[0] == 0);
+    w[0] = 'w';
+    CHECK(r[0] == 'w' && keeps(r));
+    munmap(w, PAGE); munmap(r, PAGE); close(f); close(again);
+}
+
+/* Programs count their threads by the links of this directory. */
+static void *waits(void *p) { char c; return (void *)read(*(int *)p, &c, 1); }
+static void thread_directory(void)
+{
+    struct stat st;
+    int p[2];
+    pthread_t t;
+    CHECK(stat("/proc/self/task/", &st) == 0 && st.st_nlink == 3);
+    CHECK(pipe(p) == 0 && pthread_create(&t, 0, waits, p) == 0);
+    CHECK(stat("/proc/self/task/", &st) == 0 && st.st_nlink == 4);
+    CHECK(write(p[1], "x", 1) == 1 && pthread_join(t, 0) == 0);
+    close(p[0]); close(p[1]);
+}
+
 /* OxideOS's own calls take the same addresses as those of Linux. A bad one must
  * not stop the system. */
 static long own_call(long n, long a, long b, long c)
@@ -342,6 +428,8 @@ int main(void)
     signal(SIGSEGV, fault);
     signal(SIGBUS, fault);
     RUN(reservations());
+    RUN(read_only_memory());
+    RUN(thread_directory());
     RUN(bad_addresses());
     RUN(segment());
     RUN(giving_back());

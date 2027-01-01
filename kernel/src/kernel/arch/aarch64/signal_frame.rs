@@ -72,7 +72,7 @@ pub unsafe fn enter(task: *mut Task, action: &Action, f: Fault, old_mask: u64) -
         // Above the frame: where the program was, as if it had called the handler.
         let caller = top.wrapping_sub(16);
         let at = caller.wrapping_sub(SIZE);
-        if at > top || !pa::user_can_access(at, top - at) { return false; }
+        if at > top || !pa::user_can_write(at, top - at) { return false; }
 
         let mut info = [0u64; 16];
         info[0] = f.signum as u64;          // si_signo, si_errno

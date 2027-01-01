@@ -37,6 +37,7 @@ pkg - install Linux programs from Alpine's repositories
   pkg files <name>       list the files of an installed package
 
   pkg install firefox    the Firefox browser, with fonts and icons
+  pkg install chromium   the Chromium browser
   pkg install netsurf    the NetSurf browser, small and quick
   pkg install vlc        the VLC media player, for videos and music
   pkg install libreoffice  documents, spreadsheets, presentations (300 MB)
@@ -63,6 +64,12 @@ const BUNDLES: &[Bundle] = &[
         // Cantarell is for its own menus. Pages ask for Arial, Times and Courier, which
         // Liberation stands in for; Noto has Greek, Cyrillic, symbols and what follows.
         packages: &["firefox-esr", "adwaita-icon-theme", "font-cantarell", "font-liberation", "font-noto", "font-noto-emoji", "font-noto-devanagari"] },
+    Bundle { name: "chromium", link: None, then: "Start it from the dock, or from a window of the desktop: chromium",
+        packages: &["chromium", "adwaita-icon-theme", "font-cantarell", "font-liberation", "font-noto", "font-noto-emoji", "font-noto-devanagari"],
+        // Its start script reads this. OxideOS has not got what its sandbox is made of, and it
+        // does not start without one unless told. And it needs symbolic links among its
+        // temporary files, which /tmp, in memory, does not have.
+        settings: Some(("etc/chromium/oxideos.conf", "TMPDIR=\"$HOME/.cache/chromium-tmp\"; mkdir -p \"$TMPDIR\"; export TMPDIR\nCHROMIUM_FLAGS=\"$CHROMIUM_FLAGS --no-sandbox --disable-gpu --no-first-run\"\n")) },
     // `netsurf` is the one built into the kernel, where there is one.
     Bundle { name: "netsurf", packages: &["netsurf", "adwaita-icon-theme", "font-cantarell", "font-liberation"], link: None, settings: None,
         then: "Start it from the dock, or from a window of the desktop: netsurf-gtk3" },

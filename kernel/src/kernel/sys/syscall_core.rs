@@ -1004,6 +1004,12 @@ pub fn validate_user_range(ptr_addr: u64, len: u64) -> Result<(), i64> {
     Ok(())
 }
 
+/// The same for memory that the kernel will fill, which the program must be allowed to write.
+pub fn validate_user_room(ptr_addr: u64, len: u64) -> Result<(), i64> {
+    validate_user_range(ptr_addr, len)?;
+    if len == 0 || unsafe { crate::kernel::paging_allocator::user_can_write(ptr_addr, len) } { Ok(()) } else { Err(EFAULT) }
+}
+
 /// A copy of the bytes, for whatever is looked at: a path, a name.
 pub(super) unsafe fn user_bytes(ptr: u64, len: usize) -> &'static [u8] {
     crate::kernel::smp::keep(unsafe { user_data(ptr, len) })
@@ -1023,7 +1029,7 @@ pub(super) unsafe fn user_bytes_mut(ptr: u64, len: usize) -> &'static mut [u8] {
 }
 
 unsafe fn write_user_value<T>(ptr_addr: u64, value: T) -> Result<(), i64> {
-    validate_user_range(ptr_addr, size_of::<T>() as u64)?;
+    validate_user_room(ptr_addr, size_of::<T>() as u64)?;
     unsafe { ptr::write_unaligned(ptr_addr as *mut T, value); }
     Ok(())
 }
@@ -1092,7 +1098,7 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
             let fd = request.arg1 as i32;
             let buf_ptr = request.arg2;
             let count   = request.arg3 as usize;
-            if let Err(e) = validate_user_range(buf_ptr, count as u64) { return SyscallResult::err(e); }
+            if let Err(e) = validate_user_room(buf_ptr, count as u64) { return SyscallResult::err(e); }
             let buf = user_bytes_mut(buf_ptr, count);
             result(runtime.getdents64_impl(fd, buf))
         },
@@ -1104,7 +1110,7 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
         Syscall::Getcwd        => unsafe { sys_getcwd(runtime, request.arg1, request.arg2) },
         Syscall::Stat          => unsafe { sys_stat(runtime, request.arg1, request.arg2, request.arg3) },
         Syscall::Fstat         => {
-            if let Err(e) = validate_user_range(request.arg2, STAT_SIZE) { return SyscallResult::err(e); }
+            if let Err(e) = validate_user_room(request.arg2, STAT_SIZE) { return SyscallResult::err(e); }
             let r = runtime.fstat_impl(request.arg1 as i32, request.arg2);
             if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
         }
@@ -1339,7 +1345,7 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
         Syscall::Lstat => unsafe {
             // lstat(const char *path, struct stat *buf)
             let path = match user_path(request.arg1) { Ok(p) => p, Err(e) => return SyscallResult::err(e) };
-            if let Err(e) = validate_user_range(request.arg2, STAT_SIZE) { return SyscallResult::err(e); }
+            if let Err(e) = validate_user_room(request.arg2, STAT_SIZE) { return SyscallResult::err(e); }
             result(runtime.lstat_impl(path, request.arg2))
         }
         Syscall::Readv => {
@@ -1377,8 +1383,8 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
             if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
         }
         Syscall::Pipe2 => unsafe {
-            if let Err(code) = validate_user_range(request.arg1, 4) { return SyscallResult::err(code); }
-            if let Err(code) = validate_user_range(request.arg2, 4) { return SyscallResult::err(code); }
+            if let Err(code) = validate_user_room(request.arg1, 4) { return SyscallResult::err(code); }
+            if let Err(code) = validate_user_room(request.arg2, 4) { return SyscallResult::err(code); }
             let r = runtime.pipe2_impl(request.arg1, request.arg2, request.arg3 as u32);
             if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
         }
@@ -1458,7 +1464,7 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
             let r = runtime.pselect6_impl(request.arg1, request.arg2, request.arg3, request.arg4, request.arg5);
             if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
         }
-        Syscall::Pread64     => { if let Err(e) = validate_user_range(request.arg2, request.arg3) { return SyscallResult::err(e); } let r = runtime.pread64_impl(request.arg1 as i32, request.arg2, request.arg3, request.arg4 as i64); if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) } }
+        Syscall::Pread64     => { if let Err(e) = validate_user_room(request.arg2, request.arg3) { return SyscallResult::err(e); } let r = runtime.pread64_impl(request.arg1 as i32, request.arg2, request.arg3, request.arg4 as i64); if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) } }
         Syscall::Pwrite64    => { if let Err(e) = validate_user_range(request.arg2, request.arg3) { return SyscallResult::err(e); } let r = runtime.pwrite64_impl(request.arg1 as i32, request.arg2, request.arg3, request.arg4 as i64); if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) } }
         Syscall::Sendfile    => { let r = runtime.sendfile_impl(request.arg1 as i32, request.arg2 as i32, request.arg3, request.arg4); if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) } }
         Syscall::Shmctl      => SyscallResult::ok(0),
@@ -1472,7 +1478,7 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
         Syscall::GetRandom => unsafe {
             let len = request.arg2.min(256);
             if len == 0 { return SyscallResult::ok(0); }
-            if let Err(e) = validate_user_range(request.arg1, len) { return SyscallResult::err(e); }
+            if let Err(e) = validate_user_room(request.arg1, len) { return SyscallResult::err(e); }
             let buf = user_bytes_mut(request.arg1, len as usize);
             if runtime.random_impl(buf) { SyscallResult::ok(len as i64) } else { SyscallResult::err(ENOSYS) }
         }
@@ -1506,7 +1512,7 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
             let (ptr, cap) = (request.arg1, request.arg2 as usize);
             if cap > 1 << 20 { return SyscallResult::err(EINVAL); }
             let out: &mut [u8] = if cap == 0 { &mut [] } else {
-                if let Err(e) = validate_user_range(ptr, cap as u64) { return SyscallResult::err(e); }
+                if let Err(e) = validate_user_room(ptr, cap as u64) { return SyscallResult::err(e); }
                 user_bytes_mut(ptr, cap)
             };
             let r = runtime.clipboard_get_impl(out);
@@ -1541,7 +1547,7 @@ unsafe fn sys_read<R: SyscallRuntime>(
     runtime: &mut R, fd: i32, buf_ptr: u64, count: u64,
 ) -> SyscallResult {
     if count == 0 { return SyscallResult::ok(0); }
-    if let Err(code) = validate_user_range(buf_ptr, count) {
+    if let Err(code) = validate_user_room(buf_ptr, count) {
         return SyscallResult::err(code);
     }
     let buf = unsafe { user_bytes_mut(buf_ptr, count as usize) };
@@ -1661,8 +1667,8 @@ unsafe fn sys_exec_args<R: SyscallRuntime>(
 unsafe fn sys_pipe<R: SyscallRuntime>(
     runtime: &mut R, read_fd_ptr: u64, write_fd_ptr: u64,
 ) -> SyscallResult {
-    if let Err(code) = validate_user_range(read_fd_ptr, 4) { return SyscallResult::err(code); }
-    if let Err(code) = validate_user_range(write_fd_ptr, 4) { return SyscallResult::err(code); }
+    if let Err(code) = validate_user_room(read_fd_ptr, 4) { return SyscallResult::err(code); }
+    if let Err(code) = validate_user_room(write_fd_ptr, 4) { return SyscallResult::err(code); }
     let r = runtime.pipe_alloc(read_fd_ptr, write_fd_ptr);
     if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
 }
@@ -1695,7 +1701,7 @@ unsafe fn sys_readdir<R: SyscallRuntime>(
     runtime: &mut R, path_ptr: u64, path_len: u64, buf_ptr: u64, buf_len: u64,
 ) -> SyscallResult {
     if let Err(e) = validate_user_range(path_ptr, path_len) { return SyscallResult::err(e); }
-    if let Err(e) = validate_user_range(buf_ptr,  buf_len)  { return SyscallResult::err(e); }
+    if let Err(e) = validate_user_room(buf_ptr,  buf_len)  { return SyscallResult::err(e); }
     let path = unsafe { user_bytes(path_ptr, path_len as usize) };
     let buf  = unsafe { user_bytes_mut(buf_ptr, buf_len as usize) };
     let r = runtime.readdir_impl(path, buf);
@@ -1725,7 +1731,7 @@ unsafe fn sys_chdir<R: SyscallRuntime>(
 unsafe fn sys_getcwd<R: SyscallRuntime>(
     runtime: &mut R, buf_ptr: u64, buf_len: u64,
 ) -> SyscallResult {
-    if let Err(e) = validate_user_range(buf_ptr, buf_len) { return SyscallResult::err(e); }
+    if let Err(e) = validate_user_room(buf_ptr, buf_len) { return SyscallResult::err(e); }
     let buf = unsafe { user_bytes_mut(buf_ptr, buf_len as usize) };
     let r = runtime.getcwd_impl(buf);
     if r < 0 { SyscallResult::err(r) } else { SyscallResult::ok(r) }
@@ -1736,7 +1742,7 @@ unsafe fn sys_stat<R: SyscallRuntime>(
     runtime: &mut R, path_ptr: u64, stat_buf: u64, _arg3: u64,
 ) -> SyscallResult {
     let path = match unsafe { user_path(path_ptr) } { Ok(p) => p, Err(e) => return SyscallResult::err(e) };
-    if let Err(e) = validate_user_range(stat_buf, STAT_SIZE) { return SyscallResult::err(e); }
+    if let Err(e) = validate_user_room(stat_buf, STAT_SIZE) { return SyscallResult::err(e); }
     result(runtime.stat_impl(path, stat_buf))
 }
 
@@ -1785,7 +1791,7 @@ unsafe fn sys_getenv<R: SyscallRuntime>(
     runtime: &mut R, key_ptr: u64, key_len: u64, buf_ptr: u64, buf_len: u64,
 ) -> SyscallResult {
     if let Err(e) = validate_user_range(key_ptr, key_len) { return SyscallResult::err(e); }
-    if let Err(e) = validate_user_range(buf_ptr, buf_len)  { return SyscallResult::err(e); }
+    if let Err(e) = validate_user_room(buf_ptr, buf_len)  { return SyscallResult::err(e); }
     let key = unsafe { user_bytes(key_ptr, key_len as usize) };
     let buf = unsafe { user_bytes_mut(buf_ptr, buf_len as usize) };
     let r = runtime.getenv_impl(key, buf);
@@ -1830,7 +1836,7 @@ unsafe fn sys_msgsnd<R: SyscallRuntime>(
 unsafe fn sys_msgrcv<R: SyscallRuntime>(
     runtime: &mut R, id: u32, msg_out_ptr: u64,
 ) -> SyscallResult {
-    if let Err(e) = validate_user_range(msg_out_ptr, size_of::<crate::kernel::ipc::Message>() as u64) {
+    if let Err(e) = validate_user_room(msg_out_ptr, size_of::<crate::kernel::ipc::Message>() as u64) {
         return SyscallResult::err(e);
     }
     let r = runtime.msgrcv(id, msg_out_ptr);
@@ -1847,7 +1853,7 @@ fn sys_msgq_destroy<R: SyscallRuntime>(runtime: &mut R, id: u32) -> SyscallResul
 unsafe fn sys_msgrcv_wait<R: SyscallRuntime>(
     runtime: &mut R, id: u32, msg_out_ptr: u64,
 ) -> SyscallResult {
-    if let Err(e) = validate_user_range(msg_out_ptr, size_of::<crate::kernel::ipc::Message>() as u64) {
+    if let Err(e) = validate_user_room(msg_out_ptr, size_of::<crate::kernel::ipc::Message>() as u64) {
         return SyscallResult::err(e);
     }
     let r = runtime.msgrcv_wait(id, msg_out_ptr);

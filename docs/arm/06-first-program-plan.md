@@ -218,8 +218,8 @@ Mistakes put in on purpose were found, but for two: without `code_written` for m
 or copied pages all tests still pass on this Mac. Without it in `mprotect`, `new_code`
 fails there, and only there: the emulated CPUs don't notice.
 
-**Not enforced, as on x86:** `mprotect` with only `PROT_READ` leaves private memory
-writable.
+`mprotect` with only `PROT_READ` came later, on both processors: see
+[memory.md](../memory.md).
 
 ## Part 6 — Tests and VMware (done)
 

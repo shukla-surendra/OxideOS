@@ -16,11 +16,12 @@ pkg info <name>        describe a package
 pkg files <name>       list the files of an installed package
 ```
 
-Two browsers, VLC and LibreOffice have short names, which bring all that they need. `fonts`
+Three browsers, VLC and LibreOffice have short names, which bring all that they need. `fonts`
 stands for fonts for more scripts, among them Chinese, Japanese, Korean and Arabic:
 
 ```
 pkg install firefox    then: firefox
+pkg install chromium   then: chromium
 pkg install netsurf    then: netsurf-gtk3
 pkg install vlc
 pkg install libreoffice

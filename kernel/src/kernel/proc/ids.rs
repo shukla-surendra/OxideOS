@@ -7,7 +7,7 @@
 use crate::kernel::fs::EINVAL;
 use crate::kernel::scheduler::{SCHED, USER};
 use crate::kernel::smp::{self, current_proc};
-use crate::kernel::sys::linux::{bytes, put};
+use crate::kernel::sys::linux::{bytes, fillable, put};
 
 const EPERM: i64 = -1;
 /// As an argument: leave this one as it is.
@@ -121,7 +121,7 @@ pub unsafe fn call(nr: u64, a: u64, b: u64, c: u64) -> Option<i64> {
         // getgroups: with no room given, how many there are
         115 if a == 0 => me.count as i64,
         115 if (x as usize) < me.count => EINVAL,
-        115 => match unsafe { bytes(b, me.count as u64 * 4) } {
+        115 => match unsafe { fillable(b, me.count as u64 * 4) } {
             Ok(to) => {
                 for (to, id) in to.chunks_exact_mut(4).zip(me.groups()) { to.copy_from_slice(&id.to_ne_bytes()); }
                 me.count as i64

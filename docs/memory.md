@@ -72,8 +72,12 @@ halfway, so buffers given to them are brought in when they are checked
 
 The stack is a region of 8 MB below `0x7F00_0000_0000`, filled in the same way.
 
-`PROT_NONE` and missing `PROT_EXEC` are enforced. Read-only is not, for private
-memory: the kernel writes to program buffers without looking at that.
+What a program may do with a page is enforced: nothing (`PROT_NONE`), not write, not
+execute. Each page remembers in its entry (`LOCKED`) that the program is not to write to
+it, apart from being shared or copy-on-write: a page whose copy is still to be made looks
+read-only to the processor, too. A program's code and constants are read-only from the
+start. System calls ask the same before they fill memory (`user_can_write`), and fail with
+"bad address". Should one forget to ask, the log says `the kernel wrote to read-only memory`.
 
 There is no swap: a program that touches a page when there is no memory left gets
 SIGSEGV.

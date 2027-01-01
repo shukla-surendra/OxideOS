@@ -104,8 +104,8 @@ away, for up to a timer tick, before going back to the main loop. Otherwise
 threads that hand work to each other would wait for a screen frame every time.
 
 `mmap` with `PROT_NONE` and `mprotect` make pages inaccessible, which is how
-thread libraries guard the end of each stack. Other protection changes are
-accepted and ignored.
+thread libraries guard the end of each stack. Read-only memory stays as it is, also
+when a system call would fill it ([memory.md](memory.md)).
 
 ## Signals
 

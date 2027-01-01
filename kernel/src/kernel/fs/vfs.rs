@@ -680,7 +680,12 @@ pub unsafe fn vfs_stat_linux(path: &str, out: *mut LinuxStat) -> i64 {
         }
         Resolved::Proc { path: rpath } if procfs::is_made(rpath) => {
             let mut st = match procfs::node(rpath) {
-                Some(Node::Dir(_)) => LinuxStat::fill_dir(0),
+                // Each directory in it counts as a link: programs count their threads this way.
+                Some(Node::Dir(names)) => {
+                    let mut st = LinuxStat::fill_dir(0);
+                    st.st_nlink += names.split(|&b| b == b'\n').filter(|n| n.ends_with(b"/")).count() as Links;
+                    st
+                }
                 Some(Node::File(_)) => LinuxStat::fill_file(0, 0), // as on Linux: nobody knows before it is read
                 Some(Node::Link(to)) => { let mut st = LinuxStat::fill_file(to.len() as u64, 0); st.st_mode = 0o120777; st }
                 None => return -2,

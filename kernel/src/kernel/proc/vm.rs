@@ -31,7 +31,7 @@ const READ_AHEAD: u64 = 32;
 const PROT_WRITE: u64 = 2;
 const PROT_EXEC:  u64 = 4;
 
-/// Unlike other rights, reading always comes with any of them.
+/// Reading always comes with any of the others.
 fn access(prot: u64) -> Access {
     Access { any: prot & 7 != 0, write: prot & PROT_WRITE != 0, execute: prot & PROT_EXEC != 0 }
 }
@@ -74,7 +74,7 @@ pub unsafe fn fault_in(addr: u64) -> bool {
             (true, false) => PageKind::SharedForReading,
             (false, _) => PageKind::CopyOnWrite,
         };
-        let map = |page, frame, kind| pa::map_page((*task).cr3, page, frame, kind, region.access.execute);
+        let map = |page, frame, kind| pa::map_page((*task).cr3, page, frame, kind, region.access.write, region.access.execute);
 
         match region.backing_at(page) {
             Backing::Anonymous => {
@@ -279,9 +279,11 @@ pub unsafe fn unmap(addr: u64, len: u64) -> i64 {
     0
 }
 
-/// `mprotect`. Has no effect on memory outside the `mmap` area.
+/// `mprotect`. What lies outside the `mmap` area, such as the heap, has all its pages.
 pub unsafe fn protect(addr: u64, len: u64, prot: u64) -> i64 {
     if addr % PAGE != 0 { return EINVAL; }
+    let (rights, outside) = (access(prot), addr.saturating_add(len).min(BASE));
+    if addr < outside { unsafe { pa::set_access((*current()).cr3, addr, outside, rights.any, rights.write, rights.execute); } }
     let Some((start, end)) = in_area(addr, len) else { return 0 };
     unsafe {
         let task = current();
@@ -290,10 +292,14 @@ pub unsafe fn protect(addr: u64, len: u64, prot: u64) -> i64 {
             let Region { start: s, end: e, backing, .. } = (&(*task).mmap.regions())[i];
             if backing.is_shared() && s < end && e > start { drop_pages(task, s.max(start), e.min(end)); }
         }
-        let access = access(prot);
-        pa::set_access((*task).cr3, start, end, access.any, access.execute);
-        if (*task).mmap.protect(start, end, access) { 0 } else { ENOMEM }
+        if set_rights((*task).cr3, &mut (*task).mmap, start, end, rights) { 0 } else { ENOMEM }
     }
+}
+
+/// Change what a program may do in `[start, end)`. False if not all of it is mapped.
+pub unsafe fn set_rights(cr3: u64, table: &mut MmapTable, start: u64, end: u64, rights: Access) -> bool {
+    unsafe { pa::set_access(cr3, start, end, rights.any, rights.write, rights.execute); }
+    table.protect(start, end, rights)
 }
 
 /// `madvise`. Most advice is only that.
@@ -303,6 +309,25 @@ pub unsafe fn advise(addr: u64, len: u64, advice: u64) -> i64 {
     if addr % PAGE != 0 { return EINVAL; }
     if !matches!(advice, DONTNEED | FREE) { return 0; }
     if let Some((start, end)) = in_area(addr, len) { unsafe { drop_pages(current(), start, end); } }
+    0
+}
+
+/// `mincore`: which pages have their memory, a byte at `out` for each.
+pub unsafe fn in_memory(addr: u64, len: u64, out: u64) -> i64 {
+    if addr % PAGE != 0 { return EINVAL; }
+    let pages = len.div_ceil(PAGE);
+    // `len` may be anything: rounded up to pages, it may not fit in 64 bits.
+    let end = pages.checked_mul(PAGE).and_then(|bytes| addr.checked_add(bytes));
+    if end.is_none_or(|end| end > pa::USER_END) { return ENOMEM; }
+    unsafe {
+        if pages > 0 && !pa::user_can_write(out, pages) { return EFAULT; }
+        for i in 0..pages {
+            let at = addr + i * PAGE;
+            let there = pa::is_page_present(at);
+            if !there && (*current()).mmap.find(at).is_none() { return ENOMEM; }
+            ((out + i) as *mut u8).write(there as u8);
+        }
+    }
     0
 }
 

@@ -100,7 +100,7 @@ programs! {
     "bad_pc", -7: "adr x0, .\n add x0, x0, #2\n br x0";
 
     // The kernel writes to the program's code for it, which it may not.
-    "read_into_code", -11: "adr x0, .\n add x1, sp, #-16\n mov x8, #22\n svc #1\n mov x0, #0\n mov x8, #60\n svc #1";
+    "read_into_code", -14: "adr x0, .\n add x1, sp, #-16\n mov x8, #22\n svc #1\n mov x8, #60\n svc #1";
 
     // From here on several run at a time; x0 is the number of each, from 1.
     // Gives way 100 times. What it keeps must stay its own.

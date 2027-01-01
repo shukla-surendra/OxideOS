@@ -55,8 +55,6 @@ impl Backing {
 pub struct Access {
     /// Anything at all.
     pub any:     bool,
-    /// Only matters for shared files. Otherwise writing is never prevented,
-    /// because the kernel fills a program's buffers without asking.
     pub write:   bool,
     pub execute: bool,
 }

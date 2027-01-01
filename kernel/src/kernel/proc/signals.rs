@@ -183,7 +183,7 @@ pub unsafe fn get<T: Copy>(ptr: u64) -> Result<T, i64> {
 unsafe fn put<T: Copy>(ptr: u64, value: T) -> Result<(), i64> {
     unsafe {
         if ptr == 0 { return Ok(()); }
-        if !pa::user_can_access(ptr, size_of::<T>() as u64) { return Err(EFAULT); }
+        if !pa::user_can_write(ptr, size_of::<T>() as u64) { return Err(EFAULT); }
         (ptr as *mut T).write_unaligned(value);
     }
     Ok(())

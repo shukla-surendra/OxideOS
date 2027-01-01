@@ -24,6 +24,7 @@ const HUGE:          u64 = 1 << 7;
 // The CPU ignores bits 9 to 11.
 const COW:           u64 = 1 << 9;
 const SHARED:        u64 = 1 << 10;
+const LOCKED:        u64 = 1 << 11;
 const NO_EXECUTE:    u64 = 1 << 63;
 
 const FRAME: u64 = 0x000F_FFFF_FFFF_F000;
@@ -54,8 +55,7 @@ impl Entry {
     /// A program's page.
     pub fn user(frame: u64, write: bool, execute: bool) -> Self {
         let mut e = Self(frame & FRAME | PRESENT);
-        e.set(WRITABLE, write);
-        e.set_access(true, execute);
+        e.set_access(true, write, execute);
         e
     }
 
@@ -68,6 +68,8 @@ impl Entry {
     pub fn is_cow(self) -> bool { self.0 & COW != 0 }
     /// Belongs to several programs for good: a fork shares it, too.
     pub fn is_shared(self) -> bool { self.0 & SHARED != 0 }
+    /// The program is not to write, whatever else is true of the page.
+    pub fn is_locked(self) -> bool { self.0 & LOCKED != 0 }
     pub fn is_executable(self) -> bool { self.0 & NO_EXECUTE == 0 }
     pub fn frame(self) -> u64 { self.0 & FRAME }
 
@@ -81,9 +83,11 @@ impl Entry {
     pub fn allow_user(&mut self) { self.0 |= USER; }
     pub fn set_cow(&mut self) { self.0 |= COW; }
     pub fn set_shared(&mut self) { self.0 |= SHARED; }
-    /// What the program may do, apart from writing.
-    pub fn set_access(&mut self, access: bool, execute: bool) {
+    /// What the program may do. A page to be copied first waits for that all the same.
+    pub fn set_access(&mut self, access: bool, write: bool, execute: bool) {
         self.set(USER, access);
+        self.set(LOCKED, !write);
+        self.set(WRITABLE, write && !self.is_cow());
         self.set(NO_EXECUTE, !execute && NX_ENABLED.load(Ordering::Relaxed));
     }
     /// Was the page written to since the last call?

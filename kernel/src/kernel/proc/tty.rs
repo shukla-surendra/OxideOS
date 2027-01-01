@@ -170,7 +170,7 @@ pub unsafe fn ioctl(fd: i32, request: u64, arg: u64) -> i64 {
     match request {
         // TCGETS — copy current termios into user buffer
         TCGETS => {
-            if let Err(_) = crate::kernel::syscall_core::validate_user_range(
+            if let Err(_) = crate::kernel::syscall_core::validate_user_room(
                 arg, core::mem::size_of::<Termios>() as u64,
             ) {
                 return -1; // EINVAL
@@ -195,7 +195,7 @@ pub unsafe fn ioctl(fd: i32, request: u64, arg: u64) -> i64 {
 
         // TIOCGWINSZ — copy window size into user buffer
         TIOCGWINSZ => {
-            if let Err(_) = crate::kernel::syscall_core::validate_user_range(
+            if let Err(_) = crate::kernel::syscall_core::validate_user_room(
                 arg, core::mem::size_of::<Winsize>() as u64,
             ) {
                 return -1; // EINVAL
@@ -221,7 +221,7 @@ pub unsafe fn ioctl(fd: i32, request: u64, arg: u64) -> i64 {
         // TIOCGPGRP — get foreground process group. Whoever asks is in it: a
         // shell with job control waits until that is so.
         TIOCGPGRP => {
-            if let Err(_) = crate::kernel::syscall_core::validate_user_range(arg, 4) {
+            if let Err(_) = crate::kernel::syscall_core::validate_user_room(arg, 4) {
                 return -1;
             }
             let (_, group, _) = crate::kernel::scheduler::current_ids();

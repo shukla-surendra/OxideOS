@@ -54,7 +54,10 @@ unsafe fn fill(cr3: u64, code: &[u8], args: &[&[u8]], env: &[&[u8]]) -> Result<I
     if !mmap.insert(USER_STACK_TOP - USER_STACK_SIZE, pages, Access::DATA, Backing::Anonymous) { return Err(LoadError::NoMemory); }
     map(USER_STACK_TOP - (filled * PAGE_SIZE) as u64, filled, false)?;
     map(USER_SIGTRAMP, 1, true)?;
-    unsafe { pa::copy_to_region_in(cr3, USER_SIGTRAMP, SIGTRAMP_BYTES); }
+    unsafe {
+        pa::copy_to_region_in(cr3, USER_SIGTRAMP, SIGTRAMP_BYTES);
+        pa::set_access(cr3, USER_SIGTRAMP, USER_SIGTRAMP + PAGE_SIZE as u64, true, false, true);
+    }
 
     let mut program = if elf_loader::is_elf(code) {
         unsafe { elf_loader::load_in(code, cr3, &mut mmap)? }

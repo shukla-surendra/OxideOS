@@ -2,7 +2,7 @@
 //! priorities, processors. There is one processor, so much of it
 //! has a fixed answer.
 
-use super::linux::{bytes, put};
+use super::linux::{fillable, put};
 use crate::kernel::fs::EINVAL;
 use crate::kernel::scheduler::SCHED;
 use crate::kernel::smp::{self, current_task};
@@ -82,7 +82,7 @@ unsafe fn control(option: u64, arg: u64) -> i64 {
                 (*task).set_name(name);
                 0
             }
-            16 => match bytes(arg, 16) {
+            16 => match fillable(arg, 16) {
                 Ok(to) => { to.copy_from_slice(&(*task).name); to[15] = 0; 0 }
                 Err(e) => e,
             },

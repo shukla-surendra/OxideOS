@@ -21,7 +21,7 @@ x86-64 and ARM64 · Containers without Docker · EC2 · SSH · Journaling filesy
 ---
 
 OxideOS is not a Linux distribution. Its kernel is its own, written in Rust, and yet it runs Linux programs: nginx, Redis
-and PostgreSQL from their usual images, Bash and Python, and on the desktop even Firefox and LibreOffice.
+and PostgreSQL from their usual images, Bash and Python, and on the desktop even Firefox, Chromium and LibreOffice.
 
 ```bash
 oci run -d --restart --name web -p 80:80 nginx:alpine
@@ -237,6 +237,7 @@ Working on OxideOS itself? Tests and the rest are in the
 - **Wayland**: graphical Linux programs open windows on the desktop; see [docs/wayland.md](docs/wayland.md) (test: `waylandtest`)
 - **Containers**: `oci run -d -p 8080:80 nginx:alpine` runs images from Docker Hub, without Docker; they reach each other by name, can start at boot and have a memory limit; they are not a security boundary; see [docs/containers.md](docs/containers.md)
 - **Firefox**: `pkg install firefox`, then `firefox`: Alpine Linux's own package, slow; see [docs/firefox.md](docs/firefox.md)
+- **Chromium**: `pkg install chromium`, then `chromium`, without its sandbox; see [docs/chromium.md](docs/chromium.md)
 - **VLC**: `pkg install vlc`: videos and music, with sound
 - **LibreOffice**: `pkg install libreoffice`: also opens and saves Word and Excel files
 - **Geany, Neovim, htop and more**: [all programs that were tried, with their commands](docs/software.md)
@@ -663,6 +664,7 @@ known limitations for each subsystem:
 - [docs/ssh.md](docs/ssh.md)
 - [docs/wayland.md](docs/wayland.md)
 - [docs/firefox.md](docs/firefox.md)
+- [docs/chromium.md](docs/chromium.md)
 - [docs/containers.md](docs/containers.md)
 - [docs/ec2.md](docs/ec2.md)
 

@@ -1,7 +1,7 @@
 # Software that was tried
 
 Programs that were installed and used on OxideOS, with the commands for it. All are Alpine
-Linux's own packages; [packages.md](packages.md) explains `pkg`. State of 31 December 2026.
+Linux's own packages; [packages.md](packages.md) explains `pkg`. State of 1 January 2027.
 
 You need the network and a root disk (ext2). Type the commands in the desktop's Terminal
 or on the console. The first `pkg install` gets the lists of packages by itself. Desktop
@@ -15,6 +15,7 @@ tried here: they may work or not.
 | Program | For | Install | Start | Result |
 |---|---|---|---|---|
 | Firefox | Web | `pkg install firefox` | `firefox` | Works, slowly; YouTube often stops ([firefox.md](firefox.md)) |
+| Chromium | Web | `pkg install chromium` | `chromium` | Works, without its sandbox ([chromium.md](chromium.md)) |
 | NetSurf | Web, small and light | `pkg install netsurf` | `netsurf-gtk3` | Opens pages |
 | LibreOffice | Documents, tables, slides | `pkg install libreoffice` | `libreoffice` | Works, also with Word and Excel files |
 | VLC | Video, music | `pkg install vlc` | `vlc` | MP4 and MP3 play, with sound |
@@ -28,8 +29,8 @@ tried here: they may work or not.
 `pkg install fonts` adds Chinese, Japanese, Korean, Arabic, Hebrew, Thai and more scripts
 of India, about 130 MB.
 
-Large ones: Firefox is a download of about 190 MB, VLC 150 MB, LibreOffice 270 MB. The
-three together nearly fill a 2 GB disk.
+Large ones: Chromium is a download of about 400 MB, LibreOffice 270 MB, Firefox 190 MB,
+VLC 150 MB. The last three together nearly fill a 2 GB disk; Chromium alone fills half.
 
 ## Editors for the terminal
 
@@ -91,6 +92,7 @@ Compilers and most programming languages are untested; they are in the
 
 ## Where it was tried
 
+- **x86-64 and ARM, in QEMU:** Chromium
 - **x86-64, in QEMU:** Geany, NetSurf, wev, the editors for the terminal, and the commands but htop
 - **ARM64, in VMware Fusion:** VLC, LibreOffice, AbiWord, Galculator, foot, htop, git and mpv
 - **Both:** Firefox, Mousepad and nano

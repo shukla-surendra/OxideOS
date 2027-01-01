@@ -201,16 +201,26 @@ pub(in crate::kernel) unsafe fn get<T: Copy>(ptr: u64) -> Result<T, i64> {
 
 pub(in crate::kernel) unsafe fn put<T: Copy>(ptr: u64, value: T) -> Result<(), i64> {
     unsafe {
-        if !pa::user_can_access(ptr, size_of::<T>() as u64) { return Err(EFAULT); }
+        if !pa::user_can_write(ptr, size_of::<T>() as u64) { return Err(EFAULT); }
         (ptr as *mut T).write_unaligned(value);
     }
     Ok(())
 }
 
-pub(in crate::kernel) unsafe fn bytes(ptr: u64, len: u64) -> Result<&'static mut [u8], i64> {
-    if len == 0 { return Ok(&mut []); }
+/// Memory to read.
+pub(in crate::kernel) unsafe fn bytes(ptr: u64, len: u64) -> Result<&'static [u8], i64> {
+    if len == 0 { return Ok(&[]); }
     unsafe {
         if !pa::user_can_access(ptr, len) { return Err(EFAULT); }
+        Ok(core::slice::from_raw_parts(ptr as *const u8, len as usize))
+    }
+}
+
+/// Memory to fill.
+pub(in crate::kernel) unsafe fn fillable(ptr: u64, len: u64) -> Result<&'static mut [u8], i64> {
+    if len == 0 { return Ok(&mut []); }
+    unsafe {
+        if !pa::user_can_write(ptr, len) { return Err(EFAULT); }
         Ok(core::slice::from_raw_parts_mut(ptr as *mut u8, len as usize))
     }
 }
@@ -222,13 +232,19 @@ enum Buffers { One(u64, u64), Many(u64, u64) }
 use Buffers::*;
 
 impl Buffers {
-    unsafe fn get(self) -> Result<Vec<&'static mut [u8]>, i64> {
+    /// What is to be sent.
+    unsafe fn filled(self) -> Result<Vec<&'static [u8]>, i64> { unsafe { self.each(|ptr, len| bytes(ptr, len)) } }
+
+    /// Where to put what arrives.
+    unsafe fn empty(self) -> Result<Vec<&'static mut [u8]>, i64> { unsafe { self.each(|ptr, len| fillable(ptr, len)) } }
+
+    unsafe fn each<T>(self, part: impl Fn(u64, u64) -> Result<T, i64>) -> Result<Vec<T>, i64> {
         match self {
-            One(ptr, len) => Ok(alloc::vec![unsafe { bytes(ptr, len)? }]),
+            One(ptr, len) => Ok(alloc::vec![part(ptr, len)?]),
             Many(_, count) if count > 1024 => Err(kobj::EMSGSIZE),
             Many(array, count) => (0..count).map(|i| unsafe {
                 let [ptr, len]: [u64; 2] = get(array + i * 16)?;
-                bytes(ptr, len)
+                part(ptr, len)
             }).collect(),
         }
     }
@@ -285,6 +301,11 @@ pub(super) fn insert(entry: FdEntry, first: usize) -> i64 {
 
 pub fn set_cloexec(fd: i32, on: bool) {
     if let Some(Some(e)) = table().entries.get_mut(fd as usize) { e.cloexec = on; }
+}
+
+/// From now on, the open file `fd` can't be written through this descriptor.
+pub fn only_read(fd: i32) {
+    if let Some(Some(e)) = table().entries.get_mut(fd as usize) && !matches!(e.backend, FdBackend::Pipe | FdBackend::DevTty) { e.writable = false; }
 }
 
 /// Pipes and the terminal have error numbers of their own.
@@ -662,7 +683,7 @@ unsafe fn fill_address(ptr: u64, room: u32, name: &[u8]) -> Result<u32, i64> {
     let mut address = (AF_UNIX as u16).to_ne_bytes().to_vec();
     address.extend_from_slice(name);
     let n = address.len().min(room as usize);
-    unsafe { bytes(ptr, n as u64)? }.copy_from_slice(&address[..n]);
+    unsafe { fillable(ptr, n as u64)? }.copy_from_slice(&address[..n]);
     Ok(address.len() as u32)
 }
 
@@ -783,7 +804,7 @@ unsafe fn send(id: Id, data: Buffers, control: u64, control_len: u64, address: u
 /// One attempt to send all but the first `skip` bytes. Returns the result, and
 /// how many bytes there are in all.
 unsafe fn send_once(id: Id, data: Buffers, skip: usize, control: (u64, u64), address: (u64, u64)) -> Result<(i64, usize), i64> {
-    let buffers = unsafe { data.get()? };
+    let buffers = unsafe { data.filled()? };
     let total = buffers.iter().map(|b| b.len()).sum();
     let mut skip_left = skip;
     let parts: Vec<&[u8]> = buffers.iter().map(|b| {
@@ -885,7 +906,7 @@ unsafe fn receive_into(fd: i32, data: Buffers, flags: u64, address: u64, len_ptr
 }
 
 unsafe fn receive_once(id: Id, data: Buffers, flags: u64) -> Result<kobj::Message, i64> {
-    let mut buffers = unsafe { data.get()? };
+    let mut buffers = unsafe { data.empty()? };
     let size = buffers.iter().map(|b| b.len()).sum();
     if flags & (WAITALL | DONTWAIT) == WAITALL && !kobj::is_nonblock(id) && !kobj::has_all(id, size) {
         return Err(EAGAIN);
@@ -931,7 +952,7 @@ unsafe fn receive_message_once(id: Id, data: Buffers, h: &mut MessageHeader, fla
     const CMSG_CLOEXEC: u64 = 0x4000_0000;
     // Everything must be right before a message is taken: it can't be put back.
     let room = if h.control == 0 { 0 } else { h.control_len.min(64 * 1024) };
-    let control = match unsafe { bytes(h.control, room) } { Ok(c) => c, Err(e) => return e };
+    let control = match unsafe { fillable(h.control, room) } { Ok(c) => c, Err(e) => return e };
     let message = match unsafe { receive_once(id, data, flags) } { Ok(m) => m, Err(e) => return e };
 
     h.flags = if message.full > message.len { DATA_CUT } else { 0 };
@@ -976,7 +997,7 @@ unsafe fn name_of(fd: i32, peer: bool, address: u64, len_ptr: u64) -> i64 {
         let Some(name) = (unsafe { internet::address(socket, peer) }) else { return ENOTCONN };
         let room: u32 = match unsafe { get(len_ptr) } { Ok(r) => r, Err(e) => return e };
         let n = room.min(16) as usize;
-        return match unsafe { bytes(address, n as u64) } {
+        return match unsafe { fillable(address, n as u64) } {
             Ok(out) => { out.copy_from_slice(&name[..n]); unsafe { put(len_ptr, 16u32).err().unwrap_or(0) } }
             Err(e) => e,
         };
@@ -1034,7 +1055,7 @@ unsafe fn get_option(fd: i32, level: u64, option: u64, value: u64, len_ptr: u64)
     let room: u32 = match unsafe { get(len_ptr) } { Ok(r) => r, Err(e) => return e };
     let answer = |data: &[u8]| unsafe {
         let n = data.len().min(room as usize);
-        match bytes(value, n as u64) {
+        match fillable(value, n as u64) {
             Ok(out) => { out.copy_from_slice(&data[..n]); put(len_ptr, n as u32).err().unwrap_or(0) }
             Err(e) => e,
         }
@@ -1114,7 +1135,7 @@ unsafe fn internet_connect(socket: i64, address: u64, len: u64) -> i64 {
 
 unsafe fn internet_send(socket: i64, data: Buffers, address: u64, flags: u64) -> i64 {
     unsafe {
-        let whole = match data.get() { Ok(parts) => parts.concat(), Err(e) => return e };
+        let whole = match data.filled() { Ok(parts) => parts.concat(), Err(e) => return e };
         let r = if address == 0 || internet::kind(socket) == internet::SOCK_STREAM {
             internet::sys_send(socket, whole.as_ptr(), whole.len(), 0)
         } else {
@@ -1127,7 +1148,7 @@ unsafe fn internet_send(socket: i64, data: Buffers, address: u64, flags: u64) ->
 
 unsafe fn internet_receive(socket: i64, data: Buffers, address: u64, len_ptr: u64, flags: u64) -> i64 {
     unsafe {
-        let mut parts = match data.get() { Ok(parts) => parts, Err(e) => return e };
+        let mut parts = match data.empty() { Ok(parts) => parts, Err(e) => return e };
         let mut whole = alloc::vec![0u8; parts.iter().map(|p| p.len()).sum::<usize>().min(256 * 1024)];
         let mut from = [0u8; 16];
         let mut from_len = 0u32;
@@ -1146,7 +1167,7 @@ unsafe fn internet_receive(socket: i64, data: Buffers, address: u64, len_ptr: u6
         if address != 0 {
             let room: u32 = match get(len_ptr) { Ok(r) => r, Err(e) => return e };
             let n = room.min(from_len) as usize;
-            match bytes(address, n as u64) { Ok(out) => out.copy_from_slice(&from[..n]), Err(e) => return e }
+            match fillable(address, n as u64) { Ok(out) => out.copy_from_slice(&from[..n]), Err(e) => return e }
             if let Err(e) = put(len_ptr, from_len) { return e; }
         }
         r
@@ -1167,7 +1188,7 @@ struct PollFd { fd: i32, events: i16, revents: i16 }
 
 unsafe fn poll(fds: u64, count: u64, ticks: Option<u64>) -> i64 {
     if count > 1024 { return EINVAL; }
-    if count > 0 && !unsafe { pa::user_can_access(fds, count * size_of::<PollFd>() as u64) } { return EFAULT; }
+    if count > 0 && !unsafe { pa::user_can_write(fds, count * size_of::<PollFd>() as u64) } { return EFAULT; }
     let mut look_at = u64::MAX;
     let mut ready = 0;
     for i in 0..count {
@@ -1250,7 +1271,7 @@ unsafe fn epoll_wait(fd: i32, events: u64, max: i32, ticks: Option<u64>) -> i64 
     if max <= 0 { return EINVAL; }
     // More than there can be descriptors.
     let max = (max as u64).min(1024);
-    if !unsafe { pa::user_can_access(events, max * EPOLL_EVENT) } { return EFAULT; }
+    if !unsafe { pa::user_can_write(events, max * EPOLL_EVENT) } { return EFAULT; }
     let mut found = Vec::new();
     let look_at = kobj::epoll_collect(id, max as usize, &mut found);
     for (i, &(bits, data)) in found.iter().enumerate() {

@@ -50,7 +50,7 @@ from Alpine's packages; OxideOS has to give them what they need. One step at a t
 8. **A short name for all of it:** `pkg install dev` brings editor, git, C and Python, and
    says how much room it takes. New disks need more than 2 GB for this.
 
-VS Code comes last, if at all: it is made for glibc and needs most of what Chromium does.
+VS Code comes last, if at all: it is made for glibc and needs most of what Chromium does, which runs.
 Its server part, used from a browser on another computer, may be the shorter way.
 
 **Done when** somebody clones a project from GitHub, changes it in an editor, builds and
@@ -83,7 +83,6 @@ Programs run on all cores ([scheduler.md](scheduler.md#several-cores)). Still to
 
 ### Smaller things
 
-- memory of a program that is set to read-only (`mprotect`) can still be written
 - `/proc`: names of mapped files in `maps`, `environ`, and descriptors 0 to 2 of programs in the console
 - System V shared memory
 - letters other than Latin in the desktop's font (Linux programs bring their own)
@@ -101,10 +100,10 @@ Programs run on all cores ([scheduler.md](scheduler.md#several-cores)). Still to
 | Honest `ps`, `top` and `htop` | `/proc/PID` with state, arguments, memory, processor time, threads and open files, `/proc/stat`, `/proc/loadavg`. A container sees its own programs only |
 | File permissions | Owner, group and mode count as on Linux ([filesystem.md](filesystem.md#who-may-do-what)) |
 | Fast disks | NVMe on both, DMA for IDE, SATA and virtio on ARM64 |
-| Memory | Loading on demand, mapped files, a page cache, limits for containers, no execution of data ([memory.md](memory.md)) |
+| Memory | Loading on demand, mapped files, a page cache, limits for containers, no execution of data, read-only memory stays read-only ([memory.md](memory.md)) |
 | Desktop | One clipboard for all, smooth fonts, resizing, Settings, Files, Notepad, Calculator, System Monitor |
 | Linux programs | Shared libraries, threads, signals, timers, `epoll`, Unix sockets, terminals |
-| Graphical Linux programs | Wayland; Firefox, LibreOffice and VLC run ([wayland.md](wayland.md)) |
+| Graphical Linux programs | Wayland; Firefox, Chromium, LibreOffice and VLC run ([wayland.md](wayland.md)) |
 | Installing programs | `pkg`, with the packages of Alpine Linux ([packages.md](packages.md)) |
 | Sound | Desktop and Linux programs |
 | Network | Calls that don't wait, socket options, renewing of the address, SSH ([ssh.md](ssh.md)) |

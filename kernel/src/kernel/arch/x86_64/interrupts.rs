@@ -129,7 +129,7 @@ unsafe fn handle(frame: *mut InterruptFrame) {
                     let cr2: u64;
                     asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
                     const USER_SPACE_END: u64 = 0x0000_8000_0000_0000;
-                    if cr2 < USER_SPACE_END && paging_allocator::try_resolve_cow_fault(cr2) {
+                    if cr2 < USER_SPACE_END && paging_allocator::try_resolve_cow_fault(cr2, err_code & 4 == 0) {
                         end_if_told(frame);
                         return; // retry the faulting instruction
                     }

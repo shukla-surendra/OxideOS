@@ -608,7 +608,7 @@ unsafe fn look_at(i: usize, now: u64) -> Option<(Pid, i64)> {
                 // The address is one of that program, and none is running now.
                 let cr3 = (*sched).tasks[(*task).leader].cr3;
                 let taken = paging_allocator::with_page_table(cr3, || {
-                    let ok = paging_allocator::user_can_access(msg_ptr, size_of_val(&msg) as u64);
+                    let ok = paging_allocator::user_can_write(msg_ptr, size_of_val(&msg) as u64);
                     if ok { core::ptr::write_unaligned(msg_ptr as *mut crate::kernel::ipc::Message, msg); }
                     ok
                 });

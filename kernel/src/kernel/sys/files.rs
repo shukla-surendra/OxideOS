@@ -5,7 +5,7 @@
 extern crate alloc;
 use alloc::string::String;
 
-use super::linux::{bytes, entry, put};
+use super::linux::{bytes, entry, fillable, put};
 use super::syscall::{user_string, KernelRuntime};
 use super::syscall_core::SyscallRuntime;
 use crate::kernel::ext2;
@@ -74,7 +74,7 @@ pub unsafe fn call(c: &Call) -> Option<i64> {
         4   => with!(a, |p| stat_at(None, p, b, true)),
         6   => with!(a, |p| stat_at(None, p, b, false)),
         262 => with!(b, |p| if p.is_empty() && e & AT_EMPTY_PATH != 0 {
-            match dir(a) { Some(fd) => match unsafe { super::linux::bytes(d, size_of::<LinuxStat>() as u64) } {
+            match dir(a) { Some(fd) => match unsafe { super::linux::fillable(d, size_of::<LinuxStat>() as u64) } {
                 Ok(_) => KernelRuntime.fstat_impl(fd, d),
                 Err(e) => e,
             }, None => stat_at(None, b".", d, true) }
@@ -247,7 +247,11 @@ fn open_at(from: Dir, path: &[u8], flags: u32, mode: u32) -> i64 {
     let path = match locate(from, path, !excl && flags & O_NOFOLLOW == 0) { Ok(p) => p, Err(e) => return e };
     if let Some(fd) = descriptor(&path) {
         let new = KernelRuntime.dup_impl(fd);
-        if new >= 0 { super::linux::set_cloexec(new as i32, flags & O_CLOEXEC != 0); }
+        if new >= 0 {
+            super::linux::set_cloexec(new as i32, flags & O_CLOEXEC != 0);
+            // Shared memory is handed to others this way, for reading only.
+            if flags & (O_WRONLY | O_RDWR) == 0 { super::linux::only_read(new as i32); }
+        }
         return new;
     }
     let found = stat(&path).ok();
@@ -430,7 +434,7 @@ pub fn read_link(from: Dir, path: &[u8], out: u64, size: u64) -> i64 {
     };
     let n = target.len().min(size as usize);
     if n == 0 { return EINVAL; }
-    match unsafe { bytes(out, n as u64) } {
+    match unsafe { fillable(out, n as u64) } {
         Ok(to) => { to.copy_from_slice(&target[..n]); n as i64 }
         Err(e) => e,
     }

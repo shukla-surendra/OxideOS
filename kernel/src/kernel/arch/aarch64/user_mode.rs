@@ -175,6 +175,7 @@ pub unsafe fn exit_to_kernel(code: i64) -> ! {
 /// if true, the instruction can be tried again.
 pub unsafe fn give_page(frame: &Frame) -> bool {
     const CLASS_CODE: u64 = 0x20;
+    const CLASS_KERNEL: u64 = 0x25;
     const WRITE: u64 = 1 << 6;
     // Why, without the level of the page table where it was noticed.
     const NOT_THERE:   u64 = 0x04;
@@ -182,7 +183,7 @@ pub unsafe fn give_page(frame: &Frame) -> bool {
     match frame.esr & 0x3C {
         NOT_THERE => unsafe { vm::fault_in(frame.far) },
         NOT_ALLOWED if frame.esr >> 26 != CLASS_CODE && frame.esr & WRITE != 0 =>
-            unsafe { paging_allocator::try_resolve_cow_fault(frame.far) },
+            unsafe { paging_allocator::try_resolve_cow_fault(frame.far, frame.esr >> 26 == CLASS_KERNEL) },
         _ => false,
     }
 }

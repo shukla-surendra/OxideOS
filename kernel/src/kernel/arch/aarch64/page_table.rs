@@ -33,6 +33,7 @@ const USER_NO_EXECUTE:   u64 = 1 << 54;
 // The CPU ignores bits 55 to 58.
 const COW:         u64 = 1 << 55;
 const SHARED:      u64 = 1 << 56;
+const LOCKED:      u64 = 1 << 57;
 
 /// In upper levels: whatever the entries below say, programs can neither run code
 /// there nor read or write.
@@ -71,8 +72,7 @@ impl Entry {
     pub fn user(frame: u64, write: bool, execute: bool) -> Self {
         let mut e = Self::kernel(frame);
         e.set(NOT_GLOBAL, true);
-        e.set(READ_ONLY, !write);
-        e.set_access(true, execute);
+        e.set_access(true, write, execute);
         e
     }
 
@@ -86,7 +86,8 @@ impl Entry {
     /// Belongs to several programs for good: a fork shares it, too.
     pub fn is_shared(self) -> bool { self.0 & SHARED != 0 }
     pub fn frame(self) -> u64 { self.0 & FRAME }
-
+    /// The program is not to write, whatever else is true of the page.
+    pub fn is_locked(self) -> bool { self.0 & LOCKED != 0 }
     pub fn is_executable(self) -> bool { self.0 & USER_NO_EXECUTE == 0 }
 
     pub fn with_frame(self, frame: u64) -> Self { Self(self.0 & !FRAME | frame & FRAME) }
@@ -99,10 +100,13 @@ impl Entry {
     pub fn allow_user(&mut self) {}
     pub fn set_cow(&mut self) { self.0 |= COW | READ_ONLY; }
     pub fn set_shared(&mut self) { self.0 |= SHARED | READ_ONLY; }
-    /// What the program may do, apart from writing. A page it may not read must
-    /// be marked as not executable, too: else it could still run code there.
-    pub fn set_access(&mut self, access: bool, execute: bool) {
+    /// What the program may do. A page it may not read must be marked as not
+    /// executable, too: else it could still run code there. Pages that are shared or to
+    /// be copied first wait for the first write all the same.
+    pub fn set_access(&mut self, access: bool, write: bool, execute: bool) {
         self.set(USER, access);
+        self.set(LOCKED, !write);
+        self.set(READ_ONLY, !write || self.0 & (COW | SHARED) != 0);
         self.set(USER_NO_EXECUTE, !(access && execute));
     }
     /// Was the page, a shared one, written to since the last call?
@@ -118,7 +122,7 @@ impl Entry {
         wait
     }
 
-    fn awaits_write(self) -> bool { self.0 & (SHARED | COW | READ_ONLY) == SHARED | READ_ONLY }
+    fn awaits_write(self) -> bool { self.0 & (SHARED | COW | READ_ONLY | LOCKED) == SHARED | READ_ONLY }
 
     fn set(&mut self, bits: u64, on: bool) {
         if on { self.0 |= bits } else { self.0 &= !bits }
@@ -304,7 +308,7 @@ pub unsafe fn self_test() -> Result<(), &'static str> {
         pa::map_user_region_in(program, DATA, 2, true, false)?;
         pa::map_user_region_in(program, CODE, 1, false, true)?;
         let file = pa::alloc_frame().ok_or("no frame")?;
-        check(pa::map_page(program, FILE, file, PageKind::Shared, false), "map: shared page")?;
+        check(pa::map_page(program, FILE, file, PageKind::Shared, true, false), "map: shared page")?;
         check(frame(DATA).is_none(), "map: seen without the program's table")?;
 
         let mut forked = 0;
@@ -319,22 +323,25 @@ pub unsafe fn self_test() -> Result<(), &'static str> {
 
             forked = pa::cow_fork_user_page_table(program).ok_or("fork: no memory")?;
             check(!may(DATA, UserWrite) && pa::frame_holds(old) == 2, "fork: page not shared")?;
-            check(pa::try_resolve_cow_fault(DATA), "fork: no copy made")?;
+            check(pa::try_resolve_cow_fault(DATA, false), "fork: no copy made")?;
             check(may(DATA, UserWrite) && frame(DATA) != Some(old), "fork: not a copy")?;
             check(data.read_volatile() == 1234 && pa::frame_holds(old) == 1, "fork: bad copy")?;
             data.write_volatile(5678);
-            check(!pa::try_resolve_cow_fault(CODE), "fork: code can be written")?;
+            check(!pa::try_resolve_cow_fault(CODE, false), "fork: code can be written")?;
 
             // A write to a shared page is noticed, once.
             let written = || { let mut n = 0; pa::take_dirty_pages(program, FILE, FILE + 4096, |_, _| n += 1); n };
             check(!may(FILE, UserWrite) && written() == 0, "shared: written from the start")?;
-            check(pa::try_resolve_cow_fault(FILE) && may(FILE, UserWrite), "shared: can't be written")?;
+            check(pa::try_resolve_cow_fault(FILE, false) && may(FILE, UserWrite), "shared: can't be written")?;
             check(written() == 1 && written() == 0 && !may(FILE, UserWrite), "shared: write not noticed")?;
             check(frame(FILE) == Some(file), "shared: was copied")?;
 
-            pa::set_access(program, DATA, DATA + 4096, false, false);
+            pa::set_access(program, DATA, DATA + 4096, true, false, false);
+            check(may(DATA, UserRead) && !may(DATA, UserWrite) && !pa::try_resolve_cow_fault(DATA, false), "protect: can be written")?;
+            check(!pa::user_can_write(DATA, 8) && pa::user_can_write(DATA + 4096, 8), "protect: the kernel would write")?;
+            pa::set_access(program, DATA, DATA + 4096, false, false, false);
             check(!may(DATA, UserRead) && may(DATA + 4096, UserRead), "protect: wrong pages")?;
-            pa::set_access(program, DATA, DATA + 4096, true, false);
+            pa::set_access(program, DATA, DATA + 4096, true, true, false);
             check(may(DATA, UserWrite), "protect: not taken back")?;
             pa::move_pages(program, DATA, DATA + 4096, DATA + 0x10_0000);
             check(frame(DATA).is_none() && frame(DATA + 0x10_0000).is_some(), "move: page not there")?;
