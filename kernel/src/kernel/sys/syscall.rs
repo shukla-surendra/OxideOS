@@ -6,6 +6,7 @@
 extern crate alloc;
 use crate::kernel::smp::{current_proc, current_task, syscall_ctx};
 use crate::kernel::fs::permissions;
+use crate::kernel::proc::binary::Binary;
 use crate::kernel::serial::SERIAL_PORT;
 use crate::kernel::arch::cpu;
 #[cfg(feature = "user_syscalls")]
@@ -1880,7 +1881,7 @@ impl KernelRuntime {
     /// Notes in `exe` which program it is in the end.
     fn load_program(
         path: &[u8], argv: &[&[u8]], exe: &mut ProgramName,
-    ) -> Result<(alloc::borrow::Cow<'static, [u8]>, alloc::vec::Vec<alloc::vec::Vec<u8>>), i64> {
+    ) -> Result<(Binary<'static>, alloc::vec::Vec<alloc::vec::Vec<u8>>), i64> {
         use alloc::vec::Vec;
         const ELOOP: i64 = -40;
         let mut path: Vec<u8> = path.into();
@@ -1893,7 +1894,9 @@ impl KernelRuntime {
                 may(&crate::kernel::vfs::locate(text, true)?, X)?;
             }
             let binary = Self::find_program(&path).ok_or(crate::kernel::fs::ENOENT)?;
-            let Some(line) = binary.strip_prefix(b"#!") else {
+            let head = binary.read(0, binary.len().min(257)).ok_or(crate::kernel::fs::EIO)?;
+            let Some(line) = head.strip_prefix(b"#!") else {
+                drop(head);
                 exe.set(&path);
                 return Ok((binary, argv));
             };
@@ -1901,7 +1904,7 @@ impl KernelRuntime {
             if !path.contains(&b'/') && !contained {
                 for dir in PROGRAM_DIRS {
                     let full = alloc::format!("{dir}/{}", core::str::from_utf8(&path).unwrap_or("")).into_bytes();
-                    if crate::kernel::fs::rootfs::read(core::str::from_utf8(&full).unwrap_or("")).is_some() { path = full; break; }
+                    if crate::kernel::fs::rootfs::program(core::str::from_utf8(&full).unwrap_or("")).is_some() { path = full; break; }
                 }
             }
             let line = &line[..line.len().min(255)];
@@ -1919,15 +1922,16 @@ impl KernelRuntime {
         Err(ELOOP)
     }
 
-    /// The bytes of the program that `path` names. A bare name means a built-in
+    /// The program that `path` names. A bare name means a built-in
     /// program first, then what is installed; a path means the file there, and
     /// only if there is none the built-in program that `/bin/<name>` stands for.
-    fn find_program(path: &[u8]) -> Option<alloc::borrow::Cow<'static, [u8]>> {
+    fn find_program(path: &[u8]) -> Option<Binary<'static>> {
         use alloc::format;
         use crate::kernel::fs::rootfs;
         use crate::kernel::programs::find as built_in;
         let path = core::str::from_utf8(path).ok()?.trim_end_matches('\0');
-        let installed = |path: &str| rootfs::read(path).filter(|d| !d.is_empty()).map(Into::into);
+        let installed = |path: &str| rootfs::program(path).filter(|b| b.len() != 0);
+        let built_in = |name: &str| built_in(name).map(|b| Binary::Bytes(b.into()));
         // In a container there is only what its files have.
         if crate::kernel::proc::container::current().is_some() {
             return installed(&crate::kernel::vfs::locate(path, true).ok()?);
@@ -1938,14 +1942,14 @@ impl KernelRuntime {
         let found = if path.contains('/') {
             let name = path.trim_start_matches('/');
             let name = name.strip_prefix("usr/").unwrap_or(name);
-            installed(&abs).or_else(|| built_in(name.strip_prefix("bin/").unwrap_or(name)).map(Into::into))
+            installed(&abs).or_else(|| built_in(name.strip_prefix("bin/").unwrap_or(name)))
         } else {
-            built_in(path).map(Into::into).or_else(|| PROGRAM_DIRS.iter().find_map(|d| installed(&format!("{d}/{path}"))))
+            built_in(path).or_else(|| PROGRAM_DIRS.iter().find_map(|d| installed(&format!("{d}/{path}"))))
         };
         if found.is_some() { return found; }
 
         // 2. FAT16
-        if abs.starts_with("/disk/") { return Self::read_fat(&abs).map(Into::into); }
+        if abs.starts_with("/disk/") { return Self::read_fat(&abs).map(|b| Binary::Bytes(b.into())); }
 
         // 3. PATH fallback: bare names (e.g. "python3") are looked up on the
         // FAT disk as `/disk/<name>` and `/disk/<name>.elf`. This lets large
@@ -1954,7 +1958,7 @@ impl KernelRuntime {
         if path.contains('/') { return None; }
         Self::read_fat(&format!("/disk/{path}"))
             .or_else(|| Self::read_fat(&format!("/disk/{path}.elf")))
-            .map(Into::into)
+            .map(|b| Binary::Bytes(b.into()))
     }
 
     fn read_fat(path: &str) -> Option<alloc::vec::Vec<u8>> {

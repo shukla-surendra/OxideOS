@@ -10,8 +10,8 @@ chromium https://en.wikipedia.org
 
 `chromium` stands for the package of that name, icons and five packages with fonts. Its icon
 is then in the dock. It is a download of about 400 MB and takes 1 GB on the disk, so a 2 GB
-disk has no room for much else. The machine needs 2 GB of
-memory; with 1 GB it stops at the start.
+disk has no room for much else. Give the machine 2 GB of memory:
+five tabs, one with a video, fit in that. It starts with 1 GB, too.
 
 **Did you install it before 1 January 2027?** Run `pkg install chromium` once more: it
 writes the settings below, without which Chromium does not start.
@@ -20,8 +20,8 @@ writes the settings below, without which Chromium does not start.
 
 ## What works
 
-Tabs, typing addresses, scrolling, https and pictures, tried with Wikipedia and a few other
-sites. Not tried: sound, video, downloads, signing in. On an Apple Silicon Mac (QEMU, ARM) a
+Tabs, typing addresses, scrolling, https, pictures and video, tried with Wikipedia, YouTube,
+GitHub and a few other sites. Not tried: sound, long videos, downloads, signing in. On an Apple Silicon Mac (QEMU, ARM) a
 page is there within 15 seconds of the start; emulated x86-64 takes about a minute.
 
 ## What does not
@@ -47,6 +47,8 @@ page is there within 15 seconds of the start; emulated x86-64 takes about a minu
 - **Shared memory opened again for reading only**, through `/proc/self/fd/N`, must say that it
   can't be written.
 - **The number of threads**, which it reads from the links of `/proc/self/task`.
+- **Starting without reading the whole program.** Each of its processes read all 275 MB into
+  memory, and YouTube, which starts several, stopped the system ([memory.md](memory.md)).
 - `mincore`, which says what pages are in memory.
 
-`vmtest` tests these without Chromium.
+`vmtest` and `tools/test-pkg.py` test these without Chromium.

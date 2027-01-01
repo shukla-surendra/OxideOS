@@ -1,5 +1,6 @@
 //! Process management: scheduling, ELF loading, user mode, env, TTY.
 pub mod scheduler;
+pub mod binary;
 pub mod elf_loader;
 pub mod image;
 #[cfg(target_arch = "x86_64")]

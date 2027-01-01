@@ -83,6 +83,8 @@ Programs run on all cores ([scheduler.md](scheduler.md#several-cores)). Still to
 
 ### Smaller things
 
+- programs at a fixed address must end below 9 MB, where the kernel has its page for signals:
+  large static ones, such as many written in Go, do not start
 - `/proc`: names of mapped files in `maps`, `environ`, and descriptors 0 to 2 of programs in the console
 - System V shared memory
 - letters other than Latin in the desktop's font (Linux programs bring their own)

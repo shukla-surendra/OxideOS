@@ -81,6 +81,53 @@ def compile_c(work, name, source, *flags):
         return f.read()
 
 
+# A program of 32 MB that looks at itself: it is read piece by piece, while it runs.
+# At a fixed address it has 4 MB: more would reach what the kernel has at 9 MB.
+LOADED = r"""
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#ifndef MB
+#define MB (1 << 20)
+#endif
+#define CHECK(x) do { if (!(x)) { printf("%s: line %d: %s (errno %d)\n", argv[0], __LINE__, #x, errno); return 1; } } while (0)
+static const char much[32 * MB] = { [0] = 1, [5 * MB + 7] = 2, [20 * MB] = 3, [32 * MB - 1] = 4 };
+static char data[5000] = "begin", zeros[3 * MB];
+int main(int argc, char **argv)
+{
+    const volatile char *m = much;
+    int status;
+    char me[100] = "";
+    readlink("/proc/self/exe", me, 99);
+    CHECK(m[0] == 1 && m[5 * MB + 7] == 2 && m[5 * MB + 8] == 0);
+    CHECK(!strcmp(data, "begin") && data[4999] == 0);
+    for (int i = 0; i < 3 * MB; i++) CHECK(zeros[i] == 0);
+    if (argc > 1) return 7;
+    for (int i = 0; i < 10; i++) {
+        pid_t child = fork();
+        strcpy(data, child ? "parent" : "child"); zeros[i * 5000] = 1;
+        if (!child) { execl(me, me, "again", (char *)0); _exit(1); }
+        CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 7 && !strcmp(data, "parent"));
+    }
+    if (strstr(me, "mapped")) {
+        /* Nobody writes to what runs, but it can be replaced. */
+        CHECK(open(me, O_WRONLY) == -1 && errno == ETXTBSY);
+        CHECK(open(me, O_RDONLY | O_TRUNC) == -1 && truncate(me, 0) == -1 && errno == ETXTBSY);
+        int f = open("/opt/new", O_CREAT | O_WRONLY, 0755);
+        CHECK(f >= 0 && write(f, "#!/bin/sh\necho replaced\n", 24) == 24 && close(f) == 0 && rename("/opt/new", me) == 0);
+        sync();
+    }
+    CHECK(m[20 * MB] == 3 && m[32 * MB - 1] == 4);
+    for (int i = 20 * MB + 1; i < 32 * MB - 1; i += 4096) CHECK(m[i] == 0);
+    printf("%s: as it should be\n", me);
+    return 0;
+}
+"""
+
+
 def add_packages(repo, work, version):
     lib = compile_c(work, "libgreet.so.1", 'const char *greeting(void) { return "library %s"; }' % version, "-shared", "-fPIC", "-Wl,-soname,libgreet.so.1")
     greet = compile_c(work, "greet", '#include <stdio.h>\nconst char *greeting(void);\nint main(void) {'
@@ -127,6 +174,8 @@ def main():
         add_packages(repo, work, "1.0")
         big = hashlib.shake_128(b"big").digest(12 << 20) + b"\0" * (12 << 20)
         repo.add("big", "1-r0", [("opt", None, 0o755), ("opt/big", big, 0o644)] + [("opt/small-%d" % i, b"%d" % i, 0o644) for i in range(300)])
+        repo.add("loaded", "1-r0", [("opt", None, 0o755), ("opt/mapped", compile_c(work, "mapped", LOADED, "-fPIE", "-pie"), 0o755),
+                                    ("opt/fixed", compile_c(work, "fixed", LOADED, "-static", "-no-pie", "-DMB=(1<<17)"), 0o755)])
         repo.add("broken", "1-r0", [("opt", None, 0o755), ("opt/broken", b"broken", 0o644)], depends="so:nowhere.so.9")
         repo.add("rival", "1-r0", [("usr", None, 0o755), ("usr/bin", None, 0o755), ("usr/bin/greet", b"mine now", 0o755)], depends="")
         repo.add("tampered", "1-r0", [("opt", None, 0o755), ("opt/tampered", b"original", 0o644)])
@@ -177,7 +226,7 @@ def main():
             step = lambda t: print("pkg: " + t, flush=True)
             step("lists and searching")
             run("pkg search greet", "run: pkg update")
-            run("pkg update", "9 packages, signature verified")
+            run("pkg update", "10 packages, signature verified")
             run("pkg search greet", "greet 1.0-r0 - Test package greet", "libgreet")
             run("pkg search nothing-like-it", "nothing found")
             run("pkg info greet", "License: MIT", "Installed: no")
@@ -208,6 +257,12 @@ def main():
             start = time.monotonic()
             run("pkg install big", "100%", "Done.", timeout=120)
             print("pkg:   %.1fs for %d MB" % (time.monotonic() - start, len(big) >> 20))
+
+            step("programs that are read while they run")
+            run("pkg install loaded", "Done.", timeout=120)
+            run("/opt/fixed", "/opt/fixed: as it should be")
+            run("/opt/mapped", "/opt/mapped: as it should be")
+            run("/opt/mapped", "replaced")
 
             step("upgrading, with settings that were changed")
             run("echo my settings > /etc/greet.conf")

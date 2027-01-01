@@ -86,7 +86,9 @@ SIGSEGV.
 
 `proc/image.rs` builds the memory of every new program, for `spawn` and `exec`.
 
-1. `elf_loader` maps the program. One linked at a fixed address goes there; a
+1. `elf_loader` maps the program. A position-independent one on the disk is not read, only
+   mapped: each page comes when it is first used, and all processes that run it share them.
+   Nobody can write to its file meanwhile (`ETXTBSY`); replacing it is fine. One linked at a fixed address goes there; a
    position-independent one goes into the `mmap` area
    (from `0x10_0000_0000`).
 2. If it has a `PT_INTERP` header, the dynamic linker named there is mapped

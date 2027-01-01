@@ -32,7 +32,7 @@ use crate::kernel::ata;
 use super::journal::Journal;
 use crate::kernel::page_cache;
 use crate::kernel::serial::SERIAL_PORT;
-use crate::kernel::fs::{ENOENT, EEXIST, ENOSPC, EACCES, ENOTEMPTY, ENOTDIR, EFBIG,
+use crate::kernel::fs::{ENOENT, EEXIST, ENOSPC, EACCES, ENOTEMPTY, ENOTDIR, EFBIG, ETXTBSY,
                          EBADF, EINVAL, EISDIR, EMFILE, EIO,
                          O_CREAT, O_TRUNC, O_APPEND, O_WRONLY, O_RDWR};
 
@@ -158,11 +158,13 @@ struct Ext2Fd {
     /// Where the last read ended: one that starts there is part of reading the
     /// file from front to back, and what follows is read ahead.
     next:     u32,
+    /// Opened to run it.
+    program:  bool,
 }
 
 impl Ext2Fd {
     const fn empty() -> Self {
-        Self { refs: 0, inode_no: 0, offset: 0, writable: false, append: false, next: 0 }
+        Self { refs: 0, inode_no: 0, offset: 0, writable: false, append: false, next: 0, program: false }
     }
 }
 
@@ -1630,6 +1632,9 @@ pub unsafe fn open(path: &[u8], flags: u32) -> i64 {
     if !unsafe { read_inode(state, ino, &mut inode) } { return EIO; }
     if !inode.is_file() { return EISDIR; }
 
+    // What runs is mapped from the file, and would change under the program.
+    if flags & (O_WRONLY | O_RDWR | O_TRUNC) != 0 && state.fds.iter().any(|f| f.refs > 0 && f.program && f.inode_no == ino) { return ETXTBSY; }
+
     if flags & O_TRUNC != 0 && inode.size_lo != 0 {
         let r = unsafe { resize_inode(state, ino, &mut inode, 0) };
         let r = unsafe { finish(state, r) };
@@ -1643,8 +1648,17 @@ pub unsafe fn open(path: &[u8], flags: u32) -> i64 {
         writable: flags & (O_WRONLY | O_RDWR) != 0,
         append:   flags & O_APPEND != 0,
         next:     0,
+        program:  false,
     };
     (EXT2_FD_BASE + slot as i32) as i64
+}
+
+/// Open the file of a program to run it. Nobody can open it for writing until it is closed.
+pub unsafe fn open_program(path: &[u8]) -> i64 {
+    let fd = unsafe { open(path, 0) };
+    let state = unsafe { &mut *(&raw mut EXT2) };
+    if fd >= 0 && let Some(idx) = slot_of(state, fd as i32) { state.fds[idx].program = true; }
+    fd
 }
 
 /// Count another reference to an open fd, for `dup` and `fork`. The copies

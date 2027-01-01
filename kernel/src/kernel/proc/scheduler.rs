@@ -379,7 +379,7 @@ pub unsafe fn spawn_with(code: &[u8], name: &str, args: &[&[u8]]) -> Result<Pid,
     let slot = free_slot().ok_or("too many programs and threads are running")?;
 
     let argv: alloc::vec::Vec<&[u8]> = core::iter::once(name.as_bytes()).chain(args.iter().copied()).collect();
-    let image = unsafe { super::image::build_native(code, &argv, &env) }.map_err(|e| e.message())?;
+    let image = unsafe { super::image::build_native(&super::binary::Binary::Bytes(code.into()), &argv, &env) }.map_err(|e| e.message())?;
 
     // Initialise the task slot.
     let pid  = (slot + 1) as Pid;

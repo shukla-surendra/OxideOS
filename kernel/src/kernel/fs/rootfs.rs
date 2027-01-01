@@ -11,7 +11,7 @@ extern crate alloc;
 use alloc::{string::String, vec, vec::Vec};
 
 use super::permissions;
-use crate::kernel::proc::ids;
+use crate::kernel::proc::{binary::Binary, ids};
 use crate::kernel::{ata, ext2, mbr, fs::ramfs::{RAMFS, NodeKind}};
 use crate::kernel::serial::SERIAL_PORT;
 use crate::kernel::fs::{EIO, ENOENT, O_CREAT, O_TRUNC, O_WRONLY};
@@ -213,6 +213,14 @@ pub fn read(path: &str) -> Option<Vec<u8>> {
     };
     unsafe { ext2::close(fd as i32); }
     ok.then_some(data)
+}
+
+/// The file of a program that is to be started.
+pub fn program(path: &str) -> Option<Binary<'static>> {
+    let path = &target(path).ok()?[..];
+    may(path, permissions::R).ok()?;
+    if use_ext2(path) { return Binary::on_disk(path); }
+    unsafe { RAMFS.get() }?.read_file(path).map(|d| Binary::Bytes(d.to_vec().into()))
 }
 
 /// Create or replace a file.

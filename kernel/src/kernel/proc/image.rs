@@ -5,6 +5,7 @@ use alloc::{vec, vec::Vec};
 
 use crate::kernel::arch::signal_frame::SIGTRAMP_BYTES;
 use crate::kernel::paging_allocator as pa;
+use super::binary::Binary;
 use super::elf_loader::{self, LoadError};
 use super::mmap::{Access, Backing, MmapTable};
 use super::scheduler::{
@@ -27,8 +28,8 @@ pub struct Image {
 
 /// Load `code`, an ELF file or a flat binary, into a new address space, with a
 /// stack holding `args` and `env`. Nothing is left behind when that fails.
-pub unsafe fn build(code: &[u8], args: &[&[u8]], env: &[&[u8]]) -> Result<Image, LoadError> {
-    if code.is_empty() { return Err(LoadError::Invalid("empty file")); }
+pub unsafe fn build(code: &Binary, args: &[&[u8]], env: &[&[u8]]) -> Result<Image, LoadError> {
+    if code.len() == 0 { return Err(LoadError::Invalid("empty file")); }
     let cr3 = unsafe { pa::create_user_page_table() }.ok_or(LoadError::NoMemory)?;
     let image = unsafe { fill(cr3, code, args, env) };
     if image.is_err() { unsafe { pa::free_user_page_table(cr3); } }
@@ -36,11 +37,11 @@ pub unsafe fn build(code: &[u8], args: &[&[u8]], env: &[&[u8]]) -> Result<Image,
 }
 
 /// `build` with the system's environment variables.
-pub unsafe fn build_native(code: &[u8], args: &[&[u8]], env: &[u8]) -> Result<Image, LoadError> {
+pub unsafe fn build_native(code: &Binary, args: &[&[u8]], env: &[u8]) -> Result<Image, LoadError> {
     unsafe { build(code, args, &super::env::list(env)) }
 }
 
-unsafe fn fill(cr3: u64, code: &[u8], args: &[&[u8]], env: &[&[u8]]) -> Result<Image, LoadError> {
+unsafe fn fill(cr3: u64, code: &Binary, args: &[&[u8]], env: &[&[u8]]) -> Result<Image, LoadError> {
     let mut mmap = MmapTable::new();
     // Everything is mapped writable: the kernel fills it in through the same
     // mapping, and it faults on read-only pages like a program does.
@@ -62,8 +63,9 @@ unsafe fn fill(cr3: u64, code: &[u8], args: &[&[u8]], env: &[&[u8]]) -> Result<I
     let mut program = if elf_loader::is_elf(code) {
         unsafe { elf_loader::load_in(code, cr3, &mut mmap)? }
     } else {
-        map(USER_CODE_ADDR, code.len().div_ceil(PAGE_SIZE), true)?;
-        unsafe { pa::copy_to_region_in(cr3, USER_CODE_ADDR, code); }
+        map(USER_CODE_ADDR, (code.len() as usize).div_ceil(PAGE_SIZE), true)?;
+        code.each_piece(0, code.len(), |at, bytes| unsafe { pa::copy_to_region_in(cr3, USER_CODE_ADDR + at, bytes) })
+            .ok_or(LoadError::Invalid("the file can't be read"))?;
         elf_loader::Loaded { start: USER_CODE_ADDR, aux: Vec::new() }
     };
 
