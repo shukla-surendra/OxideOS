@@ -253,8 +253,11 @@ fn install(names: &[&str], upgrade: bool) -> Result<(), String> {
     for (link, target) in bundles.iter().filter_map(|b| b.link) {
         if !files::exists(link) { files::symlink(target, link)?; }
     }
+    let home = &home();
     for (name, text) in bundles.iter().filter_map(|b| b.settings) {
-        let path = format!("/{name}"); // where programs of the desktop have their home
+        // What begins with a dot is the owner's own, and belongs in their home.
+        let path = if name.starts_with('.') { format!("{home}/{name}") } else { format!("/{name}") };
+        let text = &text.replace("\"/Documents\"", &format!("\"{home}/Documents\""));
         if let Some((dir, _)) = path.rsplit_once('/') { files::make_dirs(dir)?; }
         // What is set already stays as it is.
         let before = files::read_text(&path)?;
@@ -263,9 +266,16 @@ fn install(names: &[&str], upgrade: bool) -> Result<(), String> {
             .collect();
         if missing.contains('=') { files::replace(&path, &format!("{missing}{before}"))?; }
     }
-    if bundles.iter().any(|b| b.name == "libreoffice") { files::make_dirs("/Documents")?; }
+    if bundles.iter().any(|b| b.name == "libreoffice") { files::make_dirs(&format!("{home}/Documents"))?; }
     for b in bundles { println!("{}", b.then); }
     Ok(())
+}
+
+/// The home of whoever installs, without a `/` at the end: empty for `/`.
+fn home() -> String {
+    let mut buf = [0u8; 256];
+    let n = rt::getenv_bytes("HOME", &mut buf).max(0) as usize;
+    String::from_utf8_lossy(&buf[..n.min(256)]).trim_end_matches('/').into()
 }
 
 /// What GTK does not ask for, but its programs stop or show boxes without: pictures, icons, letters.

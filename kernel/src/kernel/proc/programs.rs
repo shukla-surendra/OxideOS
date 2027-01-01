@@ -48,10 +48,6 @@ pub static HELLO_RUST: &[u8] =
 pub static SH: &[u8] =
     include_bytes!("../../../../userspace/bin/sh.elf");
 
-/// terminal — userspace GUI terminal (compositor IPC, pipe support).
-pub static TERMINAL: &[u8] =
-    include_bytes!("../../../../userspace/bin/terminal.elf");
-
 // ── Coreutils ────────────────────────────────────────────────────────────────
 
 /// ls — list directory contents.
@@ -135,6 +131,14 @@ pub static LOGIN: &[u8] =
 /// passwd — change a password.
 pub static PASSWD: &[u8] =
     include_bytes!("../../../../userspace/bin/passwd.elf");
+
+/// The name to log in with, the computer's name, and who and what this is.
+pub static USERMOD: &[u8] = include_bytes!("../../../../userspace/bin/usermod.elf");
+pub static HOSTNAME: &[u8] = include_bytes!("../../../../userspace/bin/hostname.elf");
+pub static WHOAMI: &[u8] = include_bytes!("../../../../userspace/bin/whoami.elf");
+pub static UNAME: &[u8] = include_bytes!("../../../../userspace/bin/uname.elf");
+pub static DATE: &[u8] = include_bytes!("../../../../userspace/bin/date.elf");
+pub static OXFETCH: &[u8] = include_bytes!("../../../../userspace/bin/oxfetch.elf");
 
 /// adduser — add a user.
 pub static ADDUSER: &[u8] =
@@ -307,7 +311,6 @@ pub fn find(name: &str) -> Option<&'static [u8]> {
         "filetest"  => Some(FILETEST),
         "hello_rust" => Some(HELLO_RUST),
         "sh"        => Some(SH),
-        "terminal"  => Some(TERMINAL),
         "ls"        => Some(LS),
         "cat"       => Some(CAT),
         "ps"        => Some(PS),
@@ -330,6 +333,12 @@ pub fn find(name: &str) -> Option<&'static [u8]> {
         "login" => Some(LOGIN),
         "passwd" => Some(PASSWD),
         "adduser" => Some(ADDUSER),
+        "usermod" => Some(USERMOD),
+        "hostname" => Some(HOSTNAME),
+        "whoami" => Some(WHOAMI),
+        "uname" => Some(UNAME),
+        "date" => Some(DATE),
+        "oxfetch" => Some(OXFETCH),
         "deluser" => Some(DELUSER),
         "su" => Some(SU),
         "calltest" => Some(CALLTEST),
@@ -378,11 +387,12 @@ pub fn find(name: &str) -> Option<&'static [u8]> {
 pub const NAMES: &[&str] = &[
     "hello", "counter", "sysinfo", "input",
     "fib", "primes", "countdown", "spinner", "filetest",
-    "hello_rust", "sh", "terminal",
+    "hello_rust", "sh",
     "ls", "cat", "ps", "cp", "mkdir", "pwd", "wget", "edit", "nc", "rm", "mv",
     "filemanager",
     "echo", "grep", "wc", "head", "tail", "sort", "sleep", "kill", "touch",
     "login", "passwd", "adduser", "deluser", "su", "calltest",
+    "usermod", "hostname", "whoami", "uname", "date", "oxfetch",
     "true", "false", "forktest",
     "hello_c",
     "install",

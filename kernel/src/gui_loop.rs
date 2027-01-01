@@ -29,7 +29,7 @@ use crate::gui::{apps, clipboard, fileops, mouse, previews, wallpapers};
 use crate::kernel::keyboard::{self, DesktopKey};
 use crate::kernel::accounts::{self, Account};
 use crate::kernel::proc::ids;
-use crate::kernel::{compositor, gui_proc, interrupts, programs, scheduler, timer};
+use crate::kernel::{gui_proc, interrupts, programs, scheduler, timer};
 
 /// Programs that need a terminal window to talk through.
 const TERMINAL_PROGRAMS: &[&str] = &["sh", "input"];
@@ -61,8 +61,6 @@ struct Desktop<'a> {
     popup:    Option<Popup>,
     toasts:   Notifications,
 
-    /// The window whose content the compositor may take over.
-    first_terminal: usize,
     /// The windows opened so far, to place the next.
     opened: u64,
     /// Everything has to be drawn again,
@@ -97,11 +95,13 @@ pub unsafe fn run_gui_with_mouse(g: &Graphics) {
         bar: Bar::new(screen.0), dock: Dock::new(screen), launcher: Launcher::new(screen),
         overview: Overview::new(screen), quick: QuickSettings::new(screen.0), calendar: Calendar::new(screen.0),
         popup: None, toasts: Notifications::new(screen.0),
-        first_terminal: 0, opened: 0, redraw: true, stale: Vec::new(), clock: String::new(), switching: None,
+        opened: 0, redraw: true, stale: Vec::new(), clock: String::new(), switching: None,
         login: None, take_shot: None, shot: None, wayland: None, wayland_start: 0,
     };
     unsafe { gui_proc::init(wm(), g); }
-    if accounts::needed() { d.login = Some(Login::new(screen)); } else { d.begin(accounts::owner()); }
+    if accounts::needed() { d.login = Some(Login::new(screen)); }
+    else if Login::first_start() { d.login = Some(Login::setup(screen)); }
+    else { d.begin(accounts::owner()); }
     unsafe { crate::kernel::serial::SERIAL_PORT.write_str("Desktop ready\n"); }
 
     #[cfg(all(has_bash, target_arch = "x86_64"))]
@@ -155,7 +155,6 @@ impl Desktop<'_> {
             // ── Keys ─────────────────────────────────────────────────────────
             self.desktop_keys();
             let focus = if self.modal() { None } else { wm().get_focused() };
-            crate::kernel::stdin::set_open(self.terminals.iter().any(|t| Some(t.window_id()) == focus));
             let mut open_file = None;
             self.keys(focus, &mut open_file);
             // Keys go to the window that had the focus when they were pressed.
@@ -245,15 +244,14 @@ impl Desktop<'_> {
                 if self.panel_open() { self.redraw = true; }
                 else { self.bar.draw(self.g, wm(), None); parts.push((0, 0, self.screen.0, BAR_H)); }
             }
-            let mut all = self.redraw;
+            let all = self.redraw;
             if self.redraw { self.draw(); }
-            if self.login.is_none() && unsafe { compositor::process_messages() } { all = true; }
 
             // ── Tasks ────────────────────────────────────────────────────────
             if let Some(pid) = unsafe { gui_proc::overdue_close() } { unsafe { scheduler::kill(pid as scheduler::Pid); } }
             // Programs have users of their own.
             if let Some((pid, code)) = ids::as_system(|| unsafe { scheduler::tick() }) {
-                for t in &mut self.terminals { t.on_task_exit(pid, code); }
+                if let Some(id) = self.terminals.iter().find(|t| t.has_ended(pid)).map(|t| t.window_id()) { self.close_window(id); }
                 unsafe { gui_proc::on_process_exit(pid as u32); }
                 if self.wayland == Some(pid) { self.wayland = None; }
                 previews::ended(pid);
@@ -262,7 +260,9 @@ impl Desktop<'_> {
             }
             // What was typed comes before the answer to it.
             let front = if self.login.is_some() || self.modal() { None } else { wm().get_focused() };
-            for t in &mut self.terminals { if (Some(t.window_id()) == front && t.process_pending_input()) | t.poll_task_outputs() { self.stale.push(t.window_id()); } }
+            for t in &mut self.terminals { if (Some(t.window_id()) == front && t.keys()) | t.poll(wm()) { self.stale.push(t.window_id()); } }
+            // What programs without a terminal write is on the serial port only.
+            scheduler::output_drain(|_| {});
 
             if let Some(window) = self.take_shot.take() { self.screenshot(window); }
 
@@ -331,12 +331,7 @@ impl Desktop<'_> {
         prefs::load();
         self.wayland_start = 0;
         self.redraw = true;
-        if self.launch("terminal").is_ok() {
-            self.first_terminal = self.terminals[0].window_id();
-            if let Some(w) = wm().get_window(self.first_terminal) {
-                unsafe { compositor::init(self.g, w.x, w.y + TITLE_H, w.width, w.height.saturating_sub(TITLE_H), theme::BG); }
-            }
-        }
+        let _ = self.launch("terminal");
         self.toasts.push(&welcome, "Windows key: all programs", false);
     }
 
@@ -346,7 +341,6 @@ impl Desktop<'_> {
             return self.toasts.push("There is no password", "Settings, Accounts: set one to lock the screen", true);
         }
         self.close_panels();
-        unsafe { compositor::disable(); }
         self.login = Some(Login::lock(self.screen, who));
     }
 
@@ -459,7 +453,7 @@ impl Desktop<'_> {
         }
         for s in &mut self.settings { if s.process_input(Some(s.window_id()) == focus) { self.stale.push(s.window_id()); } }
         match self.terminals.iter_mut().find(|t| Some(t.window_id()) == focus) {
-            Some(t) => if t.process_pending_input() { self.stale.push(t.window_id()); },
+            Some(t) => if t.keys() { self.stale.push(t.window_id()); },
             // Typed into another window: that has its own way to get keys.
             None => while terminal::pop_key_event().is_some() {},
         }
@@ -543,7 +537,7 @@ impl Desktop<'_> {
             for _ in 0..notches.unsigned_abs().min(8) { unsafe { gui_proc::push_wheel(id as u32, notches.signum() as i8); } }
             return;
         }
-        if let Some(t) = self.terminals.iter_mut().find(|t| t.window_id() == id) { t.scroll_lines(notches * 3); }
+        if let Some(t) = self.terminals.iter_mut().find(|t| t.window_id() == id) { t.wheel(notches); }
         if let Some(f) = self.files.iter_mut().find(|f| f.window_id() == id) { f.scroll_rows(notches); }
         if let Some(s) = self.settings.iter_mut().find(|s| s.window_id() == id) { s.scroll_by(notches); }
         self.stale.push(id);
@@ -726,10 +720,6 @@ impl Desktop<'_> {
         self.notepads.retain(|n| n.window_id() != id);
         self.files.retain(|f| f.window_id() != id);
         self.settings.retain(|s| s.window_id() != id);
-        if id == self.first_terminal {
-            unsafe { compositor::disable(); }
-            self.first_terminal = usize::MAX; // the number is used again
-        }
         self.redraw = true;
     }
 
@@ -848,10 +838,9 @@ impl Desktop<'_> {
             "settings" => { let id = window(1010, (room * 84 / 100).min(760))?; self.settings.push(Settings::new(id, Page::System)); }
             // The terminal is part of the desktop; the shells run inside one.
             _ if name == "terminal" || TERMINAL_PROGRAMS.contains(&name) => {
-                let code = if name == "terminal" { None } else { Some(programs::find(name).ok_or("not in this build")?) };
                 let id = window((w * 46 / 100).max(660), room * 66 / 100)?;
-                self.terminals.push(TerminalApp::new(id));
-                if let (Some(code), Some(t)) = (code, self.terminals.last_mut()) { t.attach_foreground(unsafe { scheduler::spawn(code, name) }?); }
+                let program = if name == "terminal" { "sh" } else { name };
+                self.terminals.push(TerminalApp::new(id, wm(), program).inspect_err(|_| wm().remove_window(id))?);
             }
             _ => {
                 let code = programs::find(name).ok_or("not in this build")?;
@@ -891,19 +880,16 @@ impl Desktop<'_> {
         self.stale.clear();
         let g = self.g;
         g.unclip();
-        if let Some(l) = &self.login { return l.draw(g); }
+        if let Some(l) = &mut self.login { return l.draw(g); }
         self.dock.arrange(wm());
         if self.hides_windows() {
-            wallpapers::glass(g, Rect::new(0, 0, self.screen.0, self.screen.1), 0, 0xFF0B0B10, 150);
+            wallpapers::glass(g, Rect::new(0, 0, self.screen.0, self.screen.1), 0, 0xFF0C0C0E, 150);
             if self.launcher.open { self.launcher.draw(g); } else { self.overview.draw(g, wm()); }
             self.bar.draw(g, wm(), Some(if self.launcher.open { Part::Launcher } else { Part::Overview }));
             self.toasts.draw(g);
             return;
         }
         wallpapers::draw(g);
-        if let Some(w) = wm().get_window(self.first_terminal) {
-            unsafe { compositor::update_geometry(w.x, w.y + TITLE_H, w.width, w.height.saturating_sub(TITLE_H)); }
-        }
         let order: Vec<usize> = wm().z_order_slice().to_vec();
         for id in order {
             wm().draw_window(g, id);

@@ -34,7 +34,7 @@ pub fn fault(esr: u64, address: u64) -> Fault {
         0x30..=0x3C => (5, 1),                            // SIGTRAP
         _           => (4, 1),                            // SIGILL
     };
-    Fault { signum, code, address, trap: class, error: esr }
+    Fault { signum, code, address, trap: class, error: esr, value: 0 }
 }
 
 /// `struct rt_sigframe`: `siginfo_t`, then `ucontext_t` with `struct sigcontext`.
@@ -78,7 +78,8 @@ pub unsafe fn enter(task: *mut Task, action: &Action, f: Fault, old_mask: u64) -
         let mut info = [0u64; 16];
         info[0] = f.signum as u64;          // si_signo, si_errno
         info[1] = f.code as u32 as u64;     // si_code
-        info[2] = f.address;                // si_addr
+        info[2] = f.address;                // si_addr, or the timer's number
+        info[3] = f.value;
         let fpu = &(*task).fpu;
         (at as *mut Frame).write(Frame {
             info, flags: 0, link: 0, stack: alt, mask: old_mask, _mask_room: [0; 16],

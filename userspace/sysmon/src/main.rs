@@ -251,7 +251,7 @@ impl Monitor {
         c.text(PAD + 2, y + 18, t.text_dim, &text);
         if self.chosen.is_some() { self.end.draw(&c, &t); } else {
             self.end.state = BtnState::Normal;
-            self.end.draw(&c, &Theme { btn_normal: t.panel, btn_text: 0xFF5E616F, ..t });
+            self.end.draw(&c, &Theme { btn_normal: t.panel, btn_text: 0xFF65656D, ..t });
         }
         c.present();
     }

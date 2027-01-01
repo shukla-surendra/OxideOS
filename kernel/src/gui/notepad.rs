@@ -39,7 +39,9 @@ use crate::gui::file_view::{fit, Answer, Prompt, Rect};
 use crate::gui::fileops;
 
 // ── Layout ─────────────────────────────────────────────────────────────────────
-const CHAR_W:      u64 = 9;
+const CHAR_W:      u64 = fonts::CHAR_W;
+/// Between the menus and the first line.
+const PAD_Y:       u64 = 6;
 const LINE_H:      u64 = 18;
 const GUTTER_W:    u64 = 38;
 const PAD_X:       u64 = 8;
@@ -85,9 +87,9 @@ enum Next { New, Open, Exit }
 // ── Colours ────────────────────────────────────────────────────────────────────
 use super::theme::{self, BG, TITLE_H, FAINT as GUTTER_FG, FIELD as FIND_INPUT_BG, LINE as FIND_BAR_BORDER,
                    PANEL as FIND_BAR_BG, PANEL as STATUS_BG, DIM as STATUS_FG, TEXT as TEXT_COL, TEXT as GUTTER_CUR};
-const GUTTER_BG:    u32 = 0xFF1E1F26;
-const GUTTER_LINE:  u32 = 0xFF2A2C35;
-const CUR_LINE_BG:  u32 = 0xFF22242C;
+const GUTTER_BG:    u32 = 0xFF202023;
+const GUTTER_LINE:  u32 = 0xFF303034;
+const CUR_LINE_BG:  u32 = 0xFF262629;
 const FIND_MATCH_BG:u32 = 0xFF6B4F1A;
 
 // ── Menu indices ───────────────────────────────────────────────────────────────
@@ -1045,13 +1047,14 @@ impl NotepadApp {
         let find_bar_h  = if self.bar_mode != BarMode::None { FIND_BAR_H } else { 0 };
         let status_h    = if self.show_status_bar { STATUS_H } else { 0 };
         let bottom_chrome = status_h + find_bar_h;
-        let text_top    = cy + MENUBAR_H;
-        let text_h      = ch.saturating_sub(MENUBAR_H + bottom_chrome);
+        let text_top    = cy + MENUBAR_H + PAD_Y;
+        let text_h      = ch.saturating_sub(MENUBAR_H + PAD_Y + bottom_chrome);
 
         // ── Text area background + gutter ──────────────────────────────────────
-        graphics.fill_rect(cx, text_top, cw, text_h, BG);
-        graphics.fill_rect(cx, text_top, GUTTER_W, text_h, GUTTER_BG);
-        graphics.fill_rect(cx + GUTTER_W, text_top, 1, text_h, GUTTER_LINE);
+        let (top, h) = (text_top - PAD_Y, text_h + PAD_Y);
+        graphics.fill_rect(cx, top, cw, h, BG);
+        graphics.fill_rect(cx, top, GUTTER_W, h, GUTTER_BG);
+        graphics.fill_rect(cx + GUTTER_W, top, 1, h, GUTTER_LINE);
 
         let visible_rows = ((text_h / LINE_H) as usize).max(1);
         let text_x       = cx + GUTTER_W + PAD_X;
@@ -1123,7 +1126,7 @@ impl NotepadApp {
                         n += ec;
                         n
                     };
-                    format!("  Sel {} chars  |", chars)
+                    format!("  |  Sel {} chars", chars)
                 } else { String::new() }
             } else { String::new() };
 

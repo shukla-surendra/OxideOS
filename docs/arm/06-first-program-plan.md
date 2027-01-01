@@ -24,7 +24,7 @@ shutdown) must be finished and committed first, or the two will collide.
 - `mem` is shared by both CPUs.
 - `fs`, `proc`, `ipc` and `sys` are shared, too. Only windows of programs, the
   installer, the network cards and the entry for calls of Linux programs are x86 only.
-- Many programs run at a time, also from files: `run /path` in the desktop's terminal.
+- Many programs run at a time, also from files: `/path` in the desktop's Terminal.
   None of ours are built for ARM yet, but for the test programs.
 - Exceptions save all registers and can return. One of the kernel that it does not
   expect stops the CPU, after writing out the registers.

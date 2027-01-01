@@ -19,6 +19,9 @@ pub mod what {
     pub const ADD:          u64 = 3;
     pub const REMOVE:       u64 = 4;
     pub const HAS_PASSWORD: u64 = 6;
+    pub const FULL_NAME:    u64 = 8;
+    pub const RENAME:       u64 = 9;
+    pub const HOST_NAME:    u64 = 10;
 }
 
 pub fn fail(parts: &[&str]) -> ! {

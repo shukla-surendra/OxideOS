@@ -11,6 +11,7 @@ pub struct Form {
     title:   String,
     fields:  Vec<(&'static str, TextField, Rect)>,
     ok:      &'static str,
+    pub cancel: &'static str,
     at:      usize,
     pub error: &'static str,
     buttons: [Rect; 2], // cancel, ok
@@ -21,10 +22,12 @@ impl Form {
     /// The fields: their names, and whether what is typed there stays hidden.
     pub fn new(title: String, fields: &[(&'static str, bool)], ok: &'static str) -> Self {
         let fields = fields.iter().map(|&(label, secret)| (label, TextField::new(secret), Rect::default())).collect();
-        Self { title, fields, ok, at: 0, error: "", buttons: [Rect::default(); 2], hover: None }
+        Self { title, fields, ok, cancel: "Cancel", at: 0, error: "", buttons: [Rect::default(); 2], hover: None }
     }
 
     pub fn set(&mut self, field: usize, text: &str) { self.fields[field].1.set(text, true); }
+    /// The field that is being filled in.
+    pub fn at(&self) -> usize { self.at }
     pub fn text(&self, field: usize) -> &str { &self.fields[field].1.text }
 
     pub fn key(&mut self, ev: u16) -> Answer {
@@ -49,7 +52,13 @@ impl Form {
 
     pub fn draw(&mut self, g: &Graphics, area: Rect) {
         g.shade_rect(area.x, area.y, area.w, area.h, 0, 130);
-        let r = area.centered(440, 128 + self.fields.len() as u64 * 62);
+        let (w, h) = self.size();
+        self.draw_at(g, area.centered(w, h));
+    }
+
+    pub fn size(&self) -> (u64, u64) { (440, 128 + self.fields.len() as u64 * 62) }
+
+    pub fn draw_at(&mut self, g: &Graphics, r: Rect) {
         g.draw_soft_shadow(r.x, r.y, r.w, r.h, 14, 0x60);
         fv::boxed(g, r, 12, theme::LINE, theme::PANEL);
         fonts::draw_string_bold(g, r.x + 22, r.y + 18, &fv::fit_bold(&self.title, r.w - 44), theme::TEXT);
@@ -62,7 +71,7 @@ impl Form {
         let y = r.y + r.h - 48;
         fv::text(g, Rect::new(r.x + 22, y - 28, r.w - 44, 22), self.error, theme::WARN_TEXT);
         self.buttons = [Rect::new(r.x + r.w - 232, y, 100, 32), Rect::new(r.x + r.w - 122, y, 100, 32)];
-        fv::button(g, self.buttons[0], "Cancel", Look::Plain, self.hover == Some(0));
+        fv::button(g, self.buttons[0], self.cancel, Look::Plain, self.hover == Some(0));
         fv::button(g, self.buttons[1], self.ok, Look::Primary, self.hover == Some(1));
     }
 }

@@ -81,6 +81,21 @@ pub fn create() -> Result<usize, i64> {
     Ok(table.len() - 1)
 }
 
+/// The desktop's Terminal is the master of this one, and `first` the first program in it.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn give(n: usize, first: Pid, user: u32, group: u32) {
+    let Some(p) = get_pty(n) else { return };
+    (p.locked, p.session, p.foreground, p.owner) = (false, first, first, (0o620, user, group));
+    p.termios.c_iflag |= IUTF8;
+}
+
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn set_size(n: usize, cols: usize, rows: usize) {
+    let Some(p) = get_pty(n) else { return };
+    let new = Winsize { ws_row: rows as u16, ws_col: cols as u16, ws_xpixel: cols as u16 * 8, ws_ypixel: rows as u16 * 18 };
+    if new != core::mem::replace(&mut p.winsize, new) && p.foreground != 0 { unsafe { scheduler::signal_group(p.foreground, SIGWINCH); } }
+}
+
 /// Whether `/dev/pts/n` is there.
 pub fn exists(n: usize) -> bool { get_pty(n).is_some_and(|p| p.master) }
 pub fn numbers() -> impl Iterator<Item = usize> { (0..ptys().len()).filter(|&n| exists(n)) }

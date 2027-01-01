@@ -44,6 +44,9 @@ pub fn populate() {
 
     let _ = fs.write_file("/proc/cpuinfo", cpuinfo().as_bytes());
 
+    // The programs in the kernel, for the shell: it completes their names.
+    let _ = fs.write_file("/proc/programs", crate::kernel::programs::NAMES.join("\n").as_bytes());
+
     let _ = fs.create_dir("/proc/net");
     let _ = fs.write_file("/proc/net/pnp", b"\n");
     let _ = fs.write_file("/proc/net/hosts", b"\n");
@@ -60,11 +63,40 @@ pub fn populate() {
     let _ = fs.write_file("/proc/sys/kernel/randomize_va_space", b"2\n");
 }
 
+/// The processors in `/sys`, where programs count them. To be called when all have begun.
+pub fn cores() {
+    let Some(fs) = (unsafe { crate::kernel::fs::ramfs::RAMFS.get() }) else { return };
+    for dir in ["/sys", "/sys/devices", "/sys/devices/system", "/sys/devices/system/cpu"] { let _ = fs.create_dir(dir); }
+    let many = crate::kernel::smp::count();
+    for i in 0..many { let _ = fs.create_dir(&format!("/sys/devices/system/cpu/cpu{i}")); }
+    for name in ["online", "possible", "present"] { let _ = fs.write_file(&format!("/sys/devices/system/cpu/{name}"), format!("0-{}\n", many - 1).as_bytes()); }
+}
+
+/// The processor's own name for itself.
+pub fn processor() -> String {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::__cpuid;
+        if __cpuid(0x8000_0000).eax >= 0x8000_0004 {
+            let mut name = Vec::new();
+            for leaf in 0x8000_0002..=0x8000_0004u32 {
+                let r = __cpuid(leaf);
+                for part in [r.eax, r.ebx, r.ecx, r.edx] { name.extend_from_slice(&part.to_le_bytes()); }
+            }
+            let name = String::from_utf8_lossy(&name);
+            let name = name.trim_matches(|c: char| c == '\0' || c == ' ');
+            if !name.is_empty() { return String::from(name); }
+        }
+    }
+    String::from(if cfg!(target_arch = "x86_64") { "64-bit x86" } else { "64-bit ARM" })
+}
+
 fn cpuinfo() -> String {
+    let name = processor();
     (0..smp::count()).map(|i| if cfg!(target_arch = "aarch64") {
-        format!("processor\t: {i}\nmodel name\t: OxideOS Virtual CPU @ 100Hz\narch\t\t: aarch64\n\n")
+        format!("processor\t: {i}\nmodel name\t: {name}\narch\t\t: aarch64\n\n")
     } else {
-        format!("processor\t: {i}\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel name\t: OxideOS Virtual CPU @ 100Hz\narch\t\t: x86_64\n\n")
+        format!("processor\t: {i}\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel name\t: {name}\narch\t\t: x86_64\n\n")
     }).collect()
 }
 

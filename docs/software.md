@@ -18,7 +18,7 @@ tried here: they may work or not.
 | Chromium | Web | `pkg install chromium` | `chromium` | Works, without its sandbox ([chromium.md](chromium.md)) |
 | NetSurf | Web, small and light | `pkg install netsurf` | `netsurf-gtk3` | Opens pages |
 | LibreOffice | Documents, tables, slides | `pkg install libreoffice` | `libreoffice` | Works, also with Word and Excel files |
-| VLC | Video, music | `pkg install vlc` | `vlc` | MP4 and MP3 play, with sound |
+| VLC | Video, music | `pkg install vlc` | `vlc` | MP4 and MP3 play, with sound, also from the web: `vlc https://…` |
 | Geany | Code | `pkg install geany` | `geany` | Opens, takes text |
 | VSCodium (VS Code) | Code | [needs a few steps](vscode.md) | `codium` | Writes and saves files, its terminal works |
 | Mousepad | Text | `pkg install mousepad` | `mousepad` | Opens, takes text |
@@ -41,16 +41,14 @@ VLC 150 MB. The last three together nearly fill a 2 GB disk; Chromium alone fill
 | micro | `pkg install micro` | `micro FILE` | Works |
 | Neovim | `pkg install neovim` | `nvim FILE` | Works |
 | Helix | `pkg install helix` | `hx FILE` | Works |
-| vim | `pkg install vim` | `vim FILE` | Wrote a file from a script; not used by hand yet |
+| vim | `pkg install vim` | `vim FILE` | Works |
 | vi | `pkg install busybox` | `busybox vi FILE` | Works |
 
-"Works" means: text was typed, saved and read back, on the text console. The desktop's own Terminal
-does not know the codes for moving the cursor yet. On the desktop, install `foot` and start
-the editor in it; nano and Python's prompt were tried there.
+"Works" means: text was typed, saved and read back, on the text console. In the desktop's
+Terminal, nano, vim, htop and Python's prompt were tried, with colours.
 
 A first Python program: `pkg install python3 nano`, `nano hello.py`, write it, `Ctrl+O` and
-Enter to save, `Ctrl+X` to leave, `python3 hello.py` to run it. `python3` alone gives the prompt `>>>`;
-in the desktop's Terminal it is the plain one, in `foot` and on the console the one with colours.
+Enter to save, `Ctrl+X` to leave, `python3 hello.py` to run it. `python3` alone gives the prompt `>>>`.
 
 ## Commands
 
@@ -109,12 +107,12 @@ Take a password of your own for PostgreSQL.
 | strace | `strace` | The same |
 | mpv | `mpv` | Stopped after its first pictures; not tried since. Use VLC |
 
-What is next for developers is in the [plan](plan.md#3-develop-software-on-oxideos).
+What is next for developers is in the [plan](plan.md#5-develop-software-on-oxideos).
 
 ## Where it was tried
 
 - **x86-64 and ARM, in QEMU:** Chromium
-- **ARM64, in QEMU:** VSCodium, vim, and everything for developers
+- **ARM64, in QEMU:** VLC, LibreOffice, Geany, htop, VSCodium, vim, and everything for developers
 - **x86-64, in QEMU:** Geany, NetSurf, wev, the editors for the terminal, and the commands but htop
 - **ARM64, in VMware Fusion:** VLC, LibreOffice, AbiWord, Galculator, foot, htop and mpv
 - **Both:** Firefox, Mousepad and nano

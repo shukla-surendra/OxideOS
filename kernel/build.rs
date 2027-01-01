@@ -12,40 +12,56 @@ fn main() {
     if std::env::var_os("CARGO_FEATURE_PROGRAM_TESTS").is_some() { embed_arm_tests(); }
 }
 
-/// Draw the letters of Noto Sans in all sizes that the desktop uses, for `gui/fonts.rs`:
-/// how much of each pixel a letter covers. In the smallest size there are four of each, a
-/// quarter of a pixel further to the right every time, so that letters stand evenly.
+/// Draw the letters of the desktop's fonts in all sizes it uses, for `gui/fonts.rs`: how much
+/// of each pixel a letter covers. In the smallest size there are four of each, a quarter of
+/// a pixel further to the right every time, so that letters stand evenly. Letters are made a
+/// little taller or lower, so that small ones end at a whole pixel and look sharp.
 #[cfg(feature = "gui")]
 fn draw_letters() {
     use std::fmt::Write;
     const FINE: i32 = 4; // steps in a pixel, both ways
+    println!("cargo:rerun-if-changed=fonts");
     let (mut pixels, mut faces) = (Vec::<u8>::new(), String::new());
-    let letters: Vec<char> = ('!'..='~').chain('\u{A1}'..='\u{17F}').chain("\u{2013}\u{2014}\u{2018}\u{2019}\u{201C}\u{201D}\u{2022}\u{2026}\u{20AC}\u{FFFD}".chars()).collect();
-    for (bold, font) in [(false, ttf_noto_sans::REGULAR), (true, ttf_noto_sans::BOLD)] {
-        let font = fontdue::Font::from_bytes(font, Default::default()).expect("Noto Sans");
-        // The size, and how many pixels a unit of the screen has.
-        for (size, scale) in [(14, 1), (14, 2), (17, 1), (17, 2), (23, 1), (23, 2)] {
-            let px = (size * scale) as f32;
+    let mut letters: Vec<char> = ('!'..='~').chain('\u{A1}'..='\u{17F}')
+        .chain("\u{2013}\u{2014}\u{2018}\u{2019}\u{201C}\u{201D}\u{2022}\u{2026}\u{20AC}\u{2190}\u{2191}\u{2192}\u{2193}\u{2212}\u{2713}\u{2717}\u{25CF}\u{25CB}\u{25B6}\u{25B2}\u{25BC}\u{25BD}\u{25B3}\u{25C0}\u{25C6}\u{276F}\u{2605}\u{2264}\u{2265}\u{FFFD}".chars()).collect();
+    letters.sort_unstable(); // they are searched for by halves
+    // The size, and how many pixels a unit of the screen has.
+    let text = [(14, 1), (14, 2), (17, 1), (17, 2), (23, 1), (23, 2)];
+    for (font, file, sizes) in [("Regular", "Inter-Regular.otf", &text[..]), ("Bold", "Inter-SemiBold.otf", &text[..]), ("Mono", "JetBrainsMonoNL-Regular.ttf", &[(16, 1), (16, 2)])] {
+        let data = std::fs::read(format!("fonts/{file}")).expect("a font");
+        let outlines = fontdue::Font::from_bytes(data, Default::default()).expect("a font");
+        for &(size, scale) in sizes {
+            let mono = font == "Mono";
+            // In a line of 16, letters of this font are 8 wide.
+            let px = if mono { 40.0 / 3.0 } else { size as f32 } * scale as f32;
+            let small = outlines.metrics('x', px).bounds.height;
+            let fit = if mono { small.ceil() } else { small.round() } / small;
             let shifts = if size == 14 && scale == 1 { FINE } else { 1 };
-            let space = font.metrics(' ', px).advance_width;
-            write!(faces, "Face {{ bold: {bold}, size: {size}, scale: {scale}, shifts: {shifts}, space: {}, letters: &[", (space * 64.0).round()).unwrap();
+            let space = outlines.metrics(' ', px).advance_width;
+            write!(faces, "Face {{ font: Font::{font}, size: {size}, scale: {scale}, shifts: {shifts}, space: {}, letters: &[", (space * 64.0).round()).unwrap();
             for &c in &letters {
-                if font.lookup_glyph_index(c) == 0 && c != '\u{FFFD}' { continue; }
-                let (m, big) = font.rasterize(c, px * FINE as f32);
-                let (left, bottom) = (m.xmin.div_euclid(FINE), m.ymin.div_euclid(FINE));
+                if outlines.lookup_glyph_index(c) == 0 { continue; }
+                let (m, big) = outlines.rasterize(c, px * FINE as f32);
+                // From here on, heights are in pixels.
+                let high = |step: i32| step as f32 * fit / FINE as f32;
+                let (left, bottom) = (m.xmin.div_euclid(FINE), high(m.ymin).floor() as i32);
                 let w = (m.xmin + m.width as i32 + shifts - 1 - left * FINE + FINE - 1) / FINE;
-                let h = (m.ymin + m.height as i32 - bottom * FINE + FINE - 1) / FINE;
+                let h = high(m.ymin + m.height as i32).ceil() as i32 - bottom;
                 let at = pixels.len();
                 for shift in 0..shifts {
-                    let mut sums = vec![0u32; (w * h) as usize];
+                    let mut sums = vec![0f32; (w * h) as usize];
                     for (i, &cover) in big.iter().enumerate() {
-                        let x = m.xmin + (i % m.width) as i32 + shift - left * FINE;
-                        let up = m.ymin + (m.height - 1 - i / m.width) as i32 - bottom * FINE;
-                        sums[((h - 1 - up / FINE) * w + x / FINE) as usize] += cover as u32;
+                        let x = (m.xmin + (i % m.width) as i32 + shift - left * FINE) / FINE;
+                        let step = m.ymin + (m.height - 1 - i / m.width) as i32;
+                        let (low, top) = (high(step) - bottom as f32, high(step + 1) - bottom as f32);
+                        for row in low as i32..(top.ceil() as i32).min(h) {
+                            let part = top.min(row as f32 + 1.0) - low.max(row as f32);
+                            if part > 0.0 { sums[((h - 1 - row) * w + x) as usize] += cover as f32 * part / FINE as f32; }
+                        }
                     }
-                    pixels.extend(sums.iter().map(|s| (s / (FINE * FINE) as u32) as u8));
+                    pixels.extend(sums.iter().map(|s| s.round().min(255.0) as u8));
                 }
-                let advance = (font.metrics(c, px).advance_width * 64.0).round();
+                let advance = (outlines.metrics(c, px).advance_width * 64.0).round();
                 write!(faces, "Letter {{ code: {}, left: {left}, top: {}, w: {w}, h: {h}, advance: {advance}, at: {at} }},", c as u32, bottom + h).unwrap();
             }
             faces.push_str("] },");

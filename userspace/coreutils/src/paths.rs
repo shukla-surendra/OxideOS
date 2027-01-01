@@ -43,15 +43,17 @@ pub fn same_file(a: &str, b: &str) -> bool {
 pub fn source_and_dest<'a>(cmd: &str, buf: &'a mut [u8; 2 * PATH_MAX]) -> (&'a str, &'a str) {
     let (src_buf, dst_buf) = buf.split_at_mut(PATH_MAX);
     let mut lens = [0usize; 2];
+    // Both always replace a file without asking, which is what `-f` wants.
+    let skip = (arg(1) == Some("-f")) as usize;
     if argc() <= 1 {
         for (i, prompt) in [": source: ", ": destination: "].iter().enumerate() {
             write(1, cmd.as_bytes());
             write(1, prompt.as_bytes());
             lens[i] = read_line(if i == 0 { &mut *src_buf } else { &mut *dst_buf });
         }
-    } else if argc() == 3 {
+    } else if argc() == 3 + skip {
         for i in 0..2 {
-            let Some(path) = arg(i + 1) else { die(cmd, "path is not valid text") };
+            let Some(path) = arg(i + 1 + skip) else { die(cmd, "path is not valid text") };
             if path.len() > PATH_MAX { die(cmd, "path too long"); }
             let into = if i == 0 { &mut *src_buf } else { &mut *dst_buf };
             into[..path.len()].copy_from_slice(path.as_bytes());

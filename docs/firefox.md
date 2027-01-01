@@ -37,7 +37,7 @@ again puts a new build in the machine and keeps its disk, with Firefox on it. It
 a 2 GB disk: a machine made when the disk was smaller must be made anew (move the old
 folder away first).
 
-![Firefox on OxideOS, showing Wikipedia](screenshots/firefox.png)
+![Firefox on OxideOS, playing a film on YouTube](screenshots/firefox.png)
 
 The machine has a screen of 2560x1600, on which the desktop and Firefox draw everything
 twice as large. VMware Fusion shows it one to one on a Retina display, so it is sharp.
@@ -61,7 +61,9 @@ signs at the right of the bar, or in Settings > Sound.
   real x86-64 machine.
 - **YouTube often stops** after 30 to 40 seconds with "Something went wrong", when nobody
   is signed in. Its server then answers each request for more with 123 bytes and no video;
-  it did so before there was sound, too. Perhaps it takes this Firefox for a robot.
+  it did so before there was sound, too. Chromium on OxideOS stops at the same place, and a
+  browser on another system in the same network does not, so YouTube treats browsers here
+  differently. Perhaps it takes them for robots. Signing in has not been tried.
   Sometimes a video plays on. Not tried: being signed in.
 - **Firefox's sandbox is off.** It needs seccomp and namespaces, which OxideOS
   doesn't have, and every program that you start may do everything. A page that breaks out of

@@ -271,7 +271,7 @@ enum Key { Digit(u8), Op(Op), Equals, Clear, Back, Percent, Negate }
 const KEYPAD: [(&str, Key); 20] = [
     ("C", Key::Clear), ("Del", Key::Back), ("%", Key::Percent), ("÷", Key::Op(Op::Div)),
     ("7", Key::Digit(b'7')), ("8", Key::Digit(b'8')), ("9", Key::Digit(b'9')), ("×", Key::Op(Op::Mul)),
-    ("4", Key::Digit(b'4')), ("5", Key::Digit(b'5')), ("6", Key::Digit(b'6')), ("-", Key::Op(Op::Sub)),
+    ("4", Key::Digit(b'4')), ("5", Key::Digit(b'5')), ("6", Key::Digit(b'6')), ("−", Key::Op(Op::Sub)),
     ("1", Key::Digit(b'1')), ("2", Key::Digit(b'2')), ("3", Key::Digit(b'3')), ("+", Key::Op(Op::Add)),
     ("±", Key::Negate), ("0", Key::Digit(b'0')), (".", Key::Digit(b'.')), ("=", Key::Equals),
 ];
@@ -332,7 +332,7 @@ fn draw(canvas: &Canvas, theme: &Theme, calc: &Calc, buttons: &[Button; 20]) {
         let look = match key {
             Key::Equals => Theme { btn_normal: theme.accent, btn_hover: mix(theme.accent, 0xFFFFFFFF, 40), ..*theme },
             Key::Op(_) if waits => Theme { btn_normal: theme.btn_press, btn_hover: theme.btn_press, ..*theme },
-            Key::Op(_) | Key::Clear | Key::Back | Key::Percent => Theme { btn_normal: 0xFF454957, btn_hover: 0xFF545969, ..*theme },
+            Key::Op(_) | Key::Clear | Key::Back | Key::Percent => Theme { btn_normal: 0xFF505056, btn_hover: 0xFF606067, ..*theme },
             _ => *theme,
         };
         b.draw(canvas, &look);

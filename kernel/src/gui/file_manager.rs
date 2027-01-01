@@ -1,9 +1,9 @@
-//! The desktop's file manager. Built into the kernel GUI, so it also works on
-//! aarch64, which can't run separate programs yet.
+//! The desktop's file manager. Built into the kernel GUI.
 
 extern crate alloc;
 use alloc::{format, string::String, vec::Vec};
 
+use crate::kernel::keyboard;
 use super::file_view::{self as fv, Answer, DirView, Glyph, Look, Prompt, Rect, TextField, ViewEvent};
 use super::fileops::{self, Entry};
 use super::graphics::Graphics;
@@ -18,7 +18,7 @@ const PREVIEW_MAX: u64 = 256 * 1024;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Cmd {
-    Back, Forward, Up, Reload, ToggleView, Search, NewFolder, NewFile,
+    Back, Forward, Up, Reload, ToggleView, Hidden, Search, NewFolder, NewFile,
     Open, Rename, Copy, Cut, Paste, Delete,
     Place(usize), Path(usize),
 }
@@ -134,6 +134,7 @@ impl FileManager {
             Cmd::Up         => self.up(),
             Cmd::Reload     => { self.message = None; self.details = None; self.view.reload(); }
             Cmd::ToggleView => self.view.toggle_grid(),
+            Cmd::Hidden     => self.view.toggle_hidden(),
             Cmd::Search     => self.searching = true,
             Cmd::Place(i)   => self.go(&fv::places()[i].1),
             Cmd::Path(d)    => { let p = fv::path_prefix(&self.view.path, d); self.go(&p); }
@@ -247,6 +248,7 @@ impl FileManager {
         if let Some((p, _)) = &mut self.prompt { let a = p.key(ev); self.answer(a); return Action::Redraw; }
         if self.menu.is_some() { self.menu = None; if ev == 0x1B { return Action::Redraw; } }
         match ev {
+            0x08 if unsafe { keyboard::is_ctrl_pressed() } => return self.run(Cmd::Hidden), // Ctrl+H, not Backspace
             0x03 => return self.run(Cmd::Copy),
             0x18 => return self.run(Cmd::Cut),
             0x16 => return self.run(Cmd::Paste),
@@ -306,7 +308,8 @@ impl FileManager {
                        (Cmd::Rename, "Rename", "Ctrl+R"), (Cmd::Delete, "Delete", "Del")])
         } else {
             Vec::from([(Cmd::NewFolder, "New folder", "Ctrl+N"), (Cmd::NewFile, "New file", ""),
-                       (Cmd::Paste, "Paste", "Ctrl+V"), (Cmd::Reload, "Refresh", "")])
+                       (Cmd::Paste, "Paste", "Ctrl+V"), (Cmd::Reload, "Refresh", ""),
+                       (Cmd::Hidden, if self.view.hidden { "Hide hidden files" } else { "Show hidden files" }, "Ctrl+H")])
         });
         self.menu_at = (mx, my);
     }
@@ -330,7 +333,7 @@ impl FileManager {
 
     fn menu_rect(&self) -> Rect {
         let n = self.menu.as_ref().map_or(0, |m| m.len()) as u64;
-        Rect::new(self.menu_at.0, self.menu_at.1, 200, n * 30 + 10)
+        Rect::new(self.menu_at.0, self.menu_at.1, 220, n * 30 + 10)
     }
 
     fn load_details(&mut self) {

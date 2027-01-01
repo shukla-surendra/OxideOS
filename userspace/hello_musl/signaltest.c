@@ -214,6 +214,38 @@ static void timer(long first_us, long every_us)
     CHECK(setitimer(ITIMER_REAL, &t, NULL) == 0);
 }
 
+static void *expected;
+static volatile int good;
+static void by_timer(int n, siginfo_t *i, void *c) { (void)c; good += n == SIGUSR1 && i->si_code == SI_TIMER && i->si_value.sival_ptr == expected; }
+static void in_thread(union sigval v) { if (v.sival_int == 42) __atomic_add_fetch(&good, 1, __ATOMIC_SEQ_CST); }
+
+/* timer_create: with a signal, and with a thread */
+static void timers(void)
+{
+    timer_t t;
+    struct sigaction a = { .sa_sigaction = by_timer, .sa_flags = SA_SIGINFO | SA_RESTART };
+    sigaction(SIGUSR1, &a, NULL);
+    expected = &failures;
+    struct sigevent e = { .sigev_notify = SIGEV_SIGNAL, .sigev_signo = SIGUSR1, .sigev_value.sival_ptr = expected };
+    struct itimerspec once = { { 0, 0 }, { 0, 30000000 } }, often = { { 0, 20000000 }, { 0, 20000000 } }, left;
+    good = 0;
+    CHECK(timer_create(CLOCK_MONOTONIC, &e, &t) == 0);
+    CHECK(timer_settime(t, 0, &once, NULL) == 0 && timer_gettime(t, &left) == 0 && left.it_value.tv_nsec > 0);
+    usleep(200000); usleep(100000);
+    CHECK(good == 1 && timer_gettime(t, &left) == 0 && left.it_value.tv_nsec == 0);
+    clock_gettime(CLOCK_REALTIME, &once.it_value);
+    CHECK(timer_delete(t) == 0 && timer_create(CLOCK_REALTIME, &e, &t) == 0);
+    once.it_value.tv_sec++;
+    CHECK(timer_settime(t, TIMER_ABSTIME, &once, NULL) == 0 && timer_gettime(t, &left) == 0 && left.it_value.tv_sec <= 1);
+    CHECK(pause() == -1 && good == 2 && timer_delete(t) == 0);
+    struct sigevent th = { .sigev_notify = SIGEV_THREAD, .sigev_notify_function = in_thread, .sigev_value.sival_int = 42 };
+    good = 0;
+    CHECK(timer_create(CLOCK_MONOTONIC, &th, &t) == 0 && timer_settime(t, 0, &often, NULL) == 0);
+    usleep(300000);
+    CHECK(good > 3 && timer_delete(t) == 0);
+    signal(SIGUSR1, SIG_DFL);
+}
+
 static void interrupted(void)
 {
     int p[2], status;
@@ -534,6 +566,7 @@ int main(int argc, char **argv)
     RUN(on_other_stack());
     RUN(crashes());
     RUN(interrupted());
+    RUN(timers());
     RUN(children());
     RUN(stopping());
     RUN(broken_pipe());

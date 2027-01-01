@@ -161,6 +161,7 @@ unsafe extern "C" fn kmain() -> ! {
     unsafe { boot_init::test_paging_allocation(); }
 
     unsafe { kernel::smp::start(); }
+    kernel::procfs::cores();
 
     // ── Stage 4: Graphics + GUI ────────────────────────────────────────────
     #[cfg(feature = "gui")]
@@ -346,6 +347,7 @@ unsafe extern "C" fn kmain() -> ! {
     }
 
     unsafe { kernel::smp::start(); }
+    kernel::procfs::cores();
 
     // ── Stage 5: Graphics + GUI desktop ────────────────────────────────────
     #[cfg(feature = "gui")]

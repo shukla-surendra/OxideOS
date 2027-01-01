@@ -124,6 +124,24 @@ static double since(struct timespec a)
     return b.tv_sec - a.tv_sec + (b.tv_nsec - a.tv_nsec) / 1e9;
 }
 
+/* One write of more than the terminal holds ends when all of it is written. */
+static void much(void)
+{
+    int size = 100000, at = 0, status = -1, wrong = 0;
+    char *data = malloc(size);
+    for (int i = 0; i < size; i++) data[i] = 'a' + i % 23;
+    pid_t pid = fork();
+    if (!pid) _exit(write(s, data, size) != size);
+    while (at < size && ready(m, POLLIN, 5000) & POLLIN) {
+        ssize_t n = read(m, seen, 1000);
+        if (n <= 0) break;
+        for (ssize_t i = 0; i < n; i++, at++) wrong += seen[i] != 'a' + at % 23;
+    }
+    CHECK(at == size && !wrong);
+    CHECK(waitpid(pid, &status, 0) == pid && status == 0);
+    free(data);
+}
+
 static void raw(void)
 {
     struct termios t;
@@ -345,6 +363,7 @@ int main(int argc, char **argv)
     RUN(names());
     RUN(editing());
     RUN(raw());
+    RUN(much());
     RUN(hanging_up());
     RUN(sessions());
     RUN(shell_commands());

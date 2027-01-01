@@ -442,6 +442,7 @@ pub unsafe fn spawn_with(code: &[u8], name: &str, args: &[&[u8]]) -> Result<Pid,
     (*task).in_sigsuspend       = false;
     (*task).alarm_deadline      = 0;
     (*task).alarm_interval      = 0;
+    super::timers::forget((*task).pid);
     (*task).signal_actions      = [Action::DEFAULT; NSIG];
     (*task).alt_stack           = AltStack::NONE;
     (*task).fault               = None;
@@ -468,6 +469,20 @@ pub unsafe fn spawn_with(code: &[u8], name: &str, args: &[&[u8]]) -> Result<Pid,
         SERIAL_PORT.write_str("\n");
     }
 
+    Ok(pid)
+}
+
+/// Start a program that has a pseudo-terminal: it is the first of a session there.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub unsafe fn spawn_in_terminal(code: &[u8], name: &str, terminal: usize) -> Result<Pid, &'static str> {
+    use crate::kernel::{fs::ramfs::{FdBackend, FdEntry}, kobj, pty};
+    let pid = unsafe { spawn(code, name)? };
+    let task = &mut (*(&raw mut SCHED)).tasks[pid as usize - 1];
+    task.sid = pid;
+    pty::give(terminal, pid, task.ids.real().0, task.ids.real().1);
+    let slave = FdEntry::new(FdBackend::Object, kobj::pty_slave(terminal).map_err(|_| "there are too many files open")?, true);
+    for fd in 0..3 { task.fd_table.entries[fd] = Some(slave); }
+    for _ in 0..2 { slave.addref(); }
     Ok(pid)
 }
 
@@ -692,6 +707,7 @@ unsafe fn run_next() -> (bool, Option<(Pid, i64)>) {
                 if (*task).pid != 0 { send_signal((*task).pid, SIGALRM); }
             }
         }
+        super::timers::tick(now);
         LOOKED_AT = now;
     } else {
         look_at(current_task(), now);
@@ -975,6 +991,21 @@ pub unsafe fn signal_group(group: Pid, signum: u8) -> bool {
         any |= signum == 0 && find_live((*task).pid).is_some() || send_signal((*task).pid, signum);
     }
     any
+}
+
+/// The folder `old` is `new` now: programs that were in it still are.
+pub fn folder_moved(old: &str, new: &str) {
+    for task in unsafe { (*(&raw mut SCHED)).tasks.iter_mut() } {
+        let Some(rest) = task.cwd[..task.cwd_len].strip_prefix(old.as_bytes()).filter(|r| r.is_empty() || r[0] == b'/') else { continue };
+        let cwd = [new.as_bytes(), rest].concat();
+        if cwd.len() > CWD_MAX { continue; }
+        task.cwd[..cwd.len()].copy_from_slice(&cwd);
+        task.cwd_len = cwd.len();
+    }
+}
+
+pub fn is_thread_of(tid: Pid, process: Pid) -> bool {
+    unsafe { find_live(tid).is_some_and(|i| (*(&raw const SCHED)).tasks[i].leader + 1 == process as usize) }
 }
 
 /// Whether the session has such a group; processes that nobody waited for count.
@@ -1301,6 +1332,7 @@ pub unsafe fn fork_task(
     (*child).in_sigsuspend     = false;
     (*child).alarm_deadline    = 0;
     (*child).alarm_interval    = 0;
+    super::timers::forget((*child).pid);
     (*child).signal_actions    = parent_actions;
     (*child).alt_stack         = alt_stack;
     (*child).fault             = None;

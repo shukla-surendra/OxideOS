@@ -61,6 +61,8 @@ pub struct WindowManager {
     // Windows with unsaved work: their owner is asked before they close.
     ask_before_close: [bool; MAX_WINDOWS],
     close_request: Option<usize>,
+    /// Dialogs: the window that each of them stays above.
+    above: [Option<usize>; MAX_WINDOWS],
     /// The button under the pointer.
     hover: Option<(usize, Button)>,
     pointer: (u64, u64),
@@ -92,6 +94,7 @@ impl WindowManager {
             last_closed_window: None,
             ask_before_close: [false; MAX_WINDOWS],
             close_request: None,
+            above: [None; MAX_WINDOWS],
             hover: None,
             pointer: (0, 0),
             title_press: (MAX_WINDOWS, 0),
@@ -172,6 +175,8 @@ impl WindowManager {
 
         self.windows[window_id] = None;
         self.ask_before_close[window_id] = false;
+        self.above[window_id] = None;
+        for a in &mut self.above { if *a == Some(window_id) { *a = None; } }
         
         let mut found_idx = None;
         for i in 0..self.window_count {
@@ -290,21 +295,28 @@ impl WindowManager {
             return;
         }
 
-        let mut current_pos = None;
-        for i in 0..self.window_count {
-            if self.z_order[i] == window_id {
-                current_pos = Some(i);
-                break;
-            }
-        }
-
         self.focused_window = Some(window_id);
-        if let Some(pos) = current_pos {
-            for i in pos..self.window_count - 1 {
-                self.z_order[i] = self.z_order[i + 1];
-            }
-            self.z_order[self.window_count - 1] = window_id;
+        self.raise(window_id);
+    }
+
+    /// Put a window on top, and its dialogs on top of it.
+    fn raise(&mut self, window_id: usize) {
+        let order = &mut self.z_order[..self.window_count];
+        let Some(pos) = order.iter().position(|&id| id == window_id) else { return };
+        order[pos..].rotate_left(1);
+        for id in self.z_order { if self.above[id] == Some(window_id) && id != window_id { self.raise(id); } }
+    }
+
+    /// `window_id` is a dialog of `other` from now on.
+    pub fn keep_above(&mut self, window_id: usize, other: Option<usize>) {
+        // Not in a circle.
+        let mut next = other;
+        while let Some(id) = next {
+            if id == window_id { return; }
+            next = self.above[id];
         }
+        self.above[window_id] = other;
+        if other.is_some() { self.raise(window_id); }
     }
 
     /// The edges of a window that a press here would move, as bits.
@@ -557,9 +569,9 @@ impl WindowManager {
         if !self.is_window_visible(id) { return; }
         let Some(w) = self.get_window(id) else { return };
         if self.window_states[id] == WindowState::Normal {
-            let (blur, strength) = if self.focused_window == Some(id) { (28, 0x78) } else { (18, 0x50) };
+            let (blur, strength) = if self.focused_window == Some(id) { (40, 0x70) } else { (24, 0x48) };
             g.draw_soft_shadow(w.x, w.y, w.width, w.height, blur, strength);
-            if w.x > 0 { g.stroke_smooth_rect(w.x - 1, w.y - 1, w.width + 2, w.height + 2, WINDOW_R + 1, 0xFF0A0A0E, 200); }
+            if w.x > 0 { g.stroke_smooth_rect(w.x - 1, w.y - 1, w.width + 2, w.height + 2, WINDOW_R + 1, 0xFF08080A, 200); }
             for (n, (x, y, ..)) in corner_pixels(w, g.scale()) { unsafe { BEHIND[id][n] = g.get_px(x, y); } }
         }
         self.draw_title(g, id);
@@ -571,8 +583,8 @@ impl WindowManager {
         let Some(w) = self.get_window(id) else { return };
         let front = self.focused_window == Some(id);
         g.fill_rect(w.x, w.y, w.width, TITLE_H, if front { theme::BAR } else { theme::BAR_BLUR });
-        g.fill_rect(w.x, w.y, w.width, 1, if front { 0xFF454956 } else { 0xFF30323C });
-        g.fill_rect(w.x, w.y + TITLE_H - 1, w.width, 1, 0xFF121318);
+        g.fill_rect(w.x, w.y, w.width, 1, if front { 0xFF4C4C52 } else { 0xFF38383C });
+        g.fill_rect(w.x, w.y + TITLE_H - 1, w.width, 1, 0xFF222225);
 
         let icon = apps::index(w.app).map(|i| apps::APPS[i].icon);
         match icon {

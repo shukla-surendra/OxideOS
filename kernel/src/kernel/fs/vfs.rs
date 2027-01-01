@@ -9,7 +9,7 @@
 //! | `/dev/*`     | DevFS         |
 //! | `/disk/*`    | FAT16         |
 //! | `/ext2/*`    | ext2 (alias of `/`) |
-//! | `/proc/*`    | procfs        |
+//! | `/proc/*`, `/sys/*` | procfs |
 //! | `/store/*`   | DiskStore     |
 //! | `/`          | ext2, or RamFS if no ext2 disk is attached |
 
@@ -94,7 +94,7 @@ pub fn resolve<'a>(path: &'a str) -> Resolved<'a> {
     if path == "/ext2" || path.starts_with("/ext2/") {
         return Resolved::Ext2 { path: path.as_bytes() };
     }
-    if path == "/proc" || path.starts_with("/proc/") {
+    if matches!(path.split('/').nth(1), Some("proc" | "sys")) {
         return Resolved::Proc { path };
     }
     if path == "/store" || path.starts_with("/store/") {

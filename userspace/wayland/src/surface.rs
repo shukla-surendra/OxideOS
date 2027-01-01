@@ -90,6 +90,8 @@ pub struct Toplevel {
     pub title: String,
     /// The name of the program, as its .desktop file has it.
     pub app: String,
+    /// The window whose dialog this is, as a toplevel's number, or 0.
+    pub above: u32,
     /// Size of that window's content.
     pub size: (i32, i32),
     /// As in the kernel's `gui_proc::STATE_*`.

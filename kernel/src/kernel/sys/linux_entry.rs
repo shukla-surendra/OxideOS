@@ -65,7 +65,7 @@ fn breaks_pipe(c: &Call) -> bool {
 
 unsafe fn dispatch(c: &Call) -> i64 {
     unsafe {
-        if let Some(result) = super::linux::call(c).or_else(|| signals::call(c)) { return result; }
+        if let Some(result) = super::linux::call(c).or_else(|| signals::call(c)).or_else(|| crate::kernel::proc::timers::call(c)) { return result; }
         // Linux's sleep calls take a timespec; see `Syscall::Nanosleep`.
         const NANOSLEEP: u64 = 440;
         let [a, b, d, e, f, g] = c.args;
@@ -97,6 +97,12 @@ unsafe fn dispatch(c: &Call) -> i64 {
             },
             61 => SyscallResult::ok(super::syscall::linux_wait4(a as i32, b, d, e)),
             63 => SyscallResult::ok(super::syscall::uname(a, true)),
+            // sethostname(name, length); a container's is not ours
+            170 if container::number() != 0 || !crate::kernel::proc::ids::is_owner() => SyscallResult::err(-1), // EPERM
+            170 => {
+                let name = if b <= 64 && user_can_access(a, b) { core::str::from_utf8(super::syscall_core::user_bytes(a, b as usize)).ok() } else { None };
+                SyscallResult::ok(name.map_or(-14, |n| crate::kernel::proc::hostname::set_for_now(n).err().unwrap_or(0)))
+            }
             // membarrier(command): make every thread see memory the same way.
             // Going through the kernel does that. 0 asks what there
             // is: the global, private and register-private commands.

@@ -490,13 +490,15 @@ pub unsafe fn run() -> (String, bool) {
         let (mut result, mut lost) = (Ok(0), 0);
         // Those with musl leave files and what the kernel remembers of the disk.
         let musl = C_PROGRAMS.iter().any(|p| p.0 == name && p.2);
-        for _ in 0..if musl { 1 } else { 4 } {
+        for _ in 0..if musl { 1 } else if name == C_TOGETHER { 10 } else { 4 } {
             // What waits to be stored takes memory, but not for long.
             let used = || { unsafe { ext2::sync(); } pa::frame_stats().0 as i64 };
             let before = used();
             result = unsafe { run_one(name) };
             lost = used() - before;
-            if musl { lost = 0; }
+            // With many at a time, how much the kernel keeps goes up and down. What is lost
+            // for good goes up every time.
+            if musl || name == C_TOGETHER && lost < 0 { lost = 0; }
             if lost == 0 { break; }
         }
         // QEMU does not emulate this one check of a CPU.

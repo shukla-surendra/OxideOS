@@ -25,7 +25,7 @@ pub fn on_ext2(path: &str) -> bool {
 
 /// Mounts that keep their contents in RamFS or have no ext2 presence.
 fn is_other_mount(path: &str) -> bool {
-    ["/dev", "/proc", "/store", "/disk"].iter().any(|m| under(path, m))
+    ["/dev", "/proc", "/sys", "/store", "/disk"].iter().any(|m| under(path, m))
 }
 
 fn under(path: &str, dir: &str) -> bool {
@@ -153,7 +153,7 @@ pub unsafe fn mount() {
 fn populate() {
     if !ext2::is_ready() { return; }
     // The empty ones are mount points, there so `ls /` shows them.
-    for dir in ["/bin", "/dev", "/disk", "/etc", "/home", "/lib", "/proc", "/store", "/tmp"] {
+    for dir in ["/bin", "/dev", "/disk", "/etc", "/home", "/lib", "/proc", "/store", "/sys", "/tmp"] {
         unsafe { ext2::mkdir(dir.as_bytes()); }
     }
     // Not if somebody made it a link to another folder: that one is not ours to empty.

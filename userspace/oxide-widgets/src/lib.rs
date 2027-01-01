@@ -82,27 +82,27 @@ pub struct Theme {
 impl Theme {
     /// The desktop's colours: see `gui/theme.rs` in the kernel.
     pub const DARK: Self = Self {
-        bg:          0xFF1A1B21,
-        panel:       0xFF22242B,
-        border:      0xFF363843,
-        text:        0xFFF0F0F4,
-        text_dim:    0xFFA6A9B8,
-        accent:      0xFFDD6031,
-        btn_normal:  0xFF32343F,
-        btn_hover:   0xFF3E414E,
-        btn_press:   0xFF6B3A2C,
-        btn_text:    0xFFF0F0F4,
-        progress_bg: 0xFF32343F,
-        progress_fg: 0xFFDD6031,
-        input_bg:    0xFF15161B,
-        input_focus: 0xFFDD6031,
-        selection:   0xFF713A2B,
+        bg:          0xFF1C1C1F,
+        panel:       0xFF252528,
+        border:      0xFF3D3D42,
+        text:        0xFFF5F5F7,
+        text_dim:    0xFFB4B4BB,
+        accent:      0xFFE8622C,
+        btn_normal:  0xFF37373C,
+        btn_hover:   0xFF48484E,
+        btn_press:   0xFF7A3D26,
+        btn_text:    0xFFF5F5F7,
+        progress_bg: 0xFF37373C,
+        progress_fg: 0xFFE8622C,
+        input_bg:    0xFF141416,
+        input_focus: 0xFFE8622C,
+        selection:   0xFF7D3E26,
     };
 
     /// The dark one, with the colour that the user chose in Settings.
     pub fn of_desktop() -> Self {
         let accent = gui_accent();
-        Self { accent, progress_fg: accent, input_focus: accent, btn_press: mix(0xFF22242B, accent, 110), selection: mix(0xFF22242B, accent, 120), ..Self::DARK }
+        Self { accent, progress_fg: accent, input_focus: accent, btn_press: mix(0xFF252528, accent, 110), selection: mix(0xFF252528, accent, 170), ..Self::DARK }
     }
 
     pub const LIGHT: Self = Self {

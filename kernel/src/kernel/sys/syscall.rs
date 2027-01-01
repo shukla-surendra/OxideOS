@@ -810,26 +810,21 @@ impl SyscallRuntime for KernelRuntime {
     fn writev_impl(&mut self, fd: i32, iov_ptr: u64, iovcnt: u32) -> i64 {
         if iovcnt > 1024 { return -22; } // EINVAL
         if !usable(iov_ptr, iovcnt as u64 * 16) { return EFAULT; }
-        let mut total: i64 = 0;
+        let mut pieces = alloc::vec::Vec::new();
         for i in 0..iovcnt as u64 {
-            let iov_entry = iov_ptr + i * 16;
-            let base = unsafe { core::ptr::read_unaligned(iov_entry as *const u64) };
-            let len  = unsafe { core::ptr::read_unaligned((iov_entry + 8) as *const u64) };
+            let [base, len] = unsafe { core::ptr::read_unaligned((iov_ptr + i * 16) as *const [u64; 2]) };
             if len == 0 { continue; }
-            if !usable(base, len) { return if total > 0 { total } else { EFAULT }; }
-            let buf = unsafe { super::syscall_core::user_data(base, len as usize) };
-            // Like write(2): stdout/stderr go to the console unless redirected.
-            // Wait only before the first byte: a wait restarts the whole call.
-            let mut r = if total == 0 { self.fs_write_file(fd, buf) } else { self.write_now(fd, buf) };
-            if (fd == 1 || fd == 2) && r == crate::kernel::fs::EBADF {
-                self.write_console(buf);
-                r = len as i64;
-            }
-            if r < 0 { return if total > 0 { total } else { r }; }
-            total += r;
-            if r < len as i64 { break; }
+            if !usable(base, len) { if pieces.is_empty() { return EFAULT; } else { break; } }
+            pieces.push(unsafe { super::syscall_core::user_data(base, len as usize) });
         }
-        total
+        if pieces.is_empty() { return 0; }
+        let r = self.write_pieces(fd, &pieces);
+        // Like write(2): stdout/stderr go to the console unless redirected.
+        if (fd == 1 || fd == 2) && r == crate::kernel::fs::EBADF {
+            for p in &pieces { self.write_console(p); }
+            return pieces.iter().map(|p| p.len() as i64).sum();
+        }
+        r
     }
 
     fn access_impl(&mut self, path: &[u8], _mode: u32) -> i64 {
@@ -1397,7 +1392,7 @@ impl SyscallRuntime for KernelRuntime {
         let r = self.read_now(fd, buf);
         if let (EAGAIN, Some(id)) = (r, object_id(fd)) {
             let limit = crate::kernel::kobj::pty(id).and_then(|(n, master)| if master { None } else { crate::kernel::pty::read_timeout(n) });
-            unsafe { super::linux::wait_for_object(id, limit); }
+            unsafe { super::linux::wait_for_object(id, limit, 0); }
             // A terminal that was told to wait so long (VTIME) has nothing.
             if limit.is_some() && !crate::kernel::kobj::is_nonblock(id) { return 0; }
         }
@@ -1405,14 +1400,7 @@ impl SyscallRuntime for KernelRuntime {
     }
 
     fn fs_write_file(&mut self, fd: i32, buf: &[u8]) -> i64 {
-        if let Some(p) = pipe_raw_fd(fd) {
-            if unsafe { crate::kernel::pipe::write_would_block(p, buf.len()) } {
-                unsafe { wait_for_change_and_restart_syscall(); }
-            }
-        }
-        let r = self.write_now(fd, buf);
-        if let (EAGAIN, Some(id)) = (r, object_id(fd)) { unsafe { super::linux::wait_for_object(id, None); } }
-        r
+        if buf.is_empty() { self.write_now(fd, buf) } else { self.write_pieces(fd, &[buf]) }
     }
 
     fn pipe_alloc(&mut self, read_fd_ptr: u64, write_fd_ptr: u64) -> i64 {
@@ -1758,7 +1746,9 @@ impl KernelRuntime {
         let new_ext2 = matches!(crate::kernel::vfs::resolve(new), crate::kernel::vfs::Resolved::Ext2 { .. });
         if old_ext2 && new_ext2 {
             if !crate::kernel::ext2::is_ready() { return -19; } // ENODEV
-            return unsafe { crate::kernel::ext2::rename(old.as_bytes(), new.as_bytes()) };
+            let r = unsafe { crate::kernel::ext2::rename(old.as_bytes(), new.as_bytes()) };
+            if r == 0 { crate::kernel::scheduler::folder_moved(old, new); }
+            return r;
         }
 
         if old_fat != new_fat || old_ext2 != new_ext2 { return -18; } // EXDEV: can't move across filesystems
@@ -1809,6 +1799,40 @@ impl KernelRuntime {
                 None     => -2,
             }
         }
+    }
+
+    /// Write all that is in `pieces`. To a pipe or terminal that means to wait as often as
+    /// it is full, unless the program won't: few look at how much was written.
+    fn write_pieces(&mut self, fd: i32, pieces: &[&[u8]]) -> i64 {
+        use crate::kernel::{kobj, pipe};
+        let (pipe, object) = (pipe_raw_fd(fd), object_id(fd));
+        let all = pipe.is_some_and(|p| unsafe { !pipe::is_nonblock(p) })
+            || object.is_some_and(|id| !kobj::is_nonblock(id) && kobj::pty(id).is_some_and(|(_, master)| !master));
+        // The call is made again after each wait, and begins with what was left then.
+        let total = pieces.iter().map(|p| p.len()).sum::<usize>();
+        let mut done = if all { super::linux::waited_with().min(total) } else { 0 };
+        let (mut skip, left) = (done, total - done);
+        if pipe.is_some_and(|p| unsafe { pipe::write_would_block(p, left) }) { unsafe { super::linux::wait(None, u64::MAX, done); } }
+        for piece in pieces {
+            let before = skip.min(piece.len());
+            skip -= before;
+            let mut rest = &piece[before..];
+            while !rest.is_empty() {
+                let r = self.write_now(fd, rest);
+                if r <= 0 {
+                    match (pipe, object) {
+                        (Some(_), _) if all && r == pipe::FULL => unsafe { super::linux::wait(None, u64::MAX, done); },
+                        (_, Some(id)) if r == EAGAIN => unsafe { super::linux::wait_for_object(id, None, done); },
+                        _ => {}
+                    }
+                    return if done > 0 { done as i64 } else { r };
+                }
+                done += r as usize;
+                rest = &rest[r as usize..];
+                if !all && !rest.is_empty() { return done as i64; }
+            }
+        }
+        done as i64
     }
 
     /// Write without waiting for room in a pipe.
@@ -2004,6 +2028,7 @@ impl KernelRuntime {
             (*task).fs_base     = 0;
             (*task).gs_base     = 0;
             (*task).fpu         = crate::kernel::arch::fpu::FpuState::new();
+            crate::kernel::proc::timers::forget((*task).pid);
             for a in &mut (*task).signal_actions { *a = a.after_exec(); }
             (*task).alt_stack   = crate::kernel::proc::signals::AltStack::NONE;
             (*task).fault       = None;
@@ -2140,8 +2165,8 @@ pub fn uname(buf_ptr: u64, linux: bool) -> i64 {
         // at one that they don't know. glibc refuses to run on what it takes for an ancient Linux.
         let (system, node, release) = match crate::kernel::proc::container::current() {
             Some(c) => ("Linux", c.host_name(), "6.1.0"),
-            None if linux => ("Linux", "oxideos", "6.1.0"),
-            None    => ("OxideOS", "oxideos", "0.1.0"),
+            None if linux => ("Linux", crate::kernel::proc::hostname::get(), "6.1.0"),
+            None    => ("OxideOS", crate::kernel::proc::hostname::get(), "0.1.0"),
         };
         write_field(0,         system.as_bytes());
         write_field(field,     node.as_bytes());

@@ -428,6 +428,9 @@ def main():
             run("oci run -d --name web -p 8080:80 %stry serve" % at, "web runs in the background")
             if fetch() != b"from container":
                 raise smoke.Failure("wrong answer from the container")
+            run("wget -qO- http://127.0.0.1:8080", "from container")
+            run("oci run --rm %stry get host 8080" % at, "host says from container")
+            run("oci run --rm -u 7 %stry show /etc/note" % at, "/etc/note: second")
             results = []
             many = [threading.Thread(target=lambda: results.append(fetch())) for _ in range(12)]
             for t in many: t.start()

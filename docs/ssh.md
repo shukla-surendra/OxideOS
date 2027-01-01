@@ -62,17 +62,16 @@ ssh -p 2222 oxide@127.0.0.1
 ssh -p 2222 oxide@127.0.0.1 'ls / | wc -l'
 ```
 
-The user is always `oxide`, the computer's owner; [others](users.md) can't log in this way yet. The key and the host key stay on the disk, but `dropbear`
+The user is always the computer's owner, `oxide` unless [renamed](users.md#your-name-and-your-home-folder); [others](users.md) can't log in this way yet. The key and the host key stay on the disk, but `dropbear`
 has to be started again after each boot.
 
-- The shell is OxideOS's own `sh`: no `;`, `&&` or `if`. Ctrl+Z, `fg` and `bg` work.
-  `sh FILE` runs a script of such commands.
+- The shell is OxideOS's own `sh`: it has pipes, `;`, `&&`, `||` and `*`, but no `if` or
+  loops. Ctrl+Z, `fg` and `bg` work. `sh FILE` runs a script of such commands.
 - `pkg install bash` or `busybox` also installs busybox's `/bin/sh`, and logins get that
   one from then on. It has the full language, but neither it nor `bash` finds
   OxideOS's own commands, such as `ls` (see [packages.md](packages.md#not-done)).
 - `dropbear` hangs up a terminal when its input ends, on any system: `echo exit | ssh -tt
   host` ends with status 255. Leave out `-tt` to run commands from a script.
-- `cat` needs a file name, so `ssh host 'cat > file' < file` does not work.
 - `scp` and `sftp` have not been tried.
 - Native programs that show what you type themselves (such as `nc`) show it twice.
 

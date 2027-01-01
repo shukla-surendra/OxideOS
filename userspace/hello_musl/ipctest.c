@@ -21,6 +21,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/timerfd.h>
 #include <sys/uio.h>
 #include <sys/un.h>
@@ -227,6 +228,55 @@ static void big_write(void)
     pthread_join(reader, &got);
     CHECK((unsigned long)got == sum);
     close(s[1]);
+    free(data);
+}
+
+/* The same with a pipe, which a program may not check: a byte got lost that way. */
+static void *drain_slowly(void *fd)
+{
+    static unsigned char b[10000];
+    unsigned long sum = 0, at = 0;
+    ssize_t n;
+    usleep(100000);
+    while ((n = read(*(int *)fd, b, at % 3 ? sizeof b : 777)) > 0)
+        for (ssize_t i = 0; i < n; i++, at++) sum += b[i] * (at % 251 + 1ul);
+    return (void *)sum;
+}
+
+static void on_alarm(int s) { (void)s; }
+
+static void big_pipe(void)
+{
+    int p[2];
+    pthread_t reader;
+    enum { SIZE = 300001 };
+    unsigned char *data = malloc(SIZE);
+    unsigned long sum = 0;
+    void *got;
+    for (int i = 0; i < SIZE; i++) { data[i] = i * 7 + i / 1000; sum += data[i] * (i % 251 + 1ul); }
+    CHECK(pipe(p) == 0 && pthread_create(&reader, 0, drain_slowly, &p[0]) == 0);
+    struct iovec parts[3] = { { data + 100000, 5 }, { data + 100005, 99995 }, { data + 200000, SIZE - 200000 } };
+    CHECK(write(p[1], data, 100000) == 100000);
+    CHECK(writev(p[1], parts, 3) == SIZE - 100000);
+    close(p[1]);
+    pthread_join(reader, &got);
+    CHECK((unsigned long)got == sum);
+    close(p[0]);
+
+    /* A signal ends the wait: the call says how much it wrote. */
+    struct sigaction act = { .sa_handler = on_alarm, .sa_flags = SA_RESTART }, old;
+    struct itimerval soon = { { 0, 0 }, { 0, 200000 } };
+    CHECK(pipe(p) == 0 && sigaction(SIGALRM, &act, &old) == 0 && setitimer(ITIMER_REAL, &soon, 0) == 0);
+    ssize_t part = write(p[1], data, SIZE);
+    CHECK(part > 4096 && part < SIZE);
+    /* Without waiting: as much as fits, but a small one all or not at all. */
+    CHECK(fcntl(p[1], F_SETFL, O_NONBLOCK) == 0);
+    FAILS(write(p[1], data, SIZE), EAGAIN);
+    CHECK(read(p[0], data, 100) == 100);
+    FAILS(write(p[1], data, 101), EAGAIN);
+    CHECK(write(p[1], data, SIZE) == 100);
+    sigaction(SIGALRM, &old, 0);
+    close(p[0]); close(p[1]);
     free(data);
 }
 
@@ -715,6 +765,7 @@ int main(int argc, char **argv)
         RUN(descriptors("/proc/self/exe"));
         RUN(pairs());
         RUN(big_write());
+        RUN(big_pipe());
         RUN(passing());
         RUN(served("/tmp/ipctest.sock", SOCK_STREAM));
         RUN(served("@ipctest", SOCK_SEQPACKET));

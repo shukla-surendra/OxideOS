@@ -90,7 +90,7 @@ changes and saves a file. A double click in Files opens the right one: `OPENERS`
 | GIMP (pictures) | 57 MB | Memory |
 
 Compilers, languages and other tools for developers have a part of their own in
-[plan.md](plan.md#3-develop-software-on-oxideos).
+[plan.md](plan.md#5-develop-software-on-oxideos).
 
 ### 5. Finding programs
 

@@ -175,11 +175,9 @@ dependencies = [
  "fontdue",
  "limine",
  "linked_list_allocator",
- "noto-sans-mono-bitmap",
  "pc-keyboard",
  "png",
  "smoltcp",
- "ttf-noto-sans",
 ]
 
 [[package]]
@@ -230,12 +228,6 @@ dependencies = [
  "adler2",
  "simd-adler32",
 ]
-
-[[package]]
-name = "noto-sans-mono-bitmap"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f102c477fd4ec864c149803bf606ecc23bc9329602ec0f99073a728abf454abc"
 
 [[package]]
 name = "pc-keyboard"
@@ -367,12 +359,6 @@ dependencies = [
  "quote",
  "syn",
 ]
-
-[[package]]
-name = "ttf-noto-sans"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e0c7dd9e451dd3a033abddb7fccd79a31eac26ebc97f638132a42dc56cc5cc9"
 
 [[package]]
 name = "ttf-parser"

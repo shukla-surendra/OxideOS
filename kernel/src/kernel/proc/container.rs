@@ -89,7 +89,7 @@ impl Container {
         }
     }
 
-    pub fn host_name(&self) -> &str { if self.name.is_empty() { "oxideos" } else { &self.name } }
+    pub fn host_name(&self) -> &str { if self.name.is_empty() { super::hostname::get() } else { &self.name } }
 
 }
 

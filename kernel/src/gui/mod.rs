@@ -20,6 +20,7 @@ pub mod overview;
 pub mod quick_settings;
 pub mod calendar;
 pub mod notifications;
+pub mod screen;
 pub mod terminal;
 pub mod menu;
 pub mod notepad;

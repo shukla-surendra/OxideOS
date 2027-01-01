@@ -186,6 +186,10 @@ static void own_address(void)
 
 static void localhost(void)
 {
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(7006), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(sendto(s, "x", 1, MSG_FASTOPEN | MSG_NOSIGNAL, (struct sockaddr *)&to, sizeof to) == -1 && errno == EOPNOTSUPP);
+    close(s);
     struct addrinfo hint = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM }, *r = 0;
     CHECK(getaddrinfo("localhost", "80", &hint, &r) == 0 && r && is(*(struct sockaddr_in *)r->ai_addr, "127.0.0.1", 80));
 }

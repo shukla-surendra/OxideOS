@@ -4,6 +4,7 @@
 Without a password there is a shell at once. Then the owner sets one and adds Alice and
 Bob. Alice logs in, and must not get at what is Bob's or the system's, in any way that
 she has: files, signals, su, switching off. All of it must still be so after a restart.
+In the end the owner, Alice and the computer get other names, and keep what is theirs.
 
 Usage: test-accounts.py ISO [--log FILE]
 """
@@ -138,6 +139,9 @@ def alice(c):
     c.refused("touch /etc/new")
     c.refused("echo x > /etc/passwd")
     c.refused("deluser bob")
+    c.refused("usermod -l queen")
+    c.refused("usermod -l queen oxide")
+    c.refused("hostname wonderland")
     c.ask("poweroff", [], "$ ")
     c.ask("adduser eve", [("New password: ", "b"), ("again: ", "b")], "Only the computer's owner")
     c.wait("$ ")
@@ -177,6 +181,35 @@ def again(c):
     c.ok("deluser bob", "can no longer")
     c.refused("su bob -c true")
     c.ok("cat /home/bob/letter", "secret-words")
+    c.ok("mkdir Documents")
+    c.ok("echo kept > Documents/note")
+    c.refused("usermod -l alice")
+    c.refused("usermod -l ../robin")
+    c.ok("hostname rustbox")
+    c.ok("usermod -l robin", "is now robin")
+    c.ok("usermod -l rabbit alice", "is now rabbit")
+    # The shell that is running knows it, and goes along when its folder moves.
+    c.ok("echo $USER in $HOME", "robin in /home/robin")
+    c.ok("cd ~/Documents && cat note", "kept")
+    c.ok("usermod -l magpie", "is now magpie")
+    c.ok("pwd; cat note", "/home/magpie/Documents")
+    c.ok("cd; whoami; pwd", "/home/magpie")
+    c.ok("usermod -l robin", "is now robin")
+    c.type("exit")
+    c.log_in("robin", "owner-1")
+    c.ok("echo $USER in $HOME", "robin in /home/robin")
+    c.ok("cat Documents/note", "kept")
+    c.ok("cat /home/rabbit/diary", "mine")
+    c.refused("ls /Documents")
+    c.refused("su oxide -c true")
+    c.type("poweroff")
+
+
+def renamed(c):
+    c.log_in("robin", "owner-1")
+    c.ok("hostname", "rustbox")
+    c.ok("cat ~/Documents/note; whoami", "robin")
+    c.ok("deluser rabbit", "can no longer")
     c.type("poweroff")
 
 
@@ -193,7 +226,7 @@ def main():
             f.truncate(96 << 20)
         tool = lambda *a: subprocess.run(a, env={**os.environ, "PATH": PATH}, capture_output=True, text=True)
         tool("mke2fs", "-q", "-F", "-t", "ext2", "-j", "-J", "size=16", "-b", "4096", disk).check_returncode()
-        for parts in ([first, alice], [again]):
+        for parts in ([first, alice], [again], [renamed]):
             c = Console(args, disk)
             try:
                 for part in parts:

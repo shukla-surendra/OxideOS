@@ -1,15 +1,19 @@
 //! The screen that asks who is there: before the desktop begins, and when it is locked.
+//! At the first start from a disk it asks the computer's owner for a name and a password.
 
 extern crate alloc;
 use alloc::{format, string::String, vec::Vec};
 
-use super::file_view::{self as fv, Look, Rect, TextField};
+use super::file_view::{self as fv, Answer, Look, Rect, TextField};
+use super::form::Form;
 use super::graphics::Graphics;
 use super::icons::{self, Sign};
 use super::terminal::{EVENT_ARROW_DOWN, EVENT_ARROW_UP};
 use super::theme;
 use super::{calendar, fonts, wallpapers};
 use crate::kernel::accounts::{self, Account};
+use crate::kernel::fs::{ext2, rootfs};
+use crate::kernel::proc::hostname;
 use crate::kernel::{proc::ids, shutdown, timer};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -29,7 +33,13 @@ pub struct Login {
     pub leaving: Option<u64>,
     hover:  Option<Part>,
     sure:   Option<Part>,
+    /// The questions of the first start, and whether the name to log in with was typed
+    /// there. Until then it follows the full name.
+    setup:  Option<(Form, bool)>,
 }
+
+/// Is there once the questions of the first start were answered or put off.
+const DONE: &str = "/etc/setup-done";
 
 const CARD: (u64, u64) = (380, 252);
 
@@ -44,13 +54,58 @@ pub fn face(g: &Graphics, x: u64, y: u64, size: u64, who: &Account) {
     }
 }
 
+/// Give the computer's owner and the computer the names and the password of the form.
+fn set_up(form: &Form) -> Result<(), &'static str> {
+    let [full, name, password, again, host] = core::array::from_fn(|i| form.text(i).trim_matches(if i == 2 || i == 3 { '\0' } else { ' ' }));
+    if name.is_empty() { return Err("Enter a name to log in with"); }
+    if !accounts::good_name(name) { return Err("The name to log in with needs small letters a to z"); }
+    if password != again { return Err("The two passwords are not the same"); }
+    if !hostname::good(host) { return Err("The computer's name can have letters, digits and -"); }
+    let said = |r: Result<(), i64>| r.map_err(|e| if e == -17 { "That name is taken by the system" } else { "That could not be saved" });
+    let owner = accounts::owner();
+    said(accounts::set_full_name(&owner.name, full))?;
+    said(accounts::rename(&owner.name, name))?;
+    if !password.is_empty() { said(accounts::set_password(name, password))?; }
+    said(hostname::set(host))
+}
+
 impl Login {
     fn of(screen: (u64, u64), people: Vec<Account>, locked: bool) -> Self {
         let field = TextField::new(true);
-        Self { screen, people, at: 0, field, error: "", locked, leaving: None, hover: None, sure: None }
+        Self { screen, people, at: 0, field, error: "", locked, leaving: None, hover: None, sure: None, setup: None }
     }
     pub fn new(screen: (u64, u64)) -> Self { Self::of(screen, accounts::people(), false) }
     pub fn lock(screen: (u64, u64), who: &Account) -> Self { Self::of(screen, alloc::vec![who.clone()], true) }
+
+    /// Whether this is the first start from this disk, and its owner was not asked yet.
+    pub fn first_start() -> bool { ext2::usage().is_some() && rootfs::stat(DONE).is_none() }
+
+    pub fn setup(screen: (u64, u64)) -> Self {
+        let mut form = Form::new(String::from("A few questions before you start"), &[("Your name", false),
+            ("Name to log in with: also that of your home folder", false), ("Password, or nothing to start without one", true),
+            ("The same again", true), ("Name of this computer", false)], "Start");
+        form.cancel = "Later";
+        form.set(4, hostname::get());
+        Self { setup: Some((form, false)), ..Self::of(screen, alloc::vec![accounts::owner()], false) }
+    }
+
+    /// Go on with the questions after a key or a click.
+    fn answer(&mut self, answer: Answer) -> Outcome {
+        let Some((form, typed)) = &mut self.setup else { return Outcome::None };
+        if !*typed {
+            let first: String = form.text(0).split_whitespace().next().unwrap_or("").chars()
+                .filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).skip_while(char::is_ascii_digit).take(31).collect();
+            if form.text(1) != first { form.set(1, &first); }
+        }
+        match answer {
+            Answer::Ok => match set_up(form) { Ok(()) => {} Err(e) => { form.error = e; return Outcome::Redraw } },
+            Answer::Cancel => {}
+            _ => return Outcome::Redraw,
+        }
+        let _ = rootfs::write(DONE, b"");
+        self.setup = None;
+        Outcome::In(accounts::owner())
+    }
 
     fn choose(&mut self, i: usize) {
         self.at = i;
@@ -76,6 +131,11 @@ impl Login {
     }
 
     pub fn key(&mut self, ev: u16) -> Outcome {
+        if let Some((form, typed)) = &mut self.setup {
+            let answer = form.key(ev);
+            *typed |= form.at() == 1 && !matches!(ev, 9 | 10 | 13);
+            return self.answer(answer);
+        }
         let count = self.people.len();
         match ev {
             10 | 13 => return self.enter(),
@@ -110,11 +170,13 @@ impl Login {
     }
 
     pub fn mouse_move(&mut self, mx: u64, my: u64) -> bool {
+        if let Some((form, _)) = &mut self.setup { return form.mouse_move(mx, my); }
         let hover = self.parts().into_iter().find(|p| p.1.has(mx, my)).map(|p| p.0);
         core::mem::replace(&mut self.hover, hover) != hover
     }
 
     pub fn click(&mut self, mx: u64, my: u64) -> Outcome {
+        if let Some((form, _)) = &mut self.setup { let answer = form.click(mx, my); return self.answer(answer); }
         let sure = self.sure.take();
         match self.parts().into_iter().find(|p| p.1.has(mx, my)).map(|p| p.0) {
             Some(Part::Person(i)) => self.choose(i),
@@ -135,9 +197,18 @@ impl Login {
         true
     }
 
-    pub fn draw(&self, g: &Graphics) {
+    pub fn draw(&mut self, g: &Graphics) {
         let (w, h) = self.screen;
-        wallpapers::glass(g, Rect::new(0, 0, w, h), 0, 0xFF0B0B10, 90);
+        wallpapers::glass(g, Rect::new(0, 0, w, h), 0, 0xFF0C0C0E, 90);
+        if let Some((form, _)) = &mut self.setup {
+            let (fw, fh) = form.size();
+            let top = (h.saturating_sub(fh + 90)) / 2;
+            let title = "Welcome to OxideOS";
+            fonts::draw_string_large(g, (w - fonts::large_width(title).min(w)) / 2, top, title, theme::TEXT, 32, true);
+            let below = "You can change all of this later, in Settings";
+            fonts::draw_string(g, (w - fonts::get_text_width(below).min(w)) / 2, top + 44, below, theme::DIM);
+            return form.draw_at(g, Rect::new((w - fw.min(w)) / 2, top + 84, fw, fh));
+        }
         let c = self.card();
         let middle = |text: &str, y: u64, width: u64| Rect::new((w - width.min(w)) / 2, y, 0, 0).x.min(w - fonts::get_text_width(text).min(w));
         let (clock, date) = (calendar::now_text(), calendar::date_text());

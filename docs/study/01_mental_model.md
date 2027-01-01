@@ -159,7 +159,6 @@ kernel/src/gui/
   terminal.rs         — In-kernel terminal: 80×25 grid, command parsing
   notepad.rs          — Text editor: selection, undo/redo, find, menus
   menu.rs             — Menu bar widget: dropdowns, checkable items
-  compositor.rs       — Receives draw commands from userspace via IPC queue 1
   ... (launcher, start_menu, overview, quick_settings, notifications, calendar)
 ```
 

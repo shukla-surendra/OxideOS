@@ -239,7 +239,7 @@ pub unsafe fn on_program_exception(frame: &mut Frame, vector: u64) {
         }
     }
     let fault = if vector == SYNCHRONOUS || vector == 4 { signal_frame::fault(frame.esr, frame.far) } else {
-        Fault { signum: 7, code: 0, address: 0, trap: vector, error: frame.esr }
+        Fault { signum: 7, code: 0, address: 0, trap: vector, error: frame.esr, value: 0 }
     };
     unsafe {
         if vector >= SYNCHRONOUS { signals::on_fault(frame.context(), fault); } // unless it handles that itself
@@ -256,6 +256,7 @@ unsafe fn own_call(ctx: TaskContext) -> i64 {
     if container::confined(ctx.call_number()) { return -38; } // ENOSYS
     unsafe {
         *crate::kernel::smp::syscall_ctx() = Some(ctx);
+        crate::kernel::sys::linux::begin();
         let r = handle_syscall(ctx.call_number(), ctx.arg(0), ctx.arg(1), ctx.arg(2), ctx.arg(3), ctx.arg(4));
         *crate::kernel::smp::syscall_ctx() = None;
         signals::after_call(&ctx, r.value);

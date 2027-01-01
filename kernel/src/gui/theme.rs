@@ -10,35 +10,35 @@ pub const BAR_H: u64 = 32;
 /// `userspace/wayland/src/client.rs`.
 pub const TITLE_H: u64 = 34;
 /// How round a window's corners are.
-pub const WINDOW_R: u64 = 10;
+pub const WINDOW_R: u64 = 12;
 
 // ── Colours ──────────────────────────────────────────────────────────────────
 
-pub const BG:        u32 = 0xFF1A1B21; // what lists and pages are drawn on
-pub const PANEL:     u32 = 0xFF22242B; // side bars, menus, cards
-pub const RAISED:    u32 = 0xFF2C2E37; // cards on a panel
-pub const BAR:       u32 = 0xFF272932; // tool bars, and the title bar in front
-pub const BAR_BLUR:  u32 = 0xFF1F2027; // the title bar of a window behind
-pub const FIELD:     u32 = 0xFF15161B;
-pub const LINE:      u32 = 0xFF363843;
-pub const HOVER:     u32 = 0xFF32343F;
-pub const BUTTON:    u32 = 0xFF383B47;
-pub const BUTTON_ON: u32 = 0xFF484C5A;
-pub const SEL_BLUR:  u32 = 0xFF3A3D49;
-pub const TEXT:      u32 = 0xFFF0F0F4;
-pub const DIM:       u32 = 0xFFA6A9B8;
-pub const FAINT:     u32 = 0xFF747889;
+pub const BG:        u32 = 0xFF1C1C1F; // what lists and pages are drawn on
+pub const PANEL:     u32 = 0xFF252528; // side bars, menus, cards
+pub const RAISED:    u32 = 0xFF303034; // cards on a panel
+pub const BAR:       u32 = 0xFF2B2B2F; // tool bars, and the title bar in front
+pub const BAR_BLUR:  u32 = 0xFF222225; // the title bar of a window behind
+pub const FIELD:     u32 = 0xFF141416;
+pub const LINE:      u32 = 0xFF3D3D42;
+pub const HOVER:     u32 = 0xFF37373C;
+pub const BUTTON:    u32 = 0xFF414147;
+pub const BUTTON_ON: u32 = 0xFF54545B;
+pub const SEL_BLUR:  u32 = 0xFF414147;
+pub const TEXT:      u32 = 0xFFF5F5F7;
+pub const DIM:       u32 = 0xFFB4B4BB;
+pub const FAINT:     u32 = 0xFF85858D;
 pub const DANGER:    u32 = 0xFFD0404A;
 pub const WARN_TEXT: u32 = 0xFFFF8F87;
 
 /// The colours to choose from in Settings.
 pub const ACCENTS: [(&str, u32); 6] = [
-    ("Rust",   0xFFDD6031),
-    ("Blue",   0xFF3B82E6),
-    ("Teal",   0xFF1F9C9C),
-    ("Green",  0xFF3A9B5C),
-    ("Violet", 0xFF8661DB),
-    ("Pink",   0xFFD04F85),
+    ("Rust",   0xFFE8622C),
+    ("Blue",   0xFF1478F0),
+    ("Teal",   0xFF12A0A0),
+    ("Green",  0xFF2CA352),
+    ("Violet", 0xFF8A5CF0),
+    ("Pink",   0xFFE0488A),
 ];
 
 /// The colour of what is chosen, switched on or in front.
@@ -48,7 +48,7 @@ pub fn accent() -> u32 { ACCENTS[prefs::get(Key::Accent) as usize % ACCENTS.len(
 pub fn accent_light() -> u32 { mix(accent(), 0xFFFFFFFF, 90) }
 
 /// Behind selected rows and text.
-pub fn selected() -> u32 { mix(BG, accent(), 115) }
+pub fn selected() -> u32 { mix(BG, accent(), 175) }
 
 /// `b` over `a`, `t` of 255 parts.
 pub const fn mix(a: u32, b: u32, t: u32) -> u32 {

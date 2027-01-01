@@ -43,7 +43,7 @@ const CLOEXEC:  u64 = 0x8_0000;
 /// Must run in the calling program's address space.
 pub unsafe fn call(c: &Call) -> Option<i64> {
     unsafe {
-        RESUME = (*(&raw mut SCHED)).tasks[current_task()].resume.take();
+        begin();
         let (a, b, d, e, f) = (c.arg(0), c.arg(1), c.arg(2), c.arg(3), c.arg(4));
         let fd = a as i32;
         let forward = || handle_syscall(c.call_number(), a, b, d, e, f).value;
@@ -129,6 +129,9 @@ pub unsafe fn call(c: &Call) -> Option<i64> {
 /// What the task noted when it began to wait, if this is the call it waits in.
 static mut RESUME: Option<Resume> = None;
 
+/// Before each call: get what the task noted.
+pub unsafe fn begin() { unsafe { RESUME = (*(&raw mut SCHED)).tasks[current_task()].resume.take(); } }
+
 fn resumed() -> Option<Resume> {
     unsafe {
         let c = (*(syscall_ctx())).as_ref()?;
@@ -163,10 +166,10 @@ pub unsafe fn wait(ticks: Option<u64>, look_at: u64, done: usize) {
 
 /// Wait until an object that was asked in vain has changed, unless it is not
 /// to be waited for. Returns if so, or if the time is over, `ticks` from when
-/// the call was made.
-pub unsafe fn wait_for_object(id: Id, ticks: Option<u64>) {
+/// the call was made. `done`: see `wait`.
+pub unsafe fn wait_for_object(id: Id, ticks: Option<u64>, done: usize) {
     if kobj::is_nonblock(id) { return; }
-    unsafe { wait(ticks, kobj::readiness(Source::Object(id)).look_at, 0); }
+    unsafe { wait(ticks, kobj::readiness(Source::Object(id)).look_at, done); }
 }
 
 /// `result` of reading `fd`. If that is the terminal and nothing was typed yet,
@@ -1157,6 +1160,10 @@ unsafe fn internet_connect(socket: i64, address: u64, len: u64) -> i64 {
 }
 
 unsafe fn internet_send(socket: i64, data: Buffers, address: u64, flags: u64) -> i64 {
+    // Data along with the first packet of a connection is not supported. Programs, such as
+    // VLC, connect as usual when they are told so.
+    const FAST_OPEN: u64 = 0x2000_0000;
+    if flags & FAST_OPEN != 0 { return -95; } // EOPNOTSUPP
     unsafe {
         let whole = match data.filled() { Ok(parts) => parts.concat(), Err(e) => return e };
         let r = if address == 0 || internet::kind(socket) == internet::SOCK_STREAM {

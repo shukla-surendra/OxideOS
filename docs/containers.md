@@ -105,7 +105,8 @@ oci run -d --restart --name front -p 8080:80 -v /site/nginx:/etc/nginx/conf.d ng
 ```
 
 Here `app` connects to `db:6379`, and nginx has `proxy_pass http://app:8000;`.
-Only port 8080 can be reached from other machines.
+Only port 8080 can be reached from other machines. On OxideOS itself it is
+`http://127.0.0.1:8080`.
 
 - A server that listens on `127.0.0.1` is for its own container only.
 - `host` is OxideOS itself (`10.88.0.1`), for servers there that listen on all

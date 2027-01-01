@@ -101,7 +101,7 @@ Controller: IDE
 
 Start the VM. OxideOS boots from the ISO.
 
-In the terminal window (or open a shell from the launcher (Windows key)), type `run install` (`install` in the headless shell):
+In the Terminal, or in the shell of a system without a desktop, type `install`:
 
 ```
 run install

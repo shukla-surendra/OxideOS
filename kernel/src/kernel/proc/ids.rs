@@ -41,6 +41,7 @@ impl Ids {
     pub fn join(&mut self, group: u32) {
         if self.count < MAX_GROUPS && !self.is_in(group, false) { self.more[self.count] = group; self.count += 1; }
     }
+    pub fn real(&self) -> (u32, u32) { (self.user[0], self.group[0]) }
     fn groups(&self) -> &[u32] { &self.more[..self.count] }
     /// `group` is one of its groups. `real`: as the user that started it.
     pub fn is_in(&self, group: u32, real: bool) -> bool {

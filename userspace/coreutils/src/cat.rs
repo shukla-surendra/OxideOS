@@ -1,5 +1,5 @@
 //! cat — concatenate and print files
-//! Usage: cat <file> [file2 ...]
+//! Usage: cat [file...]; without one, or for `-`, it reads its input
 #![no_std]
 #![no_main]
 
@@ -17,14 +17,9 @@ fn cat_fd(fd: i32) {
     }
 }
 
-fn print_bytes_inline(b: &[u8]) { write(STDOUT, b); }
-
 #[unsafe(no_mangle)]
 pub extern "C" fn oxide_main() {
-    if argc() < 2 {
-        print_bytes_inline(b"Usage: cat <file> [file2 ...]\n");
-        exit(1);
-    }
+    if argc() < 2 { cat_fd(0); exit(0); }
 
     let mut any_error = false;
     for i in 1..argc() {
@@ -32,6 +27,7 @@ pub extern "C" fn oxide_main() {
             Some(p) => p,
             None    => continue,
         };
+        if path == "-" { cat_fd(0); continue; }
         let fd = open(path, O_RDONLY);
         if fd < 0 {
             for part in ["cat: ", path, ": not found\n"] { write(2, part.as_bytes()); }

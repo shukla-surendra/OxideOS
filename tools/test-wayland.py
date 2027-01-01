@@ -166,11 +166,8 @@ try:
     time.sleep(.5); key("a")
     expect("Ctrl+C is for the program, not the terminal behind it", "key 30 down")
     expect("a new copy ends the old one", "copy replaced")
-    shot = screen("terminal")
-    empty = shot(600, 820)
-    line = max((y for y in range(240, 820) if any(shot(x, y) != empty for x in range(526, 700))), default=0)
-    # Typed keys would stand in a short line below the last, long one of the program.
-    check("nothing typed reaches the terminal", line and any(shot(x, y) != empty for x in range(600, 700) for y in range(line - 12, line + 1)), str(line))
+    # A terminal shows what is typed, and this one sends all it shows to the serial port.
+    check("nothing typed reaches the terminal", not re.search(r"(?m)^[acv\^]+", new_output()), new_output())
 
     mark(); key("m")
     size = expect("maximize", r"configure (\d+)x(\d+) states 1 4")
@@ -197,7 +194,6 @@ try:
     check("window is gone", screen("closed")(LEFT + 200, TOP + 150) != BLUE)
 
     click(*TERMINAL); mark()
-    words("sh"); time.sleep(1)  # the terminal's own `run` takes no arguments
     words("waylandtest bad")
     expect("bad requests", "bad requests done", 25)
     check("each is refused", "FAILED" not in new_output() and new_output().count("refused") >= 8, new_output())
@@ -210,7 +206,8 @@ try:
     with open(log, errors="replace") as f: whole = f.read()
     check("server ran all the time", whole.count("spawned 'wayland'") == 1 and "panic" not in whole.lower())
 
-    mark(); words("kill 1")
+    server = re.search(r"spawned 'wayland' pid=(\d+)", whole)[1]
+    mark(); words(f"kill {server}")
     expect("a server that dies is started again", "spawned 'wayland'", 8)
     mark(); words("waylandtest")
     expect("and works", "30 frames")

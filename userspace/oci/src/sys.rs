@@ -104,8 +104,9 @@ pub fn read_link(path: &str) -> Option<String> {
 /// Permissions, user and group, not following a link at the end.
 pub fn owner(path: &str) -> Option<(u32, u32, u32)> {
     let name = c_string(path);
-    let mut st = [0u32; 36]; // struct stat: st_mode at 24, st_uid at 28, st_gid at 32
-    (call(6, &[name.as_ptr() as u64, st.as_mut_ptr() as u64]) >= 0).then_some((st[6] & 0o7777, st[7], st[8]))
+    let mut st = [0u32; 36]; // struct stat, whose order differs between processors
+    let (mode, uid) = if cfg!(target_arch = "aarch64") { (4, 6) } else { (6, 7) };
+    (call(6, &[name.as_ptr() as u64, st.as_mut_ptr() as u64]) >= 0).then_some((st[mode] & 0o7777, st[uid], st[uid + 1]))
 }
 
 pub fn chown(path: &str, uid: u32, gid: u32) {

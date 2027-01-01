@@ -67,6 +67,11 @@ pub enum ArrowKey {
     PageUp,
     PageDown,
     Delete,
+    Home,
+    End,
+    Insert,
+    /// F1 is 1.
+    Function(u8),
 }
 
 static mut KEY_CALLBACK:       Option<KeyCallback>      = None;
@@ -289,6 +294,8 @@ pub unsafe fn process_scancode(scancode: u8) {
                         // The layout reports Delete as DEL; it is a navigation key here.
                         DecodedKey::Unicode('\x7F') => dispatch_raw_key(KeyCode::Delete),
                         DecodedKey::Unicode(c) => dispatch_unicode(c),
+                        // The key with \ and |: the library reads it as another, which a US keyboard lacks.
+                        DecodedKey::RawKey(KeyCode::Oem7) => dispatch_unicode(if is_ctrl_pressed() { '\x1C' } else if is_shift_pressed() { '|' } else { '\\' }),
                         DecodedKey::RawKey(kc) => dispatch_raw_key(kc),
                     }
                 }
@@ -453,6 +460,15 @@ unsafe fn dispatch_raw_key(kc: KeyCode) {
                     KeyCode::PageUp     => Some(ArrowKey::PageUp),
                     KeyCode::PageDown   => Some(ArrowKey::PageDown),
                     KeyCode::Delete     => Some(ArrowKey::Delete),
+                    KeyCode::Home       => Some(ArrowKey::Home),
+                    KeyCode::End        => Some(ArrowKey::End),
+                    KeyCode::Insert     => Some(ArrowKey::Insert),
+                    KeyCode::F1 => Some(ArrowKey::Function(1)), KeyCode::F2 => Some(ArrowKey::Function(2)),
+                    KeyCode::F3 => Some(ArrowKey::Function(3)), KeyCode::F4 => Some(ArrowKey::Function(4)),
+                    KeyCode::F5 => Some(ArrowKey::Function(5)), KeyCode::F6 => Some(ArrowKey::Function(6)),
+                    KeyCode::F7 => Some(ArrowKey::Function(7)), KeyCode::F8 => Some(ArrowKey::Function(8)),
+                    KeyCode::F9 => Some(ArrowKey::Function(9)), KeyCode::F10 => Some(ArrowKey::Function(10)),
+                    KeyCode::F11 => Some(ArrowKey::Function(11)), KeyCode::F12 => Some(ArrowKey::Function(12)),
                     _                   => None,
                 };
                 if let Some(a) = arrow {

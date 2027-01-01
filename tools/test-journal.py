@@ -70,6 +70,8 @@ def start_from(disk, args):
         s.send(b"poweroff\r")
         s.proc.stdout.read()
         s.proc.wait(60)
+    except smoke.Failure as e:
+        raise smoke.Failure("%s\nThe last it said:\n%s" % (e, s.buf[-1500:].decode(errors="replace")))
     finally:
         s.close()
         os.remove(disk + ".log")

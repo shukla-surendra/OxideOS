@@ -1,3 +1,2 @@
-//! Kernel-side GUI support: compositor and GUI process management.
-pub mod compositor;
+//! Kernel-side GUI support: the windows of programs.
 pub mod gui_proc;

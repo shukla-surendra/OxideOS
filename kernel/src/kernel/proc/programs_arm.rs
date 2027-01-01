@@ -16,12 +16,13 @@ macro_rules! programs { ($($name:literal: $file:literal),* $(,)?) => {
 } }
 
 programs! {
-    "hello_rust": "hello_rust", "sh": "sh", "terminal": "terminal",
+    "hello_rust": "hello_rust", "sh": "sh",
     "ls": "ls", "cat": "cat", "ps": "ps", "cp": "cp", "mkdir": "mkdir", "pwd": "pwd", "wget": "wget",
     "edit": "edit", "nc": "nc", "rm": "rm", "mv": "mv", "filemanager": "filemanager",
     "echo": "echo", "grep": "grep", "wc": "wc", "head": "head", "tail": "tail", "sort": "sort",
     "sleep": "sleep", "kill": "kill", "touch": "touch", "true": "true", "false": "false", "forktest": "forktest",
-    "login": "login", "passwd": "passwd", "adduser": "adduser", "deluser": "deluser", "su": "su", "calltest": "calltest",
+    "login": "login", "passwd": "passwd", "adduser": "adduser", "deluser": "deluser", "usermod": "usermod",
+    "hostname": "hostname", "whoami": "whoami", "uname": "uname", "date": "date", "oxfetch": "oxfetch", "su": "su", "calltest": "calltest",
     "pkg": "pkg", "oci": "oci", "wayland": "wayland", "sysmon": "sysmon", "calculator": "calculator", "photos": "photos",
     "browser": "browser", "textbrowser": "browser",
 }

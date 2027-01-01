@@ -7,6 +7,7 @@
 //! address leads to `rt_sigreturn`, which puts the registers back.
 
 use crate::kernel::arch::signal_frame::{self, enter};
+use super::timers;
 use super::scheduler::{EXIT_SLEEPING, NSIG, SCHED, TaskState, Task};
 use crate::kernel::smp::{current_proc, current_task};
 use crate::kernel::paging_allocator as pa;
@@ -32,6 +33,9 @@ const SA_ONSTACK:   u64 = 0x0800_0000;
 const SA_RESTART:   u64 = 0x1000_0000;
 const SA_NODEFER:   u64 = 0x4000_0000;
 const SA_RESETHAND: u64 = 0x8000_0000;
+
+/// `si_code` of a signal that a timer sent
+const SI_TIMER: i32 = -2;
 
 const EINTR:  i64 = -4;
 const EFAULT: i64 = -14;
@@ -88,9 +92,9 @@ impl AltStack {
 }
 
 /// An error of the program itself: signal, `si_code`, address, CPU exception
-/// and its error code.
+/// and its error code. Or a timer: its number and value.
 #[derive(Clone, Copy)]
-pub struct Fault { pub signum: u8, pub code: i32, pub address: u64, pub trap: u64, pub error: u64 }
+pub struct Fault { pub signum: u8, pub code: i32, pub address: u64, pub trap: u64, pub error: u64, pub value: u64 }
 
 /// Act on the pending signals of the task in slot `idx`, which is about to run.
 /// Returns the signal that ends the process, if one does.
@@ -127,7 +131,10 @@ pub unsafe fn deliver(idx: usize) -> Option<u8> {
                 }
             }
             let old_mask = if core::mem::take(&mut (*task).in_sigsuspend) { (*task).saved_signal_mask } else { (*task).signal_mask };
-            let fault = fault.unwrap_or(Fault { signum, code: 0, address: 0, trap: 0, error: 0 });
+            let fault = fault.unwrap_or_else(|| {
+                let (code, (address, value)) = timers::taken((*proc).pid, signum).map_or((0, (0, 0)), |t| (SI_TIMER, t));
+                Fault { signum, code, address, trap: 0, error: 0, value }
+            });
             if !pa::with_page_table((*proc).cr3, || enter(task, &action, fault, old_mask)) { return Some(SIGSEGV); }
             (*task).signal_mask = (old_mask | action.mask | if action.flags & SA_NODEFER == 0 { bit(signum) } else { 0 }) & !UNSTOPPABLE;
             return None;
@@ -308,6 +315,10 @@ unsafe fn timed_wait(c: &Call) -> Result<i64, i64> {
             // struct siginfo_t: who sent it is not noted.
             let mut info = [0u32; 32];
             info[0] = signum as u32;
+            if let Some((number, value)) = timers::taken((*(&raw const SCHED)).tasks[current_proc()].pid, signum) {
+                info[2] = SI_TIMER as u32;
+                (info[4], info[5], info[6], info[7]) = (number as u32, (number >> 32) as u32, value as u32, (value >> 32) as u32);
+            }
             put(c.arg(1), info)?;
             (*task).pending_signals &= !bit(signum);
             return Ok(signum as i64);

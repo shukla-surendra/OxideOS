@@ -49,7 +49,7 @@ aws ec2 run-instances --region us-east-1 --image-id ami-... --instance-type t3.m
 - **Disk**: 8 GB or more; the filesystem grows with the volume, up to 128 GB. If you enlarge the
   volume of an instance, reboot that afterwards.
 
-Log in as `oxide`, with the key that you chose for the instance:
+Log in as `oxide` (or the name you gave the owner with `usermod -l`), with the key that you chose for the instance:
 
 ```
 ssh -i my-key.pem oxide@<address>

@@ -1,156 +1,107 @@
-//! wget — minimal HTTP/1.0 GET client for OxideOS.
+//! wget — gets a file over http or https: `wget [-q] [-O FILE] URL…`.
 //!
-//! Usage (with argv):  wget http://example.com/path
-//!                     wget 93.184.216.34 80 /
-//! Interactive fallback when no args are supplied.
-//!
-//! DNS resolution is performed by the kernel's built-in resolver.
+//! The file gets its name from the address; one that is there already stays, and the new one
+//! gets a number. `-O -` writes to the output instead.
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
-use alloc::string::String;
-use oxide_rt::{
-    exit, getchar, sleep_ms, write, argc, arg,
-    dns_resolve,
-    socket, connect, send, recv, close_socket,
-    AF_INET, SOCK_STREAM, SockAddrIn,
-};
+use alloc::{format, string::{String, ToString}, vec::Vec};
+use oxide_rt::{arg, argc, close, exit, open, print, println, stat, unlink, write, FileStat};
 
-fn getchar_block() -> u8 {
-    loop { if let Some(c) = getchar() { return c; } sleep_ms(5); }
-}
+macro_rules! complain { ($($a:tt)*) => { write(2, format!("{}\n", format_args!($($a)*)).as_bytes()) } }
 
-fn readline() -> String {
-    let mut s = String::new();
-    loop {
-        let c = getchar_block();
-        if c == b'\n' || c == b'\r' { break; }
-        s.push(c as char);
+const NEW: u32 = 1 | 0x40 | 0x200; // O_WRONLY | O_CREAT | O_TRUNC
+
+fn write_all(fd: i32, mut part: &[u8]) -> Result<(), String> {
+    while !part.is_empty() {
+        let n = write(fd, part);
+        if n <= 0 { return Err("could not write the file (is the disk full?)".to_string()); }
+        part = &part[n as usize..];
     }
-    s
+    Ok(())
 }
 
-/// Parse "http://host[:port]/path" or "host port path" style args.
-/// Returns (host_bytes, port, path_str).
-fn parse_url(url: &str) -> Option<(String, u16, String)> {
-    let url = url.strip_prefix("http://").unwrap_or(url);
-    // Split off path
-    let (host_port, path) = match url.find('/') {
-        Some(i) => (&url[..i], &url[i..]),
-        None    => (url, "/"),
-    };
-    // Split host:port
-    let (host, port) = match host_port.rfind(':') {
-        Some(i) => (&host_port[..i], host_port[i+1..].parse::<u16>().unwrap_or(80)),
-        None    => (host_port, 80u16),
-    };
-    Some((String::from(host), port, String::from(path)))
+fn exists(path: &str) -> bool { stat(path, &mut FileStat::zeroed()) == 0 }
+
+fn name_for(url: &str) -> String {
+    let path = url.split_once("://").map_or(url, |(_, rest)| rest).split(['?', '#']).next().unwrap_or("");
+    let name = match path.rsplit_once('/') { Some((_, n)) if !n.is_empty() && n != "." && n != ".." => n, _ => "index.html" };
+    let mut free = name.to_string();
+    let mut n = 0;
+    while exists(&free) { n += 1; free = format!("{name}.{n}"); }
+    free
+}
+
+fn size(bytes: u64) -> String {
+    match bytes {
+        0..1000 => format!("{bytes} bytes"),
+        1000..1_000_000 => format!("{} KB", bytes.div_ceil(1000)),
+        _ => format!("{}.{} MB", bytes / 1_000_000, bytes / 100_000 % 10),
+    }
+}
+
+fn get(url: &str, to: Option<&str>, quiet: bool) -> Result<(), String> {
+    let url = if url.contains("://") { url.to_string() } else { format!("http://{url}") };
+    let name = to.map_or_else(|| name_for(&url), str::to_string);
+    let (output, quiet) = (name == "-", quiet || name == "-");
+    let (mut fd, mut done, mut shown) = (if output { 1 } else { -1 }, 0u64, 0u64);
+    // The network gives small pieces; the disk is fastest with large ones.
+    let mut waiting: Vec<u8> = Vec::new();
+    let result = oxide_net::download(&url, &mut |part, total| {
+        // Only now: an address that gives nothing must not empty the file.
+        if fd < 0 {
+            fd = open(&name, NEW);
+            if fd < 0 { return Err(format!("can't write to {name}")); }
+        }
+        waiting.extend_from_slice(part);
+        done += part.len() as u64;
+        if waiting.len() >= 256 * 1024 { write_all(fd, &waiting)?; waiting.clear(); }
+        let tenths = done * 10 / total.max(1) as u64;
+        if !quiet && total > 3_000_000 && tenths > shown { print!("{}%{}", tenths * 10, if tenths < 10 { " " } else { "\n" }); shown = tenths; }
+        Ok(())
+    });
+    // Pages that are made as they are sent: nobody says how large they are.
+    let result = match result {
+        Err(why) if why.ends_with("does not say how large the file is") => oxide_net::fetch_whole(&url, "").and_then(|r| {
+            if r.status != 200 { return Err(format!("the server answers with {}", r.status)); }
+            done = r.body.len() as u64;
+            waiting = r.body;
+            Ok(())
+        }),
+        other => other,
+    }.and_then(|()| {
+        if fd < 0 { fd = open(&name, NEW); }
+        if fd < 0 { return Err(format!("can't write to {name}")); }
+        write_all(fd, &waiting)
+    });
+    if !output && fd >= 0 {
+        close(fd);
+        if result.is_err() { unlink(&name); }
+    }
+    result?;
+    if !quiet { println!("Saved {name}, {}", size(done)); }
+    Ok(())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn oxide_main() {
-    // ── Try to get host/port/path from argv ──────────────────────────────────
-    let (host_str, port, path) = if argc() >= 2 {
-        let url_arg = arg(1).unwrap_or("");
-        match parse_url(url_arg) {
-            Some(t) => t,
-            None => {
-                write(1, b"wget: bad URL\n"); exit(1);
-            }
+    let (mut urls, mut to, mut quiet, mut i) = (Vec::new(), None, false, 1);
+    while i < argc() {
+        match arg(i).unwrap_or("") {
+            "-q" => quiet = true,
+            "-O" => { i += 1; to = arg(i); }
+            "-qO-" => { quiet = true; to = Some("-"); }
+            a if a.starts_with('-') => { complain!("wget: there is no option {a}"); exit(1); }
+            a => urls.push(a),
         }
-    } else {
-        // Interactive fallback
-        write(1, b"wget: host (e.g. example.com or 93.184.216.34): ");
-        let h = readline();
-        write(1, b"wget: port (e.g. 80): ");
-        let p_str = readline();
-        let p = p_str.trim().parse::<u16>().unwrap_or(80);
-        write(1, b"wget: path (e.g. /): ");
-        let path_r = readline();
-        let path = if path_r.trim().is_empty() { String::from("/") } else { path_r };
-        (h, p, path)
-    };
-
-    // ── Resolve hostname ─────────────────────────────────────────────────────
-    write(1, b"wget: resolving ");
-    write(1, host_str.as_bytes());
-    write(1, b"...\n");
-
-    let ip = match dns_resolve(host_str.as_bytes()) {
-        Some(ip) => ip,
-        None => {
-            write(1, b"wget: DNS resolution failed\n"); exit(1);
-        }
-    };
-
-    // ── Print resolved address ───────────────────────────────────────────────
-    {
-        let mut msg = String::from("wget: connecting to ");
-        for (i, &b) in ip.iter().enumerate() {
-            if i > 0 { msg.push('.'); }
-            // simple u8 → string
-            let mut v = b;
-            if v == 0 { msg.push('0'); }
-            else {
-                let mut tmp = [0u8; 3];
-                let mut n = 0;
-                while v > 0 { tmp[n] = b'0' + v % 10; v /= 10; n += 1; }
-                for k in (0..n).rev() { msg.push(tmp[k] as char); }
-            }
-        }
-        msg.push(':');
-        msg.push_str(alloc::format!("{}", port).as_str());
-        msg.push('\n');
-        write(1, msg.as_bytes());
+        i += 1;
     }
-
-    // ── Open TCP socket ──────────────────────────────────────────────────────
-    let sfd = socket(AF_INET, SOCK_STREAM, 0);
-    if sfd < 0 { write(1, b"wget: socket() failed\n"); exit(1); }
-
-    let addr = SockAddrIn::new(ip, port);
-    let r = connect(sfd, &addr);
-    if r < 0 {
-        write(1, b"wget: connect() failed\n");
-        close_socket(sfd); exit(1);
+    if urls.is_empty() { complain!("usage: wget [-q] [-O FILE] URL…"); exit(1); }
+    let mut failed = false;
+    for url in urls {
+        if let Err(why) = get(url, to, quiet) { complain!("wget: {why}"); failed = true; }
     }
-
-    sleep_ms(500);
-
-    // ── Send HTTP/1.0 GET ────────────────────────────────────────────────────
-    let req = alloc::format!(
-        "GET {} HTTP/1.0\r\nHost: {}\r\nConnection: close\r\n\r\n",
-        path, host_str
-    );
-    let mut sent = false;
-    for _ in 0..20 {
-        let n = send(sfd, req.as_bytes());
-        if n > 0 { sent = true; break; }
-        sleep_ms(100);
-    }
-    if !sent {
-        write(1, b"wget: connection timed out\n");
-        close_socket(sfd); exit(1);
-    }
-
-    write(1, b"\n--- response ---\n");
-
-    // ── Read response ─────────────────────────────────────────────────────────
-    let mut buf = [0u8; 512];
-    let mut empty_polls = 0u32;
-    loop {
-        let n = recv(sfd, &mut buf);
-        match n {
-            0    => break,
-            -11  => { empty_polls += 1; if empty_polls > 300 { break; } sleep_ms(10); }
-            n if n > 0 => { empty_polls = 0; write(1, &buf[..n as usize]); }
-            _    => break,
-        }
-    }
-
-    write(1, b"\n--- done ---\n");
-    close_socket(sfd);
-    exit(0);
+    exit(failed as i32);
 }

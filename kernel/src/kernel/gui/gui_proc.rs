@@ -625,6 +625,7 @@ pub const CONTROL_FINE:   u32 = 6; // pictures come in device pixels from now on
 pub const CONTROL_APP:    u32 = 7; // a: address, b: length: the name of the program it belongs to
 pub const CONTROL_DRAW:   u32 = 8; // a: address, b: length: see `draw`
 pub const CONTROL_ACCENT: u32 = 9; // of any window: the colour chosen in Settings
+pub const CONTROL_ABOVE:  u32 = 11; // a: another window of the caller, that it stays above, or -1
 pub const CONTROL_WALLPAPER: u32 = 10; // of any window: the user's own wallpaper is in its file
 
 pub unsafe fn set_title(pid: u32, window_id: u32, title: &[u8]) -> i64 {
@@ -728,6 +729,12 @@ pub unsafe fn control(pid: u32, window_id: u32, what: u32, a: u64, b: u64, event
             let e = unsafe { &mut entries()[slot] };
             if let Some(old) = e.raw.replace(events) { kobj::release(old); }
             wm.set_ask_before_close(id, true);
+        }
+        CONTROL_ABOVE => {
+            let other = (a as i32 >= 0).then_some(a as u32);
+            if other.is_some_and(|o| slot_by_pid_and_win(pid, o).is_none()) { return -9; }
+            wm.keep_above(id, other.map(|o| o as usize));
+            unsafe { LAYOUT_CHANGED = true; }
         }
         CONTROL_FINE => unsafe { entries()[slot].fine = true },
         _ => return -22,

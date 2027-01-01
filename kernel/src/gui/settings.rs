@@ -14,6 +14,7 @@ use super::theme::{self, TITLE_H};
 use super::window_manager::WindowManager;
 use super::form::Form;
 use super::{apps, calendar, fileops, fonts, wallpapers};
+use crate::kernel::{fs::procfs, proc::hostname};
 use crate::kernel::{accounts, ata, ext2, fat, net, programs, scheduler, shutdown, timer};
 use crate::net_probe::{NetProbe, NetProbePhase, ProbeFailReason};
 use crate::version;
@@ -35,11 +36,11 @@ pub enum Page {
 /// The pages in the side bar.
 const TOP: [(Page, Sign, u32); 10] = [
     (Page::System,     Sign::Info,     0xFF3F7FD6),
-    (Page::Accounts,   Sign::People,   0xFF3A9B5C),
+    (Page::Accounts,   Sign::People,   0xFF2CA352),
     (Page::Appearance, Sign::Drop,     0xFFC94F7C),
     (Page::Display,    Sign::Sun,      0xFFC98A1E),
     (Page::Sound,      Sign::Speaker,  0xFFB8478F),
-    (Page::Network,    Sign::Globe,    0xFF1F9C9C),
+    (Page::Network,    Sign::Globe,    0xFF12A0A0),
     (Page::Time,       Sign::Clock,    0xFFD9622F),
     (Page::Apps,       Sign::Apps,     0xFF8A5CCB),
     (Page::Storage,    Sign::Disk,     0xFF6A7186),
@@ -111,7 +112,7 @@ enum Cmd {
 
 /// What a form is for.
 #[derive(Clone, Copy, PartialEq)]
-enum Asking { Password, FullName, NewUser }
+enum Asking { Password, FullName, LoginName, ComputerName, NewUser }
 
 impl Cmd {
     /// These ask for a second click.
@@ -185,25 +186,6 @@ fn uptime() -> String {
     }
 }
 
-/// The processor's own name for itself.
-fn processor() -> String {
-    #[cfg(target_arch = "x86_64")]
-    {
-        use core::arch::x86_64::__cpuid;
-        if __cpuid(0x8000_0000).eax >= 0x8000_0004 {
-            let mut name = Vec::new();
-            for leaf in 0x8000_0002..=0x8000_0004u32 {
-                let r = __cpuid(leaf);
-                for part in [r.eax, r.ebx, r.ecx, r.edx] { name.extend_from_slice(&part.to_le_bytes()); }
-            }
-            let name = String::from_utf8_lossy(&name);
-            let name = name.trim_matches(|c: char| c == '\0' || c == ' ');
-            if !name.is_empty() { return String::from(name); }
-        }
-    }
-    String::from(if cfg!(target_arch = "x86_64") { "64-bit x86" } else { "64-bit ARM" })
-}
-
 fn running() -> Vec<scheduler::TaskInfo> {
     scheduler::task_infos().into_iter()
         .filter(|t| !matches!(t.state, scheduler::TaskState::Empty | scheduler::TaskState::Dead(_))).collect()
@@ -264,7 +246,8 @@ impl Settings {
                 r.push(info("Release", version::CODENAME));
                 r.push(info("Built on", version::BUILD_DATE));
                 r.push(Row::Heading("THIS COMPUTER"));
-                r.push(Row::Info("Processor", processor()));
+                r.push(Row::Button { label: String::from("Name"), detail: String::from(hostname::get()), button: "Change", cmd: Cmd::Ask(Asking::ComputerName) });
+                r.push(Row::Info("Processor", procfs::processor()));
                 r.push(Row::Info("Memory", fv::size_text(memory().1)));
                 r.push(Row::Info("On for", uptime()));
                 r.push(Row::Heading("UNDER THE HOOD"));
@@ -298,7 +281,8 @@ impl Settings {
                 let button = |label: &str, detail: &str, button, cmd| Row::Button { label: label.into(), detail: detail.into(), button, cmd };
                 let (people, set) = (accounts::people(), accounts::has_password(&me.name));
                 r.push(button(me.title(), if me.is_owner() { "You: the computer's owner, who may change everything" } else { "You" }, "Change", Cmd::Ask(Asking::FullName)));
-                r.push(info("Name to log in with", &me.name));
+                r.push(if me.is_owner() { button("Name to log in with", &me.name, "Change", Cmd::Ask(Asking::LoginName)) } else { info("Name to log in with", &me.name) });
+                r.push(info("Home folder", &me.home));
                 r.push(button("Password", if set { "Asked for when you log in and to unlock the screen" } else { "None: whoever switches the computer on can use it" },
                               if set { "Change" } else { "Set" }, Cmd::Ask(Asking::Password)));
                 if me.is_owner() {
@@ -509,7 +493,7 @@ impl Settings {
     fn answer(&mut self, answer: Answer) {
         if answer == Answer::Cancel { self.form = None; }
         let (Answer::Ok, Some((form, asking)), Some(me)) = (answer, &mut self.form, accounts::session().cloned()) else { return };
-        let last = match asking { Asking::FullName => None, Asking::NewUser => Some(2), Asking::Password => Some(accounts::has_password(&me.name) as usize) };
+        let last = match asking { Asking::FullName | Asking::LoginName | Asking::ComputerName => None, Asking::NewUser => Some(2), Asking::Password => Some(accounts::has_password(&me.name) as usize) };
         if let Some(p) = last {
             if form.text(p).is_empty() { form.error = "Enter a password"; return; }
             if form.text(p) != form.text(p + 1) { form.error = "The two passwords are not the same"; return; }
@@ -517,16 +501,20 @@ impl Settings {
         // The kernel's call for programs checks who may do what.
         let result = match asking {
             Asking::FullName => accounts::call(8, &format!("{}\0{}", me.name, form.text(0).trim())),
+            Asking::LoginName => accounts::call(9, &format!("{}\0{}", me.name, form.text(0).trim())),
+            Asking::ComputerName => accounts::call(10, form.text(0).trim()),
             Asking::NewUser => accounts::call(3, &format!("{}\0{}\0{}", form.text(1).trim(), form.text(0).trim(), form.text(2))),
             Asking::Password if last == Some(1) => accounts::call(2, &format!("{}\0{}\0{}", me.name, form.text(0), form.text(1))),
             Asking::Password => accounts::call(2, &format!("{}\0\0{}", me.name, form.text(0))),
         };
         form.error = match result {
-            0 => { self.form = None; accounts::set_session(accounts::find(&me.name)); return }
+            0 => { self.form = None; accounts::set_session(accounts::by_number(me.user)); return }
+            -1 => "Only the computer's owner may do that",
             -11 => "Wait a moment before you try again",
             -13 => "The password until now is not right",
             -17 => "There is a user or a folder in /home with that name",
-            -22 if *asking == Asking::NewUser => "The name to log in with needs small letters a to z",
+            -22 if *asking == Asking::ComputerName => "Only letters, digits and - can be in it",
+            -22 if matches!(asking, Asking::NewUser | Asking::LoginName) => "The name to log in with needs small letters a to z",
             -22 => "That is not possible",
             _ => "The accounts could not be saved",
         };
@@ -543,6 +531,16 @@ impl Settings {
             Asking::FullName => {
                 let mut form = Form::new(String::from("What is your name?"), &[("Name", false)], "Save");
                 form.set(0, me.title());
+                form
+            }
+            Asking::LoginName => {
+                let mut form = Form::new(String::from("Change your home folder and name to log in with"), &[("New name, like alice", false)], "Change");
+                form.set(0, &me.name);
+                form
+            }
+            Asking::ComputerName => {
+                let mut form = Form::new(String::from("What is this computer called?"), &[("Name", false)], "Save");
+                form.set(0, hostname::get());
                 form
             }
             Asking::NewUser => Form::new(String::from("Add somebody"),

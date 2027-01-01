@@ -68,14 +68,14 @@ pub fn resolve(dir: &str, input: &str) -> String {
 
 /// Whether files can be created in `dir`.
 pub fn can_write_in(dir: &str) -> bool {
-    !["/proc", "/dev", "/store"].iter().any(|d| under(dir, d)) && (!on_fat(dir) || fat_ready())
+    !["/proc", "/dev", "/store", "/sys"].iter().any(|d| under(dir, d)) && (!on_fat(dir) || fat_ready())
 }
 
 /// Whether `path` may be renamed, moved or deleted. The folders the system
 /// itself needs may not.
 pub fn can_change(path: &str) -> bool {
     can_write_in(parent(path))
-        && !["/", "/bin", "/dev", "/disk", "/etc", "/home", "/proc", "/store", "/tmp"].contains(&path)
+        && !["/", "/bin", "/dev", "/disk", "/etc", "/home", "/proc", "/store", "/sys", "/tmp"].contains(&path)
 }
 
 /// Where programs keep what belongs to whoever is logged in: nothing before the names

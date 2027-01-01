@@ -1012,83 +1012,6 @@ macro_rules! println {
     }};
 }
 
-// ── Compositor client helpers ────────────────────────────────────────────────
-//
-// Userspace programs draw into their window by sending IPC messages to the
-// kernel compositor (queue ID 1).  All coordinates are relative to the
-// window's content area top-left (0, 0).
-
-pub const COMPOSITOR_QID: u32 = 1;
-
-const MSG_FILL_RECT:  u32 = 1;
-const MSG_DRAW_TEXT:  u32 = 2;
-const MSG_PRESENT:    u32 = 3;
-const MSG_CLEAR_RECT: u32 = 4;
-
-fn u32_le(v: u32, buf: &mut [u8], off: usize) {
-    buf[off]   = v as u8;
-    buf[off+1] = (v >> 8)  as u8;
-    buf[off+2] = (v >> 16) as u8;
-    buf[off+3] = (v >> 24) as u8;
-}
-
-/// Fill a rectangle with `color` (0xAARRGGBB).
-pub fn comp_fill_rect(x: u32, y: u32, w: u32, h: u32, color: u32) {
-    let mut d = [0u8; 20];
-    u32_le(x, &mut d, 0); u32_le(y, &mut d, 4);
-    u32_le(w, &mut d, 8); u32_le(h, &mut d, 12);
-    u32_le(color, &mut d, 16);
-    msgsnd(COMPOSITOR_QID, MSG_FILL_RECT, &d);
-}
-
-/// Clear a rectangle to the window background colour.
-pub fn comp_clear_rect(x: u32, y: u32, w: u32, h: u32) {
-    let mut d = [0u8; 16];
-    u32_le(x, &mut d, 0); u32_le(y, &mut d, 4);
-    u32_le(w, &mut d, 8); u32_le(h, &mut d, 12);
-    msgsnd(COMPOSITOR_QID, MSG_CLEAR_RECT, &d);
-}
-
-/// Draw a UTF-8 string.  `text` must be ≤ 236 bytes (IPC payload limit).
-pub fn comp_draw_text(x: u32, y: u32, color: u32, text: &str) {
-    let bytes = text.as_bytes();
-    let len = bytes.len().min(236);
-    let mut d = [0u8; 256];
-    u32_le(x, &mut d, 0); u32_le(y, &mut d, 4);
-    u32_le(color, &mut d, 8);
-    u32_le(len as u32, &mut d, 12);
-    d[16..16 + len].copy_from_slice(&bytes[..len]);
-    msgsnd(COMPOSITOR_QID, MSG_DRAW_TEXT, &d[..16 + len]);
-}
-
-/// Signal to the compositor that the current frame is complete.
-pub fn comp_present() {
-    msgsnd(COMPOSITOR_QID, MSG_PRESENT, &[]);
-}
-
-/// Blit an ARGB framebuffer stored in shared memory segment `shmid` to the window.
-///
-/// `src_x/y` — top-left in the shm buffer; `src_w/h` — size of the region to blit.
-/// `dst_x/y` — top-left in the window content area.
-/// `stride`  — bytes per row in the shm buffer (typically `src_width * 4`).
-pub fn comp_blit_shm(
-    shmid: u32,
-    src_x: u32, src_y: u32, src_w: u32, src_h: u32,
-    dst_x: u32, dst_y: u32,
-    stride: u32,
-) {
-    let mut d = [0u8; 32];
-    u32_le(shmid,  &mut d, 0);
-    u32_le(src_x,  &mut d, 4);
-    u32_le(src_y,  &mut d, 8);
-    u32_le(src_w,  &mut d, 12);
-    u32_le(src_h,  &mut d, 16);
-    u32_le(dst_x,  &mut d, 20);
-    u32_le(dst_y,  &mut d, 24);
-    u32_le(stride, &mut d, 28);
-    msgsnd(COMPOSITOR_QID, 5, &d); // MSG_BLIT_SHM = 5
-}
-
 // ── GUI process API ──────────────────────────────────────────────────────────
 //
 // These syscalls let a userspace program create its own window, draw into it,
@@ -1221,6 +1144,8 @@ pub enum GuiControl<'a> {
     Fine,
     /// The name of the program the window belongs to.
     App(&'a str),
+    /// The window stays above this other one, as a dialog does; none: -1.
+    Above(i32),
     /// The user's own wallpaper is in its file: show it. Of any window.
     Wallpaper,
 }
@@ -1264,7 +1189,7 @@ pub fn gui_large_width(win: i32, text: &str) -> u32 { gui_draw_call(win, [5, 0, 
 
 /// The colour that the user chose in Settings.
 pub fn gui_accent() -> u32 {
-    match unsafe { raw::syscall4(gui_sys::GUI_CONTROL, 0, 9, 0, 0) } { r if r > 0 => r as u32, _ => 0xFFDD6031 }
+    match unsafe { raw::syscall4(gui_sys::GUI_CONTROL, 0, 9, 0, 0) } { r if r > 0 => r as u32, _ => 0xFFE8622C }
 }
 
 pub fn gui_control(win: i32, what: GuiControl) -> i64 {
@@ -1275,6 +1200,7 @@ pub fn gui_control(win: i32, what: GuiControl) -> i64 {
         GuiControl::Events(fd)   => (3, fd as u64, 0),
         GuiControl::Fine         => (6, 0, 0),
         GuiControl::App(t)       => (7, t.as_ptr() as u64, t.len() as u64),
+        GuiControl::Above(other) => (11, other as u64, 0),
         GuiControl::Wallpaper    => (10, 0, 0),
     };
     unsafe { raw::syscall4(gui_sys::GUI_CONTROL, win as u64, what, a, b) }

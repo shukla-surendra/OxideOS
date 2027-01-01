@@ -357,7 +357,7 @@ impl Viewer {
                 out.push(match p >> 24 {
                     255 => p,
                     // Squares show where it is transparent.
-                    a => decode::mix(if (x / 12 + y / 12) % 2 == 0 { 0xFF2A2C34 } else { 0xFF363843 }, p | 0xFF00_0000, a + (a >> 7)),
+                    a => decode::mix(if (x / 12 + y / 12) % 2 == 0 { 0xFF2B2B2F } else { 0xFF3D3D42 }, p | 0xFF00_0000, a + (a >> 7)),
                 });
             }
         }

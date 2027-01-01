@@ -269,6 +269,6 @@ fn list() {
     for c in all {
         let s = c.settings().unwrap_or_default();
         let ports: Vec<String> = s.ports.iter().map(|(o, i)| format!("{o}->{i}")).collect();
-        println!("{:<16} {:<24} {:<34} {}", c.name, s.image, c.status(), ports.join(" "));
+        println!("{:<16} {:<20} {:<30} {}", c.name, s.image, c.status(), ports.join(" "));
     }
 }

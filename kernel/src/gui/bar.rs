@@ -40,7 +40,7 @@ impl Bar {
 
     /// `open` is the part whose panel is showing.
     pub fn draw(&self, g: &Graphics, wm: &WindowManager, open: Option<Part>) {
-        wallpapers::glass(g, Rect::new(0, 0, self.width, BAR_H), 0, 0xFF101116, 150);
+        wallpapers::glass(g, Rect::new(0, 0, self.width, BAR_H), 0, 0xFF121214, 150);
 
         for part in [Part::Launcher, Part::Overview, Part::Clock, Part::Tray] {
             let r = self.rect(part);

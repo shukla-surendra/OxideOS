@@ -97,7 +97,7 @@ impl Dock {
         if !self.shown { return; }
         let a = self.area;
         g.draw_soft_shadow(a.x, a.y, a.w, a.h, 14, 0x48);
-        super::wallpapers::glass(g, a, 18, 0xFF1C1D24, 130);
+        super::wallpapers::glass(g, a, 18, 0xFF202023, 130);
         g.stroke_smooth_rect(a.x, a.y, a.w, a.h, 18, 0xFFFFFFFF, 34);
         if let Some(x) = self.line { g.shade_rect(x, a.y + 14, 1, a.h - 28, 0xFFFFFFFF, 50); }
 
@@ -124,7 +124,7 @@ impl Dock {
             if in_front { g.fill_smooth_rect(middle - 9, y, 18, 4, 2, theme::accent_light()); }
             else {
                 let dots = open.min(3) as u64;
-                for n in 0..dots { g.fill_smooth_rect(middle + n * 7 - (dots * 7 - 3) / 2, y, 4, 4, 2, 0xFFC8CAD4); }
+                for n in 0..dots { g.fill_smooth_rect(middle + n * 7 - (dots * 7 - 3) / 2, y, 4, 4, 2, 0xFFD4D4DA); }
             }
         }
 
@@ -138,7 +138,7 @@ impl Dock {
         };
         let w = fonts::get_text_width(&name) + 24;
         let x = (r.x + r.w / 2).saturating_sub(w / 2).min(self.screen.0.saturating_sub(w + 4));
-        super::wallpapers::glass(g, Rect::new(x, a.y - 40, w, 28), 8, 0xFF0E0F13, 190);
+        super::wallpapers::glass(g, Rect::new(x, a.y - 40, w, 28), 8, 0xFF101012, 190);
         g.stroke_smooth_rect(x, a.y - 40, w, 28, 8, 0xFFFFFFFF, 40);
         fonts::draw_string(g, x + 12, a.y - 34, &name, theme::TEXT);
     }

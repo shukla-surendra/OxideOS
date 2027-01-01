@@ -15,7 +15,6 @@ use oxide_net::fetch_with;
 use oxide_rt::{self as rt, println};
 
 const SERVICE: &str = "169.254.169.254";
-const KEYS: &str = "/.ssh/authorized_keys";
 /// The instance that this disk was last used by.
 const INSTANCE: &str = "/var/lib/cloud/instance-id";
 const SCRIPT: &str = "/var/lib/cloud/user-data";
@@ -30,8 +29,8 @@ pub extern "C" fn oxide_main() {
     };
     // A session of its own, so that Ctrl+C at the console is not for this.
     if !again { unsafe { rt::linux_call(112, [0; 6]); } }
-    for dir in ["/var", "/var/lib", "/var/lib/cloud", "/var/log", "/.ssh"] { rt::mkdir(dir); }
-    rt::chmod("/.ssh", 0o700);
+    for dir in ["/var", "/var/lib", "/var/lib/cloud", "/var/log", &format!("{}/.ssh", owner().1)] { rt::mkdir(dir); }
+    rt::chmod(&format!("{}/.ssh", owner().1), 0o700);
 
     let ok = match Metadata::find() {
         Some(service) if again => user_data(&service),
@@ -63,16 +62,26 @@ fn set_up(service: &Metadata) -> bool {
     user_data(service)
 }
 
+/// The name of the computer's owner, and their home without a `/` at the end.
+fn owner() -> (String, String) {
+    read("/etc/passwd").lines().find_map(|line| {
+        let f: Vec<&str> = line.split(':').collect();
+        (f.len() == 7 && f[2] == "1000").then(|| (f[0].into(), f[5].trim_end_matches('/').into()))
+    }).unwrap_or(("oxide".into(), String::new()))
+}
+
+fn keys() -> String { format!("{}/.ssh/authorized_keys", owner().1) }
+
 /// Let whoever has this key log in.
 fn allow(key: &str) {
-    let mut keys = read(KEYS);
+    let mut keys = read(&self::keys());
     if keys.lines().any(|k| k.trim() == key.trim()) { return; }
     if !keys.is_empty() && !keys.ends_with('\n') { keys.push('\n'); }
-    write(KEYS, &format!("{keys}{}\n", key.trim()));
+    write(&self::keys(), &format!("{keys}{}\n", key.trim()));
 }
 
 fn start_ssh() {
-    if read(KEYS).trim().is_empty() { println!("cloud: no SSH key, so nobody can log in over the network"); return; }
+    if read(&keys()).trim().is_empty() { println!("cloud: no SSH key, so nobody can log in over the network"); return; }
     if !exists("/usr/sbin/dropbear") {
         println!("cloud: installing the SSH server");
         // The network may take a while.
@@ -82,7 +91,7 @@ fn start_ssh() {
         }
         rt::sync();
     }
-    println!("cloud: {}", if run(&["dropbear", "-R", "-s"]) { "SSH is ready, for the user oxide" } else { "the SSH server did not start" });
+    if run(&["dropbear", "-R", "-s"]) { println!("cloud: SSH is ready, for the user {}", owner().0); } else { println!("cloud: the SSH server did not start"); }
 }
 
 fn user_data(service: &Metadata) -> bool {

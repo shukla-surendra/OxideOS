@@ -1,11 +1,14 @@
 //! OxideOS Shell — minimal userspace shell using fork/exec/waitpid.
 //!
 //! Features:
-//!   - Built-in commands: echo, cd, pwd, clear, help, export, jobs, fg, bg, exit
+//!   - Built-in commands: see `BUILT_IN`
 //!   - External commands: any name in the built-in program registry
-//!   - Output redirects: cmd > file, cmd >> file
+//!   - Redirects: cmd > file, >> file, < file, 2> file, 2>&1
 //!   - Pipelines: cmd1 | cmd2 | ... | cmdN (up to 8 stages)
-//!   - Environment variables: $VAR expansion, export VAR=val
+//!   - Several commands: a; b, a && b, a || b
+//!   - Names of files: *.txt, and ~ for the home folder
+//!   - Environment variables: $VAR expansion, export VAR=val, VAR=val
+//!   - History and Tab (edit.rs)
 //!   - Job control: cmd &, Ctrl+Z, jobs, fg N, bg N
 //!   - sh -c COMMAND, sh FILE, and commands from a pipe: no prompt, and the exit
 //!     status is that of the last command
@@ -15,6 +18,7 @@
 
 extern crate alloc;
 
+mod edit;
 mod parse;
 
 use alloc::string::String;
@@ -67,54 +71,8 @@ fn next_byte() -> Option<u8> {
     }
 }
 
-/// Read a line from the terminal, which has the settings `cooked`, and show
-/// what is typed. `None`: the end.
-///
-/// Who sees the prompt may type at once, so our settings come before it.
-fn edit_line(buf: &mut [u8], cooked: Termios) -> Option<usize> {
-    const ISIG_ICANON_ECHO_IEXTEN: u32 = 0x1 | 0x2 | 0x8 | 0x8000;
-    const VTIME: usize = 5;
-    const VMIN:  usize = 6;
-    let mut raw = cooked;
-    raw.c_lflag &= !ISIG_ICANON_ECHO_IEXTEN;
-    raw.c_cc[VMIN]  = 1;
-    raw.c_cc[VTIME] = 0;
-    ioctl(0, TCSETS, &raw const raw as u64);
-    print_str(&working_directory()); // which `cd` changes
-    print_str(" $ ");
-    let line = edit(buf);
-    ioctl(0, TCSETS, &raw const cooked as u64); // for the programs
-    line
-}
-
-fn edit(buf: &mut [u8]) -> Option<usize> {
-    let session = has_session();
-    let mut len = 0usize;
-    loop {
-        let c = next_byte()?;
-        match c {
-            b'\n' | b'\r' => {
-                print_str("\n");
-                break;
-            }
-            3 if session => { print_str("^C\n"); return Some(0); }
-            4 if session && len == 0 => { print_str("\n"); return None; }
-            8 | 127 => {
-                if len > 0 {
-                    len -= 1;
-                    print_str("\x08 \x08");
-                }
-            }
-            c if c >= 32 && len < buf.len() - 1 => {
-                buf[len] = c;
-                len += 1;
-                print_bytes(core::slice::from_ref(&c));
-            }
-            _ => {}
-        }
-    }
-    Some(len)
-}
+/// What the shell does itself.
+pub const BUILT_IN: [&str; 15] = ["bg", "cd", "clear", "echo", "exit", "export", "fg", "help", "history", "jobs", "poweroff", "pwd", "reboot", "run", "shutdown"];
 
 /// Read a line from a pipe or a file. `None`: the end.
 fn plain_line(buf: &mut [u8]) -> Option<usize> {
@@ -190,7 +148,8 @@ impl Job {
 fn run_in_front(mut job: Job, jobs: &mut Vec<Job>, interactive: bool) {
     let ended = job.look(true);
     if interactive { set_foreground(getpgrp()); }
-    if ended { return set_status(job.status); }
+    // After ^C the prompt begins a line.
+    if ended { if interactive && job.status == 130 { print_str("\n"); } return set_status(job.status); }
     set_status(128 + 20); // SIGTSTP
     print_str("\n");
     job.show(jobs.len() + 1, "Stopped");
@@ -215,15 +174,50 @@ static mut STATUS: i32 = 0;
 
 fn set_status(status: i64) { unsafe { STATUS = status as i32 & 0xFF; } }
 
-fn variable(name: &str) -> String {
-    if name == "?" { return alloc::format!("{}", unsafe { STATUS }); }
-    let mut buf = [0u8; 256];
-    let n = getenv_bytes(name, &mut buf).clamp(0, 256) as usize;
-    String::from_utf8_lossy(&buf[..n]).into_owned()
+fn variable(name: &str) -> String { if name == "?" { alloc::format!("{}", unsafe { STATUS }) } else { edit::variable(name) } }
+
+/// Files that the input, output and errors of a command go to, or -1.
+#[derive(Clone, Copy)]
+struct Io { input: i32, output: i32, errors: i32, joined: bool }
+
+impl Io {
+    fn open(line: &parse::Line) -> Result<Io, String> {
+        let mut io = Io { input: -1, output: -1, errors: -1, joined: line.joined };
+        let made = |file: &Option<(String, bool)>| {
+            let Some((path, append)) = file else { return Ok(-1) };
+            match open(path, O_WRONLY | O_CREAT | if *append { O_APPEND } else { O_TRUNC }) { fd @ 0.. => Ok(fd), _ => Err(alloc::format!("cannot open '{path}' for writing")) }
+        };
+        let result = (|| {
+            if let Some(path) = &line.input {
+                io.input = open(path, 0);
+                if io.input < 0 { return Err(alloc::format!("cannot open '{path}'")); }
+            }
+            io.output = made(&line.output)?;
+            io.errors = made(&line.errors)?;
+            Ok(())
+        })();
+        result.inspect_err(|_| io.close()).map(|_| io)
+    }
+
+    fn close(&self) { for fd in [self.input, self.output, self.errors] { if fd >= 0 { close(fd); } } }
+
+    /// In the program's process: the first of a pipeline reads the input, the last writes the output.
+    fn wire(&self, first: bool, last: bool) {
+        if first && self.input >= 0 { dup2(self.input, 0); }
+        if last && self.output >= 0 { dup2(self.output, 1); }
+        if self.errors >= 0 { dup2(self.errors, 2); } else if self.joined { dup2(1, 2); }
+        self.close();
+    }
 }
 
 /// Become the program that `words` names; ends the process if there is none.
+fn show_history() {
+    let text = read_file(&edit::history_file()).unwrap_or_default();
+    for (i, line) in text.lines().enumerate() { print_str(&alloc::format!("{:5}  {line}\n", i + 1)); }
+}
+
 fn exec_words(words: &[String]) -> ! {
+    if words[0] == "history" { show_history(); exit(0); }
     exec_argv(&words[0], &words[1..]);
     for part in ["sh: ", &words[0], ": not found\n"] { write(2, part.as_bytes()); }
     if let name @ ("firefox" | "netsurf") = &words[0][..] {
@@ -234,7 +228,6 @@ fn exec_words(words: &[String]) -> ! {
 
 // ── Pipeline executor ─────────────────────────────────────────────────────────
 // Runs commands as a pipeline.
-// If `final_out_fd >= 0` it replaces stdout of the last stage.
 //
 // If the shell is used from a terminal, every pipeline is a process group of its own, and
 // Ctrl+C and Ctrl+Z are for the one that the shell waits for.
@@ -250,7 +243,7 @@ fn join_job(interactive: bool, group: u32, foreground: bool) {
     for signum in TERMINAL_SIGNALS { sigaction(signum, SIG_DFL); }
 }
 
-fn run_pipeline(commands: &[Vec<String>], final_out_fd: i32, jobs: &mut Vec<Job>, interactive: bool, background: bool) {
+fn run_pipeline(commands: &[Vec<String>], io: Io, jobs: &mut Vec<Job>, interactive: bool, background: bool) {
     let n = commands.len().min(8);
     if n == 0 { return set_status(0); }
 
@@ -274,15 +267,13 @@ fn run_pipeline(commands: &[Vec<String>], final_out_fd: i32, jobs: &mut Vec<Job>
             // ── Child: wire stdin/stdout ──────────────────────────────────────
             if i > 0        { dup2(pipe_rd[i - 1], 0); }
             if i < n - 1    { dup2(pipe_wr[i],     1); }
-            else if final_out_fd >= 0 { dup2(final_out_fd, 1); }
 
             // Close all pipe ends.
             for j in 0..(n - 1) {
                 close(pipe_rd[j]);
                 close(pipe_wr[j]);
             }
-            if final_out_fd >= 0 { close(final_out_fd); }
-
+            io.wire(i == 0, i == n - 1);
             exec_words(&commands[i]);
         } else if pid > 0 {
             children.push(pid as u32);
@@ -298,7 +289,7 @@ fn run_pipeline(commands: &[Vec<String>], final_out_fd: i32, jobs: &mut Vec<Job>
         close(pipe_rd[i]);
         close(pipe_wr[i]);
     }
-    if final_out_fd >= 0 { close(final_out_fd); }
+    io.close();
 
     if children.is_empty() { return set_status(1); }
     let name = commands.iter().map(|words| words.join(" ")).collect::<Vec<_>>().join(" | ");
@@ -320,7 +311,8 @@ fn print_help() {
     print_str("  cd [dir]             change directory (default $HOME or /)\n");
     print_str("  pwd                  print working directory\n");
     print_str("  export VAR=val       set environment variable\n");
-    print_str("  clear                scroll screen\n");
+    print_str("  clear                empty the screen\n");
+    print_str("  history              what was typed before\n");
     print_str("  jobs                 list background and stopped jobs\n");
     print_str("  fg [N]               bring job N to foreground\n");
     print_str("  bg [N]               let stopped job N go on in the background\n");
@@ -329,9 +321,14 @@ fn print_help() {
     print_str("  exit [N]             quit the shell, with exit status N\n");
     print_str("\nExternal programs:\n");
     print_str("  ls cat grep wc head tail sort echo sleep kill touch\n");
-    print_str("  ps cp mkdir rm mv wget edit nc filemanager terminal\n");
-    print_str("\nPipelines:   cmd1 | cmd2 | cmd3\n");
-    print_str("Redirects:   cmd > file   cmd >> file\n");
+    print_str("  ps cp mkdir rm mv wget edit nc date uname whoami hostname oxfetch\n");
+    print_str("  passwd adduser deluser usermod su  users and passwords\n");
+    print_str("  pkg install NAME     install a program, such as firefox\n");
+    print_str("\nKeys:        Tab completes names, Up and Down show older commands\n");
+    print_str("Several:     cmd1; cmd2   cmd1 && cmd2   cmd1 || cmd2\n");
+    print_str("Pipelines:   cmd1 | cmd2 | cmd3\n");
+    print_str("Redirects:   cmd > file   cmd >> file   cmd < file   cmd 2> file   cmd 2>&1\n");
+    print_str("Files:       ls *.txt   cd ~\n");
     print_str("Quotes:      \"a b\" or 'a b' is one argument\n");
     print_str("Variables:   export PATH=/bin    echo $HOME $?\n");
     print_str("Background:  sleep 5 &\n");
@@ -409,16 +406,18 @@ pub extern "C" fn oxide_main() {
         print_str("Type 'help' for available commands.\n\n");
     }
 
-    let mut line_buf = [0u8; 1024];
+    let (mut line_buf, mut editor) = ([0u8; 1024], interactive.then(edit::Editor::new));
     loop {
         if interactive { tell_ended(&mut jobs); }
         // A program may have changed the settings for good.
-        let line = match terminal() {
-            Some(settings) if interactive => edit_line(&mut line_buf, settings),
-            _ => plain_line(&mut line_buf),
+        let text = match (terminal(), &mut editor) {
+            (Some(settings), Some(editor)) => editor.read(settings),
+            _ => plain_line(&mut line_buf).map(|len| String::from_utf8_lossy(&line_buf[..len]).into_owned()),
         };
-        let Some(len) = line else { exit(unsafe { STATUS }) };
-        let text = String::from_utf8_lossy(&line_buf[..len]);
+        let Some(text) = text else { exit(unsafe { STATUS }) };
+        if let Some(editor) = &mut editor {
+            editor.remember(&text);
+        }
         run_line(&text, &mut jobs, interactive);
     }
 }
@@ -439,37 +438,82 @@ fn read_file(path: &str) -> Option<String> {
 /// Run one line of commands and note its exit status.
 fn run_line(text: &str, jobs: &mut Vec<Job>, interactive: bool) {
     if text.trim_start().starts_with('#') { return; }
-    let line = match parse::parse(text, &variable) {
+    for (when, part) in parse::parts(text) {
+        let good = unsafe { STATUS } == 0;
+        if match when { parse::When::Always => true, parse::When::Good => good, parse::When::Bad => !good } { run_part(part, jobs, interactive); }
+    }
+}
+
+/// The files that a word with `*` or `?` stands for, or the word as it was typed.
+fn expand(word: String, into: &mut Vec<String>) {
+    let special = |w: &str| w.contains([parse::ANY, parse::ONE]);
+    if !special(&word) { return into.push(word); }
+    fn fits(name: &[char], pattern: &[char]) -> bool {
+        match pattern.first() {
+            None => name.is_empty(),
+            Some(&parse::ANY) => (0..=name.len()).any(|i| fits(&name[i..], &pattern[1..])),
+            Some(&c) => name.first().is_some_and(|n| c == parse::ONE || c == *n) && fits(&name[1..], &pattern[1..]),
+        }
+    }
+    // One part of the path after the other
+    let mut found: Vec<String> = alloc::vec![String::new()];
+    let parts: Vec<&str> = word.split('/').collect();
+    for (i, part) in parts.iter().enumerate() {
+        let last = i + 1 == parts.len();
+        let end = if last { "" } else { "/" };
+        if !special(part) { for f in &mut found { f.push_str(part); f.push_str(end); } continue; }
+        let pattern: Vec<char> = part.chars().collect();
+        found = found.iter().flat_map(|dir| {
+            let mut names: Vec<String> = edit::names(if dir.is_empty() { "." } else { dir }).into_iter().filter_map(|n| {
+                let name = n.trim_end_matches('/');
+                if !last && !n.ends_with('/') || name.starts_with('.') && !part.starts_with('.') { return None; }
+                fits(&name.chars().collect::<Vec<_>>(), &pattern).then(|| alloc::format!("{dir}{name}{end}"))
+            }).collect();
+            names.sort_unstable();
+            names
+        }).collect();
+    }
+    if found.is_empty() { found.push(word.replace(parse::ANY, "*").replace(parse::ONE, "?")); }
+    into.append(&mut found);
+}
+
+fn run_part(text: &str, jobs: &mut Vec<Job>, interactive: bool) {
+    let mut line = match parse::parse(text, &variable) {
         Ok(line) => line,
         Err(e) => { for part in ["sh: ", e, "\n"] { write(2, part.as_bytes()); } set_status(2); return; }
     };
     let background = line.background;
+    for command in &mut line.commands {
+        let words = core::mem::take(command);
+        for word in words { expand(word, command); }
+        // As in the Terminal of older versions
+        if command.len() > 1 && command[0] == "run" { command.remove(0); }
+    }
+    for (path, _) in line.output.iter_mut().chain(&mut line.errors) { *path = path.replace(parse::ANY, "*").replace(parse::ONE, "?"); }
 
-    // Open the redirect file if any (applies to last pipeline stage).
-    let redir_fd: i32 = if let Some((path, append)) = &line.output {
-        let flags = O_WRONLY | O_CREAT | if *append { O_APPEND } else { O_TRUNC };
-        let fd = open(path, flags);
-        if fd < 0 {
-            for part in ["sh: cannot open '", path, "' for writing\n"] { write(2, part.as_bytes()); }
-            set_status(1);
-            return;
-        }
-        fd
-    } else {
-        -1
+    let io = match Io::open(&line) {
+        Ok(io) => io,
+        Err(e) => { for part in ["sh: ", &e, "\n"] { write(2, part.as_bytes()); } return set_status(1); }
     };
+    let redir_fd = io.output;
 
     // ── Pipeline: 2 or more stages → run_pipeline ─────────────────────────
     if line.commands.len() > 1 {
-        run_pipeline(&line.commands, redir_fd, jobs, interactive, background);
+        run_pipeline(&line.commands, io, jobs, interactive, background);
         return;
     }
 
     // ── Single command ────────────────────────────────────────────────────
     let Some(words) = line.commands.first() else {
-        if redir_fd >= 0 { close(redir_fd); }
-        return;
+        return io.close();
     };
+    // NAME=value
+    if words.len() == 1 && let Some((name, value)) = words[0].split_once('=')
+        && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        setenv(name, value);
+        set_status(0);
+        return io.close();
+    }
     let cmd = words[0].as_str();
     // What the built-ins get: the words behind the command as one text.
     let args = words[1..].join(" ");
@@ -478,7 +522,7 @@ fn run_line(text: &str, jobs: &mut Vec<Job>, interactive: bool) {
     // These built-ins print to fd 1; point it at the redirect target while
     // they run.
     const SAVED_STDOUT: i32 = 31;
-    let redirected = redir_fd >= 0 && matches!(cmd, "pwd" | "help" | "jobs" | "clear");
+    let redirected = redir_fd >= 0 && matches!(cmd, "pwd" | "help" | "history" | "jobs" | "clear");
     let mut had_stdout = false;
     if redirected {
         had_stdout = dup2(1, SAVED_STDOUT) >= 0;
@@ -523,7 +567,7 @@ fn run_line(text: &str, jobs: &mut Vec<Job>, interactive: bool) {
             }
         }
 
-        "clear" => { for _ in 0..50usize { print_str("\n"); } }
+        "clear" => print_str("\x1b[H\x1b[2J\x1b[3J"),
 
         "help" => print_help(),
 
@@ -538,6 +582,7 @@ fn run_line(text: &str, jobs: &mut Vec<Job>, interactive: bool) {
             }
         }
 
+        "history" => show_history(),
         "jobs" => {
             tell_ended(jobs);
             for (i, job) in jobs.iter().enumerate() { job.show(i + 1, if job.stopped { "Stopped" } else { "Running" }); }
@@ -579,14 +624,14 @@ fn run_line(text: &str, jobs: &mut Vec<Job>, interactive: bool) {
             let pid = fork();
             if pid == 0 {
                 join_job(interactive, 0, !background);
-                if redir_fd >= 0 { dup2(redir_fd, 1); close(redir_fd); }
+                io.wire(true, true);
                 exec_words(words);
             } else if pid > 0 {
-                if redir_fd >= 0 { close(redir_fd); }
+                io.close();
                 if interactive { setpgid(pid as u32, 0); }
                 start_job(Job::new(alloc::vec![pid as u32], words.join(" ")), jobs, interactive, background);
             } else {
-                if redir_fd >= 0 { close(redir_fd); }
+                io.close();
                 print_str("sh: fork failed\n");
                 set_status(1);
             }
@@ -600,4 +645,5 @@ fn run_line(text: &str, jobs: &mut Vec<Job>, interactive: bool) {
         // Built-ins with no output to redirect.
         close(redir_fd);
     }
+    if BUILT_IN.contains(&cmd) { for fd in [io.input, io.errors] { if fd >= 0 { close(fd); } } }
 }

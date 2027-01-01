@@ -10,7 +10,7 @@
 extern crate alloc;
 use alloc::{format, string::String, vec::Vec};
 
-use super::{env, ids, sha512};
+use super::{env, hostname, ids, sha512};
 use crate::kernel::fs::{permissions, rootfs, EACCES, EEXIST, EINVAL, ENOENT, ENOTEMPTY};
 use crate::kernel::scheduler::{SCHED, USER};
 use crate::kernel::smp::current_proc;
@@ -56,10 +56,10 @@ impl Account {
     }
 }
 
-fn text(path: &str) -> String { ids::as_system(|| rootfs::read(path)).map_or(String::new(), |d| String::from_utf8_lossy(&d).into_owned()) }
+pub(super) fn text(path: &str) -> String { ids::as_system(|| rootfs::read(path)).map_or(String::new(), |d| String::from_utf8_lossy(&d).into_owned()) }
 
 /// Replace a file as a whole, so that a power cut leaves the old one or the new one.
-fn store(path: &str, text: &str, mode: u16) -> Result<(), i64> {
+pub(super) fn store(path: &str, text: &str, mode: u16) -> Result<(), i64> {
     let new = format!("{path}.new");
     ids::as_system(|| {
         let _ = rootfs::remove(&new);
@@ -97,6 +97,8 @@ fn every() -> impl Iterator<Item = Account> {
 /// The people that can log in.
 pub fn people() -> Vec<Account> { every().filter(|a| PEOPLE.contains(&a.user) && !a.shell.ends_with("/nologin") && !a.shell.ends_with("/false")).collect() }
 pub fn find(name: &str) -> Option<Account> { every().find(|a| a.name == name) }
+
+pub fn by_number(user: u32) -> Option<Account> { every().find(|a| a.user == user) }
 
 /// The computer's owner, also if the file is lost.
 pub fn owner() -> Account {
@@ -210,6 +212,80 @@ pub fn remove(name: &str) -> Result<(), i64> {
     Ok(())
 }
 
+/// Another name to log in with, and a home of that name. The number stays, and with it
+/// what belongs to them. Our own programs that are running learn of it, those for Linux
+/// keep the old name.
+pub fn rename(name: &str, new: &str) -> Result<(), i64> {
+    let account = find(name).filter(|a| PEOPLE.contains(&a.user)).ok_or(ENOENT)?;
+    if !good_name(new) { return Err(EINVAL); }
+    if name == new && account.home != "/" { return Ok(()); }
+    let taken = |path| name != new && text(path).lines().any(|l| l.split(':').next() == Some(new));
+    if taken(PASSWD) || taken(GROUP) { return Err(EEXIST); }
+    let home = ids::as_system(|| move_home(&account, new))?;
+
+    // The password under both names first: at no time may there be an account without its own.
+    let (_, kept) = without(SHADOW, name);
+    if let Some((_, line)) = kept.filter(|_| name != new) {
+        let (mut lines, _) = without(SHADOW, new);
+        lines.push(format!("{new}{}", &line[name.len()..]));
+        store(SHADOW, &join(lines), 0o600)?;
+    }
+    let (mut lines, old) = without(PASSWD, name);
+    let (at, line) = old.ok_or(ENOENT)?;
+    let mut parts: Vec<&str> = line.split(':').collect();
+    (parts[0], parts[5]) = (new, &home);
+    lines.insert(at, parts.join(":"));
+    store(PASSWD, &join(lines), 0o644)?;
+    let groups: String = text(GROUP).lines().filter(|l| !l.is_empty()).map(|line| {
+        let mut parts: Vec<&str> = line.split(':').collect();
+        if parts[0] == name { parts[0] = new; }
+        let members: Vec<&str> = parts.get(3).map_or("", |m| m).split(',').map(|m| if m == name { new } else { m }).collect();
+        let members = members.join(",");
+        if let Some(m) = parts.get_mut(3) { *m = &members; }
+        parts.join(":") + "\n"
+    }).collect();
+    store(GROUP, &groups, 0o644)?;
+    if name != new { store(SHADOW, &join(without(SHADOW, name).0), 0o600)?; }
+    if home != account.home && account.home != "/" { super::scheduler::folder_moved(&account.home, &home); }
+    super::env::renamed(account.user, (name, new), (&account.home, &home));
+    if session().is_some_and(|s| s.user == account.user) { set_session(find(new)); }
+    Ok(())
+}
+
+/// Give `who` the home `/home/NEW`, and say where it is then. The computer's owner begins
+/// with `/` as home, where the settings of programs are, and with their files in `/home`.
+fn move_home(who: &Account, new: &str) -> Result<String, i64> {
+    let to = format!("/home/{new}");
+    if who.home == to { return Ok(to); }
+    if rootfs::stat(&to).is_some() { return Err(EEXIST); }
+    if who.home != "/" {
+        // Without a disk a folder can't move. A home elsewhere was chosen by somebody.
+        let moves = who.home == format!("/home/{}", who.name);
+        return match moves.then(|| rootfs::rename(&who.home, &to)).flatten() { Some(r) => r.map(|_| to), None => Ok(who.home.clone()) };
+    }
+    rootfs::mkdir(&to)?;
+    vfs::set_owner(&to, who.user, who.group);
+    vfs::set_mode(&to, 0o700);
+    let homes: Vec<String> = every().map(|a| a.home).collect();
+    for dir in ["/", "/home/"] {
+        for (name, _) in rootfs::list(dir).unwrap_or_default() {
+            let from = format!("{dir}{name}");
+            let own = match dir {
+                "/" => name == "Documents" || name == "Downloads" || name.starts_with('.') && !name.starts_with(".oci"),
+                // Not what is left of somebody else whose account is gone.
+                _ => from != to && !homes.contains(&from) && permissions::owner(&from).is_none_or(|u| u == 0 || u == who.user),
+            };
+            if own && name != "." && name != ".." { let _ = rootfs::rename(&from, &format!("{to}/{name}")); }
+        }
+    }
+    // `pkg` wrote that there for LibreOffice.
+    let dirs = format!("{to}/.config/user-dirs.dirs");
+    if let Some(text) = rootfs::read(&dirs) {
+        rootfs::write(&dirs, String::from_utf8_lossy(&text).replace("=\"/Documents\"", "=\"$HOME/Documents\"").as_bytes())?;
+    }
+    Ok(to)
+}
+
 pub fn set_full_name(name: &str, full: &str) -> Result<(), i64> {
     if full.len() > 100 || full.contains([':', ',', '\n', '\0']) { return Err(EINVAL); }
     let (mut lines, old) = without(PASSWD, name);
@@ -256,6 +332,8 @@ fn become_user(who: &Account) {
 /// 3: add NAME, with their full name and a password. 4: remove NAME.
 /// 5: whether people have to log in. 6: whether NAME has a password.
 /// 7: remove the owner's password. 8: change the full name of NAME.
+/// 9: give NAME another name to log in with, and a home of that name.
+/// 10: name this computer NAME.
 pub fn call(what: u64, text: &str) -> i64 {
     let mut parts = text.split('\0');
     let mut next = || parts.next().unwrap_or("");
@@ -277,10 +355,12 @@ pub fn call(what: u64, text: &str) -> i64 {
         8 => done(set_full_name(name, second)),
         5 => needed() as i64,
         6 => has_password(name) as i64,
-        3 | 4 | 7 if !owner => EPERM,
+        3 | 4 | 7 | 9 | 10 if !owner => EPERM,
         3 => done(add(name, second, third).map(|_| ())),
         4 => done(remove(name)),
         7 => done(remove_password()),
+        9 => done(rename(name, second)),
+        10 => done(hostname::set(name)),
         _ => EINVAL,
     }
 }

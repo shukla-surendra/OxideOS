@@ -94,7 +94,7 @@ OxideOS-specific syscalls use numbers ≥ 400. Current highest: `435` (DnsResolv
 
 Serial output is always available — check the terminal running QEMU for `SERIAL_PORT.write_str(...)` messages. The kernel writes detailed boot progress to serial.
 
-For userspace, `println!()` from `oxide-rt` writes to the terminal compositor and serial simultaneously.
+For userspace, `println!()` from `oxide-rt` writes to the program's terminal. What a desktop Terminal shows goes to the serial port too.
 
 ---
 

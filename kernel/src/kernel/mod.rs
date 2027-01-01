@@ -10,7 +10,7 @@ pub mod smp;      // the processor's cores, and the kernel's lock
 pub mod random;   // getrandom
 pub mod sys;      // syscall_core, syscall, syscall_handler
 #[cfg(feature = "gui")]
-pub mod gui;      // compositor, gui_proc
+pub mod gui;      // gui_proc
 
 // ── Remaining root files ──────────────────────────────────────────────────────
 pub mod loggers;
@@ -107,6 +107,5 @@ pub use sys::syscall_handler;
 
 // gui/ (kernel-side)
 #[cfg(feature = "gui")]
-pub use gui::compositor;
 #[cfg(feature = "gui")]
 pub use gui::gui_proc;

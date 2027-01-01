@@ -396,7 +396,7 @@ impl Graphics {
         if w == 0 || h == 0 || radius == 0 || strength == 0 { return; }
         let k = self.scale as i64;
         let r = radius as i64 * k;
-        let corner: i64 = 10 * k;
+        let corner = super::theme::WINDOW_R as i64 * k;
         let (x, y, w, h) = (x as i64 * k, y as i64 * k, w as i64 * k, h as i64 * k);
         let sy = y + r / 3; // shadow rect origin, nudged down
         // Inner box the corner distance is measured from.
@@ -450,42 +450,16 @@ impl Graphics {
 
     /// Draw the arrow at (x, y) into the back buffer.
     pub fn draw_cursor(&self, x: i64, y: i64, color: u32) {
-        const ARROW: [&[u8; 11]; 17] = [
-            b".          ",
-            b".X.        ",
-            b".XX.       ",
-            b".XXX.      ",
-            b".XXXX.     ",
-            b".XXXXX.    ",
-            b".XXXXXX.   ",
-            b".XXXXXXX.  ",
-            b".XXXXXXXX. ",
-            b".XXXXXXXXX.",
-            b".XXXXX.....",
-            b".XX.XX.    ",
-            b".X. .XX.   ",
-            b"..  .XX.   ",
-            b"     .XX.  ",
-            b"     .XX.  ",
-            b"      ..   ",
-        ];
-        let at = |row: i64, col: i64| if row < 0 || col < 0 { b' ' } else { ARROW.get(row as usize).and_then(|r| r.get(col as usize)).copied().unwrap_or(b' ') };
+        static mut DRAWN: (i64, Vec<(u8, u8)>) = (0, Vec::new());
         let k = self.scale as i64;
-        for row in 0..ARROW.len() as i64 {
-            for col in 0..CURSOR.0 as i64 {
-                for (dy, dx) in (0..k).flat_map(|dy| (0..k).map(move |dx| (dy, dx))) {
-                    let mut c = at(row, col);
-                    if k == 2 {
-                        // Fill the corner of a stair if both neighbours there agree (Scale2x).
-                        let (v, h) = (at(row + 2 * dy - 1, col), at(row, col + 2 * dx - 1));
-                        let (v2, h2) = (at(row + 1 - 2 * dy, col), at(row, col + 1 - 2 * dx));
-                        if v == h && v != h2 && h != v2 { c = v; }
-                    }
-                    let color = match c { b'X' => color, b'.' => 0xFF000000, _ => continue };
-                    let (px, py) = (x * k + col * k + dx, y * k + row * k + dy);
-                    if px >= 0 && py >= 0 { self.blend_px(px as u64, py as u64, color, 255); }
-                }
-            }
+        let (w, h) = (CURSOR.0 as i64 * k, CURSOR.1 as i64 * k);
+        // Only the GUI loop draws the pointer.
+        let drawn = unsafe { &mut *core::ptr::addr_of_mut!(DRAWN) };
+        if drawn.0 != k { *drawn = (k, (0..w * h).map(|i| arrow_at(i % w, i / w, k)).collect()); }
+        for (i, &(light, cover)) in drawn.1.iter().enumerate() {
+            let (px, py) = (x * k + i as i64 % w, y * k + i as i64 / w);
+            if cover == 0 || px < 0 || py < 0 { continue; }
+            self.blend_px(px as u64, py as u64, super::theme::mix(0xFF000000, color, light as u32), cover);
         }
     }
 
@@ -529,6 +503,31 @@ impl Graphics {
 
 /// Room for the cursor: width, height.
 pub const CURSOR: (usize, usize) = (19, 19);
+
+/// A pixel of the arrow, `k` for each unit: how much of what is drawn there is its inside
+/// rather than its outline, and how much is drawn at all.
+fn arrow_at(px: i64, py: i64, k: i64) -> (u8, u8) {
+    // In 1/16 of a unit.
+    const ARROW: [(i64, i64); 7] = [(16, 18), (16, 236), (66, 190), (98, 264), (134, 248), (102, 176), (170, 176)];
+    const EDGE: i64 = 17;
+    let (mut inside, mut outline) = (0, 0);
+    for n in 0..64 {
+        let (x, y) = ((px * 16 + 2 * (n % 8) + 1) / k, (py * 16 + 2 * (n / 8) + 1) / k);
+        let (mut within, mut near) = (false, false);
+        for i in 0..ARROW.len() {
+            let ((x0, y0), (x1, y1)) = (ARROW[i], ARROW[(i + 1) % ARROW.len()]);
+            if (y0 > y) != (y1 > y) && x < (x1 - x0) * (y - y0) / (y1 - y0) + x0 { within = !within; }
+            let (vx, vy) = (x1 - x0, y1 - y0);
+            let len = vx * vx + vy * vy;
+            let along = ((x - x0) * vx + (y - y0) * vy).clamp(0, len);
+            let (dx, dy) = (x - x0 - vx * along / len, y - y0 - vy * along / len);
+            near |= dx * dx + dy * dy <= EDGE * EDGE;
+        }
+        if within { inside += 1; } else if near { outline += 1; }
+    }
+    let all = inside + outline;
+    if all == 0 { (0, 0) } else { ((inside * 255 / all) as u8, (all * 255 / 64) as u8) }
+}
 
 /// How much of the pixel `i`, `j` from the corner a rounded corner covers.
 #[inline]

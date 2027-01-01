@@ -8,6 +8,17 @@ Checked against the code on 1 January 2027. An item counts as done when a user c
 it work, not when there is code for it. Everything holds for x86-64 and ARM64, unless it
 says otherwise. Which desktop programs come next is in [software-plan.md](software-plan.md).
 
+## Where we stopped
+
+Development rests for a few weeks from 1 January 2027. Everything in `master` builds and
+passes its tests. To go on:
+
+1. Read "Open" below; item 1 is the next one.
+2. `make run` (or `make run-arm` on a Mac with Apple's processor) starts the desktop.
+3. The tests: `tools/smoke-headless.py`, `test-accounts.py`, `test-hardware.py`,
+   `test-wayland.py`, `test-arm.py` and the others in `tools/`. Each says at its top how it
+   is used; GitHub runs most of them at every push.
+
 ## Open, in this order
 
 ### 1. Log in as yourself
@@ -15,12 +26,11 @@ says otherwise. Which desktop programs come next is in [software-plan.md](softwa
 Passwords, `login`, the login and lock screens, `su`, `passwd` and `adduser` are there
 ([users.md](users.md)). What is left:
 
-- the installer and the first start ask for a name and a password; an AMI stays with SSH keys
+- the installer asks for a name and a password, as the first start of the desktop does
 - SSH for others than the owner: `dropbear` lets in only the user that it runs as
 - programs with the setuid bit, for Linux's own `su` and `sudo`
 
-**Done when** a new computer asks for a name and a password at its first start, and Alice
-can log in with SSH.
+**Done when** Alice can log in with SSH.
 
 ### 2. The kernel on many cores
 
@@ -42,7 +52,14 @@ needs Firefox so far, and moving pictures that are very large.
 
 **Done when** WebP files open in Photos, too.
 
-### 4. Develop software on OxideOS
+### 4. Videos on YouTube to the end
+
+YouTube stops sending after about 40 seconds, to Firefox and Chromium alike
+([firefox.md](firefox.md#what-does-not)). Find out what it sees here that is different.
+
+**Done when** a film of ten minutes plays through.
+
+### 5. Develop software on OxideOS
 
 On hold while the kernel comes first.
 
@@ -50,8 +67,7 @@ Write, build, run, debug and publish a program without another computer. The too
 from Alpine's packages; OxideOS has to give them what they need. One step at a time:
 
 1. **Terminal and editor.** vim, Neovim, helix, micro, nano, Geany and Mousepad work
-   ([software.md](software.md)). Left: the desktop's Terminal learns the codes for moving
-   the cursor, or `foot` takes its place.
+   ([software.md](software.md)), vim and nano also in the desktop's Terminal.
 2. **Git.** Works: clone over HTTPS and SSH, commit, push over SSH. Left: a push to GitHub.
 3. **C and C++.** Works: `pkg install build-base`, cmake and ninja.
 4. **Python.** Works: `pip`, virtual environments, and packages that must be compiled.
@@ -74,19 +90,19 @@ Its server part, used from a browser on another computer, may be the shorter way
 debugs it and pushes the change, for one project each in C, Python, Node.js and Rust; and
 OxideOS builds one of its own programs on itself.
 
-### 5. More real computers (x86-64)
+### 6. More real computers (x86-64)
 
 - SATA disks, USB keyboards and mice work in QEMU; they have to be tried on real computers
 - USB hubs, and keyboards and mice behind them
 - USB drives: after the start, OxideOS can't read the one it came from
 - touchpads that are neither PS/2 nor USB (I2C), as in most newer laptops
 - virtio disk and network cards for x86-64 clouds and virtual machines other than Amazon's
-- the first start asks for time zone, account and network
+- the first start asks for time zone and network, too
 
 **Done when** a laptop made after 2015 starts from a USB drive, and keyboard, touchpad or
 mouse, and disk work.
 
-### 6. Harder to attack
+### 7. Harder to attack
 
 - OxideOS's own programs at another address each time; those from packages are already
 - containers as a boundary: today they separate, but are not a protection against an attacker
@@ -98,7 +114,8 @@ mouse, and disk work.
 - System V shared memory
 - letters other than Latin in the desktop's font (Linux programs bring their own)
 - dragging files between windows
-- the desktop's Terminal: after `bg`, `fg` can't bring a program back to the front
+- the desktop's Terminal: tabs, clicks for programs that want them (`htop`, `vim`), and pasting several lines without running them
+- the shell: `if`, `for` and scripts with functions (`pkg install bash` has them)
 - stopping a program in the background that writes to the terminal (`SIGTTOU`, `stty tostop`)
 - `ls -l` of OxideOS's own `ls` does not show where links lead
 
@@ -107,6 +124,8 @@ mouse, and disk work.
 | What | How it is now |
 |---|---|
 | Log in as yourself | Passwords (SHA-512, `/etc/shadow`), `login`, a login and a lock screen, Settings > Accounts; Alice can't read what is Bob's ([users.md](users.md)) |
+| A name of your own | The first start asks for it; `usermod -l`, `hostname` and Settings change it later; the home folder and open Terminals follow ([users.md](users.md#your-name-and-your-home-folder)) |
+| Terminal | Colours, full-screen programs such as vim, nano and htop, scrolling back, selecting and copying; the shell has history, Tab, `;`, `&&`, `\|\|`, `<`, `2>` and `*` |
 | All processor cores | Programs and threads run on up to 16 cores, on both; `coretest` ([scheduler.md](scheduler.md#several-cores)) |
 | Stop and continue programs | `Ctrl+Z`, `fg`, `bg`, `jobs`, `SIGSTOP`, `SIGCONT`, `SIGPIPE`, in the console, the Terminal and over SSH ([scheduler.md](scheduler.md#signals)) |
 | Random addresses | Stack, heap, libraries and programs from packages are elsewhere at each start ([memory.md](memory.md)) |
@@ -117,9 +136,9 @@ mouse, and disk work.
 | File permissions | Owner, group and mode count as on Linux ([filesystem.md](filesystem.md#who-may-do-what)) |
 | Fast disks | NVMe on both, DMA for IDE, SATA on both, virtio on ARM64 |
 | Memory | Loading on demand, mapped files, a page cache, limits for containers, no execution of data, read-only memory stays read-only ([memory.md](memory.md)) |
-| Desktop | One clipboard for all, smooth fonts, resizing, Settings, Files, Notepad, Calculator, System Monitor |
-| Linux programs | Shared libraries, threads, signals, timers, `epoll`, Unix sockets, terminals |
-| Graphical Linux programs | Wayland; Firefox, Chromium, LibreOffice and VLC run ([wayland.md](wayland.md)) |
+| Desktop | One clipboard for all, smooth fonts, resizing, Settings, Files (Ctrl+H shows hidden files), Notepad, Calculator, System Monitor |
+| Linux programs | Shared libraries, threads, signals, timers (`timer_create` too), `epoll`, Unix sockets, terminals |
+| Graphical Linux programs | Wayland; Firefox, Chromium, LibreOffice and VLC run, and their dialogs stay in front ([wayland.md](wayland.md)) |
 | Installing programs | `pkg`, with the packages of Alpine Linux ([packages.md](packages.md)) |
 | Sound | Desktop and Linux programs |
 | Network | Calls that don't wait, socket options, renewing of the address, SSH ([ssh.md](ssh.md)) |

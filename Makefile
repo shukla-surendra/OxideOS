@@ -138,9 +138,8 @@ run: root-disk $(FIRMWARE) $(IMAGE_NAME).iso
 	qemu-system-$(KARCH) $(MACHINE) -m 2G -smp $(CORES) $(SCREEN) \
 		-cdrom $(IMAGE_NAME).iso -boot d $(DISKS) $(NETWORK) $(SOUND) $(QEMUFLAGS)
 
-# 1024x768 is the largest screen that firmware offers in QEMU.
 run-arm:
-	$(MAKE) run KARCH=aarch64 RESOLUTION=$(or $(RESOLUTION),1024x768)
+	$(MAKE) run KARCH=aarch64 RESOLUTION=$(or $(RESOLUTION),1920x1080)
 
 # ── Virtual machines ───────────────────────────────────────────────────────
 # Each is a folder. Running the command again puts the new build in it and keeps the

@@ -127,7 +127,7 @@ impl Calendar {
             let color = if d == today {
                 fv::smooth(g, r.centered(30, 30), 15, theme::accent());
                 0xFFFFFFFF
-            } else if d < first || d >= first + self.length() { 0xFF4C4F5C }
+            } else if d < first || d >= first + self.length() { 0xFF5A5A61 }
             else if i % 7 >= 5 { theme::DIM } else { theme::TEXT };
             fv::text_centered(g, r, &format!("{}", civil(d).2), color);
         }

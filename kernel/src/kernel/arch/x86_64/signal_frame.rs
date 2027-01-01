@@ -27,7 +27,7 @@ pub fn fault(trap: u64, error: u64, address: u64) -> Fault {
         14      => (11, if error & 1 == 0 { 1 } else { 2 }), // SIGSEGV: not mapped, not allowed
         _       => (11, 0x80),
     };
-    Fault { signum, code, address, trap, error }
+    Fault { signum, code, address, trap, error, value: 0 }
 }
 
 /// `ucontext_t`, with the kernel's `struct sigcontext` in it.
@@ -67,7 +67,8 @@ pub unsafe fn enter(task: *mut Task, action: &Action, f: Fault, old_mask: u64) -
         let mut info = [0u64; 16];
         info[0] = f.signum as u64;          // si_signo, si_errno
         info[1] = f.code as u32 as u64;     // si_code
-        info[2] = f.address;                // si_addr
+        info[2] = f.address;                // si_addr, or the timer's number
+        info[3] = f.value;
         let r = *c;
         (at as *mut Frame).write_unaligned(Frame {
             return_to: if action.restorer != 0 { action.restorer } else { sigpage(task) },

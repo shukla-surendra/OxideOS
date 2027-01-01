@@ -14,7 +14,7 @@ x86-64 and ARM64 · Containers without Docker · EC2 · SSH · Journaling filesy
 [![Platform](https://img.shields.io/badge/platform-x86--64%20%7C%20aarch64-lightgrey)](#dual-architecture-x86-64--arm64)
 [![Latest Release](https://img.shields.io/github/v/release/shukla-surendra/OxideOS?label=latest%20ISO)](https://github.com/shukla-surendra/OxideOS/releases/latest)
 
-![The OxideOS desktop: Files and Settings over a sunset wallpaper, with a bar above and a dock below](./docs/screenshots/desktop.png)
+![The OxideOS desktop: Files, a film in VLC and a Terminal over a sunset wallpaper, with a bar above and a dock below](./docs/screenshots/desktop.png)
 
 </div>
 
@@ -50,7 +50,8 @@ oci run -d --restart --name web -p 80:80 nginx:alpine
 | **Preemptive multitasking** | Round-robin scheduler, Ring 3, fork/exec/waitpid |
 | **Copy-on-write fork** | Parent/child share refcounted physical frames; private copy made lazily on first write |
 | **Desktop** | Dock, launcher with search, window overview, frosted-glass panels, wallpapers and accent colours, sharp on HiDPI screens |
-| **Accounts** | Passwords, a login and a lock screen, and files that others can't read ([docs](docs/users.md)) |
+| **Yours from the first start** | It asks for your name, a password and a name for the computer; your home is `/home/NAME`. Others get accounts of their own, and can't read your files ([docs](docs/users.md)) |
+| **A real terminal** | Colours, vim, nano and htop in the whole window, scrolling back, and a shell with history, Tab, pipes, `&&` and `*` |
 | **Desktop apps** | Settings, Files (file manager), Notepad, Terminal, Photos, System Monitor, Calculator, Browser, calendar, notifications, quick settings |
 | **Web browser** | A port of [NetSurf](https://www.netsurf-browser.org/): HTML, CSS, pictures and simple JavaScript over HTTPS ([build it](#web-browser-netsurf)) |
 | **Full TCP/IP stack** | RTL8139 / Intel e1000 / AMD PCnet / Amazon ENA NIC (auto-detected) + smoltcp — TCP, UDP, ICMP, DHCP (auto), ARP, DNS |
@@ -86,20 +87,26 @@ design docs: **[docs/arm/](docs/arm/README.md)**.
 
 ## Screenshots
 
-Captured in QEMU at 1920×1080, and LibreOffice and Firefox in VMware Fusion at 2560×1600.
+Taken on OxideOS itself, in QEMU on an Apple Silicon Mac, at 2560×1600. Click one to see it in full.
 
 | | |
 |:---:|:---:|
-| ![Settings, showing the System page](./docs/screenshots/settings.png) | ![The wallpaper page of Settings with eleven small pictures](./docs/screenshots/settings-wallpaper.png) |
-| **Settings** — nine sections with deeper pages | **Settings → Appearance → Wallpaper** |
-| ![All programs, with a search field above them](./docs/screenshots/launcher.png) | ![Small live pictures of four open windows](./docs/screenshots/overview.png) |
+| ![The login screen with two people to choose from](./docs/screenshots/login.png) | ![The first start, asking for a name, a password and a name for the computer](./docs/screenshots/welcome.png) |
+| **Log in** — everyone has an account and files of their own | **First start** — a few questions, and it is yours |
+| ![Firefox playing Big Buck Bunny on YouTube](./docs/screenshots/firefox.png) | ![VLC playing the film Sintel](./docs/screenshots/vlc.png) |
+| **Firefox** — YouTube; `pkg install firefox` | **VLC** — `pkg install vlc` |
+| ![A terminal that started nginx in a container, and Firefox showing its page](./docs/screenshots/containers.png) | ![A Rust program in Geany, compiled and run in the Terminal](./docs/screenshots/geany.png) |
+| **Containers** — nginx from Docker Hub, without Docker | **Write Rust on it** — Geany, with `rustc` from `pkg install cargo` |
+| ![LibreOffice Writer with a Word document](./docs/screenshots/libreoffice.png) | ![Chromium showing rust-lang.org](./docs/screenshots/chromium.png) |
+| **LibreOffice** — `pkg install libreoffice` | **Chromium** — `pkg install chromium` |
+| ![The Files window with pictures, one of them previewed](./docs/screenshots/files.png) | ![htop in the Terminal beside the System Monitor](./docs/screenshots/terminal-sysmon.png) |
+| **Files** — with previews | **Terminal** with htop, and the **System Monitor** |
+| ![All programs, with a search field above them](./docs/screenshots/launcher.png) | ![Small live pictures of the open windows](./docs/screenshots/overview.png) |
 | **All programs** — the Windows key, then type to search | **Overview** — every open window |
-| ![The file manager with a text file selected and previewed](./docs/screenshots/files.png) | ![Terminal after running primes, with the System Monitor app](./docs/screenshots/terminal-sysmon.png) |
-| **Files** — the file manager, with a preview | **Terminal** and the **System Monitor** app |
-| ![Settings, showing the network's state and address](./docs/screenshots/settings-network.png) | ![Browser refusing a site whose certificate expired](./docs/screenshots/certificate-error.png) |
-| **Settings → Network** | **Text browser** refusing an expired certificate |
-| ![LibreOffice Writer with a Word document](./docs/screenshots/libreoffice.png) | ![Firefox showing the Wikipedia article on Rust](./docs/screenshots/firefox-vmware.png) |
-| **LibreOffice** — `pkg install libreoffice` | **Firefox** — `pkg install firefox` |
+| ![Settings, showing the accounts](./docs/screenshots/settings-accounts.png) | ![The wallpaper page of Settings with eleven small pictures](./docs/screenshots/settings-wallpaper.png) |
+| **Settings → Accounts** | **Settings → Appearance → Wallpaper** |
+
+<sub>The films are *Sintel* and *Big Buck Bunny*, © Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/). Names and logos of other programs belong to their owners.</sub>
 
 ---
 
@@ -256,12 +263,14 @@ Working on OxideOS itself? Tests and the rest are in the
 ### Userspace Programs
 
 ```
-Shells:       sh (pipes, quotes, $VAR, export, redirection), bash
+Shells:       sh (history, Tab, pipes, redirection, ; && ||, *, $VAR, jobs), bash
 Coreutils:    ls cat ps cp mv rm mkdir pwd echo grep wc
-              head tail sort sleep kill touch true false
-Network:      wget nc (netcat — TCP/UDP), ping
+              head tail sort sleep kill touch true false date
+              uname whoami hostname oxfetch (the system at a glance)
+Accounts:     passwd adduser deluser usermod su login
+Network:      wget (http and https, -O FILE, -q), nc (netcat — TCP/UDP), ping
 Editor:       edit (nano-like)
-GUI apps:     terminal filemanager notepad photos sysmon calculator browser textbrowser
+GUI apps:     filemanager notepad photos sysmon calculator browser textbrowser
 System:       install (live disk installer), pkg (package installer), oci (containers)
 musl/C:       hello_musl musl_test threadtest sharedtest ipctest
               disktest signaltest ptytest waylandtest vmtest coretest
@@ -276,7 +285,7 @@ A composited desktop environment:
 - **Dock**, **launcher** (Windows key, type to search) and **overview** — starting programs and switching windows (also Alt+Tab)
 - **Settings** — system, memory, running programs, power, accent colour, wallpaper, dock, brightness, network with a connection test, date and time zone, apps, storage, mouse and shortcuts; kept in `/etc/desktop.conf`
 - **Notepad** — text editor with a menu bar (open/save, find, word wrap, etc.)
-- **Terminal** — runs `sh`, `bash`, coreutils, BusyBox and Lua, and what `pkg` installs, such as Python, git, gcc, Node.js, Go and Rust
+- **Terminal** — an `xterm` with 256 and more colours for full-screen programs; runs `sh`, `bash`, coreutils, BusyBox and Lua, and what `pkg` installs, such as Python, git, gcc, Node.js, Go and Rust
 - **File Manager** — browse `/` and `/disk` (FAT16), with small previews of pictures
 - **Photos** (`photos`) — PNG, JPEG, GIF and BMP: zoom, move, turn, the other pictures of the folder, and "use as wallpaper"
 - **Screenshots** — Print, Windows/Command + Shift + S or the desktop's menu; Alt + Print takes only the window in front. They go to `Pictures`
@@ -307,17 +316,6 @@ memfd_create fallocate ppoll close_range … (+OxideOS's own: 400 and up through
 ---
 
 ## Demo
-
-### The web
-
-| | |
-|:---:|:---:|
-| ![A Wikipedia article with pictures in the maximised browser](./docs/screenshots/browser-wikipedia.png) | ![The Hacker News front page in the browser](./docs/screenshots/browser-hackernews.png) |
-| **Browser** — Wikipedia, with its pictures | **Browser** — Hacker News |
-| ![Firefox showing a Wikipedia article](./docs/screenshots/firefox.png) | ![The NetSurf browser on the desktop](./docs/screenshots/desktop-browser.png) |
-| **Firefox** — Alpine Linux's package, unchanged | **Browser** — in a window |
-
-More pictures are under [Screenshots](#screenshots).
 
 ### Lua 5.4 REPL
 
@@ -412,7 +410,7 @@ OxideOS/
 │   ├── oxide-widgets/           # GUI widget toolkit
 │   ├── sh/, bash                # shells
 │   ├── coreutils/               # ls cat grep wc head tail sort …
-│   ├── terminal/, filemanager/, sysmon/, browser/  # GUI apps
+│   ├── filemanager/, sysmon/, browser/  # GUI apps
 │   ├── ping/, wget/, nc/, edit/, install/
 │   ├── netsurf/                 # NetSurf browser port and its build script
 │   └── hello_musl/              # musl libc reference programs
@@ -667,6 +665,6 @@ Good first issues: [issues labeled `good first issue`](https://github.com/shukla
 
 Copyright © 2025–2027 Surendra Shukla. See [LICENSE](LICENSE) for terms.
 
-The letters of the desktop are [Noto Sans](https://fonts.google.com/noto) and Noto Sans Mono, which have their own free licenses.
+The letters of the desktop are [Inter](https://github.com/rsms/inter) and [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono), which have their own free licenses, in [`kernel/fonts`](kernel/fonts).
 
 Attribution required. Commercial redistribution of OxideOS itself is not permitted — building products on top of it is fine.

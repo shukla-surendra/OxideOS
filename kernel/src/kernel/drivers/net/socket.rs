@@ -122,7 +122,10 @@ fn route(owner: u16, kind: u32, to: IpEndpoint) -> Route {
         [169, 254, 169, 254] if owner != 0 => return Route::Nowhere,
         _ => return Route::Out,
     };
-    match sockets().find(|e| e.is_bound() && e.sock_type == kind && e.owner == target && e.port == to.port && (own || target == owner || !e.private)) {
+    let direct = sockets().find(|e| e.is_bound() && e.sock_type == kind && e.owner == target && e.port == to.port && (own || target == owner || !e.private));
+    // A published port is one of this system, so it is found here as well.
+    let published = || sockets().find(|e| target == 0 && e.owner != 0 && !e.hidden && e.is_bound() && e.sock_type == kind && e.real_port == to.port);
+    match direct.or_else(published) {
         Some(e) => Route::Here(end(e.only.unwrap_or(stack::LOCAL), e.real_port)),
         None => Route::Nowhere,
     }

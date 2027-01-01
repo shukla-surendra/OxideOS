@@ -15,6 +15,8 @@ const PIPE_COUNT: usize = 256;
 const PIPE_SIZE: usize = 64 * 1024;
 /// A write of up to this much is never split.
 const PIPE_BUF: usize = 4096;
+/// What `write` says if there is no room, or too little for a write that is not to be split.
+pub const FULL: i64 = -6;
 
 struct Pipe {
     /// Allocated while the pipe is in use.
@@ -231,7 +233,8 @@ pub unsafe fn write(fd: i32, data: &[u8]) -> i64 {
     let p = &raw mut (*pipes)[pipe_index(fd)];
     if !(*p).write_open { return -5; }
     if !(*p).read_open { return -32; } // EPIPE: no reader left
-    if !data.is_empty() && (*p).available_write() == 0 { return -6; } // EAGAIN
+    let room = (*p).available_write();
+    if room < data.len() && (room == 0 || data.len() <= PIPE_BUF) { return FULL; }
 
     let mut written = 0usize;
     for &byte in data {

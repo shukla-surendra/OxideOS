@@ -45,7 +45,7 @@ pub fn boxed(g: &Graphics, r: Rect, radius: u64, border: u32, color: u32) {
 
 /// Something floating over the desktop: a menu, a panel, a message.
 pub fn panel(g: &Graphics, r: Rect, radius: u64) {
-    g.draw_soft_shadow(r.x, r.y, r.w, r.h, 18, 0x60);
+    g.draw_soft_shadow(r.x, r.y, r.w, r.h, 26, 0x58);
     super::wallpapers::glass(g, r, radius, PANEL, 205);
     g.stroke_smooth_rect(r.x, r.y, r.w, r.h, radius, 0xFFFFFFFF, 26);
 }
@@ -545,6 +545,8 @@ pub struct DirView {
     entries:   Vec<Entry>,
     shown:     Vec<usize>, // indices into `entries`, filtered
     filter:    String,
+    /// Files whose name begins with a dot are shown too.
+    pub hidden: bool,
     sort:      Sort,
     descending: bool,
     selected:  Option<usize>, // index into `shown`
@@ -560,7 +562,7 @@ impl DirView {
     pub fn new(path: &str, grid: bool) -> Self {
         let mut v = Self {
             path: String::from(path), grid, error: false, entries: Vec::new(), shown: Vec::new(),
-            filter: String::new(), sort: Sort::Name, descending: false, selected: None, hover: None,
+            filter: String::new(), hidden: false, sort: Sort::Name, descending: false, selected: None, hover: None,
             top: 0, area: Rect::default(), drag: None, last_click: (usize::MAX, 0), changes: 0,
         };
         v.reload();
@@ -607,6 +609,7 @@ impl DirView {
         let want = self.filter.to_ascii_lowercase();
         self.shown = (0..self.entries.len())
             .filter(|&i| self.entries[i].name.to_ascii_lowercase().contains(&want))
+            .filter(|&i| self.hidden || want.starts_with('.') || !self.entries[i].name.starts_with('.'))
             .collect();
         self.selected = None;
         self.hover = None;
@@ -618,6 +621,8 @@ impl DirView {
         self.top = 0;
         self.arrange();
     }
+
+    pub fn toggle_hidden(&mut self) { self.hidden = !self.hidden; self.reload(); }
 
     pub fn toggle_grid(&mut self) {
         self.grid = !self.grid;
@@ -799,7 +804,7 @@ impl DirView {
         }
         if self.shown.is_empty() {
             let msg = if self.error { "This folder can't be read" }
-                      else if self.entries.is_empty() { "This folder is empty" }
+                      else if self.filter.is_empty() { "This folder is empty" }
                       else { "Nothing here matches your search" };
             text_centered(g, self.body(), msg, FAINT);
             return;

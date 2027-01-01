@@ -613,7 +613,7 @@ impl Client {
             1 => {
                 let new = a.uint()?;
                 xdg.shell = Shell::Toplevel(Toplevel {
-                    id: new, window: None, title: String::new(), app: String::new(), size: (0, 0), state: 0, resizing: false, active: false,
+                    id: new, window: None, title: String::new(), app: String::new(), above: 0, size: (0, 0), state: 0, resizing: false, active: false,
                     asked: (0, 0), waiting: None, ask: false, closing: None, decoration: None, canvas: None, dirty: Rect::EMPTY,
                 });
                 self.add(new, Object::Toplevel(surface), version)?;
@@ -658,7 +658,8 @@ impl Client {
                 if t.title.is_empty() { t.title = t.app.clone(); }
             }
             // Moving and resizing is done at the frame the desktop draws.
-            1 | 4..=8 => {}
+            4..=8 => {}
+            1 => { t.above = a.uint()?; self.keep_above(surface); }
             9 | 10 | 11 | 12 => {
                 let state = (opcode == 9 || opcode == 11) as u8;
                 t.ask = true; // It must get an answer even if nothing changes.
@@ -901,8 +902,18 @@ impl Client {
         rt::gui_control(w.id, GuiControl::Fine);
         rt::gui_control(w.id, GuiControl::App(&t.app));
         if t.state == 1 { rt::gui_control(w.id, GuiControl::State(1)); }
+        self.keep_above(id);
         for (output, _) in self.all(|o| matches!(o, Object::Output)) { self.event(id, 0).uint(output); }
         self.fit(sh, id);
+    }
+
+    /// Tell the desktop that a window is the dialog of another.
+    fn keep_above(&mut self, surface: u32) {
+        let Some(t) = self.surfaces.get_mut(&surface).and_then(|s| s.toplevel()) else { return };
+        let (Some(window), above) = (t.window, t.above) else { return };
+        let other = match self.objects.get(&above) { Some((Object::Toplevel(s), _)) => *s, _ => 0 };
+        let other = self.surfaces.get_mut(&other).and_then(|s| s.toplevel()).and_then(|t| t.window);
+        rt::gui_control(window, GuiControl::Above(other.unwrap_or(-1)));
     }
 
     /// Make the window and what the program draws the same size: the user
