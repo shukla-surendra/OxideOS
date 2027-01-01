@@ -19,7 +19,8 @@ use alloc::{string::String, vec, vec::Vec};
 
 use crate::kernel::paging_allocator;
 use super::binary::Binary;
-use super::mmap::{Access, Backing, MmapTable};
+use super::mmap::{Access, Backing, MmapTable, BASE};
+use super::scheduler::FIXED_END;
 
 const PAGE_SIZE: u64 = 4096;
 const ELFMAG: [u8; 4] = [0x7F, b'E', b'L', b'F'];
@@ -94,6 +95,8 @@ pub struct Loaded {
     /// What the program's C library or dynamic linker has to be told, as
     /// (type, value) pairs for the auxiliary vector.
     pub aux: Vec<(u64, u64)>,
+    /// Its end, if it is below the `mmap` area; else 0.
+    pub fixed_end: u64,
 }
 
 /// One ELF file: the checked headers and the bytes they describe.
@@ -202,11 +205,14 @@ impl<'a> Elf<'a> {
         let base = if self.ehdr.e_type == ET_DYN {
             area.place(pages, Access::ALL, Backing::Anonymous).ok_or(LoadError::NoMemory)?
         } else {
-            // Usually outside the area; if not, `mmap` must stay clear of it.
-            area.insert(first, pages, Access::ALL, Backing::Anonymous);
+            // Usually below the area; if not, `mmap` must stay clear of it.
+            let fits = first + pages * PAGE_SIZE <= FIXED_END || area.insert(first, pages, Access::ALL, Backing::Anonymous);
+            if !fits { return Err(LoadError::Invalid("its fixed address is taken")); }
             first
         };
         let bias = base.wrapping_sub(first);
+        // All of it gets memory now. Asking first also takes back what files have in the cache.
+        if !super::limits::may_take(crate::kernel::smp::current_proc(), pages as usize) { return Err(LoadError::NoMemory); }
         unsafe {
             paging_allocator::map_user_region_in(cr3, base, pages as usize, true, true)
                 .map_err(|_| LoadError::NoMemory)?;
@@ -274,6 +280,7 @@ pub unsafe fn load_in(data: &Binary, cr3: u64, area: &mut MmapTable) -> Result<L
 
     let bias  = unsafe { program.map(cr3, area)? };
     let entry = program.ehdr.e_entry.wrapping_add(bias);
+    let fixed_end = match program.extent()? { (first, pages) if program.ehdr.e_type == ET_EXEC && first < BASE => first + pages * PAGE_SIZE, _ => 0 };
     let mut aux = vec![(AT_ENTRY, entry)];
     if let Some(vaddr) = program.phdr_vaddr() {
         aux.extend([
@@ -283,11 +290,11 @@ pub unsafe fn load_in(data: &Binary, cr3: u64, area: &mut MmapTable) -> Result<L
         ]);
     }
 
-    let Some(file) = interpreter else { return Ok(Loaded { start: entry, aux }) };
+    let Some(file) = interpreter else { return Ok(Loaded { start: entry, aux, fixed_end }) };
     let linker = Elf::parse(&file)?;
     let base   = unsafe { linker.map(cr3, area)? };
     aux.push((AT_BASE, base));
-    Ok(Loaded { start: linker.ehdr.e_entry.wrapping_add(base), aux })
+    Ok(Loaded { start: linker.ehdr.e_entry.wrapping_add(base), aux, fixed_end })
 }
 
 /// The dynamic linker at `path`. The kernel brings musl's, which is also its C

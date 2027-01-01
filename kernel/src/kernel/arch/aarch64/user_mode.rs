@@ -198,17 +198,32 @@ unsafe fn end_if_told() {
     }
 }
 
+/// A program read one of the registers that tell what the CPU can do. It may not, but on
+/// Linux the kernel answers; programs written in Go count on that.
+unsafe fn answer_id(frame: &mut Frame) -> bool {
+    if !unsafe { paging_allocator::user_can_access(frame.elr, 4) } { return false; }
+    let code = unsafe { (frame.elr as *const u32).read_volatile() };
+    if code & 0xFFFF_F000 != 0xD538_0000 { return false; } // mrs x?, s3_0_c0_c?_?
+    let Some(value) = super::fpu::id_register(code >> 8 & 0xF, code >> 5 & 7) else { return false };
+    if let Some(x) = frame.x.get_mut((code & 31) as usize) { *x = value; }
+    frame.elr += 4;
+    true
+}
+
 /// A program made a system call or did something that the CPU refused, or the
 /// kernel did for it (vector 4). When this returns, it goes on with what is in
 /// `frame`.
 pub unsafe fn on_program_exception(frame: &mut Frame, vector: u64) {
     const SYNCHRONOUS: u64 = 8;
+    const UNKNOWN: u64 = 0;
     const SVC: u64 = 0x15;
+    const REGISTER: u64 = 0x18;
     const CODE: u64 = 0x20;
     const DATA: u64 = 0x24;
     if vector == SYNCHRONOUS && matches!(frame.esr >> 26, CODE | DATA) && unsafe { give_page(frame) } {
         return unsafe { end_if_told() };
     }
+    if vector == SYNCHRONOUS && matches!(frame.esr >> 26, UNKNOWN | REGISTER) && unsafe { answer_id(frame) } { return; }
     if vector == SYNCHRONOUS && frame.esr >> 26 == SVC {
         unsafe { crate::kernel::scheduler::signals_first(frame.context()); }
         // The number in the instruction tells whose call it is.

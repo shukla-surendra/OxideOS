@@ -94,6 +94,10 @@ programs! {
     // Instructions that are not for programs, or no instructions.
     "undefined", -4: "udf #0";
     "read_system", -4: "mrs x0, ttbr1_el1\n mov x0, #0\n mov x8, #60\n svc #1";
+    // But these the kernel reads for it: what the CPU is, and which instructions it has.
+    "read_ids", 0:
+        "mrs x1, midr_el1\n cmp x1, #0\n cset x0, eq\n mrs x2, id_aa64isar0_el1\n mrs x3, id_aa64pfr0_el1"
+        "and x4, x3, #0xff\n cmp x4, #0x11\n cinc x0, x0, ne\n mrs xzr, s3_0_c0_c7_7\n mov x8, #60\n svc #1";
     "mask_irqs", -4: "msr daifset, #2\n mov x0, #0\n mov x8, #60\n svc #1";
     "breakpoint", -5: "brk #1";
     "bad_sp", -7: "sub sp, sp, #8\n ldr x0, [sp]\n mov x8, #60\n svc #1";

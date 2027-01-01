@@ -400,24 +400,20 @@ impl SyscallRuntime for KernelRuntime {
             use crate::kernel::scheduler::SCHED;
             use crate::kernel::paging_allocator as pa;
 
-            const USER_HEAP_BASE: u64 = 0x0100_0000; // 16 MB — well above code
-            const USER_HEAP_END:  u64 = 0x2000_0000; // shared memory segments
-            const PAGE_SIZE:      u64 = 4096;
+            use crate::kernel::scheduler::FIXED_END;
+            const PAGE_SIZE: u64 = 4096;
 
             let sched   = &raw mut SCHED;
             let idx     = current_proc();
             let cr3     = (*sched).tasks[idx].cr3;
-            let cur_end = {
-                let h = (*sched).tasks[idx].heap_end;
-                if h == 0 { USER_HEAP_BASE } else { h }
-            };
+            let cur_end = (*sched).tasks[idx].heap_end;
 
             // brk(0) — query current break.
             if new_end == 0 {
                 return cur_end as i64;
             }
             // Refuse to shrink below heap base or to move backwards (keep it simple).
-            if new_end > USER_HEAP_END || new_end <= cur_end {
+            if new_end > FIXED_END || new_end <= cur_end {
                 return cur_end as i64;
             }
 
@@ -2034,7 +2030,7 @@ impl KernelRuntime {
             (*task).fd_table.close_on_exec((*task).pid);
             if !keep_files { (*task).fd_table.close_from((*task).pid, 3); }
             // The new image has none of the old one's memory or registers.
-            (*task).heap_end    = 0;
+            (*task).heap_end    = image.heap;
             (*task).fs_base     = 0;
             (*task).gs_base     = 0;
             (*task).fpu         = crate::kernel::arch::fpu::FpuState::new();

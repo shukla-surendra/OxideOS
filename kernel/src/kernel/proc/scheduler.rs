@@ -110,9 +110,16 @@ pub const SIGCONT: u8 = 18;
 pub const SIGSTOP: u8 = 19;
 pub const SIGTSTP: u8 = 20;
 
-/// Virtual address of the signal-return trampoline page mapped into every process.
-/// Sits between the code and the heap base (0x0100_0000).
-pub const USER_SIGTRAMP: u64 = 0x0090_0000;
+// Below the `mmap` area is what has a fixed address: the program, if it was linked at one,
+// and behind it the heap. They end where the kernel's own pages begin.
+/// Where the heap begins at the earliest.
+pub(super) const HEAP_START: u64 = 0x0100_0000;
+/// End of programs at a fixed address and of their heap.
+pub const FIXED_END: u64 = 0xF_0000_0000;
+/// Shared memory segments (`shm.rs`).
+pub const SHM_START: u64 = FIXED_END;
+/// The page with the code that returns from a signal handler, in every process.
+pub const USER_SIGTRAMP: u64 = super::mmap::BASE - PAGE_SIZE as u64;
 
 pub struct Task {
     pub state:      TaskState,
@@ -146,7 +153,7 @@ pub struct Task {
     /// The same for IA32_GS_BASE, which programs may use as they like. Firefox
     /// keeps the memory of WebAssembly there.
     pub gs_base:    u64,
-    /// Current userspace heap break (virtual address).  0 = unset (use USER_HEAP_BASE).
+    /// Current userspace heap break (virtual address).
     pub heap_end:   u64,
     /// Per-process open file-descriptor table.
     /// FDs 0/1/2 (stdin/stdout/stderr) are reserved; real files start at FD 3.
@@ -401,7 +408,7 @@ pub unsafe fn spawn_with(code: &[u8], name: &str, args: &[&[u8]]) -> Result<Pid,
     (*task).sid             = 0;
     (*task).fs_base         = 0;
     (*task).gs_base         = 0;
-    (*task).heap_end        = 0;
+    (*task).heap_end        = image.heap;
     (*task).fd_table            = FdTable::new();
     (*task).cwd                 = [0u8; CWD_MAX];
     let home = if crate::kernel::fs::rootfs::is_dir(&who.home) && who.home.len() < CWD_MAX { &who.home[..] } else { "/" };

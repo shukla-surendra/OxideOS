@@ -12,8 +12,7 @@
 //! ```
 //! SHM_VIRT_BASE + shmid * SHM_SLOT_SIZE
 //! ```
-//! Default: `0x2000_0000 + id × 1 MB`.  The region is above `USER_MMAP_BASE`
-//! (0x0800_0000) and the user heap, so it does not collide with brk or mmap.
+//! The region is between the heap and the `mmap` area (`scheduler::SHM_START`).
 
 use crate::kernel::paging_allocator as pa;
 
@@ -29,7 +28,7 @@ pub const MAX_ATTACH:   usize = 8;
 const PAGE_SIZE: u64 = 4096;
 
 /// Virtual base in each process where shm segments are mapped.
-const SHM_VIRT_BASE: u64 = 0x2000_0000;
+const SHM_VIRT_BASE: u64 = crate::kernel::scheduler::SHM_START;
 /// Each slot occupies 1 MB of virtual address space.
 const SHM_SLOT_SIZE: u64 = 0x0010_0000;
 

@@ -82,17 +82,15 @@ def compile_c(work, name, source, *flags):
 
 
 # A program of 32 MB that looks at itself: it is read piece by piece, while it runs.
-# At a fixed address it has 4 MB: more would reach what the kernel has at 9 MB.
 LOADED = r"""
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#ifndef MB
 #define MB (1 << 20)
-#endif
 #define CHECK(x) do { if (!(x)) { printf("%s: line %d: %s (errno %d)\n", argv[0], __LINE__, #x, errno); return 1; } } while (0)
 static const char much[32 * MB] = { [0] = 1, [5 * MB + 7] = 2, [20 * MB] = 3, [32 * MB - 1] = 4 };
 static char data[5000] = "begin", zeros[3 * MB];
@@ -106,6 +104,11 @@ int main(int argc, char **argv)
     CHECK(!strcmp(data, "begin") && data[4999] == 0);
     for (int i = 0; i < 3 * MB; i++) CHECK(zeros[i] == 0);
     if (argc > 1) return 7;
+    /* The heap is behind it, and no part of it. */
+    char *heap = (char *)syscall(SYS_brk, 0);
+    CHECK(syscall(SYS_brk, heap + 4 * MB) == (long)heap + 4 * MB && (strstr(me, "mapped") || heap >= zeros + sizeof zeros));
+    memset(heap, 9, 4 * MB);
+    CHECK(zeros[3 * MB - 1] == 0 && m[20 * MB] == 3);
     for (int i = 0; i < 10; i++) {
         pid_t child = fork();
         strcpy(data, child ? "parent" : "child"); zeros[i * 5000] = 1;
@@ -175,7 +178,7 @@ def main():
         big = hashlib.shake_128(b"big").digest(12 << 20) + b"\0" * (12 << 20)
         repo.add("big", "1-r0", [("opt", None, 0o755), ("opt/big", big, 0o644)] + [("opt/small-%d" % i, b"%d" % i, 0o644) for i in range(300)])
         repo.add("loaded", "1-r0", [("opt", None, 0o755), ("opt/mapped", compile_c(work, "mapped", LOADED, "-fPIE", "-pie"), 0o755),
-                                    ("opt/fixed", compile_c(work, "fixed", LOADED, "-static", "-no-pie", "-DMB=(1<<17)"), 0o755)])
+                                    ("opt/fixed", compile_c(work, "fixed", LOADED, "-static", "-no-pie"), 0o755)])
         repo.add("broken", "1-r0", [("opt", None, 0o755), ("opt/broken", b"broken", 0o644)], depends="so:nowhere.so.9")
         repo.add("rival", "1-r0", [("usr", None, 0o755), ("usr/bin", None, 0o755), ("usr/bin/greet", b"mine now", 0o755)], depends="")
         repo.add("tampered", "1-r0", [("opt", None, 0o755), ("opt/tampered", b"original", 0o644)])

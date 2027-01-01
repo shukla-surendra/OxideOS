@@ -50,6 +50,35 @@ impl FpuState {
     }
 }
 
+/// What a program is to see in the CPU's identification register `s3_0_c0_c{group}_{number}`,
+/// which it may not read itself: only what `abilities` tells, too. `None`: it may not know.
+pub fn id_register(group: u32, number: u32) -> Option<u64> {
+    let fields = |at: &[u32]| at.iter().fold(0u64, |all, at| all | 0xF << at);
+    let (all, shown): (u64, u64);
+    unsafe {
+        match (group, number) {
+            (0, 0) => { asm!("mrs {}, midr_el1", out(reg) all, options(nomem, nostack, preserves_flags)); shown = u64::MAX; }
+            (0, 5) => (all, shown) = (1 << 31, u64::MAX), // which core: as if there were one
+            (0, 6) => (all, shown) = (0, 0),
+            (4, 0) => {
+                asm!("mrs {}, id_aa64pfr0_el1", out(reg) all, options(nomem, nostack, preserves_flags));
+                return Some(all & fields(&[16, 20]) | 0x11);
+            }
+            (6, 0) => {
+                asm!("mrs {}, id_aa64isar0_el1", out(reg) all, options(nomem, nostack, preserves_flags));
+                shown = fields(&[4, 8, 12, 16, 20, 28, 32, 36, 40, 44, 48]);
+            }
+            (6, 1) => {
+                asm!("mrs {}, id_aa64isar1_el1", out(reg) all, options(nomem, nostack, preserves_flags));
+                shown = fields(&[0, 12, 16, 20]);
+            }
+            (1..=7, _) => (all, shown) = (0, 0),
+            _ => return None,
+        }
+    }
+    Some(all & shown)
+}
+
 /// What programs may use of this CPU, as bits with Linux's meanings (`AT_HWCAP`).
 /// Not SVE and pointer signatures, which stay off.
 pub fn abilities() -> u64 {
@@ -68,7 +97,8 @@ pub fn abilities() -> u64 {
         (more, 0, 1, 16), (more, 12, 1, 13), (more, 16, 1, 14), (more, 20, 1, 15), // DC CVAP, JSCVT, FCMA, LRCPC
     ];
     let field = |register: u64, at: u32| register >> at & 0xF;
-    let mut found = known.iter().filter(|k| field(k.0, k.1) >= k.2).fold(0, |all, k| all | 1 << k.3);
+    const CPUID: u64 = 1 << 11; // the registers above can be read
+    let mut found = CPUID | known.iter().filter(|k| field(k.0, k.1) >= k.2).fold(0, |all, k| all | 1 << k.3);
     // These two have 0 for "yes" and 0xF for "no", and 1 for "half precision too".
     match field(kinds, 16) { 0 => found |= 1 << 0, 1 => found |= 1 << 0 | 1 << 9, _ => {} }
     match field(kinds, 20) { 0 => found |= 1 << 1, 1 => found |= 1 << 1 | 1 << 10, _ => {} }

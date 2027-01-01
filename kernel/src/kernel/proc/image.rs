@@ -9,7 +9,7 @@ use super::binary::Binary;
 use super::elf_loader::{self, LoadError};
 use super::mmap::{Access, Backing, MmapTable};
 use super::scheduler::{
-    PAGE_SIZE, USER_CODE_ADDR, USER_SIGTRAMP, USER_STACK_SIZE, USER_STACK_TOP,
+    HEAP_START, PAGE_SIZE, USER_CODE_ADDR, USER_SIGTRAMP, USER_STACK_SIZE, USER_STACK_TOP,
 };
 
 /// Most that arguments and environment may take of the stack.
@@ -21,6 +21,8 @@ pub struct Image {
     /// First instruction to run, and the stack pointer to run it with.
     pub entry: u64,
     pub rsp:   u64,
+    /// Where the heap begins: behind the program, if that has a fixed address.
+    pub heap:  u64,
     pub mmap:  MmapTable,
     /// What it was started with, each argument ended by a 0: for `/proc/PID/cmdline`.
     pub args:  Vec<u8>,
@@ -66,7 +68,7 @@ unsafe fn fill(cr3: u64, code: &Binary, args: &[&[u8]], env: &[&[u8]]) -> Result
         map(USER_CODE_ADDR, (code.len() as usize).div_ceil(PAGE_SIZE), true)?;
         code.each_piece(0, code.len(), |at, bytes| unsafe { pa::copy_to_region_in(cr3, USER_CODE_ADDR + at, bytes) })
             .ok_or(LoadError::Invalid("the file can't be read"))?;
-        elf_loader::Loaded { start: USER_CODE_ADDR, aux: Vec::new() }
+        elf_loader::Loaded { start: USER_CODE_ADDR, aux: Vec::new(), fixed_end: USER_CODE_ADDR + code.len() }
     };
 
     // Linux numbers. Without the user ids musl takes the program for one that
@@ -96,7 +98,7 @@ unsafe fn fill(cr3: u64, code: &Binary, args: &[&[u8]], env: &[&[u8]]) -> Result
     let (rsp, stack) = initial_stack(args, env, program.aux, random, called).ok_or(LoadError::TooManyArguments)?;
     unsafe { pa::copy_to_region_in(cr3, rsp, &stack); }
     let args = args.iter().flat_map(|a| a.iter().copied().chain([0])).collect();
-    Ok(Image { cr3, entry: program.start, rsp, mmap, args })
+    Ok(Image { cr3, entry: program.start, rsp, heap: program.fixed_end.next_multiple_of(PAGE_SIZE as u64).max(HEAP_START), mmap, args })
 }
 
 /// What a program finds on its stack (System V AMD64 ABI): the stack pointer

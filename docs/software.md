@@ -70,6 +70,7 @@ These come from Docker Hub, not from `pkg` ([containers.md](containers.md)):
 | Program | Command |
 |---|---|
 | nginx | `oci run -d --restart --name web -p 80:80 nginx:alpine` |
+| Caddy (written in Go) | `oci run -d --restart --name site -p 80:80 caddy:alpine` |
 | PostgreSQL | `oci run -d --restart --name db -e POSTGRES_PASSWORD=example -v /data/db:/var/lib/postgresql/data postgres:16-alpine` |
 | Redis | `oci run -d --restart --name cache redis:alpine` |
 | Python | `oci run --rm python:3-alpine python3 --version` |
