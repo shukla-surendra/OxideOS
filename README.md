@@ -230,7 +230,7 @@ Working on OxideOS itself? Tests and the rest are in the
 
 - **Boot**: Limine v9 (BIOS + UEFI), GDT/TSS, IDT, PIC, PIT at 100 Hz
 - **CPU**: `int 0x80` legacy gate + `SYSCALL/SYSRET` fast path, Ring 3
-- **Scheduler**: Preemptive round-robin, up to 1000 programs and threads, per-process CR3
+- **Scheduler**: Preemptive round-robin, waits exact to less than a millisecond, up to 1000 programs and threads, per-process CR3
 - **Several processor cores**: programs and threads run on up to 16 at the same time; the kernel itself on one at a time; see [docs/scheduler.md](docs/scheduler.md#several-cores) (test: `coretest`)
 - **Threads**: Linux-compatible `clone` and `futex`, so pthreads from musl work (test: `threadtest`)
 - **Processes**: copy-on-write `fork` / `exec` / `waitpid` / `exit`, ELF64 loader, argv/envp (SysV ABI)
@@ -416,6 +416,7 @@ OxideOS/
 │   └── hello_musl/              # musl libc reference programs
 └── docs/
     ├── plan.md              # full feature roadmap
+    ├── production-plan.md   # what has to be true before 1.0
     ├── installation.md
     └── dev_workflow.md
 ```

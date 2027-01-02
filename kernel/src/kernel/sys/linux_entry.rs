@@ -5,7 +5,8 @@
 
 use super::syscall::handle_syscall;
 use super::syscall_core::{Syscall, SyscallResult};
-use crate::kernel::paging_allocator::user_can_access;
+use crate::kernel::{ext2, fs::ramfs::{FdBackend, FdEntry}, net::socket as internet, smp};
+use crate::kernel::paging_allocator::{user_can_access, user_has_now};
 use crate::kernel::proc::{container, scheduler::{self, SIGPIPE}, signals, vm};
 use crate::kernel::serial::SERIAL_PORT;
 use crate::kernel::user_mode::TaskContext;
@@ -26,6 +27,104 @@ impl Call {
     pub fn arg(&self, n: usize) -> u64 { self.args[n] }
     /// Where the program's stack is.
     pub fn stack(&self) -> u64 { self.ctx.stack() }
+}
+
+/// The calls that are made most often, if they need only a part of the kernel: see
+/// `smp::quick`. None: nothing was done.
+pub unsafe fn answer_quickly(number: u64, args: [u64; 6]) -> Option<i64> {
+    let [fd, ptr, len, offset, ..] = args;
+    match number {
+        0  => unsafe { read_quickly(fd as i32, ptr, len, None) },
+        1  => unsafe { send_quickly(fd as i32, ptr, len, 0, 0) },
+        44 => unsafe { send_quickly(fd as i32, ptr, len, offset, args[4]) },
+        45 => unsafe { receive_quickly(fd as i32, ptr, len, offset, args[4], args[5]) },
+        17 => unsafe { read_quickly(fd as i32, ptr, len, Some(offset)) },
+        _  => None,
+    }
+}
+
+/// What a descriptor stands for. `smp::FILES` must be held.
+unsafe fn entry(fd: i32) -> Option<FdEntry> {
+    let table = unsafe { &(*(&raw const scheduler::SCHED)).tasks[smp::current_proc()].fd_table };
+    table.entries.get(usize::try_from(fd).ok()?).copied()?
+}
+
+/// The socket behind a descriptor. It stays there: who closes it asks us out first.
+unsafe fn internet_socket(fd: i32) -> Option<i64> {
+    let _part = smp::FILES.hold()?;
+    unsafe { entry(fd) }.filter(|e| e.backend == FdBackend::Internet).map(|e| e.raw_fd as i64)
+}
+
+const DONTWAIT: u64 = 0x40;
+const MOST_SENT: u64 = 256 * 1024;
+
+/// `result` of a call, unless the program has to wait or get a signal for it.
+fn if_final(socket: i64, result: i64, flags: u64) -> Option<i64> {
+    match result {
+        -11 if flags & DONTWAIT == 0 && !internet::is_nonblock(socket) => None, // EAGAIN
+        -32 => None, // EPIPE
+        r => Some(r),
+    }
+}
+
+unsafe fn send_quickly(fd: i32, ptr: u64, len: u64, flags: u64, address: u64) -> Option<i64> {
+    const NOSIGNAL: u64 = 0x4000;
+    if !(1..=MOST_SENT).contains(&len) || flags & !(DONTWAIT | NOSIGNAL) != 0 { return None; }
+    smp::quick(|| unsafe {
+        if !scheduler::is_plain_call() || !user_has_now(ptr, len, false) || address != 0 && !user_has_now(address, 16, false) { return None; }
+        let to = if address != 0 { Some((address as *const [u8; 16]).read_unaligned()) } else { None };
+        let socket = internet_socket(fd)?;
+        let _part = smp::NETWORK.hold()?;
+        let (data, len) = (ptr as *const u8, len as usize);
+        let sent = match to {
+            Some(to) if internet::kind(socket) != internet::SOCK_STREAM => internet::sys_sendto(socket, data, len, 0, to.as_ptr(), 16),
+            _ => internet::sys_send(socket, data, len, 0),
+        };
+        if_final(socket, sent, flags)
+    })
+}
+
+unsafe fn receive_quickly(fd: i32, ptr: u64, len: u64, flags: u64, address: u64, len_ptr: u64) -> Option<i64> {
+    if !(1..=MOST_SENT).contains(&len) { return None; }
+    smp::quick(|| unsafe {
+        if !scheduler::is_plain_call() || !user_has_now(ptr, len, true) { return None; }
+        let mut room = 0;
+        if address != 0 {
+            if !user_has_now(len_ptr, 4, true) { return None; }
+            room = (len_ptr as *const u32).read_unaligned().min(16) as usize;
+            if room > 0 && !user_has_now(address, room as u64, true) { return None; }
+        }
+        let socket = internet_socket(fd)?;
+        let (mut from, mut from_len) = ([0u8; 16], 0u32);
+        let result = {
+            let _part = smp::NETWORK.hold()?;
+            let (data, len) = (ptr as *mut u8, len as usize);
+            let got = if internet::kind(socket) == internet::SOCK_STREAM { internet::sys_recv(socket, data, len, 0) }
+                else { internet::sys_recvfrom(socket, data, len, 0, from.as_mut_ptr(), &mut from_len) };
+            if_final(socket, got, flags)?
+        };
+        if address != 0 && result >= 0 {
+            (address as *mut u8).copy_from_nonoverlapping(from.as_ptr(), room.min(from_len as usize));
+            (len_ptr as *mut u32).write_unaligned(from_len);
+        }
+        Some(result)
+    })
+}
+
+/// From a file on the disk, or the internet.
+unsafe fn read_quickly(fd: i32, ptr: u64, len: u64, offset: Option<u64>) -> Option<i64> {
+    const MOST: u64 = 1024 * 1024;
+    if !(1..=MOST).contains(&len) { return None; }
+    smp::quick(|| unsafe {
+        if !scheduler::is_plain_call() || !user_has_now(ptr, len, true) { return None; }
+        let found = {
+            let _part = smp::FILES.hold()?;
+            let entry = entry(fd).filter(|e| e.backend == FdBackend::Ext2)?;
+            ext2::gather(entry.raw_fd, offset, len as usize)?
+        };
+        found.copy_to(ptr as *mut u8);
+        Some(found.len() as i64)
+    })
 }
 
 /// Make the call and return its result. Does not return if the program has to wait.

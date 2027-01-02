@@ -7,6 +7,7 @@ pub mod image;
 pub mod user_mode;
 pub mod signals;
 pub mod timers;
+pub mod due;
 pub mod zone;
 #[cfg(target_arch = "aarch64")]
 pub mod vdso;

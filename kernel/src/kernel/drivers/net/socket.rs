@@ -21,7 +21,7 @@ use smoltcp::socket::udp::Socket as UdpSocket;
 use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, Ipv4Address};
 
 use super::stack;
-use crate::kernel::proc::container;
+use crate::kernel::{proc::container, smp};
 
 // ── Socket types ───────────────────────────────────────────────────────────
 
@@ -95,7 +95,7 @@ const ANY: Ipv4Address = Ipv4Address::UNSPECIFIED;
 const REFUSED: i64 = -111;
 const IN_USE: i64 = -98;
 
-fn sockets() -> impl Iterator<Item = &'static SocketEntry> { unsafe { (*core::ptr::addr_of!(SOCK_TABLE)).iter().flatten() } }
+fn sockets() -> impl Iterator<Item = &'static SocketEntry> { table().iter().flatten() }
 fn v4(addr: IpAddress) -> Ipv4Address { let IpAddress::Ipv4(ip) = addr; ip }
 fn end(ip: Ipv4Address, port: u16) -> IpEndpoint { IpEndpoint::new(IpAddress::Ipv4(ip), port) }
 
@@ -154,6 +154,9 @@ fn hidden_port() -> u16 {
     }
 }
 
+/// Does a program's socket have this port?
+pub fn has_port(port: u16) -> bool { sockets().any(|e| e.port == port || e.real_port == port) }
+
 /// Would `a` get what is for `b`?
 fn in_the_way(a: &SocketEntry, b: &SocketEntry) -> bool {
     let wide = |e: &SocketEntry| e.local.is_none_or(|l| v4(l.addr) == ANY);
@@ -179,7 +182,8 @@ fn bind(e: &mut SocketEntry, to: IpEndpoint) -> i64 {
         // A UDP socket may also be meant to ask other machines.
         e.only = if e.private || e.hidden && e.sock_type == SOCK_STREAM { Some(stack::LOCAL) } else { None };
     }
-    if sockets().any(|other| in_the_way(other, e)) { (e.real_port, e.port, e.local) = (0, 0, None); return IN_USE; }
+    let asks = e.sock_type == SOCK_DGRAM && super::dns::port() == Some(e.real_port);
+    if asks || sockets().any(|other| in_the_way(other, e)) { (e.real_port, e.port, e.local) = (0, 0, None); return IN_USE; }
     0
 }
 
@@ -188,9 +192,15 @@ fn deliver() { unsafe { stack::poll(); } }
 
 static mut SOCK_TABLE: [Option<SocketEntry>; MAX_SOCKETS] = [const { None }; MAX_SOCKETS];
 
+/// All that is here belongs to `smp::NETWORK`.
+fn table() -> &'static mut [Option<SocketEntry>; MAX_SOCKETS] {
+    smp::NETWORK.need();
+    unsafe { &mut *(&raw mut SOCK_TABLE) }
+}
+
 fn entry(sfd: i64) -> Option<&'static mut SocketEntry> {
     let slot = slot_from_fd(sfd)?;
-    unsafe { (&mut (*core::ptr::addr_of_mut!(SOCK_TABLE)))[slot].as_mut() }
+    unsafe { table()[slot].as_mut() }
 }
 
 /// Another descriptor stands for the socket.
@@ -198,6 +208,8 @@ pub fn addref(sfd: i64) { if let Some(e) = entry(sfd) { e.refs += 1; } }
 
 /// One less does. The last one closes it.
 pub fn release(sfd: i64) {
+    // Another thread may have just looked up the descriptor, to send something.
+    smp::step_out_all();
     let Some(e) = entry(sfd) else { return };
     e.refs -= 1;
     if e.refs == 0 { unsafe { sys_close_socket(sfd); } }
@@ -212,7 +224,7 @@ pub enum Connection { Idle, Connecting, Connected, Failed }
 pub unsafe fn connection(sfd: i64) -> Connection {
     use smoltcp::socket::tcp::State;
     let Some(e) = entry(sfd) else { return Connection::Failed };
-    let Some(net) = (unsafe { &mut *core::ptr::addr_of_mut!(stack::NET) }) else { return Connection::Failed };
+    let Some(net) = (unsafe { stack::net() }) else { return Connection::Failed };
     match net.sockets.get_mut::<TcpSocket>(e.handle).state() {
         State::SynSent | State::SynReceived => Connection::Connecting,
         State::Closed if e.started => Connection::Failed,
@@ -233,13 +245,13 @@ pub fn is_open(sfd: i64) -> bool { slot_from_fd(sfd).is_some() }
 
 /// SOCK_STREAM or SOCK_DGRAM; 0 if there is no such socket.
 pub fn kind(sfd: i64) -> u32 {
-    slot_from_fd(sfd).map_or(0, |s| unsafe { (*core::ptr::addr_of!(SOCK_TABLE))[s].as_ref().unwrap().sock_type })
+    slot_from_fd(sfd).map_or(0, |s| unsafe { table()[s].as_ref().unwrap().sock_type })
 }
 
 /// The socket's own address, or that of the other end, as a `sockaddr_in`.
 pub unsafe fn address(sfd: i64, peer: bool) -> Option<[u8; 16]> {
     let entry = entry(sfd)?;
-    let net   = unsafe { (*core::ptr::addr_of_mut!(stack::NET)).as_mut()? };
+    let net   = unsafe { stack::net().as_mut()? };
     let real  = (entry.sock_type == SOCK_STREAM).then(|| net.sockets.get_mut::<TcpSocket>(entry.handle));
     let end = if peer {
         match real { Some(sock) => { let real = sock.remote_endpoint()?; entry.peer.unwrap_or(real) } None => entry.peer? }
@@ -259,8 +271,8 @@ pub unsafe fn readiness(sfd: i64) -> (u32, u32) {
     use smoltcp::socket::tcp::State;
     let Some(slot) = slot_from_fd(sfd) else { return (NVAL, 0) };
     unsafe {
-        let entry = (*core::ptr::addr_of!(SOCK_TABLE))[slot].as_ref().unwrap();
-        let Some(net) = &mut *core::ptr::addr_of_mut!(stack::NET) else { return (ERR, 0) };
+        let entry = table()[slot].as_ref().unwrap();
+        let Some(net) = stack::net() else { return (ERR, 0) };
         let bits = if entry.sock_type == SOCK_STREAM {
             let sock = net.sockets.get_mut::<TcpSocket>(entry.handle);
             match sock.state() {
@@ -296,7 +308,7 @@ fn waiting(net: &mut stack::NetState, entry: &SocketEntry) -> Option<usize> {
 
 fn alloc_slot() -> Option<usize> {
     unsafe {
-        let table = &*core::ptr::addr_of!(SOCK_TABLE);
+        let table = table();
         table.iter().position(|s| s.is_none())
     }
 }
@@ -305,7 +317,7 @@ fn slot_from_fd(sfd: i64) -> Option<usize> {
     let idx = sfd.wrapping_sub(FIRST) as usize;
     if idx >= MAX_SOCKETS { return None; }
     unsafe {
-        let table = &*core::ptr::addr_of!(SOCK_TABLE);
+        let table = table();
         if table[idx].is_some() { Some(idx) } else { None }
     }
 }
@@ -343,7 +355,7 @@ pub unsafe fn sys_socket(domain: u32, sock_type: u32, _proto: u32) -> i64 {
     };
 
     unsafe {
-        let table = &mut *core::ptr::addr_of_mut!(SOCK_TABLE);
+        let table = table();
         table[slot] = Some(SocketEntry::new(handle, sock_type));
     }
     (slot as i64) + FIRST
@@ -357,7 +369,7 @@ pub unsafe fn sys_bind(sfd: i64, addr_ptr: *const u8, addr_len: usize) -> i64 {
     let r = bind(e, endpoint);
     // TCP listens later; see `sys_listen`.
     if r < 0 || e.sock_type == SOCK_STREAM { return r; }
-    let Some(net) = (unsafe { &mut *core::ptr::addr_of_mut!(stack::NET) }) else { return -100 };
+    let Some(net) = (unsafe { stack::net() }) else { return -100 };
     // Any address must be none here; an explicit 0.0.0.0 would become the
     // packets' source address (see dns.rs).
     if net.sockets.get_mut::<UdpSocket>(e.handle).bind(e.place()).is_ok() { 0 } else { IN_USE }
@@ -375,7 +387,7 @@ pub unsafe fn sys_listen(sfd: i64, backlog: i32) -> i64 {
     // Two may be bound, but not listen.
     if sockets().any(|other| in_the_way(other, e)) { return IN_USE; }
     unsafe {
-        let Some(state) = &mut *core::ptr::addr_of_mut!(stack::NET) else { return -100 };
+        let Some(state) = stack::net() else { return -100 };
         if state.sockets.get_mut::<TcpSocket>(e.handle).listen(e.place()).is_err() { return -22; }
         e.listening = true;
         while e.more.len() + 1 < (backlog.max(1) as usize).min(MOST_WAITING) {
@@ -397,9 +409,9 @@ pub unsafe fn sys_accept(sfd: i64) -> i64 {
 
     // Check there is an incoming connection.
     let which = unsafe {
-        let table = &*core::ptr::addr_of!(SOCK_TABLE);
+        let table = table();
         let Some(e) = table[slot].as_ref().filter(|e| e.sock_type == SOCK_STREAM && e.listening) else { return -22 };
-        let Some(net) = &mut *core::ptr::addr_of_mut!(stack::NET) else { return -100 };
+        let Some(net) = stack::net() else { return -100 };
         waiting(net, e)
     };
     let Some(which) = which else { return -11 }; // EAGAIN — no connection yet
@@ -421,7 +433,7 @@ pub unsafe fn sys_accept(sfd: i64) -> i64 {
     let mut new = SocketEntry::new(handle, SOCK_STREAM);
     (new.owner, new.port, new.real_port) = (listener.owner, listener.port, listener.real_port);
     unsafe {
-        let Some(state) = &mut *core::ptr::addr_of_mut!(stack::NET) else { return -100 };
+        let Some(state) = stack::net() else { return -100 };
         let _ = state.sockets.get_mut::<TcpSocket>(new_handle).listen(listener.place());
         let sock = state.sockets.get_mut::<TcpSocket>(handle);
         if let (Some(from), Some(at)) = (sock.remote_endpoint(), sock.local_endpoint()) {
@@ -438,7 +450,7 @@ pub unsafe fn sys_accept(sfd: i64) -> i64 {
             new.local = Some(end(own, new.port));
             if new.here { quick(sock); }
         }
-        (*core::ptr::addr_of_mut!(SOCK_TABLE))[new_slot] = Some(new);
+        table()[new_slot] = Some(new);
     }
     (new_slot as i64) + FIRST
 }
@@ -460,7 +472,7 @@ pub unsafe fn sys_sendto(
     let addr_buf = unsafe { core::slice::from_raw_parts(addr_ptr, addr_len) };
     let Some(to) = parse_sockaddr(addr_buf) else { return -22 };
 
-    let Some(state) = (unsafe { &mut *core::ptr::addr_of_mut!(stack::NET) }) else { return -100 };
+    let Some(state) = (unsafe { stack::net() }) else { return -100 };
     let sock = state.sockets.get_mut::<UdpSocket>(e.handle);
     bind_any(e, sock);
     let real = match route(e.owner, SOCK_DGRAM, to) {
@@ -493,7 +505,7 @@ pub unsafe fn sys_recvfrom(
     let e = entry(sfd).unwrap();
     if e.sock_type != SOCK_DGRAM { return -38; }
     let buf = unsafe { core::slice::from_raw_parts_mut(buf_ptr, len) };
-    let Some(state) = (unsafe { &mut *core::ptr::addr_of_mut!(stack::NET) }) else { return -100 };
+    let Some(state) = (unsafe { stack::net() }) else { return -100 };
     let sock = state.sockets.get_mut::<UdpSocket>(e.handle);
     loop {
         if !sock.can_recv() { return -11; } // EAGAIN
@@ -520,7 +532,8 @@ pub unsafe fn sys_recvfrom(
     }
 }
 
-/// Next local port for an outgoing TCP connection.
+/// Next local port for a socket that may have any. None that is in use: what comes for two
+/// UDP sockets with the same gets to one of them only.
 ///
 /// Ports rotate through the IANA dynamic range instead of being derived from
 /// the socket slot: reusing `49152 + slot` meant a quick reconnect to the
@@ -534,15 +547,16 @@ fn next_ephemeral_port() -> u16 {
         let seed = unsafe { crate::kernel::timer::get_ticks() } as u16;
         let _ = NEXT.compare_exchange(0, 1 + seed % 16000, Ordering::Relaxed, Ordering::Relaxed);
     }
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    49152 + (n % 16384)
+    let mut next = || 49152 + NEXT.fetch_add(1, Ordering::Relaxed) % 16384;
+    let in_use = |port: u16| super::dns::port() == Some(port) || has_port(port);
+    (0..16384).map(|_| next()).find(|&port| !in_use(port)).unwrap_or_else(next)
 }
 
 pub unsafe fn sys_connect(sfd: i64, addr_ptr: *const u8, addr_len: usize) -> i64 {
     let Some(e) = entry(sfd) else { return -9 };
     let addr_buf = unsafe { core::slice::from_raw_parts(addr_ptr, addr_len) };
     let Some(mut to) = parse_sockaddr(addr_buf) else { return -22 };
-    let Some(state) = (unsafe { &mut *core::ptr::addr_of_mut!(stack::NET) }) else { return -100 };
+    let Some(state) = (unsafe { stack::net() }) else { return -100 };
     if v4(to.addr) == ANY { to = end(stack::LOCAL, to.port); }
     let route = route(e.owner, e.sock_type, to);
     // The own address: what a program is told, and what it really is.
@@ -582,7 +596,7 @@ pub unsafe fn sys_send(sfd: i64, buf_ptr: *const u8, len: usize, _flags: u32) ->
     let slot = match slot_from_fd(sfd) { Some(s) => s, None => return -9 };
 
     let handle = unsafe {
-        let table = &*core::ptr::addr_of!(SOCK_TABLE);
+        let table = table();
         match table[slot].as_ref() {
             Some(e) if e.sock_type == SOCK_STREAM => e.handle,
             Some(SocketEntry { peer: Some(IpEndpoint { addr: IpAddress::Ipv4(ip), port }), .. }) => {
@@ -599,8 +613,7 @@ pub unsafe fn sys_send(sfd: i64, buf_ptr: *const u8, len: usize, _flags: u32) ->
     let buf = unsafe { core::slice::from_raw_parts(buf_ptr, len) };
 
     unsafe {
-        let net_ptr = core::ptr::addr_of_mut!(stack::NET);
-        let state   = match &mut *net_ptr { Some(s) => s, None => return -100 };
+        let state   = match stack::net() { Some(s) => s, None => return -100 };
         let sock    = state.sockets.get_mut::<TcpSocket>(handle);
         if !sock.can_send() {
             use smoltcp::socket::tcp::State;
@@ -623,7 +636,7 @@ pub unsafe fn sys_recv(sfd: i64, buf_ptr: *mut u8, len: usize, _flags: u32) -> i
     count_call(slot);
 
     let handle = unsafe {
-        let table = &*core::ptr::addr_of!(SOCK_TABLE);
+        let table = table();
         match table[slot].as_ref() {
             Some(e) if e.sock_type == SOCK_STREAM => e.handle,
             _ => return -38,
@@ -633,8 +646,7 @@ pub unsafe fn sys_recv(sfd: i64, buf_ptr: *mut u8, len: usize, _flags: u32) -> i
     let buf = unsafe { core::slice::from_raw_parts_mut(buf_ptr, len) };
 
     unsafe {
-        let net_ptr = core::ptr::addr_of_mut!(stack::NET);
-        let state   = match &mut *net_ptr { Some(s) => s, None => return -100 };
+        let state   = match stack::net() { Some(s) => s, None => return -100 };
         let sock    = state.sockets.get_mut::<TcpSocket>(handle);
         if !sock.can_recv() {
             use smoltcp::socket::tcp::State;
@@ -659,15 +671,14 @@ pub unsafe fn sys_recv(sfd: i64, buf_ptr: *mut u8, len: usize, _flags: u32) -> i
 pub unsafe fn socket_read_ready(sfd: i64) -> bool {
     let slot = match slot_from_fd(sfd) { Some(s) => s, None => return false };
     let (handle, sock_type) = unsafe {
-        let table = &*core::ptr::addr_of!(SOCK_TABLE);
+        let table = table();
         match table[slot].as_ref() {
             Some(e) => (e.handle, e.sock_type),
             None    => return false,
         }
     };
     unsafe {
-        let net_ptr = core::ptr::addr_of_mut!(stack::NET);
-        let state   = match &mut *net_ptr { Some(s) => s, None => return false };
+        let state   = match stack::net() { Some(s) => s, None => return false };
         if sock_type == SOCK_STREAM {
             state.sockets.get_mut::<TcpSocket>(handle).can_recv()
         } else {
@@ -682,7 +693,7 @@ pub unsafe fn tcp_is_connected(sfd: i64) -> bool {
     let slot = match slot_from_fd(sfd) { Some(s) => s, None => return false };
 
     let handle = unsafe {
-        let table = &*core::ptr::addr_of!(SOCK_TABLE);
+        let table = table();
         match table[slot].as_ref() {
             Some(e) if e.sock_type == SOCK_STREAM => e.handle,
             _ => return false,
@@ -690,8 +701,7 @@ pub unsafe fn tcp_is_connected(sfd: i64) -> bool {
     };
 
     unsafe {
-        let net_ptr = core::ptr::addr_of_mut!(stack::NET);
-        let state   = match &mut *net_ptr { Some(s) => s, None => return false };
+        let state   = match stack::net() { Some(s) => s, None => return false };
         let sock    = state.sockets.get_mut::<TcpSocket>(handle);
         sock.can_send()
     }
@@ -701,7 +711,7 @@ pub unsafe fn sys_close_socket(sfd: i64) -> i64 {
     let slot = match slot_from_fd(sfd) { Some(s) => s, None => return -9 };
 
     let handle = unsafe {
-        let table = &*core::ptr::addr_of!(SOCK_TABLE);
+        let table = table();
         table[slot].as_ref().unwrap().handle
     };
 
@@ -713,7 +723,7 @@ pub unsafe fn sys_close_socket(sfd: i64) -> i64 {
     }
 
     unsafe {
-        let table = &mut *core::ptr::addr_of_mut!(SOCK_TABLE);
+        let table = table();
         table[slot] = None;
     }
     crate::kernel::kobj::forget(crate::kernel::kobj::Source::Internet(sfd as i32));

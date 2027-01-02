@@ -136,5 +136,4 @@ Only the owner may send signals to programs of others. The rules are in `proc/id
 - `/proc/PID/maps` does not name the files that are mapped, and there is no `environ`.
   What there is about a program is made when it is read (`fs/procfs.rs`); a container
   finds only its own programs.
-- There are no setuid programs, so Linux's `su` and `sudo` do not work; OxideOS has its
-  own `su`. The FAT disk has no permissions: only the owner can write to it on the desktop.
+- The FAT disk has no permissions: only the owner can write to it on the desktop.

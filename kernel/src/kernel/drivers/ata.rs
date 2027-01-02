@@ -357,6 +357,7 @@ pub unsafe fn write_sector(idx: usize, lba: u32, buf: &[u8; 512]) -> bool {
 /// Read `count` consecutive sectors from disk `idx` into `buf`.
 /// `buf` must be at least `count * 512` bytes.
 pub unsafe fn read_sectors(idx: usize, lba: u32, count: u32, buf: &mut [u8]) -> bool {
+    crate::kernel::smp::FILES.need();
     if let Some(disk) = other_at(idx) {
         return disk.has(lba, count) && unsafe { disk.read(lba as u64, &mut buf[..count as usize * 512]) };
     }
@@ -369,6 +370,7 @@ pub unsafe fn read_sectors(idx: usize, lba: u32, count: u32, buf: &mut [u8]) -> 
 /// Write `count` consecutive sectors to disk `idx` from `buf`. They are safe
 /// from a power cut only after a `flush`.
 pub unsafe fn write_sectors(idx: usize, lba: u32, count: u32, buf: &[u8]) -> bool {
+    crate::kernel::smp::FILES.need();
     if let Some(disk) = other_at(idx) {
         return disk.has(lba, count) && unsafe { disk.write(lba as u64, &buf[..count as usize * 512]) };
     }
@@ -381,6 +383,7 @@ pub unsafe fn write_sectors(idx: usize, lba: u32, count: u32, buf: &[u8]) -> boo
 
 /// Make the drive store what it has only in its cache so far.
 pub unsafe fn flush(idx: usize) -> bool {
+    crate::kernel::smp::FILES.need();
     if let Some(disk) = other_at(idx) { return unsafe { disk.flush() }; }
     let Some(disk) = (unsafe { (*(&raw mut DISKS)).get_mut(idx).and_then(|d| d.as_mut()) }) else { return false };
     if !disk.unflushed { return true; }

@@ -11,8 +11,8 @@
 
 use super::mmap::{Access, Backing, MmapTable, Region, BASE, LIMIT};
 use super::limits;
-use super::scheduler::{SCHED, slots, Task};
-use crate::kernel::smp::current_proc;
+use super::scheduler::{self, SCHED, slots, Task};
+use crate::kernel::smp::{self, current_proc};
 use crate::kernel::{ext2, kobj, page_cache};
 use crate::kernel::fs::{EACCES, EBADF, EEXIST, EINVAL, EIO, ramfs::{FdBackend, FdEntry}};
 use crate::kernel::paging_allocator::{self as pa, PageKind};
@@ -63,6 +63,7 @@ unsafe fn current() -> *mut Task { unsafe { &raw mut (*(&raw mut SCHED)).tasks[c
 /// and has not touched yet.
 pub unsafe fn fault_in(addr: u64) -> bool {
     if !(BASE..LIMIT).contains(&addr) { return false; }
+    smp::MEMORY.need();
     // Another thread on another core was first.
     if unsafe { pa::is_page_present(addr) } { return true; }
     unsafe {
@@ -108,6 +109,35 @@ pub unsafe fn fault_in(addr: u64) -> bool {
             }
         }
     }
+}
+
+/// What is done most often, without the kernel's lock: new memory, and a page's own copy
+/// after a fork. None: nothing was done. To be called right after the program touched `addr`.
+pub unsafe fn fault_quickly(addr: u64, copy: bool) -> Option<()> {
+    smp::quick(|| unsafe {
+        let task = current();
+        if (*task).container != 0 || !limits::is_plenty() || (*task).cr3 != pa::current_page_table() { return None; }
+        if copy {
+            if !scheduler::is_alone() { return None; }
+            let frame = pa::alloc_frame_as_is()?;
+            let used = smp::MEMORY.hold().and_then(|_part| pa::copy_quickly(addr, frame));
+            if used != Some(true) { pa::release_frame(frame); }
+            return used.map(|_| ());
+        }
+        if !(BASE..LIMIT).contains(&addr) { return None; }
+        let find = || (*task).mmap.find(addr).filter(|r| r.access.any && r.backing == Backing::Anonymous);
+        { let _part = smp::MEMORY.hold()?; find()?; }
+        // It is zeroed while others can use the lock.
+        let frame = pa::alloc_frame()?;
+        let done = smp::MEMORY.hold().and_then(|_part| {
+            // Another thread can have been first.
+            if pa::is_page_present(addr) { return Some(false); }
+            let access = find()?.access;
+            pa::map_page((*task).cr3, addr & !(PAGE - 1), frame, PageKind::Private, access.write, access.execute).then_some(true)
+        });
+        if done != Some(true) { pa::release_frame(frame); }
+        done.map(|_| ())
+    })
 }
 
 /// Read page `index` of an open file into the page cache, and some after it.
@@ -200,7 +230,7 @@ pub unsafe fn map(hint: u64, len: u64, prot: u64, flags: u64, fd: i32, offset: u
             }
         } else {
             if offset % PAGE != 0 || offset > i64::MAX as u64 { return EINVAL; }
-            let Some(entry) = usize::try_from(fd).ok().and_then(|fd| *(&(*task).fd_table.entries).get(fd)?) else { return EBADF };
+            let Some(entry) = usize::try_from(fd).ok().and_then(|fd| *(&(&(*task).fd_table).entries).get(fd)?) else { return EBADF };
             let write = shared && prot & PROT_WRITE != 0;
             match entry {
                 FdEntry { backend: FdBackend::Object, raw_fd: id, writable, .. } if kobj::is_memory_file(id) => {

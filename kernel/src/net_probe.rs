@@ -38,7 +38,7 @@ impl NetProbe {
                 self.phase = NetProbePhase::Failed { reason: ProbeFailReason::Timeout };
                 return true;
             }
-            unsafe { crate::kernel::net::poll(); }
+            crate::kernel::net::poll();
             if unsafe { crate::kernel::net::socket::tcp_is_connected(sfd) } {
                 let ms = now.wrapping_sub(start_tick) * 10;
                 unsafe { crate::kernel::net::socket::sys_close_socket(sfd); }

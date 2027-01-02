@@ -19,7 +19,7 @@ use crate::kernel::fs::ramfs::{FdBackend, FdEntry};
 use crate::kernel::fs::watch::Watcher;
 use crate::kernel::paging_allocator as pa;
 use crate::kernel::scheduler::{wake_event_waiters, wake_waiting_for, Interest};
-use crate::kernel::timer::get_ticks;
+use crate::kernel::proc::due::next_tick;
 
 // ── Error numbers (Linux's) ─────────────────────────────────────────────────
 
@@ -757,11 +757,8 @@ pub fn event(count: u64, semaphore: bool) -> Result<Id, i64> { create(Kind::Even
 
 // ── Timers ──────────────────────────────────────────────────────────────────
 
-/// Length of a timer tick. Timers count in nanoseconds since boot, but are
-/// looked at once a tick.
-pub const TICK_NS: u64 = 10_000_000;
-
-pub fn now_ns() -> u64 { unsafe { get_ticks() * TICK_NS } }
+/// Timers count in nanoseconds since boot.
+pub fn now_ns() -> u64 { crate::kernel::timer::nanos() }
 
 #[derive(Default)]
 struct Timer {
@@ -805,8 +802,7 @@ pub fn timer_get(id: Id) -> Option<(u64, u64)> {
         (_, 1.., 0) => return Some((0, 0)),
         (next, past, interval) => next + past * interval,
     };
-    // One tick was added for the one that had begun: never say more than asked.
-    Some((next.saturating_sub(now_ns() + TICK_NS).max(1), t.interval))
+    Some((next.saturating_sub(now_ns()).max(1), t.interval))
 }
 
 /// Set the timer to run out at `next`, in nanoseconds since boot; 0 stops it.
@@ -1022,7 +1018,7 @@ pub struct Readiness {
     pub bits:    u32,
     /// Different if something happened since the last look.
     version:     u32,
-    /// Tick at which to look again; changes before that are announced.
+    /// When to look again, in nanoseconds since boot; changes before that are announced.
     pub look_at: u64,
 }
 
@@ -1042,7 +1038,6 @@ pub fn readiness(source: Source) -> Readiness {
         Source::Terminal | Source::File => Interest::NONE,
     };
     unsafe { (*(&raw mut WATCHED)).add(watched); }
-    let next_tick = || unsafe { get_ticks() } + 1;
     let id = match source {
         Source::Object(id) => id,
         Source::Pipe(end) => {
@@ -1070,7 +1065,7 @@ pub fn readiness(source: Source) -> Readiness {
             version = version.wrapping_add((t.read + past) as u32);
             if t.next != 0 {
                 let next = if past == 0 { t.next } else { t.next + past * t.interval };
-                if past == 0 || t.interval != 0 { look_at = next.div_ceil(TICK_NS); }
+                if past == 0 || t.interval != 0 { look_at = next; }
             }
             if past > 0 { IN } else { 0 }
         }

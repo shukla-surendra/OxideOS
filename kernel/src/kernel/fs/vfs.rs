@@ -227,7 +227,7 @@ unsafe fn open(path: &str, flags: u32) -> i64 {
             let fd = (*fdt).open_fat(raw_fd as i32, writable);
             if fd >= 0 {
                 // Unused by this backend: remembers which file it is, for fstat.
-                (&mut (*fdt).entries)[fd as usize].as_mut().unwrap().inode_idx = path_id(fat_path, true) as usize;
+                (&mut (&mut *fdt).entries)[fd as usize].as_mut().unwrap().inode_idx = path_id(fat_path, true) as usize;
             }
             fd
         }

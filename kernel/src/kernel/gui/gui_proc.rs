@@ -21,13 +21,13 @@
 //! inside the kernel.  `MAX_ENTRIES` windows are supported simultaneously.
 
 extern crate alloc;
-use alloc::vec::Vec;
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 
 use crate::gui::widgets::Window;
-use crate::gui::graphics::Graphics;
+use crate::gui::graphics::{self, Graphics, MANY};
 use crate::gui::fonts;
 use crate::kernel::arch::page_table::DIRECT_MAP;
-use crate::kernel::shm;
+use crate::kernel::{paging_allocator, shm, smp};
 
 const MAX_ENTRIES:      usize = 12;
 const EVENT_RING_SIZE:  usize = 256; // a key takes up to four, and a busy program must not lose any
@@ -101,6 +101,26 @@ impl GuiEventRaw {
     pub fn close() -> Self { Self { kind: GUI_EVENT_CLOSE, data: [0; 12] } }
 }
 
+// ── The picture of a window ───────────────────────────────────────────────────
+
+/// Pixels that cores copy to and from without the kernel's lock, whoever holds them. If two
+/// do so at once, the worst is a picture that is half the old one; then the next one follows,
+/// as the program says `present` after it drew.
+struct Canvas(*mut [u32]);
+
+impl Canvas {
+    fn new(pixels: usize) -> Arc<Self> { Arc::new(Self(Box::into_raw(alloc::vec![0u32; pixels].into_boxed_slice()))) }
+    fn len(&self) -> usize { self.0.len() }
+    /// From this pixel on.
+    fn from(&self, at: usize) -> *const [u32] {
+        let at = at.min(self.len());
+        core::ptr::slice_from_raw_parts(unsafe { (self.0 as *const u32).add(at) }, self.len() - at)
+    }
+}
+
+// The kernel's lock is needed for the last one to let go of it, as for all memory.
+impl Drop for Canvas { fn drop(&mut self) { drop(unsafe { Box::from_raw(self.0) }); } }
+
 // ── Per-window entry ──────────────────────────────────────────────────────────
 
 struct GprocEntry {
@@ -114,7 +134,7 @@ struct GprocEntry {
     /// unit of its size `back_w`, `back_h`. Drawing
     /// syscalls render here; the compositor copies it to the screen, so the
     /// content survives redraws without the task being awake.
-    backing:   Vec<u32>,
+    backing:   Arc<Canvas>,
     back_w:    u32,
     back_h:    u32,
     /// Presented since the compositor last copied `backing` to the screen.
@@ -151,7 +171,7 @@ impl GprocEntry {
             events:    [Z; EVENT_RING_SIZE],
             head:      0,
             tail:      0,
-            backing:   Vec::new(),
+            backing:   Canvas::new(0),
             back_w:    0,
             back_h:    0,
             dirty:     false,
@@ -165,7 +185,7 @@ impl GprocEntry {
 
     fn forget(&mut self) {
         self.active  = false;
-        self.backing = Vec::new();
+        self.backing = Canvas::new(0);
         if let Some(id) = self.raw.take() { kobj::release(id); }
     }
 
@@ -421,8 +441,7 @@ pub unsafe fn create_window(pid: u32, title_bytes: &[u8], width: u32, height: u3
         entries()[slot].close_by  = 0;
         entries()[slot].raw       = None;
         entries()[slot].fine      = false;
-        entries()[slot].backing   = Vec::with_capacity(cap);
-        entries()[slot].backing.resize(cap, 0u32);
+        entries()[slot].backing   = Canvas::new(cap);
         LAYOUT_CHANGED = true;
     }
 
@@ -455,11 +474,11 @@ unsafe fn surface(pid: u32, window_id: u32) -> Option<Graphics> {
     if cw as u32 != e.back_w || ch as u32 != e.back_h || e.backing.len() != (cw * ch * k * k) as usize {
         e.back_w = cw as u32;
         e.back_h = ch as u32;
-        e.backing.clear();
-        e.backing.resize((cw * ch * k * k) as usize, 0u32);
+        e.backing = Canvas::new(0); // make room first
+        e.backing = Canvas::new((cw * ch * k * k) as usize);
         e.add_damage(0, 0, cw, ch);
     }
-    Some(Graphics::offscreen(&mut e.backing, cw, ch, k))
+    Some(Graphics::offscreen(e.backing.0, cw, ch, k))
 }
 
 /// Device pixels for each unit, across and down.
@@ -563,17 +582,53 @@ pub unsafe fn blit(
     x: u32, y: u32, w: u32, h: u32,
 ) -> i64 {
     let Some(surf) = (unsafe { surface(pid, window_id) }) else { return -9 };
-    let fine = slot_by_pid_and_win(pid, window_id).is_some_and(|s| unsafe { entries()[s].fine });
+    let Some(slot) = slot_by_pid_and_win(pid, window_id) else { return -9 };
+    let fine = unsafe { entries()[slot].fine };
+    if fine || scale() == 1 {
+        unsafe { copy_in(slot, &surf, pixels, stride as u64, [x, y, w, h].map(u64::from)); }
+    }
     if fine {
-        surf.blit_px(x as u64, y as u64, w as u64, h as u64, stride as u64, pixels);
         let k = scale() as u32;
         let (right, bottom) = (x.saturating_add(w).div_ceil(k), y.saturating_add(h).div_ceil(k));
         unsafe { damage(pid, window_id, x / k, y / k, right - x / k, bottom - y / k); }
     } else {
-        surf.blit_coarse(x as u64, y as u64, w as u64, h as u64, stride as u64, pixels);
+        if scale() != 1 { surf.blit_coarse(x as u64, y as u64, w as u64, h as u64, stride as u64, pixels); }
         unsafe { damage(pid, window_id, x, y, w, h); }
     }
     0
+}
+
+/// Copy a program's picture into its window in `slot`, in device pixels. A large one without
+/// the kernel's lock: then the picture's memory is held and read where it is, as the
+/// program may be giving it back meanwhile. Doesn't return if the program was ended.
+unsafe fn copy_in(slot: usize, surf: &Graphics, pixels: &[u32], stride: u64, [x, y, w, h]: [u64; 4]) {
+    const PAGE: u64 = 4096;
+    let (wide, high) = (surf.get_dimensions().0 * scale(), surf.get_dimensions().1 * scale());
+    let (w, h) = (w.min(wide.saturating_sub(x)), h.min(high.saturating_sub(y)));
+    let start = pixels.as_ptr() as u64;
+    // Not if most of what would be held is beside the picture.
+    let frames = if w * h < MANY || stride > w.saturating_mul(4) { None } else {
+        unsafe { paging_allocator::hold_range(start, start + ((h - 1) * stride + w) * 4) }
+    };
+    let Some(frames) = frames else { return surf.blit_px(x, y, w, h, stride, pixels) };
+    let canvas = unsafe { entries()[slot].backing.clone() };
+    let stays = smp::aside(|| for row in 0..h {
+        let mut from = start % PAGE + row * stride * 4;
+        let mut to = unsafe { (canvas.0 as *mut u32).add(((y + row) * wide + x) as usize) };
+        let end = from + w * 4;
+        while from < end {
+            let part = (PAGE - from % PAGE).min(end - from);
+            let at = (frames[(from / PAGE) as usize] + from % PAGE + DIRECT_MAP) as *const u32;
+            unsafe {
+                core::ptr::copy_nonoverlapping(at, to, part as usize / 4);
+                to = to.add(part as usize / 4);
+            }
+            from += part;
+        }
+    });
+    for &f in &frames { paging_allocator::release_frame(f); }
+    drop((frames, canvas));
+    if !stays { unsafe { smp::give_up(); } }
 }
 
 /// Poll for the next event for `window_id`.  Writes to `event_ptr` and returns 0,
@@ -703,10 +758,10 @@ pub unsafe fn control(pid: u32, window_id: u32, what: u32, a: u64, b: u64, event
             let state = wm.state_code(id);
             if wm.is_resizing(id) || state == STATE_MAXIMIZED || state == STATE_SNAPPED { return -16; } // EBUSY
             let (screen_w, screen_h) = wm.get_screen_dimensions();
-            if let Some(w) = wm.get_window_mut(id) {
-                w.width  = a.clamp(1, screen_w);
-                w.height = b.saturating_add(TITLE_BAR_H).clamp(TITLE_BAR_H + 1, screen_h);
-            }
+            let Some(w) = wm.get_window_mut(id) else { return -9 };
+            let size = (a.clamp(1, screen_w), b.saturating_add(TITLE_BAR_H).clamp(TITLE_BAR_H + 1, screen_h));
+            if size == (w.width, w.height) { return 0; }
+            (w.width, w.height) = size;
             unsafe { LAYOUT_CHANGED = true; }
         }
         CONTROL_STATE => {
@@ -856,7 +911,7 @@ pub unsafe fn on_window_closed(window_id: u32) {
         e.push(GuiEventRaw::close());
         // A display server has other programs' windows to look after.
         e.close_by = if e.raw.is_some() { u64::MAX } else { crate::kernel::timer::get_ticks() + CLOSE_TICKS };
-        e.backing = Vec::new();
+        e.backing = Canvas::new(0);
     }
 }
 
@@ -915,7 +970,9 @@ pub unsafe fn composite_window(graphics: &Graphics, window_id: u32) -> bool {
     let Some((cx, cy, cw, ch)) = content_area(window_id as usize) else { return false };
     let (bw, bh) = (e.back_w as u64, e.back_h as u64);
     if bw == 0 || bh == 0 || e.backing.len() != (bw * bh * scale() * scale()) as usize { return false; }
-    graphics.blit(cx, cy, bw.min(cw), bh.min(ch), bw * scale(), &e.backing);
+    let (canvas, k) = (e.backing.clone(), scale());
+    let (w, h) = (bw.min(cw) * k, bh.min(ch) * k);
+    graphics::copy(w * h, || unsafe { graphics.blit_from(cx * k, cy * k, w, h, bw * k, canvas.from(0)) });
     true
 }
 
@@ -940,22 +997,21 @@ pub unsafe fn composite_dirty(graphics: &Graphics) -> Option<Vec<(u64, u64, u64,
         let covered = z[i + 1..].iter().filter(|&&a| wm.is_window_visible(a)).filter_map(|&a| wm.get_window(a))
             .any(|a| a.x < cx + x1 && cx + x0 < a.x + a.width && a.y < cy + y1 && cy + y0 < a.y + a.height);
         if covered { return None; }
-        changed.push((slot, cx, cy, [x0, y0, x1, y1]));
+        changed.push((e.backing.clone(), cw * scale(), (x0, y0), (cx + x0, cy + y0, x1 - x0, y1 - y0)));
     }
-    let places = changed.iter().map(|&(slot, cx, cy, [x0, y0, x1, y1])| {
-        let e = unsafe { &entries()[slot] };
-        let k = scale();
-        let stride = e.back_w as u64 * k;
-        graphics.blit(cx + x0, cy + y0, x1 - x0, y1 - y0, stride, &e.backing[((y0 * stride + x0) * k) as usize..]);
-        (cx + x0, cy + y0, x1 - x0, y1 - y0)
-    }).collect();
+    // Before the copy: what programs draw during it is for the next time.
     for &wid in z {
         if let Some(slot) = slot_by_win(wid as u32) {
             let e = unsafe { &mut entries()[slot] };
             if e.dirty { e.dirty = false; e.damage = NO_DAMAGE; }
         }
     }
-    Some(places)
+    let k = scale();
+    graphics::copy(changed.iter().map(|(.., p)| p.2 * p.3 * k * k).sum(), || for (canvas, stride, (x0, y0), (x, y, w, h)) in &changed {
+        let from = canvas.from(((y0 * stride + x0) * k) as usize);
+        unsafe { graphics.blit_from(x * k, y * k, w * k, h * k, *stride, from); }
+    });
+    Some(changed.into_iter().map(|(.., place)| place).collect())
 }
 
 /// Composite every active GUI-proc window's backing buffer into the

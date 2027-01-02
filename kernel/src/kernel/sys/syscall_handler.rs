@@ -172,10 +172,12 @@ unsafe extern "C" fn syscall_handler_wrapper(ctx: *const TaskContext) -> i64 {
         if ((smp::this().kernel_sp - SYSCALL_STACK_SIZE as u64) as *const u64).read_volatile() != STACK_GUARD {
             panic!("system call stack overflow");
         }
+        let call = Call::with_x86_numbers(*ctx);
+        if let Some(result) = linux_entry::answer_quickly(call.number, call.args) { return result; }
         let entered = smp::enter();
         if entered == smp::Entered::Evicted { smp::give_up(); }
         crate::kernel::scheduler::signals_first(*ctx);
-        let result = linux_entry::enter(Call::with_x86_numbers(*ctx));
+        let result = linux_entry::enter(call);
         smp::leave(entered, true);
         result
     }

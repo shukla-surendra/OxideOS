@@ -37,9 +37,10 @@ pub unsafe fn init() {
     unsafe { stack::init() };
 }
 
-/// Drive the network stack (call every timer tick or GUI frame).
-pub unsafe fn poll() {
-    unsafe { stack::poll() };
+/// Drive the network stack (call every timer tick or GUI frame). Meanwhile programs can use
+/// the rest of the kernel.
+pub fn poll() {
+    crate::kernel::smp::alone(&crate::kernel::smp::NETWORK, || unsafe { stack::poll() });
 }
 
 /// Is there a card?
@@ -61,6 +62,7 @@ pub fn get_ip() -> [u8; 4] {
 /// The addresses in use, if there is a card.
 #[allow(dead_code)] // the headless build has no settings
 pub fn config() -> Option<stack::NetConfig> {
+    crate::kernel::smp::NETWORK.need();
     is_present().then(|| unsafe { *core::ptr::addr_of!(stack::NET_CONFIG) })
 }
 

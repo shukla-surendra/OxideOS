@@ -58,7 +58,16 @@ unsafe fn copy_row(src: *const u32, dst: *mut u32, n: usize, brightness: u32) {
     }
 }
 
-// Safety: single-threaded kernel; no concurrent access.
+/// So many pixels are worth giving the kernel's lock away for the time it takes to copy them.
+pub const MANY: u64 = 16_384;
+
+/// The desktop copies a picture of this many pixels: see `smp::aside` for what `f` may do.
+pub fn copy(pixels: u64, f: impl FnOnce()) {
+    if pixels < MANY { f() } else { let _ = crate::kernel::smp::aside(f); }
+}
+
+// Safety: only the desktop's loop draws on the screen's; a program's window is drawn on with
+// the kernel's lock, or by `gui_proc::blit`.
 unsafe impl Send for Graphics {}
 unsafe impl Sync for Graphics {}
 
@@ -122,11 +131,11 @@ impl Graphics {
     /// method works on it; `present`/`present_region` are no-ops.
     ///
     /// The caller keeps `buf` alive and unresized while the surface is used.
-    pub fn offscreen(buf: &mut [u32], width: u64, height: u64, scale: u64) -> Self {
+    pub fn offscreen(buf: *mut [u32], width: u64, height: u64, scale: u64) -> Self {
         let height = if width == 0 { 0 } else { height.min(buf.len() as u64 / (width * scale * scale)) };
         Self {
             framebuffer_addr: core::ptr::null_mut(),
-            back_buffer: buf.as_mut_ptr(),
+            back_buffer: buf as *mut u32,
             width,
             height,
             scale,
@@ -163,6 +172,14 @@ impl Graphics {
 
     /// The same, with everything in device pixels.
     pub fn blit_px(&self, x: u64, y: u64, w: u64, h: u64, stride: u64, src: &[u32]) {
+        unsafe { self.blit_from(x, y, w, h, stride, src); }
+    }
+
+    /// The same for a picture that another core may be drawing in.
+    ///
+    /// # Safety
+    /// `src` must be there until this returns.
+    pub unsafe fn blit_from(&self, x: u64, y: u64, w: u64, h: u64, stride: u64, src: *const [u32]) {
         let [x0, y0, x1, y1] = self.clip.get();
         let (left, top) = (x.max(x0), y.max(y0));
         let (right, bottom) = ((x + w).min(x1), (y + h).min(y1));
@@ -170,11 +187,8 @@ impl Graphics {
         let cols = (right - left) as usize;
         for row in top..bottom {
             let s = ((row - y) * stride + (left - x)) as usize;
-            let Some(src_row) = src.get(s..s + cols) else { break };
-            unsafe {
-                core::slice::from_raw_parts_mut(self.back_buffer.add(self.px_offset(left, row)), cols)
-                    .copy_from_slice(src_row);
-            }
+            if s + cols > src.len() { break; }
+            unsafe { core::ptr::copy_nonoverlapping((src as *const u32).add(s), self.back_buffer.add(self.px_offset(left, row)), cols); }
         }
     }
 

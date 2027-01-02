@@ -40,6 +40,13 @@ static NUMBERS: [u16; 295] = [
 ];
 const READ: u64 = 63;
 
+/// See `linux_entry::answer_quickly`.
+pub unsafe fn answer_quickly(ctx: &TaskContext) -> Option<i64> {
+    let number = match ctx.call_number() { READ => 0, n => *NUMBERS.get(n as usize)? as u64 };
+    if number == 0 && ctx.call_number() != READ { return None; }
+    unsafe { linux_entry::answer_quickly(number, core::array::from_fn(|n| ctx.arg(n))) }
+}
+
 pub unsafe fn enter(ctx: TaskContext) -> i64 {
     let given = ctx.call_number();
     let number = match given {

@@ -5,17 +5,26 @@
  *                     mouse button opens a red menu, c copies, v pastes, m maximizes, q ends
  *   waylandtest bad   requests that break the rules, each of which must only end
  *                     the connection it came from
+ *   waylandtest film  a large window with a new picture as often as the desktop takes one,
+ *                     and what another process gets done meanwhile, in system calls
+ *   waylandtest copies  programs that are killed while the kernel copies their pictures into
+ *                     a window, and while another thread gives back their memory
  */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <poll.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 enum { DISPLAY = 1, REGISTRY, SYNC, COMPOSITOR, SUBCOMPOSITOR, SHM, SEAT, WM, DATA, OUTPUT, DEVICE,
@@ -32,6 +41,8 @@ static uint32_t source; /* what was copied last */
 static uint32_t menu, menu_xdg, menu_popup;
 static int width = 400, height = 300, frames, drawn, done;
 static uint32_t frame_cb;
+static uint32_t film[2]; /* its pictures, in turn */
+static int shown;
 
 static void die(const char *what) { printf("waylandtest: FAILED: %s (%s)\n", what, strerror(errno)); exit(1); }
 
@@ -197,6 +208,7 @@ static void event(uint32_t object, uint16_t opcode, uint32_t *a, int len, int *f
     } else if (menu && object == menu_popup && opcode == 0) printf("waylandtest: menu at %d,%d size %ux%u\n", (int)a[0], (int)a[1], a[2], a[3]);
     else if (menu && object == menu_popup && opcode == 1) { printf("waylandtest: menu dismissed\n"); close_menu(); }
     else if (menu && object == menu_xdg) { SEND(menu_xdg, 4, a[0]); show(menu, picture(65536, 120, 160, RED)); }
+    else if (object == frame_cb && frame_cb && film[0]) { frame_cb = 0; shown++; }
     else if (object == frame_cb && frame_cb) {
         frame_cb = 0;
         if (++frames < 30) { frame_cb = next_id++; SEND(SURFACE, 3, frame_cb); SEND(SURFACE, 2, 0, 0, 1, 1); SEND(SURFACE, 6); }
@@ -247,9 +259,127 @@ static void bad(const char *what, const uint32_t *words, int n) {
 #define BAD(what, ...) do { uint32_t w_[] = { __VA_ARGS__ }; bad(what, w_, sizeof w_ / 4); } while (0)
 #define MSG(object, opcode, words) object, (8 + 4 * (words)) << 16 | (opcode)
 
+static uint64_t now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ull + t.tv_nsec; }
+
+#define SPAN 4000000000ull
+
+/* System calls of another process for a while, and the longest that one took. */
+static pid_t count_calls(const char *when) {
+    pid_t p = fork();
+    if (p) return p;
+    uint64_t begin = now(), last = begin, t, longest = 0, calls = 0, late = 0;
+    do {
+        syscall(SYS_getppid);
+        t = now(); calls++;
+        if (t - last > longest) longest = t - last;
+        if (t - last > 200000) late++;
+        last = t;
+    } while (t - begin < SPAN);
+    printf("waylandtest: %s: %llu calls a second, longest %llu us, %llu above 200 us\n", when,
+           (unsigned long long)(calls * 1000000000ull / (t - begin)), (unsigned long long)longest / 1000, (unsigned long long)late);
+    _exit(0);
+}
+
+/* The window is there: show pictures in it. */
+static void play(void) {
+    int w = 0, h = 0, n = 0;
+    pid_t other = count_calls("with a film");
+    uint64_t begin = now();
+    while (now() - begin < SPAN) {
+        if (w != width || h != height) { /* the window got another size */
+            int size = (w = width) * (h = height) * 4;
+            if ((1 << 20) + 2 * size > POOL_SIZE) die("window too large");
+            film[0] = picture(1 << 20, w, h, BLUE);
+            film[1] = picture((1 << 20) + size, w, h, GREEN);
+        }
+        frame_cb = next_id++;
+        SEND(SURFACE, 3, frame_cb);
+        SEND(SURFACE, 1, film[n++ & 1], 0, 0);
+        SEND(SURFACE, 2, 0, 0, width, height);
+        SEND(SURFACE, 6);
+        while (frame_cb) if (!pump()) die("hung up");
+    }
+    printf("waylandtest: film %dx%d: %llu pictures a second\n", width, height, (unsigned long long)(shown * 1000000000ull / (now() - begin)));
+    waitpid(other, 0, 0);
+    printf("waylandtest: film ends\n");
+    exit(0);
+}
+
+/* OxideOS's own calls, without the Wayland server */
+static long own(long n, long a, long b, long c, long d, long e) {
+#ifdef __x86_64__
+    register long r10 __asm__("r10") = d, r8 __asm__("r8") = e;
+    __asm__ volatile("int $0x80" : "+a"(n) : "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8) : "memory", "cc", "rcx", "r11");
+    return n;
+#else
+    register long x8 __asm__("x8") = n, x0 __asm__("x0") = a, x1 __asm__("x1") = b, x2 __asm__("x2") = c, x3 __asm__("x3") = d, x4 __asm__("x4") = e;
+    __asm__ volatile("svc #1" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4) : "memory", "cc");
+    return x0;
+#endif
+}
+enum { CREATE = 425, PRESENT = 429, BLIT = 439, CONTROL = 441, FINE = 6 };
+enum { WIDE = 1000, HIGH = 600, BYTES = WIDE * HIGH * 4 };
+
+static uint32_t *fresh(uint32_t *at) {
+    uint32_t *p = mmap(at, BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | (at ? MAP_FIXED : 0), -1, 0);
+    if (p == MAP_FAILED) _exit(3);
+    return p;
+}
+
+static void *take_away(void *at) { for (;;) { munmap(at, BYTES); fresh(at); usleep(300); } return 0; }
+
+static void copy_for_ever(int with_thread, volatile int *copied) {
+    uint32_t *p = fresh(0);
+    pthread_t t;
+    long w;
+    /* The window of the one before may not be gone yet */
+    for (int i = 0; (w = own(CREATE, (long)"Copies", 6, WIDE | (long)(HIGH + 34) << 32, 0, 0)) < 0; i++) { if (i == 500) _exit(2); usleep(10000); }
+    own(CONTROL, w, FINE, 0, 0, 0);
+    if (with_thread && pthread_create(&t, 0, take_away, p)) _exit(4);
+    for (;;) { if (!own(BLIT, w, (long)p, WIDE, 0, WIDE | (long)HIGH << 32)) *copied = 1; own(PRESENT, w, 0, 0, 0, 0); }
+}
+
+static long free_kb(void) {
+    char line[128]; long kb = 0;
+    usleep(300000);
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) die("meminfo");
+    while (fgets(line, sizeof line, f)) if (sscanf(line, "MemFree: %ld", &kb) == 1) break;
+    fclose(f);
+    return kb;
+}
+
+static int copies(void) {
+    enum { ROUNDS = 200, FIRST = 20 }; /* the first ones fill what the kernel keeps for later */
+    long before = 0;
+    int wrong = 0, drew = 0;
+    volatile int *copied = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (copied == MAP_FAILED) die("mmap");
+    srand(7);
+    for (int i = 0; i < ROUNDS + FIRST; i++) {
+        if (i == FIRST) before = free_kb();
+        *copied = 0;
+        pid_t p = fork();
+        if (!p) copy_for_ever(i & 1, copied);
+        for (int n = 0; n < 1000 && !*copied; n++) usleep(1000);
+        usleep(rand() % 15000);
+        kill(p, SIGKILL);
+        if (i >= FIRST) drew += *copied;
+        int status;
+        if (waitpid(p, &status, 0) != p || !WIFSIGNALED(status)) { printf("waylandtest: FAILED: round %d ended with %x\n", i, status); wrong++; }
+    }
+    long less = before - free_kb();
+    for (int i = 0; i < 9 && less > 4096; i++) less = before - free_kb(); /* the desktop closes the last windows */
+    printf("waylandtest: copies: %d rounds, %d drew, %d wrong, %ld KB less free\n", ROUNDS, drew, wrong, less);
+    return wrong || drew < ROUNDS || less > 4096;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IOLBF, 0);
-    if (argc > 1) {
+    if (argc > 1 && !strcmp(argv[1], "copies")) return copies();
+    int plays = argc > 1 && !strcmp(argv[1], "film");
+    if (plays) { width = 1600; height = 900; waitpid(count_calls("alone"), 0, 0); }
+    else if (argc > 1) {
         BAD("size too small", 1, 4 << 16);
         BAD("unknown object", MSG(77, 0, 0));
         BAD("unknown request", MSG(1, 9, 0));
@@ -284,6 +414,7 @@ int main(int argc, char **argv) {
     frame_cb = next_id++;
     SEND(SURFACE, 6);
     while (!drawn) if (!pump()) die("hung up");
+    if (plays) play();
     SEND(SURFACE, 3, frame_cb); SEND(SURFACE, 6);
     printf("waylandtest: window shown\n");
     while (pump()) {}

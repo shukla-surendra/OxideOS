@@ -219,6 +219,7 @@ static UNHANDLED_COUNT: AtomicU64 = AtomicU64::new(0);
 #[unsafe(no_mangle)]
 extern "C" fn aarch64_exception(frame: &mut Frame, vector: u64) {
     const IRQ: u64 = 1;
+    if vector == 8 && unsafe { user_mode::answer_quickly(frame) } { return; }
     let entered = smp::enter();
     if entered == Entered::Evicted {
         // The program is gone, but the interrupt controller still has to be told.
@@ -295,7 +296,7 @@ fn irq(frame: &Frame, in_program: bool) {
 
         gic::end_of_interrupt(iar);
 
-        if in_program && (intid == gic::INTID_TIMER && scheduler::slice_is_over() || scheduler::is_wanted()) {
+        if scheduler::interrupted(in_program) {
             scheduler::preempt(frame.context());
         }
     }

@@ -190,11 +190,11 @@ pub fn write(n: usize, master: bool, buf: &[u8]) -> i64 {
     }
 }
 
-/// Ticks after which a read of the slave gives up. `None`: it doesn't.
+/// Nanoseconds after which a read of the slave gives up. `None`: it doesn't.
 pub fn read_timeout(n: usize) -> Option<u64> {
     let p = get_pty(n)?;
     let [min, time] = [VMIN, VTIME].map(|k| p.termios.c_cc[k]);
-    (!p.canonical() && min == 0 && time > 0).then_some(time as u64 * 10)
+    (!p.canonical() && min == 0 && time > 0).then_some(time as u64 * 100_000_000)
 }
 
 /// What `poll` says, and the count of changes.

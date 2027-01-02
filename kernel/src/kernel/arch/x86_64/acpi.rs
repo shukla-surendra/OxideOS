@@ -151,17 +151,21 @@ pub unsafe fn count_ticks() {
     if let Some(p) = unsafe { POWER } { unsafe { COUNTING = Some((inl(p.clock), 0)); } }
 }
 
+/// Whether `ticks_passed` counts by a clock.
+pub fn counts_ticks() -> bool { unsafe { (*(&raw const POWER)).is_some() && (*(&raw const COUNTING)).is_some() } }
+
 /// How many ticks of 10 ms went by since the last call, for the timer's interrupt: one is
-/// lost if it can't be handled in time, and a server's clock would soon be wrong.
-pub fn ticks_passed() -> u64 {
+/// lost if it can't be handled in time, and a server's clock would soon be wrong. And how
+/// many nanoseconds of the next are over.
+pub fn ticks_passed() -> (u64, u64) {
     // The clock counts 393750 / 11 times per tick.
     const TICK: u64 = 393_750;
     unsafe {
-        let (Some(p), Some((last, rest))) = (POWER, COUNTING) else { return 1 };
+        let (Some(p), Some((last, rest))) = (POWER, COUNTING) else { return (1, 0) };
         let now = inl(p.clock);
         let rest = rest + (now.wrapping_sub(last) & 0xFF_FFFF) as u64 * 11;
         COUNTING = Some((now, rest % TICK));
-        rest / TICK
+        (rest / TICK, rest % TICK * 10_000_000 / TICK)
     }
 }
 

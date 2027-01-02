@@ -75,6 +75,12 @@ pub extern "C" fn isr_common_handler(frame: *mut InterruptFrame) {
         }
 
         let from_program = (*frame).cs & 3 == 3;
+        if from_program && (*frame).int_no == 14 {
+            let cr2: u64;
+            asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
+            let (there, write) = ((*frame).err_code & 1 != 0, (*frame).err_code & 2 != 0);
+            if (!there || write) && crate::kernel::proc::vm::fault_quickly(cr2, there).is_some() { return; }
+        }
         let entered = smp::enter();
         if entered == Entered::Evicted {
             // The program is gone, but the interrupt controller still has to be told.
@@ -166,7 +172,8 @@ unsafe fn handle(frame: *mut InterruptFrame) {
             },
             48 | 49 => {
                 super::apic::end_of_interrupt();
-                if (*frame).cs & 3 == 3 && (int_no == 48 && scheduler::slice_is_over() || scheduler::is_wanted()) {
+                if int_no == 48 { crate::kernel::proc::due::timer_came(); }
+                if scheduler::interrupted((*frame).cs & 3 == 3) {
                     scheduler::preempt(frame_to_ctx(&*frame));
                 }
             },
@@ -219,9 +226,12 @@ unsafe fn end_if_told(frame: *const InterruptFrame) {
 /// has expired, saves context and calls scheduler::preempt() which never
 /// returns, so the PIC is told before.
 unsafe fn handle_timer_interrupt(frame: *mut InterruptFrame) {
-    let ticks = TIMER_TICKS + super::acpi::ticks_passed();
-    crate::kernel::timer::mark(ticks);
-    TIMER_TICKS = ticks;
+    use crate::kernel::proc::due::{self, TICK_NS};
+    let (passed, over) = super::acpi::ticks_passed();
+    TIMER_TICKS += passed;
+    // Without a clock that tells how late this is, time must not run ahead of the ticks.
+    crate::kernel::timer::mark(TIMER_TICKS * TICK_NS + over, if super::acpi::counts_ticks() { 10 * TICK_NS } else { TICK_NS - 1 });
+    due::timer_came();
 
     // Minimal early-boot logging; suppress noisy per-tick serial spam.
     if TIMER_TICKS <= 5 {
@@ -233,12 +243,10 @@ unsafe fn handle_timer_interrupt(frame: *mut InterruptFrame) {
     crate::kernel::drivers::sound::tick();
 
     // Preempt user-mode task when the slice runs out.
-    if ((*frame).cs & 3) == 3 {
-        if crate::kernel::scheduler::slice_is_over() {
-            end_of_timer_interrupt();
-            crate::kernel::scheduler::preempt(frame_to_ctx(&*frame));
-            // ^^^ noreturn — jumps back to scheduler::tick() via RETURN_CONTEXT
-        }
+    if crate::kernel::scheduler::interrupted((*frame).cs & 3 == 3) {
+        end_of_timer_interrupt();
+        crate::kernel::scheduler::preempt(frame_to_ctx(&*frame));
+        // ^^^ noreturn — jumps back to scheduler::tick() via RETURN_CONTEXT
     }
 }
 

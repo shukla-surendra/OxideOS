@@ -80,6 +80,9 @@ fn free_pages() -> usize {
     free()
 }
 
+/// Nobody has to care about one page more or less.
+pub fn is_plenty() -> bool { let (used, total) = pa::frame_stats(); total.saturating_sub(used) > 2 * RESERVE }
+
 /// Somebody needs a page that can be dropped again.
 pub fn make_room() { if free_pages() < RESERVE { end_biggest(0); } }
 

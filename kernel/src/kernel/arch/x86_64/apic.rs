@@ -11,7 +11,9 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use super::acpi;
 use crate::kernel::arch::cpu;
 use crate::kernel::paging_allocator::map_mmio;
+use crate::kernel::proc::due::TICK_NS;
 use crate::kernel::serial::SERIAL_PORT;
+use crate::kernel::smp;
 use crate::kernel::timer;
 
 const BASE_MSR: u32 = 0x1B;
@@ -30,7 +32,8 @@ const CURRENT: usize = 0x390;
 const DIVIDE: usize = 0x3E0;
 
 const TIMER_VECTOR: u32 = 32;
-/// Of the cores but the first, whose tick is the kernel's clock; and from core to core.
+/// Of each core's own timer. The first has its ticks, which are the kernel's clock, from
+/// elsewhere, and this only for waits that end between them. And from core to core.
 const CORE_TIMER_VECTOR: u32 = 48;
 const MESSAGE_VECTOR: u32 = 49;
 const SPURIOUS_VECTOR: u32 = 63;
@@ -78,8 +81,11 @@ unsafe fn wait_for_ticks() -> bool {
     let begun = unsafe { timer::get_ticks() };
     let ticked = || unsafe { timer::get_ticks() } >= begun + 3;
     // A tick is 10 ms.
-    if !(0..20).any(|_| ticked() || !unsafe { acpi::wait_ms(10) }) {
-        for _ in 0..2_000_000u32 { if ticked() { break; } cpu::spin_hint(); }
+    let waited = (0..20).all(|_| !ticked() && unsafe { acpi::wait_ms(10) });
+    if !waited && !ticked() {
+        // By the processor's counter: a fast one is through any number of turns too soon.
+        let begun = cpu::cycles();
+        while !ticked() && cpu::cycles().wrapping_sub(begun) < 1 << 30 { cpu::spin_hint(); }
     }
     ticked()
 }
@@ -89,6 +95,11 @@ pub unsafe fn ensure_timer() {
     unsafe {
         find_timer();
         if acpi::wait_ms(1) { acpi::count_ticks(); }
+        // With a clock that counts the ticks, the timer may come in between, too.
+        if let Some(regs) = own_clock() {
+            set(regs, LVT_TIMER, TIMER_VECTOR);
+            arm(u64::MAX);
+        }
     }
 }
 
@@ -154,6 +165,7 @@ pub unsafe fn prepare() -> bool {
             }
             PER_TICK.store(((!0 - get(regs, CURRENT)) / 5).max(1), Ordering::Relaxed);
             set(regs, INITIAL, 0);
+            set(regs, LVT_TIMER, CORE_TIMER_VECTOR);
         }
         CORES.store(regs, Ordering::Relaxed);
         true
@@ -175,9 +187,35 @@ pub unsafe fn init_core() {
         set(regs, SPURIOUS, 1 << 8 | SPURIOUS_VECTOR);
         set(regs, LVT_LINT0, MASKED);
         set(regs, DIVIDE, 0b0011);
-        set(regs, LVT_TIMER, PERIODIC | CORE_TIMER_VECTOR);
-        set(regs, INITIAL, PER_TICK.load(Ordering::Relaxed));
+        set(regs, LVT_TIMER, CORE_TIMER_VECTOR);
     }
+    arm(u64::MAX);
+}
+
+/// The registers, if the processor's timer is the kernel's clock and comes once each time.
+fn own_clock() -> Option<usize> {
+    let regs = REGS.load(Ordering::Relaxed);
+    (regs != 0 && acpi::counts_ticks()).then_some(regs)
+}
+
+/// Have this core's timer come once at `time`, in nanoseconds since the start, or for its
+/// next tick if that is earlier. The cores come shortly after one another, so that they
+/// don't all want the kernel together. Interrupts must be masked.
+pub fn arm(time: u64) {
+    let id = smp::this().id as u64;
+    let now = timer::nanos();
+    let (regs, time) = if id != 0 {
+        let later = TICK_NS / 64 * id;
+        (CORES.load(Ordering::Relaxed), time.min((now.saturating_sub(later) / TICK_NS + 1) * TICK_NS + later))
+    } else if let Some(regs) = own_clock() {
+        // A little late, or the tick isn't over yet.
+        (regs, time.min((now / TICK_NS + 1) * TICK_NS + 20_000))
+    } else if REGS.load(Ordering::Relaxed) == 0 && time != u64::MAX {
+        (CORES.load(Ordering::Relaxed), time)
+    } else { return };
+    if regs == 0 { return; }
+    let count = time.saturating_sub(now) as u128 * PER_TICK.load(Ordering::Relaxed) as u128 / TICK_NS as u128 + 1;
+    unsafe { set(regs, INITIAL, count.min(u32::MAX as u128) as u32); }
 }
 
 /// An interrupt that came through here is dealt with.

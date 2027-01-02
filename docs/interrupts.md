@@ -17,7 +17,8 @@ remapping IRQ0–15 to vectors 32–47, rather than the Local/IO APIC.
   inherently single-CPU-target — there's no way to route an interrupt to a
   specific core. The other cores therefore use their local APIC
   (`arch/x86_64/apic.rs`): for a timer of their own, and to interrupt
-  each other. There is no IO APIC driver.
+  each other. The first core uses that timer as well, for waits that end between two ticks
+  ([scheduler.md](scheduler.md#exact-waits)). There is no IO APIC driver.
 
 ## Dual syscall ABI: `int 0x80` *and* `SYSCALL`/`SYSRET`
 
@@ -50,10 +51,10 @@ fault-isolation stack.
   the BSOD crash-dump cleanly. Wiring `IST[0]` for the double-fault handler
   is cheap and is the most likely first thing to add here.
 
-## One lock for the whole kernel
+## The kernel's lock
 
-One lock surrounds the whole kernel (`kernel/smp.rs`). Every system call,
-interrupt and fault takes it first, with interrupts masked, and it is given
+One lock surrounds most of the kernel (`kernel/smp.rs`). Every interrupt takes it first, and so do
+system calls and page faults, except for a few that are short and frequent, with interrupts masked, and it is given
 back when a program goes on or the core has nothing to do. Inside, masking
 interrupts (`cli`) is enough to protect shared state, as on a single core.
 See [scheduler.md](scheduler.md#several-cores).

@@ -72,7 +72,7 @@ pub unsafe fn run() -> ! {
         crate::kernel::ext2::tick();
         crate::kernel::shutdown::poll();
 
-        unsafe { net::poll(); }
+        net::poll();
         if !scheduler::has_more_to_run() { cpu::wait_for_interrupt(); }
     }
 }

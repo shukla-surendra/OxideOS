@@ -1,15 +1,15 @@
 //! `timer_create` and its kin: timers of a program that send a signal when they are due.
-//! They are precise to 10 ms, like all waiting here.
 
+use super::due;
 use super::scheduler::{self, Pid};
 use crate::kernel::smp::current_proc;
 use crate::kernel::sys::linux::{get, put};
 use crate::kernel::sys::linux_entry::Call;
-use crate::kernel::timer::get_ticks;
 
 const EAGAIN: i64 = -11;
 const EINVAL: i64 = -22;
 const MANY: usize = 256;
+const SECOND: u64 = 1_000_000_000;
 
 #[derive(Clone, Copy)]
 struct Timer {
@@ -20,7 +20,7 @@ struct Timer {
     signum: u8,
     /// Handed to the handler.
     value:  u64,
-    /// When it is due and how often after that, in ticks. 0: not.
+    /// When it is due and how often after that, in nanoseconds. 0: not.
     due:    u64,
     every:  u64,
     /// The signal was sent and not yet taken; so many more were due since.
@@ -39,8 +39,8 @@ fn all() -> &'static mut [Timer] { unsafe { &mut (&mut *(&raw mut TIMERS))[..USE
 /// The process ended, is a new one, or runs another program.
 pub fn forget(owner: Pid) { for t in all() { if t.owner == owner { t.owner = 0; } } }
 
-/// Send the signals that are due. At every tick.
-pub unsafe fn tick(now: u64) {
+/// Send the signals that are due, and tell when the next is.
+pub unsafe fn send_due(now: u64) -> u64 {
     for t in all().iter_mut().filter(|t| t.owner != 0 && t.due != 0 && now >= t.due) {
         let more = if t.every == 0 { 0 } else { (now - t.due) / t.every };
         t.due = if t.every == 0 { 0 } else { t.due + (more + 1) * t.every };
@@ -49,6 +49,7 @@ pub unsafe fn tick(now: u64) {
         if t.signum == 0 { continue; } // the program only looks at the time left
         unsafe { if t.thread != 0 { scheduler::send_signal_to_thread(t.thread, t.signum); } else { scheduler::send_signal(t.owner, t.signum); } }
     }
+    all().iter().filter(|t| t.owner != 0 && t.due != 0).map(|t| t.due).min().unwrap_or(u64::MAX)
 }
 
 /// If a timer sent this signal, which is being taken: the words of `siginfo_t` that tell
@@ -89,18 +90,20 @@ pub fn call(c: &Call) -> Option<i64> {
     Some((|| {
         if number == 222 { return create(c, me); }
         let t = all().get_mut(c.arg(0) as usize).filter(|t| t.owner == me).ok_or(EINVAL)?;
-        let now = unsafe { get_ticks() };
+        let now = crate::kernel::timer::nanos();
         let left = if t.due == 0 { 0 } else { t.due.saturating_sub(now).max(1) };
-        let state = [t.every / 100, t.every % 100 * 10_000_000, left / 100, left % 100 * 10_000_000];
+        let state = [t.every / SECOND, t.every % SECOND, left / SECOND, left % SECOND];
         match number {
             223 => {
                 let [every_s, every_ns, first_s, first_ns]: [u64; 4] = unsafe { get(c.arg(2))? };
-                if every_ns >= 1_000_000_000 || first_ns >= 1_000_000_000 { return Err(EINVAL); }
-                let ticks = |s: u64, ns: u64| s.saturating_mul(100).saturating_add(ns.div_ceil(10_000_000));
-                let first = ticks(first_s, first_ns);
-                (t.every, t.sent, t.missed) = (ticks(every_s, every_ns), false, 0);
+                if every_ns >= SECOND || first_ns >= SECOND { return Err(EINVAL); }
+                let whole = |s: u64, ns: u64| s.saturating_mul(SECOND).saturating_add(ns);
+                let first = whole(first_s, first_ns);
+                (t.every, t.sent, t.missed) = (whole(every_s, every_ns), false, 0);
                 // At a time of the clock, or after a while
-                t.due = if first == 0 { 0 } else if c.arg(1) & 1 != 0 { now.saturating_add(first.saturating_sub(if t.wall { crate::kernel::syscall::realtime_base(now) * 100 } else { 0 } + now)).max(1) } else { now.saturating_add(first) };
+                let began = if t.wall { crate::kernel::syscall::realtime_base(now / due::TICK_NS) * SECOND } else { 0 };
+                t.due = if first == 0 { 0 } else if c.arg(1) & 1 != 0 { first.saturating_sub(began).max(1) } else { now.saturating_add(first) };
+                if t.due != 0 { due::at(t.due); }
                 if c.arg(3) != 0 { unsafe { put(c.arg(3), state)?; } }
             }
             224 => unsafe { put(c.arg(1), state)? },

@@ -21,8 +21,8 @@ pub unsafe fn call(c: &Call) -> Option<i64> {
         // getsid; the console's session goes by the number of the first process
         124 => crate::kernel::scheduler::session_of(a as i32).map_or(-3, |s| s.max(1) as i64),
         247 => super::syscall::linux_waitid(a, b as i32, d, c.arg(3)),
-        // clock_getres: time comes in ticks of the timer
-        229 => if b == 0 { 0 } else { store(put(b, [0i64, 10_000_000])) },
+        // clock_getres
+        229 => if b == 0 { 0 } else { store(put(b, [0i64, 1])) },
         // readahead, fadvise, mlock and its relatives, ioprio_set, ioprio_get
         187 | 221 | 149..=152 | 325 | 251 | 252 => 0,
         // time

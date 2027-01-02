@@ -15,7 +15,7 @@ use smoltcp::iface::SocketHandle;
 use smoltcp::socket::udp::{self, Socket as UdpSocket};
 use smoltcp::wire::{IpEndpoint, IpAddress, Ipv4Address};
 
-use super::stack::{self, NET};
+use super::stack;
 
 // ── Public API ─────────────────────────────────────────────────────────────────
 
@@ -47,6 +47,7 @@ const FORGOTTEN: i64 = 500;
 struct GlobalDns {
     active:       bool,
     handle:       Option<SocketHandle>,
+    port:         u16,
     hostname:     [u8; 253],
     hostname_len: usize,
     begun:        i64,
@@ -60,15 +61,21 @@ struct GlobalDns {
 static mut GDNS: GlobalDns = GlobalDns {
     active:       false,
     handle:       None,
+    port:         0,
     hostname:     [0u8; 253],
     hostname_len: 0,
     begun: 0, sent: 0, polled: 0, id: 0,
 };
 
+/// The port that a question was sent from, as long as its socket is there.
+pub fn port() -> Option<u16> {
+    crate::kernel::smp::NETWORK.need();
+    unsafe { let dns = &raw const GDNS; (*dns).handle.is_some().then_some((*dns).port) }
+}
+
 unsafe fn poll_once(hostname: &[u8], dns_ip: [u8; 4]) -> i64 {
     unsafe {
-        let net_ptr = core::ptr::addr_of_mut!(NET);
-        let state = match &mut *net_ptr { Some(s) => s, None => return -105 };
+        let state = match stack::net() { Some(s) => s, None => return -105 };
         let gdns  = &raw mut GDNS;
 
         // ── Start or restart query if hostname changed ─────────────────────────
@@ -104,10 +111,12 @@ unsafe fn poll_once(hostname: &[u8], dns_ip: [u8; 4]) -> i64 {
             );
             let mut sock = UdpSocket::new(rx, tx);
 
-            // The low bits of the cycles are as good as random here.
+            // The low bits of the cycles are as good as random here. Not a port that a
+            // program has: its packets would come here.
             let chance = crate::kernel::cpu::cycles().wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
             (*gdns).id = chance as u16;
-            let local_port = 49152 + ((chance >> 16) as u16 & 0x3FFF);
+            let any = (0..64).map(|i| 49152 + ((chance >> 16) as u16).wrapping_add(i * 257) % 16384);
+            let Some(local_port) = any.into_iter().find(|&port| !super::socket::has_port(port)) else { return -105 };
             // Bind the port only. Binding `0.0.0.0:port` makes smoltcp use
             // 0.0.0.0 as the *source address*: the ARP request for the DNS
             // server then says "tell 0.0.0.0", smoltcp ignores the reply
@@ -133,6 +142,7 @@ unsafe fn poll_once(hostname: &[u8], dns_ip: [u8; 4]) -> i64 {
             );
             (*gdns).hostname_len = n;
             (*gdns).handle       = Some(handle);
+            (*gdns).port         = local_port;
             (*gdns).active       = true;
             ((*gdns).begun, (*gdns).sent) = (time, time);
         } else if time - (*gdns).sent >= AGAIN && let Some(handle) = (*gdns).handle {

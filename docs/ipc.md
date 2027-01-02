@@ -50,4 +50,3 @@ position for `read` and `write`; programs map these files instead.
 - a file mapped before it grew does not show the new pages: map it again
 - sockets sent through each other in a circle are never freed
 - `mremap`, and writable shared mappings of files on disk
-- timers are looked at every 10 ms

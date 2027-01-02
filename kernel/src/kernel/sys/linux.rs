@@ -21,6 +21,7 @@ use crate::kernel::paging_allocator as pa;
 use crate::kernel::proc::container;
 use crate::kernel::scheduler::{self, Interest, Resume, SCHED};
 use crate::kernel::smp::{current_proc, current_task};
+use crate::kernel::proc::due;
 use crate::kernel::timer::get_ticks;
 use super::linux_entry::Call;
 use crate::kernel::smp::syscall_ctx;
@@ -55,7 +56,7 @@ pub unsafe fn call(c: &Call) -> Option<i64> {
             20 => send_from(fd, Many(b, d), 0, 0, 0).unwrap_or_else(|| pipe_error(fd, forward())),
             7  => poll(a, b, ms(d as i32)),
             16 => ioctl(fd, b as u32, d)?,
-            23 => select(a, b, d, e, match f { 0 => None, _ => match timeout(f, 1_000) { Ok(t) => Some(t), Err(e) => return Some(e) } }),
+            23 => select(a, b, d, e, match f { 0 => None, _ => match read_time(f, 1_000) { Ok(t) => Some(t), Err(e) => return Some(e) } }),
             32 => dup(fd, 0, false),
             33 => dup_to(fd, b as i32, false),
             292 if a as i32 == b as i32 || d & !CLOEXEC != 0 => EINVAL,
@@ -99,7 +100,7 @@ pub unsafe fn call(c: &Call) -> Option<i64> {
             233 => epoll_control(fd, b, d as i32, e),
             270 | 271 => {
                 let limit = if c.call_number() == 270 { f } else { d };
-                let limit = match limit { 0 => None, _ => match timeout(limit, 1) { Ok(t) => Some(t), Err(e) => return Some(e) } };
+                let limit = match limit { 0 => None, _ => match read_time(limit, 1) { Ok(t) => Some(t), Err(e) => return Some(e) } };
                 if c.call_number() == 270 { select(a, b, d, e, limit) } else { poll(a, b, limit) }
             }
             283 if !matches!(a, 0 | 1 | 7 | 8 | 9) => EINVAL,
@@ -142,21 +143,21 @@ fn resumed() -> Option<Resume> {
 /// What the call noted in `done` when it began to wait; 0 if it did not.
 pub(super) fn waited_with() -> usize { resumed().map_or(0, |r| r.done) }
 
-/// The tick at which a call gives up that may wait for `ticks`.
-fn deadline(ticks: Option<u64>) -> u64 {
-    match (resumed(), ticks) {
+/// The time at which a call gives up that may wait for `limit` nanoseconds.
+fn deadline(limit: Option<u64>) -> u64 {
+    match (resumed(), limit) {
         (Some(r), _)    => r.deadline,
-        (None, Some(t)) => unsafe { get_ticks() }.saturating_add(t),
+        (None, Some(t)) => due::after(t),
         (None, None)    => u64::MAX,
     }
 }
 
-/// Make this call again when something changed, at the tick `look_at` at the
+/// Make this call again when something changed, at the time `look_at` at the
 /// latest. Returns only if the call may wait no longer.
-pub unsafe fn wait(ticks: Option<u64>, look_at: u64, done: usize) {
-    let deadline = deadline(ticks);
+pub unsafe fn wait(limit: Option<u64>, look_at: u64, done: usize) {
+    let deadline = deadline(limit);
     unsafe {
-        if get_ticks() >= deadline { return; }
+        if crate::kernel::timer::nanos() >= deadline { return; }
         RESUME = None;
         if let Some(ctx) = core::ptr::replace(syscall_ctx(), None) {
             scheduler::wait_for_event(look_at.min(deadline), deadline, done, ctx);
@@ -165,11 +166,11 @@ pub unsafe fn wait(ticks: Option<u64>, look_at: u64, done: usize) {
 }
 
 /// Wait until an object that was asked in vain has changed, unless it is not
-/// to be waited for. Returns if so, or if the time is over, `ticks` from when
-/// the call was made. `done`: see `wait`.
-pub unsafe fn wait_for_object(id: Id, ticks: Option<u64>, done: usize) {
+/// to be waited for. Returns if so, or if the time is over, `limit` nanoseconds
+/// from when the call was made. `done`: see `wait`.
+pub unsafe fn wait_for_object(id: Id, limit: Option<u64>, done: usize) {
     if kobj::is_nonblock(id) { return; }
-    unsafe { wait(ticks, kobj::readiness(Source::Object(id)).look_at, done); }
+    unsafe { wait(limit, kobj::readiness(Source::Object(id)).look_at, done); }
 }
 
 /// `result` of reading `fd`. If that is the terminal and nothing was typed yet,
@@ -185,13 +186,9 @@ unsafe fn or_wait_for_key(fd: i32, result: i64) -> i64 {
 fn terminal_nonblock(e: &FdEntry) -> bool { e.raw_fd == TERMINAL_NONBLOCK }
 const TERMINAL_NONBLOCK: i32 = 1;
 
-/// Milliseconds, negative for no limit, as ticks. Part of the current tick is
-/// over already, so there is one more.
-/// The ticks from now until `ns` nanoseconds are over.
-fn ticks_for(ns: u64) -> u64 { crate::kernel::timer::tick_after(ns).saturating_sub(unsafe { get_ticks() }).max(1) }
-
+/// Milliseconds, negative for no limit, in nanoseconds.
 fn ms(ms: i32) -> Option<u64> {
-    match ms { ..0 => None, 0 => Some(0), _ => Some(ticks_for(ms as u64 * 1_000_000)) }
+    u64::try_from(ms).ok().map(|ms| ms * 1_000_000)
 }
 
 /// A `timespec`, or a `timeval` if a unit of its second half is `scale`
@@ -202,18 +199,13 @@ unsafe fn read_time(ptr: u64, scale: i64) -> Result<u64, i64> {
     Ok((sec as u64).saturating_mul(1_000_000_000).saturating_add((part * scale) as u64))
 }
 
-unsafe fn timeout(ptr: u64, scale: i64) -> Result<u64, i64> {
-    let ns = unsafe { read_time(ptr, scale)? };
-    Ok(if ns == 0 { 0 } else { ticks_for(ns) })
-}
-
 /// Sleep until the clock `clock` shows the time at `ptr`.
 pub(super) unsafe fn sleep_until(clock: u64, ptr: u64) -> i64 {
     let until = match unsafe { read_time(ptr, 1) } { Ok(t) => t, Err(e) => return e };
     let now = crate::kernel::timer::nanos();
-    let begin = if clock == 0 { super::syscall::realtime_base(now / kobj::TICK_NS) * 1_000_000_000 } else { 0 };
+    let begin = if clock == 0 { super::syscall::realtime_base(now / due::TICK_NS) * 1_000_000_000 } else { 0 };
     let left = until.saturating_sub(begin).saturating_sub(now);
-    if left > 0 { super::syscall_core::SyscallRuntime::sleep_until_tick(&mut super::syscall::KernelRuntime, crate::kernel::timer::tick_after(left)); }
+    if left > 0 { super::syscall_core::SyscallRuntime::sleep_for(&mut super::syscall::KernelRuntime, left); }
     0
 }
 
@@ -638,7 +630,7 @@ unsafe fn play(id: Id, n: usize, request: u32, arg: u64) -> i64 {
         Ok(v) => v,
         Err(Later::Error(e)) => e,
         Err(Later::Wait(done)) => {
-            unsafe { wait(None, get_ticks() + 1, done); }
+            unsafe { wait(None, due::next_tick(), done); }
             EAGAIN
         }
     }
@@ -1064,9 +1056,7 @@ unsafe fn set_option(fd: i32, level: u64, option: u64, value: u64, len: u64) -> 
         SO_RCVTIMEO | SO_SNDTIMEO if len < 16 => EINVAL,
         SO_RCVTIMEO | SO_SNDTIMEO => match unsafe { read_time(value, 1_000) } {
             Ok(ns) => {
-                // For waits that begin at any time within a tick.
-                let ticks = if ns == 0 { 0 } else { ns.div_ceil(kobj::TICK_NS) + 1 };
-                if option == SO_RCVTIMEO { options.receive_timeout = ticks } else { options.send_timeout = ticks }
+                if option == SO_RCVTIMEO { options.receive_timeout = ns } else { options.send_timeout = ns }
                 0
             }
             Err(e) => e,
@@ -1092,8 +1082,8 @@ unsafe fn get_option(fd: i32, level: u64, option: u64, value: u64, len_ptr: u64)
         }
     };
     let number = |n: i32| answer(&n.to_ne_bytes());
-    let time = |ticks: u64| {
-        let timeval = ((ticks % 100 * 10_000) as u128) << 64 | (ticks / 100) as u128;
+    let time = |ns: u64| {
+        let timeval = ((ns % 1_000_000_000 / 1000) as u128) << 64 | (ns / 1_000_000_000) as u128;
         answer(&timeval.to_le_bytes())
     };
     if let Some(socket) = internet_socket(fd) {
@@ -1213,9 +1203,9 @@ unsafe fn internet_receive(socket: i64, data: Buffers, address: u64, len_ptr: u6
 
 /// There is nothing to report: wait, or if the time is over say so.
 /// Only what was looked at since `kobj::watch_from_here` ends the wait.
-unsafe fn nothing_yet(ticks: Option<u64>, look_at: u64) -> i64 {
+unsafe fn nothing_yet(limit: Option<u64>, look_at: u64) -> i64 {
     scheduler::waits_only_for(kobj::watched());
-    unsafe { wait(ticks, look_at, 0); }
+    unsafe { wait(limit, look_at, 0); }
     scheduler::waits_only_for(Interest::ALL); // it did not wait
     0
 }
@@ -1224,7 +1214,7 @@ unsafe fn nothing_yet(ticks: Option<u64>, look_at: u64) -> i64 {
 #[repr(C)]
 struct PollFd { fd: i32, events: i16, revents: i16 }
 
-unsafe fn poll(fds: u64, count: u64, ticks: Option<u64>) -> i64 {
+unsafe fn poll(fds: u64, count: u64, limit: Option<u64>) -> i64 {
     if count > 1024 { return EINVAL; }
     if count > 0 && !unsafe { pa::user_can_write(fds, count * size_of::<PollFd>() as u64) } { return EFAULT; }
     let mut look_at = u64::MAX;
@@ -1245,10 +1235,10 @@ unsafe fn poll(fds: u64, count: u64, ticks: Option<u64>) -> i64 {
         unsafe { at.write_unaligned(p); }
     }
     if ready > 0 { return ready; }
-    unsafe { nothing_yet(ticks, look_at) }
+    unsafe { nothing_yet(limit, look_at) }
 }
 
-unsafe fn select(count: u64, reads: u64, writes: u64, excepts: u64, ticks: Option<u64>) -> i64 {
+unsafe fn select(count: u64, reads: u64, writes: u64, excepts: u64, limit: Option<u64>) -> i64 {
     const WORDS: usize = 16;
     if count > 1024 { return EINVAL; }
     let words = count.div_ceil(64) as usize;
@@ -1278,7 +1268,7 @@ unsafe fn select(count: u64, reads: u64, writes: u64, excepts: u64, ticks: Optio
             }
         }
     }
-    if ready == 0 { unsafe { nothing_yet(ticks, look_at); } }
+    if ready == 0 { unsafe { nothing_yet(limit, look_at); } }
     for (set, &ptr) in answer.iter().zip(&sets) {
         if ptr == 0 { continue; }
         for w in 0..words { let _ = unsafe { put(ptr + w as u64 * 8, set[w]) }; }
@@ -1304,7 +1294,7 @@ unsafe fn epoll_control(fd: i32, operation: u64, target: i32, event: u64) -> i64
     kobj::epoll_change(id, change, target, on, events, data)
 }
 
-unsafe fn epoll_wait(fd: i32, events: u64, max: i32, ticks: Option<u64>) -> i64 {
+unsafe fn epoll_wait(fd: i32, events: u64, max: i32, limit: Option<u64>) -> i64 {
     let id = match object(fd) { Ok(id) if kobj::is_epoll(id) => id, Ok(_) => return EINVAL, Err(e) => return e };
     if max <= 0 { return EINVAL; }
     // More than there can be descriptors.
@@ -1320,7 +1310,7 @@ unsafe fn epoll_wait(fd: i32, events: u64, max: i32, ticks: Option<u64>) -> i64 
     let count = found.len() as i64;
     drop(found);
     if count > 0 { return count; }
-    unsafe { nothing_yet(ticks, look_at) }
+    unsafe { nothing_yet(limit, look_at) }
 }
 
 // ── Timers and files in memory ──────────────────────────────────────────────
@@ -1350,8 +1340,7 @@ unsafe fn set_timer(fd: i32, flags: u64, new: u64, old: u64) -> i64 {
         if r < 0 { return r; }
     }
     let next = if value == 0 { 0 } else if flags & ABSOLUTE == 0 {
-        // Part of the current tick is over already.
-        kobj::now_ns().saturating_add(kobj::TICK_NS).saturating_add(value)
+        kobj::now_ns().saturating_add(value)
     } else {
         let base = if realtime { realtime_base(unsafe { get_ticks() }).saturating_mul(1_000_000_000) } else { 0 };
         value.saturating_sub(base).max(1)

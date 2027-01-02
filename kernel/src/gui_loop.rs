@@ -29,7 +29,7 @@ use crate::gui::{apps, clipboard, fileops, mouse, previews, wallpapers};
 use crate::kernel::keyboard::{self, DesktopKey};
 use crate::kernel::accounts::{self, Account};
 use crate::kernel::proc::ids;
-use crate::kernel::{gui_proc, interrupts, programs, scheduler, timer};
+use crate::kernel::{gui_proc, interrupts, programs, scheduler, smp, timer};
 
 /// Programs that need a terminal window to talk through.
 const TERMINAL_PROGRAMS: &[&str] = &["sh", "input"];
@@ -251,13 +251,16 @@ impl Desktop<'_> {
             // ── Tasks ────────────────────────────────────────────────────────
             if let Some(pid) = unsafe { gui_proc::overdue_close() } { unsafe { scheduler::kill(pid as scheduler::Pid); } }
             // Programs have users of their own.
-            if let Some((pid, code)) = ids::as_system(|| unsafe { scheduler::tick() }) {
+            // All that ended, before the next picture: many may end during one.
+            let mut ended = ids::as_system(|| unsafe { scheduler::tick() });
+            while let Some((pid, code)) = ended {
                 if let Some(id) = self.terminals.iter().find(|t| t.has_ended(pid)).map(|t| t.window_id()) { self.close_window(id); }
                 unsafe { gui_proc::on_process_exit(pid as u32); }
                 if self.wayland == Some(pid) { self.wayland = None; }
                 previews::ended(pid);
                 if let Some((_, path)) = self.shot.take_if(|s| s.0 == pid) { self.shot_done(path, code == 0); }
                 self.redraw = true;
+                ended = scheduler::also_ended();
             }
             // What was typed comes before the answer to it.
             let front = if self.login.is_some() || self.modal() { None } else { wm().get_focused() };
@@ -276,15 +279,15 @@ impl Desktop<'_> {
                 match way { Some(way) => self.g.draw_resize_cursor(at.0, at.1, way), None => self.g.draw_cursor(x, y, 0xFFFFFFFF) }
                 cursor_drawn = Some(at);
             }
-            if all { self.g.present(); }
-            else {
+            // The screen's memory is slow, and nobody else writes to it.
+            let _ = smp::aside(|| if all { self.g.present(); } else {
                 for &(x, y, w, h) in &parts { self.g.present_region(x as i64, y as i64, w as usize, h as usize); }
                 if was != cursor_drawn {
                     for (x, y) in [was, cursor_drawn].into_iter().flatten() { self.g.present_region(x.max(0), y.max(0), CURSOR.0, CURSOR.1); }
                 }
-            }
+            });
 
-            ids::as_system(|| unsafe { crate::kernel::net::poll() });
+            crate::kernel::net::poll();
             if !scheduler::has_more_to_run() { crate::kernel::cpu::wait_for_interrupt(); }
         }
     }

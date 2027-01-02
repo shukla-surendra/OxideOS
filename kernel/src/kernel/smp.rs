@@ -1,4 +1,4 @@
-//! Several processor cores, and the one lock around the kernel.
+//! Several processor cores, and the locks of the kernel.
 //!
 //! Programs run on all cores at the same time. The kernel does not: whoever enters it, by a
 //! system call, an interrupt or an error, takes the lock (`enter`), and gives it back when
@@ -9,13 +9,23 @@
 //! what it relies on: the program's memory, or whether there is such a program at all. Before
 //! that, `step_out` makes it leave the program's page table, and forget what it knew about
 //! it. It then waits for the lock like any other.
+//!
+//! Copying large pictures takes long and needs nothing of the kernel. `aside` does it without
+//! the lock.
+//!
+//! Some things have a lock of their own, too, a `Part`: the memory of programs, files, and the
+//! network. Who has the kernel's lock takes a part when it first touches what belongs to it
+//! (`need`), and gives all back along with the kernel's lock. So one can do many things with a
+//! part alone, while another core has the kernel's lock: see `quick`. That never waits for
+//! another lock with a part in hand, but for the innermost one (`Leaf`), and gives up
+//! if it is asked out. So nobody waits in a circle.
 
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 
 use alloc::{boxed::Box, vec::Vec};
 
 use super::arch::{cores as hardware, cpu, page_table};
-use super::scheduler;
+use super::scheduler::{self, Interest};
 use super::user_mode::TaskContext;
 
 pub const MAX_CORES: usize = 16;
@@ -36,8 +46,15 @@ pub struct Core {
     /// The task it runs, or ran last, and the first thread of its process.
     pub task: usize,
     pub proc: usize,
-    /// Ticks until the next task's turn.
+    /// When that began, and when it is the next task's turn.
+    pub begun: u64,
     pub slice: u64,
+    /// The task's time had come, and it went before the others; and how much longer tasks
+    /// like that had this core than the others. See `scheduler::may_hurry`.
+    pub hurried: bool,
+    pub ahead: u64,
+    /// When its timer comes for a wait that is over then; see `due`.
+    pub ring: u64,
     /// The cycles that programs had here.
     pub cycles: u64,
     /// Between `begin` and `end`: a task has this core.
@@ -58,6 +75,8 @@ pub struct Core {
     asked: AtomicBool,
     /// Its task was taken away meanwhile.
     evicted: AtomicBool,
+    /// Whom to wake as soon as it has the kernel's lock.
+    later: Interest,
     idle: AtomicBool,
 }
 
@@ -65,8 +84,8 @@ impl Core {
     const fn new() -> Self {
         Self {
             me: core::ptr::null_mut(), user_sp: 0, kernel_sp: 0, saved: [0; 8], id: 0, address: 0,
-            task: 0, proc: 0, slice: 0, cycles: 0, running: false, active: false, syscall_ctx: None, left: 0, knows: 0, kept: Vec::new(),
-            inside: AtomicU64::new(0), asked: AtomicBool::new(false), evicted: AtomicBool::new(false), idle: AtomicBool::new(false),
+            task: 0, proc: 0, begun: 0, slice: 0, hurried: false, ahead: 0, ring: u64::MAX, cycles: 0, running: false, active: false, syscall_ctx: None, left: 0, knows: 0, kept: Vec::new(),
+            inside: AtomicU64::new(0), asked: AtomicBool::new(false), evicted: AtomicBool::new(false), later: Interest::NONE, idle: AtomicBool::new(false),
         }
     }
 }
@@ -116,7 +135,8 @@ static WAITING: AtomicUsize = AtomicUsize::new(0);
 /// out of the kernel all the time doesn't keep the others out.
 const POLITE: u32 = 64;
 
-fn held() -> bool { OWNER.load(Relaxed) == this().id + 1 }
+/// Whether this core has it.
+pub fn held() -> bool { OWNER.load(Relaxed) == this().id + 1 }
 
 /// Interrupts must be masked: one would wait for the lock behind us.
 fn lock() {
@@ -153,6 +173,7 @@ static UNMAPPED: AtomicU32 = AtomicU32::new(0);
 pub fn kernel_unmapped() { this().knows = UNMAPPED.fetch_add(1, Relaxed).wrapping_add(1); }
 
 fn unlock() {
+    for part in PARTS { part.let_go(); }
     if MORE.swap(false, Relaxed) { wake_one(); }
     OWNER.store(0, Release);
 }
@@ -216,6 +237,171 @@ pub fn rest() {
     cpu::irq_restore(on);
 }
 
+/// Let the others into the kernel while `f` copies pictures. All that it touches must stay
+/// where it is, whatever the others do: hold it before. `f` must not use the kernel
+/// otherwise, not even allocate memory. After this, much may have changed.
+///
+/// False: this was a system call, and its program is no more. Let go of what you hold, then
+/// call `give_up`.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+#[must_use]
+pub fn aside(f: impl FnOnce()) -> bool {
+    debug_assert!(held());
+    let on = cpu::irq_save();
+    let me = this();
+    let program = me.active.then(page_table::current);
+    // Its page table may be freed meanwhile.
+    if program.is_some() { unsafe { page_table::switch(hardware::no_program()); } }
+    unlock();
+    // An interrupt would take the lock and give it back, which a system call doesn't expect.
+    if program.is_none() { cpu::irq_restore(on); }
+    f();
+    cpu::irq_save();
+    lock();
+    let Some(root) = program else { cpu::irq_restore(on); return true };
+    let stays = !me.evicted.swap(false, Relaxed);
+    if stays { unsafe { page_table::switch(root); } } else { me.running = false; }
+    cpu::irq_restore(on);
+    stays
+}
+
+// ── Locks for a part ────────────────────────────────────────────────────────
+
+/// A part of the kernel with a lock of its own.
+pub struct Part { owner: AtomicUsize }
+
+/// The regions and page tables of programs.
+pub static MEMORY: Part = Part::new();
+/// The disks, and what is known of the files on them.
+pub static FILES: Part = Part::new();
+/// Internet sockets and the network card.
+pub static NETWORK: Part = Part::new();
+static PARTS: [&Part; 3] = [&MEMORY, &FILES, &NETWORK];
+
+impl Part {
+    const fn new() -> Self { Self { owner: AtomicUsize::new(0) } }
+
+    fn is_mine(&self) -> bool { self.owner.load(Relaxed) == this().id + 1 }
+
+    fn take(&self) -> bool {
+        self.owner.load(Relaxed) == 0 && self.owner.compare_exchange(0, this().id + 1, Acquire, Relaxed).is_ok()
+    }
+
+    /// Before anything that belongs to this part is touched. It stays this core's until
+    /// that gives back the kernel's lock.
+    #[inline]
+    pub fn need(&self) { if !self.is_mine() { self.wait(); } }
+
+    fn wait(&self) {
+        debug_assert!(held(), "something was touched without its lock");
+        // An interrupt of this core may be first.
+        while !self.take() && !self.is_mine() { cpu::spin_hint(); }
+        forget_unmapped();
+    }
+
+    /// For `quick`: None if another core waits for this one.
+    pub fn hold(&'static self) -> Option<Hold> {
+        debug_assert!(!held());
+        while !self.take() {
+            if this().asked.load(Relaxed) { return None; }
+            cpu::spin_hint();
+        }
+        forget_unmapped();
+        Some(Hold(self))
+    }
+
+    fn let_go(&self) { if self.is_mine() { self.owner.store(0, Release); } }
+}
+
+/// A part that is held without the kernel's lock.
+pub struct Hold(&'static Part);
+impl Drop for Hold { fn drop(&mut self) { self.0.let_go(); } }
+
+/// Something that belongs to a part. Whoever looks at it gets that part's lock.
+pub struct Of<T> { part: &'static Part, value: T }
+
+impl<T> Of<T> { pub const fn new(part: &'static Part, value: T) -> Self { Self { part, value } } }
+impl<T> core::ops::Deref for Of<T> {
+    type Target = T;
+    fn deref(&self) -> &T { self.part.need(); &self.value }
+}
+impl<T> core::ops::DerefMut for Of<T> {
+    fn deref_mut(&mut self) -> &mut T { self.part.need(); &mut self.value }
+}
+
+/// What others gave up of the kernel's memory may be at these addresses again, elsewhere.
+fn forget_unmapped() {
+    let (me, now) = (this(), UNMAPPED.load(Relaxed));
+    if me.knows != now { unsafe { page_table::switch(page_table::current()); } }
+    me.knows = now;
+}
+
+/// Something for the program of this core, which has just come into the kernel, without the
+/// kernel's lock. None if it has to be done with it. Then `f` must not have done anything yet.
+///
+/// Meanwhile nobody changes an entry of the program's page table that is there, or its
+/// descriptors, nor can it end: who wants that asks this core out first, and waits. `f`
+/// may look at those, and at what belongs to a part that it holds; only one at a time. It must
+/// not use memory of the program that is not there yet, and do nothing that can wait.
+pub fn quick<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
+    let me = this();
+    if held() || !me.active || me.asked.load(Relaxed) { return None; }
+    let result = f();
+    debug_assert!(PARTS.iter().all(|p| !p.is_mine()));
+    if !me.later.is_none() {
+        let entered = enter();
+        scheduler::wake_waiting_for(core::mem::replace(&mut me.later, Interest::NONE));
+        if entered == Entered::Evicted { unsafe { give_up(); } }
+        leave(entered, true);
+    }
+    result
+}
+
+/// Do `f` with this part only, and let the others have the rest of the kernel. Like `rest`,
+/// not in a program's system call.
+pub fn alone(part: &'static Part, f: impl FnOnce()) {
+    debug_assert!(held() && !this().active);
+    // An interrupt would wait for the kernel's lock with the part in hand.
+    let on = cpu::irq_save();
+    unlock();
+    if let Some(_part) = part.hold() { f(); }
+    lock();
+    let later = core::mem::replace(&mut this().later, Interest::NONE);
+    if !later.is_none() { scheduler::wake_waiting_for(later); }
+    cpu::irq_restore(on);
+}
+
+/// Without the kernel's lock nobody can be woken: do it afterwards.
+pub fn wake_later(what: Interest) { this().later.add(what); }
+
+/// The innermost lock, for a moment: whoever has it takes no other one. Who has it
+/// already can take it once more.
+pub struct Leaf { owner: AtomicUsize, more: AtomicUsize }
+
+impl Leaf {
+    pub const fn new() -> Self { Self { owner: AtomicUsize::new(0), more: AtomicUsize::new(0) } }
+
+    pub fn hold(&self) -> LeafHold<'_> {
+        let on = cpu::irq_save();
+        let id = this().id + 1;
+        if self.owner.load(Relaxed) == id {
+            self.more.fetch_add(1, Relaxed);
+        } else {
+            while self.owner.load(Relaxed) != 0 || self.owner.compare_exchange(0, id, Acquire, Relaxed).is_err() { cpu::spin_hint(); }
+            forget_unmapped();
+        }
+        LeafHold(self, on)
+    }
+}
+
+pub struct LeafHold<'a>(&'a Leaf, bool);
+impl Drop for LeafHold<'_> {
+    fn drop(&mut self) {
+        if self.0.more.load(Relaxed) > 0 { self.0.more.fetch_sub(1, Relaxed); } else { self.0.owner.store(0, Release); }
+        cpu::irq_restore(self.1);
+    }
+}
+
 // ── Work for the others ─────────────────────────────────────────────────────
 
 /// There may be a task that another core can run.
@@ -231,6 +417,17 @@ fn wake_one() {
         c.idle.store(false, Relaxed);
         unsafe { hardware::interrupt(c); }
     }
+}
+
+/// This core waits for an interrupt, or did until this one.
+pub fn is_idle() -> bool { this().idle.load(Relaxed) }
+
+/// Another core is to look at what is due, best one that has nothing to do.
+pub fn ask_another() {
+    let me = this().id;
+    let mut them = || all().rev().filter(|c| c.id != me);
+    let resting = them().find(|c| c.idle.load(Relaxed));
+    if let Some(c) = resting.or_else(|| them().find(|c| c.running)) { unsafe { hardware::interrupt(c); } }
 }
 
 /// The first core is to look at what happened.
@@ -261,6 +458,13 @@ fn ask_out(which: impl Fn(&Core) -> bool) {
 /// before an entry is changed that a program may be using.
 pub fn step_out(root: u64) { ask_out(|c| c.inside.load(Relaxed) == root); }
 
+/// No other thread of this process is in `quick`, or comes into it until the lock is free. To
+/// be called before the process's descriptors are changed.
+pub fn step_out_all() {
+    let proc = this().proc;
+    ask_out(|c| c.running && c.proc == proc);
+}
+
 /// Every program on another core has seen all that this one wrote, and the reverse.
 pub fn barrier() {
     fence(SeqCst);
@@ -276,9 +480,10 @@ pub fn evict(proc: usize) {
 }
 
 /// This core belongs to a task from now on, or no longer.
-pub fn begin(task: usize, proc: usize) {
-    let me = this();
-    (me.task, me.proc, me.running, me.slice) = (task, proc, true, scheduler::TICKS_PER_SLICE);
+pub fn begin(task: usize, proc: usize, hurried: bool) {
+    let (me, now) = (this(), super::timer::nanos());
+    (me.task, me.proc, me.running, me.hurried) = (task, proc, true, hurried);
+    (me.begun, me.slice) = (now, now + scheduler::SLICE);
 }
 pub fn end() { this().running = false; }
 /// Not if the program was taken away.
@@ -300,10 +505,12 @@ pub unsafe fn init_first() {
 
 /// Start the other cores. Call it when the kernel is ready for programs.
 pub unsafe fn start() {
+    // One alone needs its own timer as well.
+    let ready = unsafe { hardware::prepare() };
     let Some(found) = MP_REQUEST.get_response() else { return };
     if found.cpus().len() < 2 { return; }
     let log = |text: core::fmt::Arguments| unsafe { super::serial::SERIAL_PORT.write_fmt(text) };
-    if !unsafe { hardware::prepare() } { return log(format_args!("[cores] no way to reach the others; using one\n")); }
+    if !ready { return log(format_args!("[cores] no way to reach the others; using one\n")); }
     let mut known = 1;
     for cpu in found.cpus().iter().filter(|c| !hardware::is_this(c)).take(MAX_CORES - 1) {
         unsafe {

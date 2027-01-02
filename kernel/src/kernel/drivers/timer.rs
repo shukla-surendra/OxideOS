@@ -2,7 +2,7 @@
 use crate::kernel::serial::SERIAL_PORT;
 use crate::kernel::interrupts::TIMER_TICKS;
 use core::arch::asm;
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}, fence};
 
 pub unsafe fn init(freq_hz: u32) {
     // PIT base frequency is ~1.193182 MHz (same in 64-bit)
@@ -64,41 +64,58 @@ pub unsafe fn get_ticks() -> u64 {
     unsafe { (&raw const TIMER_TICKS).read_volatile() }
 }
 
-const TICK_NS: u64 = 10_000_000;
+use crate::kernel::proc::due::TICK_NS;
+pub use crate::kernel::arch::x86_64::apic::arm;
 
-/// The processor's own counter at the last tick, and how far it gets in one.
-static TICK_AT: AtomicU64 = AtomicU64::new(0);
+/// A moment: the time since the start, and what the processor's own counter was. From there
+/// the counter tells how much later it is, at so many cycles per tick, but it is believed
+/// only so far. `CHANGES` is odd while they change.
+static AT_NS: AtomicU64 = AtomicU64::new(0);
+static AT: AtomicU64 = AtomicU64::new(0);
 static PER_TICK: AtomicU64 = AtomicU64::new(0);
+static MOST: AtomicU64 = AtomicU64::new(0);
+static CHANGES: AtomicU64 = AtomicU64::new(0);
 
-/// The interrupt for a tick has come, and is about to be counted as number `tick`.
-pub fn mark(tick: u64) {
-    /// A tick and its counter to measure from.
+/// It is `ns` nanoseconds since the start, and the next interrupt says so again at the
+/// latest `most` from now. For the timer's interrupt on the first core.
+pub fn mark(ns: u64, most: u64) {
+    /// The moment to measure from how fast the counter is.
     static FROM: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    const LONG: u64 = 100 * TICK_NS;
     let now = crate::kernel::arch::cpu::cycles();
     let [from, at] = [FROM[0].load(Relaxed), FROM[1].load(Relaxed)];
-    if from == 0 || now <= at || tick <= from {
-        // The first, or the counter began anew, as after a pause of the machine.
-        FROM[0].store(tick, Relaxed);
-        FROM[1].store(now, Relaxed);
-    } else {
-        PER_TICK.store((now - at) / (tick - from), Relaxed);
+    let known = PER_TICK.load(Relaxed);
+    let mut per = known;
+    // The first, or the counter began anew, as after a pause of the machine.
+    let anew = from == 0 || now <= at || ns < from;
+    if !anew && (known == 0 && ns - from >= TICK_NS || ns - from >= LONG) {
+        per = ((now - at) as u128 * TICK_NS as u128 / (ns - from) as u128) as u64;
     }
-    TICK_AT.store(now, Relaxed);
+    if anew || ns - from >= LONG {
+        FROM[0].store(ns, Relaxed);
+        FROM[1].store(now, Relaxed);
+    }
+    let changes = CHANGES.load(Relaxed);
+    CHANGES.store(changes + 1, Relaxed);
+    fence(Release);
+    for (what, value) in [(&AT_NS, ns), (&AT, now), (&PER_TICK, per), (&MOST, most)] { what.store(value, Relaxed); }
+    CHANGES.store(changes + 2, Release);
 }
 
-/// Nanoseconds since the start: the ticks, and how much of the next is over by the
-/// processor's counter. Never less than it said before, also to another core.
+/// Nanoseconds since the start. Never less than it said before, also to another core.
 pub fn nanos() -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
-    let (ticks, at, per) = (unsafe { get_ticks() }, TICK_AT.load(Relaxed), PER_TICK.load(Relaxed));
-    let over = crate::kernel::arch::cpu::cycles().saturating_sub(at);
-    let part = if per == 0 { 0 } else { (over.min(per) * TICK_NS / per).min(TICK_NS - 1) };
-    let now = ticks * TICK_NS + part;
+    let now = loop {
+        let changes = CHANGES.load(Acquire);
+        let [ns, at, per, most] = [&AT_NS, &AT, &PER_TICK, &MOST].map(|v| v.load(Relaxed));
+        let cycles = crate::kernel::arch::cpu::cycles().saturating_sub(at);
+        fence(Acquire);
+        if changes % 2 != 0 || changes != CHANGES.load(Relaxed) { core::hint::spin_loop(); continue; }
+        let later = if per == 0 { 0 } else { (cycles as u128 * TICK_NS as u128 / per as u128).min(most as u128) as u64 };
+        break ns + later;
+    };
     LAST.fetch_max(now, Relaxed).max(now)
 }
-
-/// The first tick at which `ns` nanoseconds from now are over.
-pub fn tick_after(ns: u64) -> u64 { nanos().saturating_add(ns).div_ceil(TICK_NS) }
 
 // Additional 64-bit specific timer functions
 

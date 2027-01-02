@@ -188,6 +188,29 @@ pub unsafe fn give_page(frame: &Frame) -> bool {
     }
 }
 
+/// What needs no more than a part of the kernel; see `smp::quick`. False: nothing was done.
+pub unsafe fn answer_quickly(frame: &mut Frame) -> bool {
+    const CODE: u64 = 0x20;
+    const DATA: u64 = 0x24;
+    const SVC: u64 = 0x15;
+    const WRITE: u64 = 1 << 6;
+    if frame.esr >> 26 == SVC {
+        let call = frame.context();
+        let result = match frame.esr as u16 {
+            0 => unsafe { super::linux_calls::answer_quickly(&call) },
+            2 => unsafe { linux_entry::answer_quickly(call.call_number(), core::array::from_fn(|n| call.arg(n))) },
+            _ => None,
+        };
+        if let Some(result) = result { frame.x[0] = result as u64; }
+        return result.is_some();
+    }
+    match (frame.esr >> 26, frame.esr & 0x3C) {
+        (CODE | DATA, 0x04) => unsafe { vm::fault_quickly(frame.far, false) }.is_some(),
+        (DATA, 0x0C) if frame.esr & WRITE != 0 => unsafe { vm::fault_quickly(frame.far, true) }.is_some(),
+        _ => false,
+    }
+}
+
 /// There was no memory for the page that a program touched, and it is this one
 /// that has to go.
 unsafe fn end_if_told() {

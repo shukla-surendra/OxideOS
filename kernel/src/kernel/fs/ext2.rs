@@ -30,7 +30,7 @@ use alloc::{collections::BTreeMap, vec, vec::Vec};
 
 use crate::kernel::ata;
 use super::{journal::Journal, watch};
-use crate::kernel::page_cache;
+use crate::kernel::{page_cache, smp};
 use crate::kernel::serial::SERIAL_PORT;
 use crate::kernel::fs::{ENOENT, EEXIST, ENOSPC, EACCES, ENOTEMPTY, ENOTDIR, EFBIG, ETXTBSY,
                          EBADF, EINVAL, EISDIR, EMFILE, EIO,
@@ -215,6 +215,9 @@ impl Ext2State {
 
 static mut EXT2: Ext2State = Ext2State::new();
 
+/// All that is here belongs to `smp::FILES`.
+fn ext2() -> &'static mut Ext2State { smp::FILES.need(); unsafe { &mut *(&raw mut EXT2) } }
+
 // ── Scratch buffer (avoids large stack allocations) ────────────────────────
 static mut SCRATCH: [u8; MAX_BLOCK] = [0u8; MAX_BLOCK];
 
@@ -235,7 +238,7 @@ struct Txn {
 
 static mut TXN: Txn = Txn { journal: None, blocks: BTreeMap::new(), freed: Vec::new(), since: 0, urgent: false };
 
-fn txn() -> &'static mut Txn { unsafe { &mut *(&raw mut TXN) } }
+fn txn() -> &'static mut Txn { smp::FILES.need(); unsafe { &mut *(&raw mut TXN) } }
 
 /// Store a transaction after this many ticks.
 const TXN_TICKS: u64 = 200;
@@ -267,7 +270,7 @@ struct Cache {
 
 static mut CACHE: Cache = Cache { slots: Vec::new(), clock: 0, dirty: Vec::new(), failed: false, flushed: 0, run: Vec::new() };
 
-fn cache() -> &'static mut Cache { unsafe { &mut *(&raw mut CACHE) } }
+fn cache() -> &'static mut Cache { smp::FILES.need(); unsafe { &mut *(&raw mut CACHE) } }
 
 /// How many blocks to keep: an eighth of the memory, but no more than 64 MB.
 fn cache_size() -> usize { (crate::kernel::paging_allocator::frame_stats().1 / 8).clamp(64, 16384) }
@@ -319,9 +322,20 @@ unsafe fn claim_slot(state: &Ext2State, block_no: u32) -> Option<&'static mut Sl
         }
         slot.dirty = false; // `commit` skips it
     }
+    if !let_readers(slot) { return None; }
     slot.block = block_no;
     slot.used = clock;
     Some(slot)
+}
+
+/// The memory of this slot is about to get something else in it. Who reads it without the
+/// lock, see `gather`, keeps the old page.
+fn let_readers(slot: &mut Slot) -> bool {
+    use crate::kernel::paging_allocator as pa;
+    if pa::frame_holds(frame_of(slot.page)) == 1 { return true; }
+    let Some(page) = new_page() else { return false };
+    drop_page(core::mem::replace(&mut slot.page, page));
+    true
 }
 
 fn lba_of(state: &Ext2State, block_no: u32) -> u32 { state.lba_offset + block_no * state.sects_per_block }
@@ -356,6 +370,7 @@ unsafe fn data_mut(state: &Ext2State, block_no: u32) -> Option<&'static mut [u8]
 /// Like `data_mut`, for a block whose old contents don't matter: zeros.
 unsafe fn data_new(state: &Ext2State, block_no: u32) -> Option<&'static mut [u8]> {
     let slot = unsafe { claim_slot(state, block_no) }?;
+    if !let_readers(slot) { return None; }
     let bytes = block_of(state, slot);
     bytes.fill(0);
     mark_dirty(slot);
@@ -393,10 +408,10 @@ unsafe fn txn_page(state: &Ext2State, block_no: u32) -> Option<&'static mut [u8]
     Some(unsafe { core::slice::from_raw_parts_mut(page, state.block_size as usize) })
 }
 
-fn drop_page(page: *mut u8) {
-    use crate::kernel::paging_allocator as pa;
-    pa::release_frame(page as u64 - crate::kernel::arch::page_table::DIRECT_MAP);
-}
+/// The frame with this address in it.
+fn frame_of(page: *const u8) -> u64 { (page as u64 & !4095) - crate::kernel::arch::page_table::DIRECT_MAP }
+
+fn drop_page(page: *mut u8) { crate::kernel::paging_allocator::release_frame(frame_of(page)); }
 
 fn mark_dirty(slot: &mut Slot) {
     if !slot.dirty {
@@ -1391,7 +1406,7 @@ pub unsafe fn init(disk: usize, partition_lba: u32) -> bool {
     let groups_count = (blocks_count - first_data_block).div_ceil(blocks_per_group);
     if groups_count as usize > MAX_GROUPS { return fail("filesystem too large"); }
 
-    let state = unsafe { &mut *(&raw mut EXT2) };
+    let state = ext2();
     reset_cache();
     state.disk             = disk;
     state.lba_offset       = partition_lba;
@@ -1458,7 +1473,7 @@ pub unsafe fn init(disk: usize, partition_lba: u32) -> bool {
 }
 
 /// Whether `grow` can do its work.
-pub fn can_grow() -> bool { unsafe { EXT2.ready && EXT2.meta_bg } }
+pub fn can_grow() -> bool { ext2().ready && ext2().meta_bg }
 
 /// Make the filesystem as large as its partition with `sectors` now is.
 pub unsafe fn grow(sectors: u32) {
@@ -1560,18 +1575,17 @@ unsafe fn grow_to(state: &mut Ext2State, total: u32) -> Option<()> {
     }
 }
 
-pub fn is_ready() -> bool { unsafe { EXT2.ready } }
+pub fn is_ready() -> bool { ext2().ready }
 
 /// The disk holding the mounted filesystem, if any.
 pub fn mounted_disk() -> Option<usize> {
-    unsafe { if EXT2.ready { Some(EXT2.disk) } else { None } }
+    let state = ext2();
+    state.ready.then_some(state.disk)
 }
 
-/// The driver state, or `None` when nothing is mounted. Single core, and
-/// neither syscalls nor the GUI loop are preempted by a task, so there is
-/// never a second user.
+/// The driver state, or `None` when nothing is mounted.
 unsafe fn mounted() -> Option<&'static mut Ext2State> {
-    let state = unsafe { &mut *(&raw mut EXT2) };
+    let state = ext2();
     state.ready.then_some(state)
 }
 
@@ -1688,7 +1702,7 @@ pub unsafe fn open(path: &[u8], flags: u32) -> i64 {
 /// Open the file of a program to run it. Nobody can open it for writing until it is closed.
 pub unsafe fn open_program(path: &[u8]) -> i64 {
     let fd = unsafe { open(path, 0) };
-    let state = unsafe { &mut *(&raw mut EXT2) };
+    let state = ext2();
     if fd >= 0 && let Some(idx) = slot_of(state, fd as i32) { state.fds[idx].program = true; }
     fd
 }
@@ -1696,13 +1710,13 @@ pub unsafe fn open_program(path: &[u8]) -> i64 {
 /// Count another reference to an open fd, for `dup` and `fork`. The copies
 /// share one file offset, as POSIX requires.
 pub unsafe fn addref(fd: i32) {
-    let state = unsafe { &mut *(&raw mut EXT2) };
+    let state = ext2();
     if let Some(idx) = slot_of(state, fd) { state.fds[idx].refs += 1; }
 }
 
 /// Drop a reference to an open fd, closing it when the last one goes.
 pub unsafe fn close(fd: i32) -> i64 {
-    let state = unsafe { &mut *(&raw mut EXT2) };
+    let state = ext2();
     let Some(idx) = slot_of(state, fd) else { return EBADF };
     state.fds[idx].refs -= 1;
     let ino = state.fds[idx].inode_no;
@@ -1723,7 +1737,7 @@ pub unsafe fn close(fd: i32) -> i64 {
 
 /// Read up to `buf.len()` bytes from an open ext2 FD.  Returns bytes read.
 pub unsafe fn read_fd(fd: i32, buf: &mut [u8]) -> i64 {
-    let state = unsafe { &mut *(&raw mut EXT2) };
+    let state = ext2();
     let Some(idx) = slot_of(state, fd) else { return EBADF };
     let Ext2Fd { inode_no, offset, next, .. } = state.fds[idx];
     let done = unsafe { read_inode_at(state, inode_no, offset, offset == next, buf) };
@@ -1736,10 +1750,70 @@ pub unsafe fn read_fd(fd: i32, buf: &mut [u8]) -> i64 {
 
 /// Read from a file. With `more`, what follows is read ahead.
 unsafe fn read_inode_at(state: &mut Ext2State, inode_no: u32, offset: u32, more: bool, buf: &mut [u8]) -> i64 {
+    let mut at = 0;
+    let done = unsafe { each_piece(state, inode_no, offset, more, buf.len(), |n, piece| {
+        let to = &mut buf[at..at + n];
+        match piece { Some(bytes) => to.copy_from_slice(bytes), None => to.fill(0) }
+        at += n;
+    }) };
+    page_cache::overlay(inode_no, offset as u64, &mut buf[..done.max(0) as usize]);
+    done
+}
+
+/// Bytes of a file, in the cache or a hole. Its page is held.
+struct Piece { from: Option<*const u8>, len: usize }
+
+/// What was read, and is still to be copied.
+pub struct Pieces(Vec<Piece>);
+
+impl Pieces {
+    pub fn len(&self) -> usize { self.0.iter().map(|p| p.len).sum() }
+
+    /// Without any lock.
+    pub unsafe fn copy_to(&self, mut to: *mut u8) {
+        for p in &self.0 {
+            unsafe {
+                match p.from { Some(from) => to.copy_from_nonoverlapping(from, p.len), None => to.write_bytes(0, p.len) }
+                to = to.add(p.len);
+            }
+        }
+    }
+}
+
+impl Drop for Pieces {
+    fn drop(&mut self) {
+        for from in self.0.iter().filter_map(|p| p.from) { crate::kernel::paging_allocator::release_frame(frame_of(from)); }
+    }
+}
+
+/// Like `read_fd`, or if there is an `offset` like `read_at`, for `smp::quick` with `FILES`:
+/// what is to be copied. None: nothing was done.
+pub unsafe fn gather(fd: i32, offset: Option<u64>, len: usize) -> Option<Pieces> {
+    let state = unsafe { mounted() }?;
+    let idx = slot_of(state, fd)?;
+    let file = state.fds[idx];
+    let (from, more) = match offset { Some(o) => (u32::try_from(o).ok()?, true), None => (file.offset, file.offset == file.next) };
+    if page_cache::is_newer(file.inode_no) { return None; }
+    let mut pieces = Pieces(Vec::with_capacity(len / state.block_size as usize + 2));
+    let done = unsafe { each_piece(state, file.inode_no, from, more, len, |n, piece| {
+        if let Some(bytes) = piece { crate::kernel::paging_allocator::hold_frame(frame_of(bytes.as_ptr())); }
+        pieces.0.push(Piece { from: piece.map(|b| b.as_ptr()), len: n });
+    }) };
+    if done != pieces.len() as i64 { return None; }
+    if offset.is_none() && done > 0 {
+        state.fds[idx].offset += done as u32;
+        state.fds[idx].next    = state.fds[idx].offset;
+    }
+    Some(pieces)
+}
+
+/// Go through `len` bytes of a file from `offset` on: how many, and the bytes unless they are
+/// a hole. Returns how many there were, or an error.
+unsafe fn each_piece(state: &mut Ext2State, inode_no: u32, offset: u32, more: bool, len: usize, mut f: impl FnMut(usize, Option<&[u8]>)) -> i64 {
     let mut inode = Inode::zero();
     if !unsafe { read_inode(state, inode_no, &mut inode) } { return EIO; }
 
-    let to_read = buf.len().min(inode.size_lo.saturating_sub(offset) as usize);
+    let to_read = len.min(inode.size_lo.saturating_sub(offset) as usize);
     if to_read == 0 { return 0; }
     let size  = state.block_size as usize;
     let first = offset as usize / size;
@@ -1755,10 +1829,9 @@ unsafe fn read_inode_at(state: &mut Ext2State, inode_no: u32, offset: u32, more:
             Err(e)     => return if done > 0 { done as i64 } else { e },
         };
         let at = (offset as usize + done) % size;
-        let to = &mut buf[done..to_read];
-        let n  = (size - at).min(to.len());
+        let n  = (size - at).min(to_read - done);
         if blk == 0 {
-            to[..n].fill(0); // hole
+            f(n, None);
         } else {
             if find_slot(blk).is_none() {
                 // Take the blocks along that come next in the file and on the disk.
@@ -1773,11 +1846,10 @@ unsafe fn read_inode_at(state: &mut Ext2State, inode_no: u32, offset: u32, more:
                 if done == 0 { return EIO; }
                 break;
             };
-            to[..n].copy_from_slice(&b[at..at + n]);
+            f(n, Some(&b[at..at + n]));
         }
         done += n;
     }
-    page_cache::overlay(inode_no, offset as u64, &mut buf[..done]);
     done as i64
 }
 
@@ -1792,7 +1864,7 @@ pub unsafe fn size_of(fd: i32) -> u64 { unsafe { fstat(fd) }.map_or(0, |s| s.siz
 
 /// Read at `offset`, which stays apart from where `read_fd` goes on.
 pub unsafe fn read_at(fd: i32, offset: u64, buf: &mut [u8]) -> i64 {
-    let state = unsafe { &mut *(&raw mut EXT2) };
+    let state = ext2();
     let Some(idx) = slot_of(state, fd) else { return EBADF };
     let Ok(offset) = u32::try_from(offset) else { return 0 };
     unsafe { read_inode_at(state, state.fds[idx].inode_no, offset, true, buf) }
@@ -1800,7 +1872,7 @@ pub unsafe fn read_at(fd: i32, offset: u64, buf: &mut [u8]) -> i64 {
 
 /// Write at `offset`, whether or not the file was opened for writing.
 pub unsafe fn write_at(fd: i32, offset: u64, buf: &[u8]) -> i64 {
-    let state = unsafe { &mut *(&raw mut EXT2) };
+    let state = ext2();
     let Some(idx) = slot_of(state, fd) else { return EBADF };
     let Ok(offset) = u32::try_from(offset) else { return EFBIG };
     told(path_of(idx), watch::MODIFY, unsafe { write_inode_at(state, state.fds[idx].inode_no, Some(offset), buf) }.0)
@@ -1809,7 +1881,7 @@ pub unsafe fn write_at(fd: i32, offset: u64, buf: &[u8]) -> i64 {
 /// Write `buf` to an open ext2 FD at its offset (or at the end, with
 /// `O_APPEND`). Returns bytes written; short only if the disk fills up.
 pub unsafe fn write_fd(fd: i32, buf: &[u8]) -> i64 {
-    let state = unsafe { &mut *(&raw mut EXT2) };
+    let state = ext2();
     let Some(idx) = slot_of(state, fd) else { return EBADF };
     let Ext2Fd { inode_no, offset, writable, append, .. } = state.fds[idx];
     if !writable { return EACCES; }
@@ -1863,7 +1935,7 @@ unsafe fn write_inode_at(state: &mut Ext2State, inode_no: u32, offset: Option<u3
 
 /// Move an open fd's offset. `whence`: 0 = SET, 1 = CUR, 2 = END.
 pub unsafe fn seek(fd: i32, delta: i64, whence: u32) -> i64 {
-    let state = unsafe { &mut *(&raw mut EXT2) };
+    let state = ext2();
     let Some(idx) = slot_of(state, fd) else { return EBADF };
     let base = match whence {
         0 => 0,
@@ -1886,7 +1958,7 @@ pub unsafe fn seek(fd: i32, delta: i64, whence: u32) -> i64 {
 
 /// Set the length of an open ext2 file.
 pub unsafe fn truncate(fd: i32, length: u64) -> i64 {
-    let state = unsafe { &mut *(&raw mut EXT2) };
+    let state = ext2();
     let Some(idx) = slot_of(state, fd) else { return EBADF };
     if !state.fds[idx].writable { return EACCES; }
     if length > u32::MAX as u64 { return EFBIG; }

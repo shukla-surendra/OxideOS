@@ -18,6 +18,7 @@ static mut DISKS: [Option<Disk>; 4] = [None, None, None, None];
 const ORDER: [usize; 4] = [0, 3, 1, 2];
 
 fn disks() -> &'static mut [Option<Disk>; 4] {
+    crate::kernel::smp::FILES.need();
     unsafe { &mut *(&raw mut DISKS) }
 }
 

@@ -24,7 +24,8 @@ struct File {
 
 static mut FILES: BTreeMap<u32, File> = BTreeMap::new();
 
-fn files() -> &'static mut BTreeMap<u32, File> { unsafe { &mut *(&raw mut FILES) } }
+/// They belong to `smp::FILES`.
+fn files() -> &'static mut BTreeMap<u32, File> { crate::kernel::smp::FILES.need(); unsafe { &mut *(&raw mut FILES) } }
 
 pub fn get(inode: u32, page: u64) -> Option<u64> {
     files().get(&inode)?.frames.get(page as usize).copied().filter(|&f| f != 0)
@@ -71,6 +72,9 @@ pub fn overlay(inode: u32, pos: u64, buf: &mut [u8]) {
         unsafe { core::ptr::copy(page.as_ptr(), buf[at..].as_mut_ptr(), page.len()); }
     });
 }
+
+/// Whether `overlay` may have something to do.
+pub fn is_newer(inode: u32) -> bool { files().get(&inode).is_some_and(|f| f.written) }
 
 /// The file was cut to `len` bytes, or made longer.
 pub fn truncate(inode: u32, len: u64) {

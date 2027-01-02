@@ -211,6 +211,17 @@ try:
     expect("a server that dies is started again", "spawned 'wayland'", 8)
     mark(); words("waylandtest")
     expect("and works", "30 frames")
+
+    key("q"); time.sleep(.7)
+    mark(); words("waylandtest film")
+    film = expect("a film plays", r"film \d+x\d+: (\d+) pictures a second(.|\n)*film ends", 30)
+    if film: check("at a good speed", int(film[1]) >= 10, film[1] + " a second")
+    mark(); words("waylandtest copies")
+    done = expect("programs killed while their pictures are copied", r"copies: \d+ rounds, (\d+) drew, 0 wrong, (-?\d+) KB less free", 60)
+    if done:
+        check("each of them got to draw", int(done[1]) == 200, done[1])
+        check("their memory and windows come back", int(done[2]) < 4096, done[2] + " KB less")
+    with open(log, errors="replace") as f: check("no panic", "panic" not in f.read().lower())
 finally:
     guest.kill()
 print(f"{len(failed)} failed" if failed else "all passed", "- serial log:", log)

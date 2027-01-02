@@ -4,6 +4,7 @@
 
 extern crate alloc;
 use alloc::{string::String, vec::Vec};
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use super::file_view::Rect;
 use super::fileops;
@@ -49,12 +50,15 @@ pub fn count() -> usize { ALL.len() - !fileops::stat(&own_file()).is_some_and(|f
 
 /// There is a new picture of the user's: show it.
 pub fn own_changed() {
-    unsafe { SHOWN = None; }
+    // The desktop may be copying the old one just now, on another core.
+    OWN_CHANGED.store(true, Relaxed);
     super::settings::forget_thumbs();
     prefs::set(Key::Wallpaper, ALL.len() as i32 - 1);
 }
 
-/// The picture on the screen: which one, and its pixels.
+static OWN_CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// The picture on the screen: which one, and its pixels. Only the desktop's loop changes it.
 static mut SHOWN: Option<(usize, Vec<u32>)> = None;
 
 /// The same, small and blurred: what shines through panels, as through frosted glass.
@@ -100,7 +104,8 @@ pub fn glass(g: &Graphics, r: Rect, radius: u64, tint: u32, strength: i32) {
     let (left, right, top, bottom) = (r.x * k, (r.x + r.w).min(screen_w) * k, r.y * k, (r.y + r.h).min(screen_h) * k);
     let (radius, tint) = (radius * k, [16, 8, 0].map(|at| (tint >> at & 0xFF) as i32));
     let mut line: Vec<u32> = alloc::vec![0; right.saturating_sub(left) as usize];
-    for y in top..bottom {
+    if left >= right || top >= bottom { return; }
+    super::graphics::copy((right - left) * (bottom - top), || for y in top..bottom {
         if g.row_hidden(y) { continue; }
         let (row, down) = ((y / COARSE).min(sh - 2), (y % COARSE) as i32);
         // The colour at a point of the coarse grid, between its two rows; in 1/256.
@@ -136,7 +141,7 @@ pub fn glass(g: &Graphics, r: Rect, radius: u64, tint: u32, strength: i32) {
         }
         let middle = line.len() as u64 - 2 * inset;
         g.blit_px(left + inset, y, middle, 1, middle, &line[inset as usize..]);
-    }
+    });
 }
 
 fn shown(g: &Graphics) -> &'static [u32] {
@@ -145,6 +150,7 @@ fn shown(g: &Graphics) -> &'static [u32] {
     let want = prefs::get(Key::Wallpaper) as usize;
     // Only the GUI loop gets here.
     let shown = unsafe { &mut *core::ptr::addr_of_mut!(SHOWN) };
+    if OWN_CHANGED.swap(false, Relaxed) { *shown = None; }
     match shown {
         Some((which, pixels)) if *which == want && pixels.len() as u64 == w * h => {}
         _ => {
@@ -163,7 +169,9 @@ pub fn restore(g: &Graphics, x: u64, y: u64, w: u64, h: u64) {
     if x >= sw || y >= sh { return; }
     let pixels = shown(g);
     let k = g.scale();
-    if let Some(from) = pixels.get(((y * sw * k + x) * k) as usize..) { g.blit(x, y, w.min(sw - x), h.min(sh - y), sw * k, from); }
+    let Some(from) = pixels.get(((y * sw * k + x) * k) as usize..) else { return };
+    let (w, h) = (w.min(sw - x), h.min(sh - y));
+    super::graphics::copy(w * h * k * k, || g.blit(x, y, w, h, sw * k, from));
 }
 
 pub fn draw(g: &Graphics) {

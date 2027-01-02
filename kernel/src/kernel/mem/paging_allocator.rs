@@ -10,7 +10,7 @@
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicUsize, Ordering, AtomicBool};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering, AtomicBool};
 use core::cell::UnsafeCell;
 use limine::memory_map::EntryType;
 use limine::request::MemoryMapRequest;
@@ -320,6 +320,17 @@ unsafe fn find_entry(root: u64, virt: u64) -> Option<&'static mut Entry> {
     Some(unsafe { &mut table(at)[slot(virt, 12)] }).filter(|e| e.is_present())
 }
 
+/// The last-level entry of a program's page, present or not, if all tables above it are there.
+unsafe fn find_slot(root: u64, virt: u64) -> Option<&'static mut Entry> {
+    let mut at = root;
+    for shift in UPPER_SHIFTS {
+        let entry = unsafe { table(at)[slot(virt, shift)] };
+        if !entry.is_present() || !entry.is_user_table() { return None; }
+        at = entry.frame();
+    }
+    Some(unsafe { &mut table(at)[slot(virt, 12)] })
+}
+
 /// Map a page where nothing is mapped yet.
 unsafe fn map(
     root: u64, virt: u64, new: Entry, frames: &mut PhysicalFrameAllocator,
@@ -360,6 +371,9 @@ pub struct PagingAllocator {
 }
 
 unsafe impl Sync for PagingAllocator {}
+
+/// For the frames, and the kernel's own memory.
+static LOCK: smp::Leaf = smp::Leaf::new();
 
 impl PagingAllocator {
     pub const fn new() -> Self {
@@ -489,6 +503,8 @@ unsafe impl GlobalAlloc for PagingAllocator {
             return ptr::null_mut();
         }
 
+        let _lock = LOCK.hold();
+
         // Fast path: slab handles all small/medium kernel allocations in O(1)
         // and actually frees memory on dealloc.
         if let Ok(ptr) = inner.slab.allocate_first_fit(layout) {
@@ -510,6 +526,7 @@ unsafe impl GlobalAlloc for PagingAllocator {
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         let inner = unsafe { &mut *self.inner.get() };
         if !inner.initialized.load(Ordering::Relaxed) { return; }
+        let _lock = LOCK.hold();
 
         let addr = ptr as usize;
 
@@ -572,6 +589,7 @@ unsafe fn map_window(phys: u64, size: usize, entry: fn(u64) -> Entry) -> Result<
     if !inner.initialized.load(Ordering::Relaxed) {
         return Err("Paging allocator not initialized");
     }
+    let _lock = LOCK.hold();
     let page_off  = (phys & 0xFFF) as usize;
     let phys_base = phys & !0xFFF;
     let num_pages = (page_off + size + 4095) / 4096;
@@ -620,6 +638,8 @@ pub unsafe fn map_user_region(
     if !inner.initialized.load(Ordering::Relaxed) {
         return Err("Paging allocator not initialized");
     }
+    smp::MEMORY.need();
+    let _lock = LOCK.hold();
     for page in 0..num_pages {
         let page_virt = virt_addr + (page * 4096) as u64;
         let phys      = inner.frame_allocator.allocate_frame().ok_or("Out of frames")?;
@@ -643,6 +663,7 @@ pub unsafe fn copy_to_region(dest: u64, bytes: &[u8]) {
 pub unsafe fn create_user_page_table() -> Option<u64> {
     let inner = unsafe { &mut *ALLOCATOR.inner.get() };
     if !inner.initialized.load(Ordering::Relaxed) { return None; }
+    let _lock = LOCK.hold();
     let root = inner.frame_allocator.allocate_frame()?;
     unsafe {
         table(root).fill(Entry::EMPTY);
@@ -664,6 +685,8 @@ pub unsafe fn map_user_region_in(
     if !inner.initialized.load(Ordering::Relaxed) {
         return Err("Paging allocator not initialized");
     }
+    smp::MEMORY.need();
+    let _lock = LOCK.hold();
     for page in 0..num_pages {
         let virt = virt_addr + (page * 4096) as u64;
         let phys = inner.frame_allocator.allocate_frame().ok_or("Out of frames")?;
@@ -682,6 +705,8 @@ pub unsafe fn map_user_region_in(
 pub unsafe fn free_user_page_table(cr3_phys: u64) {
     let inner = unsafe { &mut *ALLOCATOR.inner.get() };
     if !inner.initialized.load(Ordering::Relaxed) { return; }
+    smp::MEMORY.need();
+    let _lock = LOCK.hold();
     let frames = &mut inner.frame_allocator;
     for entry in unsafe { &table(cr3_phys)[..slot(USER_END, 39)] } {
         if entry.is_present() { unsafe { free_table(entry.frame(), 2, frames); } }
@@ -707,6 +732,8 @@ unsafe fn free_table(frame: u64, level: u32, frames: &mut PhysicalFrameAllocator
 /// `None` if there is no memory.
 pub unsafe fn cow_fork_user_page_table(src_cr3: u64) -> Option<u64> {
     smp::step_out(src_cr3);
+    smp::MEMORY.need();
+    let _lock = LOCK.hold();
     let dst = unsafe { create_user_page_table() }?;
     let mut complete = true;
     unsafe {
@@ -752,6 +779,7 @@ pub unsafe fn alloc_phys_frames(num_pages: usize) -> u64 {
     let inner = unsafe { &mut *ALLOCATOR.inner.get() };
     if !inner.initialized.load(Ordering::Relaxed) { return 0; }
 
+    let _lock = LOCK.hold();
     // Allocate frames one by one.  We need them to be virtually contiguous in
     // the HHDM so we can hand a single pointer to the caller.  The Limine
     // physical memory map typically gives us large usable regions, so frames
@@ -789,6 +817,7 @@ pub unsafe fn alloc_phys_frames(num_pages: usize) -> u64 {
 pub unsafe fn alloc_dma(size: usize) -> Option<usize> {
     let inner = unsafe { &mut *ALLOCATOR.inner.get() };
     if !inner.initialized.load(Ordering::Relaxed) { return None; }
+    let _lock = LOCK.hold();
     let pages = (size + 4095) / 4096;
     let phys = inner.frame_allocator.allocate_contiguous(pages)?;
     let virt = (phys + DIRECT_MAP) as usize;
@@ -835,8 +864,18 @@ pub unsafe fn put_user_u32(addr: u64, value: u32) -> bool {
     if addr % 4 != 0 || addr >= USER_END { return false; }
     let Some(entry) = (unsafe { user_entry(addr) }) else { return false };
     if !entry.is_user() || entry.is_locked() { return false; }
-    unsafe { (addr as *mut u32).write_volatile(value); }
+    // Another thread that sees this, on another core, must see all that was written before.
+    unsafe { AtomicU32::from_ptr(addr as *mut u32) }.store(value, Ordering::Release);
     true
+}
+
+/// The same, but only if `old` is still there: the program's other threads change it, too,
+/// and don't wait for the kernel's lock. None if it can't be written.
+pub unsafe fn swap_user_u32(addr: u64, old: u32, new: u32) -> Option<bool> {
+    if addr % 4 != 0 || addr >= USER_END { return None; }
+    let entry = unsafe { user_entry(addr)? };
+    if !entry.is_user() || entry.is_locked() { return None; }
+    Some(unsafe { AtomicU32::from_ptr(addr as *mut u32) }.compare_exchange(old, new, Ordering::AcqRel, Ordering::Acquire).is_ok())
 }
 
 /// Load a 32-bit value of the running program, under the same conditions.
@@ -887,20 +926,43 @@ unsafe fn user_has(addr: u64, len: u64, write: bool) -> bool {
 
 /// A zeroed frame, held once.
 pub fn alloc_frame() -> Option<u64> {
-    let inner = unsafe { &mut *ALLOCATOR.inner.get() };
-    let frame = inner.frame_allocator.allocate_frame()?;
+    let frame = alloc_frame_as_is()?;
     unsafe { core::ptr::write_bytes((frame + DIRECT_MAP) as *mut u8, 0, 4096); }
     Some(frame)
 }
 
+/// A frame that has anything in it, to be filled at once.
+pub fn alloc_frame_as_is() -> Option<u64> {
+    let _lock = LOCK.hold();
+    unsafe { &mut *ALLOCATOR.inner.get() }.frame_allocator.allocate_frame()
+}
+
 /// Give up one hold on a frame; the last one frees it.
 pub fn release_frame(frame: u64) {
+    let _lock = LOCK.hold();
     unsafe { (*ALLOCATOR.inner.get()).frame_allocator.free_frame(frame); }
 }
 
 /// Hold a frame once more.
 pub fn hold_frame(frame: u64) {
+    let _lock = LOCK.hold();
     unsafe { (*ALLOCATOR.inner.get()).frame_allocator.inc_refcount(frame); }
+}
+
+/// Hold the frames of all pages from `start` to `end` of the running program, and list them.
+/// None, and nothing is held, if one isn't there. Release each of them.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub unsafe fn hold_range(start: u64, end: u64) -> Option<alloc::vec::Vec<u64>> {
+    if start < 4096 || end > USER_END || start >= end { return None; }
+    let count = (end.div_ceil(4096) - start / 4096) as usize;
+    let mut frames = alloc::vec::Vec::new();
+    frames.try_reserve_exact(count).ok()?;
+    // One that very many hold can't be counted once more.
+    let fit = |e: &Entry| e.is_user() && frame_holds(e.frame()) < u16::MAX / 2;
+    unsafe { for_entries(page_table::current(), start, end, |_, e| if fit(e) { frames.push(e.frame()); }); }
+    if frames.len() != count { return None; }
+    for &f in &frames { hold_frame(f); }
+    Some(frames)
 }
 
 /// How often a frame is held.
@@ -940,8 +1002,12 @@ pub unsafe fn map_page(cr3: u64, virt: u64, frame: u64, kind: PageKind, write: b
 
 /// Fill the entry of a program's page. False if there is no memory for tables.
 unsafe fn set_leaf(cr3: u64, virt: u64, new: Entry) -> bool {
-    let frames = unsafe { &mut (*ALLOCATOR.inner.get()).frame_allocator };
-    let Some(entry) = (unsafe { make_entry(cr3, virt, true, frames) }) else { return false };
+    smp::MEMORY.need();
+    let entry = unsafe { find_slot(cr3, virt) }.or_else(|| {
+        let _lock = LOCK.hold();
+        unsafe { make_entry(cr3, virt, true, &mut (*ALLOCATOR.inner.get()).frame_allocator) }
+    });
+    let Some(entry) = entry else { return false };
     *entry = new;
     page_table::installed();
     true
@@ -950,6 +1016,7 @@ unsafe fn set_leaf(cr3: u64, virt: u64, new: Entry) -> bool {
 /// Call `f` with the address and the entry of every page that is present in
 /// `[start, end)` of the page table `cr3`. Quick to pass over what is not.
 unsafe fn for_entries(cr3: u64, start: u64, end: u64, mut f: impl FnMut(u64, &mut Entry)) {
+    smp::MEMORY.need();
     let mut virt = start & !0xFFF;
     'next: while virt < end {
         let mut at = cr3;
@@ -1000,15 +1067,23 @@ pub unsafe fn memory_in(cr3: u64, start: u64, end: u64, file: bool, others: u16)
 
 /// Unmap everything in `[start, end)`, giving up the holds on the frames.
 pub unsafe fn unmap_range(cr3: u64, start: u64, end: u64) {
+    // Many at a time take the lock once.
+    let (mut frames, mut count) = ([0u64; 64], 0);
+    let release = |frames: &[u64]| {
+        let _lock = LOCK.hold();
+        for &frame in frames { unsafe { (*ALLOCATOR.inner.get()).frame_allocator.free_frame(frame); } }
+    };
     unsafe {
         for_entries(cr3, start, end, |virt, entry| {
             smp::step_out(cr3);
-            let frame = entry.frame();
+            frames[count] = entry.frame();
+            count += 1;
             *entry = Entry::EMPTY;
             page_table::flush(virt);
-            release_frame(frame);
+            if count == frames.len() { release(&frames); count = 0; }
         });
     }
+    release(&frames[..count]);
 }
 
 /// Set what the program may do with the pages that are present in the range:
@@ -1061,6 +1136,7 @@ pub unsafe fn move_pages(cr3: u64, start: u64, end: u64, to: u64) {
 /// forgotten (`by_kernel`), it gets its way: that is better than to stop everything.
 pub unsafe fn try_resolve_cow_fault(fault_addr: u64, by_kernel: bool) -> bool {
     if fault_addr >= USER_END { return false; }
+    smp::MEMORY.need();
     let Some(entry) = (unsafe { find_entry(page_table::current(), fault_addr) }) else { return false };
     if entry.is_locked() {
         if !by_kernel { return false; }
@@ -1080,22 +1156,47 @@ pub unsafe fn try_resolve_cow_fault(fault_addr: u64, by_kernel: bool) -> bool {
         return allowed;
     }
 
-    let frame  = entry.frame();
-    let frames = unsafe { &mut (*ALLOCATOR.inner.get()).frame_allocator };
-    if frames.get_refcount(frame) <= 1 {
+    let frame = entry.frame();
+    if frame_holds(frame) <= 1 {
         // Nobody else has it any more.
         *entry = entry.as_private();
         page_table::flush(fault_addr);
     } else {
         unsafe { crate::kernel::proc::vm::before_copy(); }
-        let Some(copy) = frames.allocate_frame() else { return false };
+        let Some(copy) = alloc_frame() else { return false };
         smp::step_out(page_table::current()); // they still read the old one
         unsafe {
             core::ptr::copy_nonoverlapping(
                 (frame + DIRECT_MAP) as *const u8, (copy + DIRECT_MAP) as *mut u8, 4096);
             page_table::replace(entry, entry.as_private().with_frame(copy), fault_addr);
         }
-        frames.free_frame(frame);
+        release_frame(frame);
     }
     true
+}
+
+/// The same with `MEMORY` alone, for a process with one thread and only for copy-on-write.
+/// `copy` is a new frame, which is used if it is needed. None: nothing was done.
+pub unsafe fn copy_quickly(fault_addr: u64, copy: u64) -> Option<bool> {
+    if fault_addr >= USER_END { return None; }
+    let entry = unsafe { find_entry(page_table::current(), fault_addr) }.filter(|e| e.is_user() && e.is_cow() && !e.is_shared() && !e.is_locked())?;
+    let frame = entry.frame();
+    if frame_holds(frame) <= 1 {
+        *entry = entry.as_private();
+        page_table::flush(fault_addr);
+        return Some(false);
+    }
+    frame_bytes(copy).copy_from_slice(frame_bytes(frame));
+    unsafe { page_table::replace(entry, entry.as_private().with_frame(copy), fault_addr); }
+    release_frame(frame);
+    Some(true)
+}
+
+/// Whether the kernel can read all of this for the running program, or write there, without
+/// a fault. If not, the program may still be allowed to. For `smp::quick`.
+pub unsafe fn user_has_now(addr: u64, len: u64, write: bool) -> bool {
+    let Some(end) = addr.checked_add(len) else { return false };
+    if addr < 4096 || end > USER_END { return false; }
+    (addr & !0xFFF..end).step_by(4096).all(|page| unsafe { find_entry(page_table::current(), page) }
+        .is_some_and(|e| e.is_user() && !(write && (e.is_locked() || e.is_cow() || e.is_shared() || !e.is_writable()))))
 }

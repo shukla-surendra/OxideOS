@@ -7,6 +7,7 @@ extern crate alloc;
 use crate::kernel::smp::{current_proc, current_task, syscall_ctx};
 use crate::kernel::fs::permissions;
 use crate::kernel::proc::binary::Binary;
+use crate::kernel::proc::due;
 use crate::kernel::serial::SERIAL_PORT;
 use crate::kernel::arch::cpu;
 #[cfg(feature = "user_syscalls")]
@@ -51,9 +52,12 @@ impl SyscallRuntime for KernelRuntime {
         *info = snapshot_system_info();
     }
 
-    fn tick_after(&self, ns: u64) -> u64 { crate::kernel::timer::tick_after(ns) }
-
     fn sleep_until_tick(&mut self, target_tick: u64) {
+        self.sleep_for(target_tick.saturating_mul(due::TICK_NS).saturating_sub(crate::kernel::timer::nanos()));
+    }
+
+    fn sleep_for(&mut self, ns: u64) {
+        let until = due::after(ns);
         unsafe {
             // If the scheduler is managing the calling task, yield so the
             // kernel can render GUI frames while the task sleeps.
@@ -63,12 +67,12 @@ impl SyscallRuntime for KernelRuntime {
             );
             if let Some(ctx) = ctx_opt {
                 if crate::kernel::scheduler::has_task() {
-                    crate::kernel::scheduler::sleep_task(target_tick, ctx);
+                    crate::kernel::scheduler::sleep_task(until, ctx);
                     // ^^^ noreturn — resumes in ring-3 after sleep expires
                 }
             }
             // Fallback: busy-wait (used during boot before scheduler is live).
-            while crate::kernel::timer::get_ticks() < target_tick {
+            while crate::kernel::timer::nanos() < until {
                 cpu::wait_for_interrupt();
             }
         }
@@ -184,7 +188,7 @@ impl SyscallRuntime for KernelRuntime {
 
     fn futex_impl(&mut self, addr: u64, op: u32, val: u32, arg4: u64, addr2: u64) -> i64 {
         use crate::kernel::scheduler as sched;
-        use crate::kernel::paging_allocator::get_user_u32;
+        use crate::kernel::paging_allocator::{get_user_u32, swap_user_u32};
         const REALTIME: u32 = 256;
         const PRIVATE:  u32 = 128; // only a hint: the key says what is shared
         if addr % 4 != 0 { return -22; }
@@ -193,9 +197,9 @@ impl SyscallRuntime for KernelRuntime {
             let val3 = ctx.map_or(0, |c| c.arg(5) as u32); // the sixth argument
             let Some(now_val) = get_user_u32(addr) else { return -14 }; // EFAULT
             let key = sched::futex_key(addr);
-            let now = crate::kernel::timer::get_ticks();
+            let now = crate::kernel::timer::nanos();
             let cmd = op & !(REALTIME | PRIVATE);
-            // The tick until which to wait, from the time at `arg4`.
+            // The time until which to wait, from the time at `arg4`.
             let until = || -> Result<u64, i64> {
                 if arg4 == 0 { return Ok(u64::MAX); }
                 if crate::kernel::syscall_core::validate_user_range(arg4, 16).is_err()
@@ -203,12 +207,12 @@ impl SyscallRuntime for KernelRuntime {
                     || !crate::kernel::paging_allocator::is_page_mapped_current(arg4 + 15) { return Err(-14); }
                 let [sec, nsec] = core::ptr::read_unaligned(arg4 as *const [i64; 2]);
                 if sec < 0 || !(0..1_000_000_000).contains(&nsec) { return Err(-22); }
-                let ticks = (sec as u64).saturating_mul(100).saturating_add((nsec as u64).div_ceil(10_000_000));
+                let time = (sec as u64).saturating_mul(1_000_000_000).saturating_add(nsec as u64);
                 Ok(if cmd == 0 {
-                    if ticks == 0 { now } else { crate::kernel::timer::tick_after((sec as u64).saturating_mul(1_000_000_000).saturating_add(nsec as u64)) }
+                    now.saturating_add(time)
                 } else if op & REALTIME != 0 || cmd == 6 {
-                    ticks.saturating_sub(realtime_base(now) * 100)
-                } else { ticks })
+                    time.saturating_sub(realtime_base(now / due::TICK_NS) * 1_000_000_000)
+                } else { time })
             };
             match cmd {
                 // WAIT, with a time to wait, and WAIT_BITSET, with a time of day
@@ -236,17 +240,20 @@ impl SyscallRuntime for KernelRuntime {
                 // the second if it was as `val3` asks. Qt's semaphores use it.
                 5 => {
                     if addr2 % 4 != 0 { return -22; }
-                    let Some(old) = get_user_u32(addr2) else { return -14 };
                     // Two numbers of 12 bits, with sign
                     let (mut by, than) = ((val3 << 8) as i32 >> 20, (val3 << 20) as i32 >> 20);
                     if val3 >> 31 != 0 { by = 1i32.wrapping_shl(by as u32); }
-                    let new = match val3 >> 28 & 7 {
-                        0 => by as u32,
-                        1 => old.wrapping_add(by as u32),
-                        2 => old | by as u32,
-                        3 => old & !(by as u32),
-                        4 => old ^ by as u32,
-                        _ => return -38,
+                    let old = loop {
+                        let Some(old) = get_user_u32(addr2) else { return -14 };
+                        let new = match val3 >> 28 & 7 {
+                            0 => by as u32,
+                            1 => old.wrapping_add(by as u32),
+                            2 => old | by as u32,
+                            3 => old & !(by as u32),
+                            4 => old ^ by as u32,
+                            _ => return -38,
+                        };
+                        match swap_user_u32(addr2, old, new) { Some(true) => break old, Some(false) => {} None => return -14 }
                     };
                     let was = old as i32;
                     let both = match val3 >> 24 & 15 {
@@ -258,20 +265,21 @@ impl SyscallRuntime for KernelRuntime {
                         5 => was >= than,
                         _ => return -38,
                     };
-                    if !crate::kernel::paging_allocator::put_user_u32(addr2, new) { return -14; }
                     let woken = sched::futex_wake(key, val, !0);
                     woken + if both { sched::futex_wake(sched::futex_key(addr2), arg4 as u32, !0) } else { 0 }
                 }
                 // LOCK_PI, TRYLOCK_PI and LOCK_PI2: a lock whose value is the thread that
                 // has it. Threads have no priorities here, so there is none to inherit.
-                6 | 8 | 13 => {
+                // Its owner may give it up, and others take it, without the kernel: until
+                // the value says that somebody waits.
+                6 | 8 | 13 => loop {
                     let me = self.gettid_impl() as u32;
+                    let Some(now_val) = get_user_u32(addr) else { return -14 };
                     let owner = now_val & sched::FUTEX_TID;
                     if owner == me { return -35; } // EDEADLK
                     if owner == 0 {
                         // Free, perhaps because its owner died, which the new one is told.
-                        let set = crate::kernel::paging_allocator::put_user_u32(addr, now_val | me);
-                        return if set { 0 } else { -14 };
+                        match swap_user_u32(addr, now_val, now_val | me) { Some(true) => return 0, Some(false) => continue, None => return -14 }
                     }
                     if cmd == 8 { return -11; }
                     if sched::find_live(owner as sched::Pid).is_none() { return -3; } // ESRCH
@@ -279,9 +287,9 @@ impl SyscallRuntime for KernelRuntime {
                     if until <= now { return -110; }
                     let Some(ctx) = ctx else { return -11 };
                     // Now its owner has to call UNLOCK_PI.
-                    if !crate::kernel::paging_allocator::put_user_u32(addr, now_val | sched::FUTEX_WAITERS) { return -14; }
+                    match swap_user_u32(addr, now_val, now_val | sched::FUTEX_WAITERS) { Some(true) => {} Some(false) => continue, None => return -14 }
                     sched::futex_wait(key, !0, until, ctx)
-                }
+                },
                 // UNLOCK_PI
                 7 => {
                     if now_val & sched::FUTEX_TID != self.gettid_impl() as u32 { return -1; } // EPERM
@@ -652,7 +660,7 @@ impl SyscallRuntime for KernelRuntime {
             if fd < 0 || fd as usize >= crate::kernel::fs::ramfs::MAX_FD { return -9; }
             let sched = &raw mut SCHED;
             let idx = current_proc();
-            let entry = match (&(*sched).tasks[idx].fd_table.entries)[fd as usize] {
+            let entry = match (&(&(*sched).tasks[idx].fd_table).entries)[fd as usize] {
                 None => return -9,
                 Some(e) => e,
             };
@@ -753,7 +761,7 @@ impl SyscallRuntime for KernelRuntime {
             if fd < 0 || fd as usize >= crate::kernel::fs::ramfs::MAX_FD { return -9; }
             let sched = &raw mut SCHED;
             let idx   = current_proc();
-            let entry = match (&(*sched).tasks[idx].fd_table.entries)[fd as usize] {
+            let entry = match (&(&(*sched).tasks[idx].fd_table).entries)[fd as usize] {
                 None if fd < 3 => return -29, // the terminal: ESPIPE
                 None    => return -9, // EBADF
                 Some(e) => e,
@@ -846,7 +854,7 @@ impl SyscallRuntime for KernelRuntime {
             if fd < 0 || fd as usize >= MAX_FD { return -9; }
             let sched = &raw mut SCHED;
             let idx = current_proc();
-            let entry = match (&(*sched).tasks[idx].fd_table.entries)[fd as usize] {
+            let entry = match (&(&(*sched).tasks[idx].fd_table).entries)[fd as usize] {
                 None if fd < 3 => FdEntry::new(crate::kernel::fs::ramfs::FdBackend::DevTty, 0, true),
                 None => return -9,
                 Some(e) => e,
@@ -854,9 +862,9 @@ impl SyscallRuntime for KernelRuntime {
             // Lowest unused fd. An empty slot among the first three isn't: it is
             // the terminal.
             for new_fd in 3..MAX_FD {
-                if (&(*sched).tasks[idx].fd_table.entries)[new_fd].is_none() {
+                if (&(&(*sched).tasks[idx].fd_table).entries)[new_fd].is_none() {
                     entry.addref();
-                    (&mut (*sched).tasks[idx].fd_table.entries)[new_fd] = Some(FdEntry { cloexec: false, ..entry });
+                    (&mut (&mut (*sched).tasks[idx].fd_table).entries)[new_fd] = Some(FdEntry { cloexec: false, ..entry });
                     return new_fd as i64;
                 }
             }
@@ -985,7 +993,7 @@ impl SyscallRuntime for KernelRuntime {
             if fd < 0 || fd as usize >= crate::kernel::fs::ramfs::MAX_FD { return -9; }
             let sched = &raw const SCHED;
             let idx   = current_proc();
-            let entry = match (&(*sched).tasks[idx].fd_table.entries)[fd as usize] {
+            let entry = match (&(&(*sched).tasks[idx].fd_table).entries)[fd as usize] {
                 None if fd < 3 => crate::kernel::fs::ramfs::FdEntry::new(FdBackend::DevTty, 0, true),
                 None    => return -9,
                 Some(e) => e,
@@ -1127,12 +1135,10 @@ impl SyscallRuntime for KernelRuntime {
         }
 
         // Nothing ready — sleep then return 0 (user retries poll).
-        let ticks = if timeout_ms < 0 {
-            2  // ~20 ms at 100 Hz: yield so other tasks can produce data
-        } else {
-            ((timeout_ms as u64 * TIMER_HZ) / 1000).max(1)
-        };
-        self.sleep_until_tick(self.current_ticks() + ticks);
+        let ms = if timeout_ms < 0 {
+            20  // yield so other tasks can produce data
+        } else { timeout_ms as u64 };
+        self.sleep_for(ms * 1_000_000);
         0  // reached only in busy-wait fallback
     }
 
@@ -1200,12 +1206,10 @@ impl SyscallRuntime for KernelRuntime {
         }
 
         // Nothing ready — yield (sleep one tick) and return 0; caller retries.
-        let ticks = if timeout_ms < 0 {
-            2u64
-        } else {
-            ((timeout_ms as u64 * TIMER_HZ) / 1000).max(1)
-        };
-        self.sleep_until_tick(self.current_ticks() + ticks);
+        let ms = if timeout_ms < 0 {
+            20
+        } else { timeout_ms as u64 };
+        self.sleep_for(ms * 1_000_000);
         0
     }
 
@@ -1264,7 +1268,7 @@ impl SyscallRuntime for KernelRuntime {
             if fd < 0 || fd as usize >= crate::kernel::fs::ramfs::MAX_FD { return -9; }
             let sched = &raw const SCHED;
             let idx   = current_proc();
-            let entry = match (&(*sched).tasks[idx].fd_table.entries)[fd as usize] {
+            let entry = match (&(&(*sched).tasks[idx].fd_table).entries)[fd as usize] {
                 None    => return -9,
                 Some(e) => e,
             };
@@ -1346,11 +1350,11 @@ impl SyscallRuntime for KernelRuntime {
             let sched = &raw mut SCHED;
             let idx   = current_proc();
             let task  = &raw mut (*sched).tasks[idx];
-            let now   = crate::kernel::timer::get_ticks();
+            let now   = crate::kernel::timer::nanos();
 
             // Compute remaining seconds on any existing alarm.
             let remaining = if (*task).alarm_deadline > now {
-                ((*task).alarm_deadline - now) / 100
+                ((*task).alarm_deadline - now).div_ceil(1_000_000_000)
             } else {
                 0
             };
@@ -1359,7 +1363,8 @@ impl SyscallRuntime for KernelRuntime {
             if seconds == 0 {
                 (*task).alarm_deadline = 0; // cancel alarm
             } else {
-                (*task).alarm_deadline = now + (seconds as u64 * 100); // 100 Hz timer
+                (*task).alarm_deadline = now + seconds as u64 * 1_000_000_000;
+                due::at((*task).alarm_deadline);
             }
 
             remaining as i64
@@ -1708,8 +1713,7 @@ pub(super) unsafe fn stop_if_killed() {
 /// carries on without waiting and reports EAGAIN.
 unsafe fn wait_and_restart_syscall() {
     if let Some(ctx) = unsafe { core::ptr::replace(syscall_ctx(), None) } {
-        let wake = unsafe { crate::kernel::timer::get_ticks() } + 1;
-        unsafe { crate::kernel::scheduler::sleep_and_restart_syscall(wake, ctx) };
+        unsafe { crate::kernel::scheduler::sleep_and_restart_syscall(due::next_tick(), ctx) };
     }
 }
 
@@ -2014,7 +2018,7 @@ impl KernelRuntime {
             let s    = &raw mut SCHED;
             let idx  = current_proc();
             let task = &raw mut (*s).tasks[idx];
-            let old = (core::mem::replace(&mut (*task).cr3, image.cr3), core::mem::replace(&mut (*task).mmap, image.mmap));
+            let old = (core::mem::replace(&mut (*task).cr3, image.cr3), core::mem::replace(&mut *(*task).mmap, image.mmap));
             (*task).entry       = image.entry;
             (*task).set_exe(exe);
             // The name it was called by: that of a link to BusyBox, say.

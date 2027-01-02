@@ -90,5 +90,8 @@ They don't see each other's windows or keys, but they do share the clipboard.
 - `tools/test-wayland.py ISO` boots the desktop in QEMU and uses
   `waylandtest` (`userspace/hello_musl/waylandtest.c`) with mouse and
   keyboard. It checks what the program is told and what the screen shows.
+  `waylandtest film` measures what a film costs other programs
+  ([scheduler.md](scheduler.md#several-cores)). `waylandtest copies` kills 200 programs while
+  their pictures are copied; all their windows and memory must come back.
 - `userspace/wayland/tests/host.rs`: messages, painting and placing of menus,
   on the build machine.

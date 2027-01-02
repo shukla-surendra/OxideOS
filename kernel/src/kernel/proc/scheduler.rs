@@ -24,6 +24,7 @@ use crate::kernel::serial::SERIAL_PORT;
 use crate::kernel::smp::{self, current_proc, current_task};
 use crate::kernel::user_mode::{TaskContext, set_segment_bases, thread_base};
 use crate::kernel::fs::ramfs::FdTable;
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use crate::kernel::arch::{cpu, fpu::FpuState};
 use super::mmap::MmapTable;
 
@@ -41,8 +42,9 @@ pub(super) const USER_CODE_ADDR: u64 = 0x0040_0000;
 /// How far it can grow; Linux has the same limit.
 pub const USER_STACK_SIZE: u64 = 8 << 20;
 
-/// Timer ticks a task runs before being preempted (100 Hz → 20 ms).
-pub const TICKS_PER_SLICE: u64 = 2;
+/// How long a task runs at least, in nanoseconds, if others wait: then until the next tick,
+/// so 10 to 20 ms. Less if the time of another has come, see `may_hurry`.
+pub const SLICE: u64 = due::TICK_NS * 9 / 10;
 
 /// Sentinel: timer ISR preempted the task.
 pub const EXIT_PREEMPTED: i64 = i64::MIN;
@@ -58,12 +60,12 @@ pub enum TaskState {
     Empty,
     Ready,
     Running,
-    Sleeping(u64),           // wake at this tick
+    Sleeping(u64),           // wake at this time, in nanoseconds as `timer::nanos`
     Waiting(Pid),             // waiting for child with this PID to die
     WaitingForMsg(u32, u64), // blocking msgrcv: (queue_id, user msg_out ptr)
-    /// Blocked in FUTEX_WAIT on this key, until this tick.
+    /// Blocked in FUTEX_WAIT on this key, until this time.
     Futex(FutexKey, u64),
-    /// Waiting for something `wake_event_waiters` announces, until this tick.
+    /// Waiting for something `wake_event_waiters` announces, until this time.
     /// Then the task makes its system call again.
     Event(u64),
     /// The first thread of a process ended, with this code; others still run.
@@ -96,6 +98,7 @@ pub const USER: u32 = 1000;
 pub const NSIG: usize = 65;
 
 use super::signals::{self, Action, AltStack, bit};
+use super::due;
 
 // Common signal numbers (POSIX).
 pub const SIGHUP:  u8 = 1;
@@ -158,7 +161,7 @@ pub struct Task {
     pub heap_end:   u64,
     /// Per-process open file-descriptor table.
     /// FDs 0/1/2 (stdin/stdout/stderr) are reserved; real files start at FD 3.
-    pub fd_table:   FdTable,
+    pub fd_table:   smp::Of<FdTable>,
     /// Current working directory (null-terminated UTF-8 path).
     pub cwd:        [u8; CWD_MAX],
     pub cwd_len:    usize,
@@ -202,10 +205,12 @@ pub struct Task {
     pub awaits: u64,
     /// Set while a sigsuspend is in progress; cleared by sigreturn.
     pub in_sigsuspend: bool,
-    /// Tick at which SIGALRM fires; 0 = no alarm armed.
+    /// Time at which SIGALRM fires; 0 = no alarm armed.
     pub alarm_deadline: u64,
-    /// After that, SIGALRM comes again every so many ticks; 0 = never.
+    /// After that, SIGALRM comes again every so many nanoseconds; 0 = never.
     pub alarm_interval: u64,
+    /// What it waited for has come: it goes before those that only compute.
+    hurry: bool,
     /// What the process does about each signal (index = signal number).
     pub signal_actions: [Action; NSIG],
     /// Where handlers that ask for it run.
@@ -220,7 +225,7 @@ pub struct Task {
     /// user stack (System V AMD64 ABI). Set by spawn() / exec_binary().
     pub initial_rsp: u64,
     /// Address space handed out by anonymous mmap.
-    pub mmap:       MmapTable,
+    pub mmap:       smp::Of<MmapTable>,
     /// x87/SSE registers while the task is not running.
     pub fpu:        FpuState,
 }
@@ -251,7 +256,7 @@ impl Task {
             fs_base:    0,
             gs_base:    0,
             heap_end:   0,
-            fd_table:   FdTable::new(),
+            fd_table:   smp::Of::new(&smp::FILES, FdTable::new()),
             cwd,
             cwd_len:    1, // "/"
             umask:      DEFAULT_UMASK,
@@ -276,13 +281,14 @@ impl Task {
             in_sigsuspend: false,
             alarm_deadline: 0,
             alarm_interval: 0,
+            hurry: false,
             signal_actions: [Action::DEFAULT; NSIG],
             alt_stack: AltStack::NONE,
             fault: None,
             restarting: false,
             shm_attaches: [const { crate::kernel::shm::ShmAttach::empty() }; crate::kernel::shm::MAX_ATTACH],
             initial_rsp: 0,
-            mmap:       MmapTable::new(),
+            mmap:       smp::Of::new(&smp::MEMORY, MmapTable::new()),
             fpu:        FpuState::new(),
         }
     }
@@ -420,7 +426,7 @@ pub unsafe fn spawn_with(code: &[u8], name: &str, args: &[&[u8]]) -> Result<Pid,
     (*task).fs_base         = 0;
     (*task).gs_base         = 0;
     (*task).heap_end        = image.heap;
-    (*task).fd_table            = FdTable::new();
+    *(*task).fd_table           = FdTable::new();
     (*task).cwd                 = [0u8; CWD_MAX];
     let home = if crate::kernel::fs::rootfs::is_dir(&who.home) && who.home.len() < CWD_MAX { &who.home[..] } else { "/" };
     (&mut (*task).cwd)[..home.len()].copy_from_slice(home.as_bytes());
@@ -451,7 +457,7 @@ pub unsafe fn spawn_with(code: &[u8], name: &str, args: &[&[u8]]) -> Result<Pid,
     (*task).fault               = None;
     (*task).restarting          = false;
     (*task).shm_attaches    = [const { crate::kernel::shm::ShmAttach::empty() }; crate::kernel::shm::MAX_ATTACH];
-    (*task).mmap            = image.mmap;
+    *(*task).mmap           = image.mmap;
     (*task).fpu             = FpuState::new();
 
     let bytes = name.as_bytes();
@@ -557,7 +563,7 @@ unsafe fn end_process(proc: usize, code: i64) -> (Pid, i64) {
     if (*task).sid == (*task).pid { crate::kernel::pty::leave((*task).sid); }
     close_files(proc);
     if (*task).cr3 != 0 {
-        super::vm::free((*task).cr3, core::mem::replace(&mut (*task).mmap, MmapTable::new()));
+        super::vm::free((*task).cr3, core::mem::replace(&mut *(*task).mmap, MmapTable::new()));
         (*task).cr3 = 0;
     }
     super::container::process_ended(proc);
@@ -579,10 +585,14 @@ unsafe fn end_process(proc: usize, code: i64) -> (Pid, i64) {
 }
 
 /// A process that was killed from outside may not have been looked at yet: free its
-/// memory now, before its slot is given up. It must not be the running one.
+/// memory now, before its slot is given up. It must not be the running one. The console or
+/// the desktop is told, too: the process may have had windows.
 pub unsafe fn finish_killed(proc: usize) {
     let task = unsafe { &(*(&raw const SCHED)).tasks[proc] };
-    if let TaskState::Dead(code) = task.state && task.cr3 != 0 { unsafe { end_process(proc, code); } }
+    if let TaskState::Dead(code) = task.state && task.cr3 != 0 {
+        unsafe { (*(&raw mut ENDED)).push_back(end_process(proc, code)); }
+        smp::wake_first();
+    }
 }
 
 /// Some task could run right now, so the main loop should come straight back
@@ -603,7 +613,7 @@ unsafe fn close_files(idx: usize) {
     let pid = (*sched).tasks[idx].pid;
     (*sched).tasks[idx].fd_table.close_from(pid, 0);
     crate::kernel::fs::locks::on_exit(pid);
-    (*sched).tasks[idx].fd_table = FdTable::new();
+    *(*sched).tasks[idx].fd_table = FdTable::new();
 }
 
 /// Advance the scheduler by one GUI frame (round-robin).
@@ -614,12 +624,15 @@ unsafe fn close_files(idx: usize) {
 /// Returns `Some((pid, exit_code))` when a process ends, else `None`.
 pub unsafe fn tick() -> Option<(Pid, i64)> {
     crate::kernel::tty::suspend_if_asked();
-    if let Some(ended) = (*(&raw mut ENDED)).pop_front() { return Some(ended); }
+    if let Some(ended) = also_ended() { return Some(ended); }
     turns()
 }
 
-/// Processes that ended on other cores than the first, which tells the console or the
-/// desktop of them.
+/// One more process that ended, without running any.
+pub fn also_ended() -> Option<(Pid, i64)> { unsafe { (*(&raw mut ENDED)).pop_front() } }
+
+/// Processes that ended on other cores than the first, or that their parent was told of
+/// first. The first core tells the console or the desktop of them.
 static mut ENDED: VecDeque<(Pid, i64)> = VecDeque::new();
 
 /// The same for the other cores.
@@ -644,13 +657,11 @@ static mut LOOKED_AT: u64 = u64::MAX;
 
 /// See whether the wait of the task in slot `i` is over. Returns the process
 /// if this is one that was killed from outside: its memory is freed here.
-unsafe fn look_at(i: usize, now: u64) -> Option<(Pid, i64)> {
+unsafe fn look_at(i: usize) -> Option<(Pid, i64)> {
     let sched = &raw mut SCHED;
     let task  = &raw mut (*sched).tasks[i];
     match (*task).state {
         TaskState::Dead(code) if (*task).cr3 != 0 => return Some(end_process(i, code)),
-        TaskState::Sleeping(wake) | TaskState::Event(wake) if now >= wake => (*task).state = ready(),
-        TaskState::Futex(_, until) if now >= until => wake_futex_task(i, ETIMEDOUT),
         // A message in the queue it waits for?
         TaskState::WaitingForMsg(queue_id, msg_ptr) => {
             LOOK_AT_ALL = true; // next time too
@@ -689,6 +700,54 @@ unsafe fn look_at(i: usize, now: u64) -> Option<(Pid, i64)> {
     None
 }
 
+/// The state of a task whose time has come, or that gets a signal.
+unsafe fn hurry(i: usize) {
+    let task = &raw mut (*(&raw mut SCHED)).tasks[i];
+    ((*task).state, (*task).hurry) = (ready(), true);
+    HURRY = true;
+}
+/// The running task only goes back to the scheduler to be told of a signal, or comes from its
+/// handler: that is not the end of its turn.
+pub unsafe fn go_on_soon() {
+    (*(&raw mut SCHED)).tasks[current_task()].hurry = true;
+    HURRY = true;
+}
+/// There may be such a task.
+static mut HURRY: bool = false;
+
+/// Whether such a task may have this core before its turn. Together they get no more of it
+/// than the others, or one that computes long and sleeps for a moment would keep them out.
+fn may_hurry() -> bool {
+    let core = smp::this();
+    let now = if smp::is_running() { crate::kernel::timer::nanos().saturating_sub(core.begun) } else { 0 };
+    (if core.hurried { core.ahead + now } else { core.ahead.saturating_sub(now) }) < due::TICK_NS / 2
+}
+
+/// Wake the tasks whose time has come, send the signals that are due, and find out when the
+/// next is.
+pub unsafe fn wake_due() {
+    let now = crate::kernel::timer::nanos();
+    let mut next = u64::MAX;
+    for i in slots() {
+        let task = &raw mut (*(&raw mut SCHED)).tasks[i];
+        match (*task).state {
+            TaskState::Empty | TaskState::Dead(_) => continue,
+            TaskState::Sleeping(until) | TaskState::Event(until) if now >= until => hurry(i),
+            TaskState::Futex(_, until) if now >= until => { wake_futex_task(i, ETIMEDOUT); hurry(i); }
+            TaskState::Sleeping(until) | TaskState::Event(until) | TaskState::Futex(_, until) => next = next.min(until),
+            _ => {}
+        }
+        if (*task).alarm_deadline == 0 { continue; }
+        if now >= (*task).alarm_deadline {
+            let (due, every) = ((*task).alarm_deadline, (*task).alarm_interval);
+            (*task).alarm_deadline = if every == 0 { 0 } else { due + ((now - due) / every + 1) * every };
+            send_signal((*task).pid, SIGALRM);
+        }
+        if (*task).alarm_deadline != 0 { next = next.min((*task).alarm_deadline); }
+    }
+    due::all_until(next.min(super::timers::send_due(now)));
+}
+
 /// Wake the tasks whose wait is over, then run the next Ready one. Returns
 /// whether there was one, and what ended.
 unsafe fn run_next() -> (bool, Option<(Pid, i64)>) {
@@ -700,22 +759,20 @@ unsafe fn run_next() -> (bool, Option<(Pid, i64)>) {
     if LOOK_AT_ALL || LOOKED_AT != now {
         LOOK_AT_ALL = false;
         for i in slots() {
-            let killed = look_at(i, now);
+            let killed = look_at(i);
             if killed.is_some() { return (true, killed); } // LOOK_AT_ALL is set again
-            // An alarm that is due?
-            let task = &raw mut (*sched).tasks[i];
-            if (*task).alarm_deadline != 0 && now >= (*task).alarm_deadline {
-                let every = (*task).alarm_interval;
-                (*task).alarm_deadline = if every == 0 { 0 } else { now + every };
-                if (*task).pid != 0 { send_signal((*task).pid, SIGALRM); }
-            }
         }
-        super::timers::tick(now);
         // Programs that read the clock themselves rely on it that somebody checks it.
         crate::kernel::syscall::realtime_base(now);
         LOOKED_AT = now;
     } else {
-        look_at(current_task(), now);
+        look_at(current_task());
+    }
+    if due::is_now() { wake_due(); }
+
+    if HURRY && may_hurry() {
+        HURRY = slots().any(|i| (*sched).tasks[i].hurry);
+        if let Some(idx) = slots().find(|&i| (*sched).tasks[i].hurry && can_run(i)) { return (true, run(idx, true)); }
     }
 
     // Round-robin: find the next Ready task starting after `current`.
@@ -724,16 +781,17 @@ unsafe fn run_next() -> (bool, Option<(Pid, i64)>) {
     let Some(idx) = (start..USED).find(is_ready).or_else(|| (0..start.min(USED)).find(is_ready)) else {
         return (false, None);
     };
-    (true, run(idx))
+    (*sched).current = idx;
+    (true, run(idx, false))
 }
 
-/// Run the task in slot `idx` until it waits or its time is up. Returns the
-/// process if it ended.
-unsafe fn run(idx: usize) -> Option<(Pid, i64)> {
+/// Run the task in slot `idx` until it waits or its time is up. `hurried`: before its turn.
+/// Returns the process if it ended.
+unsafe fn run(idx: usize, hurried: bool) -> Option<(Pid, i64)> {
     let sched = &raw mut SCHED;
-    (*sched).current = idx;
+    (*sched).tasks[idx].hurry = false;
     let proc = (*sched).tasks[idx].leader;
-    smp::begin(idx, proc);
+    smp::begin(idx, proc, hurried);
 
     // Deliver any pending signals before the task runs.
     if (*sched).tasks[idx].pending_signals != 0 {
@@ -771,6 +829,9 @@ unsafe fn run(idx: usize) -> Option<(Pid, i64)> {
     };
 
     smp::end();
+    let core = smp::this();
+    let ran = crate::kernel::timer::nanos().saturating_sub(core.begun);
+    core.ahead = if hurried { core.ahead + ran } else { core.ahead.saturating_sub(ran) };
     let had = cpu::cycles().saturating_sub(begun);
     smp::this().cycles += had;
     if exit_code == EXIT_EVICTED { return None; }
@@ -818,11 +879,31 @@ unsafe fn run(idx: usize) -> Option<(Pid, i64)> {
     }
 }
 
-/// A tick has passed while a program was running. Is its time up?
-pub unsafe fn slice_is_over() -> bool {
+/// After an interrupt: wake those whose time has come. Whether the program that was running
+/// has to make room, for `preempt`.
+pub unsafe fn interrupted(in_program: bool) -> bool {
+    due::look(in_program);
+    if !in_program || !smp::is_running() { return false; }
     let core = smp::this();
-    core.slice = core.slice.saturating_sub(1);
-    core.slice == 0 && smp::is_running() && (*(&raw const SCHED)).tasks[core.task].state == TaskState::Running
+    // One of its own timers may have ended it.
+    (*(&raw const SCHED)).tasks[core.task].state != TaskState::Running
+        || crate::kernel::timer::nanos() >= core.slice || is_wanted()
+        // A core that has nothing to do takes them otherwise.
+        || HURRY && !smp::any_idle() && may_hurry() && slots().any(|i| (*(&raw const SCHED)).tasks[i].hurry && can_run(i))
+}
+
+/// Whether the running program's call is a new one, and nothing is to be done before or after.
+pub fn is_plain_call() -> bool {
+    let task = unsafe { &(*(&raw const SCHED)).tasks[current_task()] };
+    task.resume.is_none() && !task.restarting && !is_wanted()
+}
+
+/// Whether no other task uses the memory of the running program. Then none will until it
+/// makes one.
+pub fn is_alone() -> bool {
+    let (me, proc) = (current_task(), current_proc());
+    !slots().any(|i| i != me && unsafe { &(*(&raw const SCHED)).tasks[i] }.leader == proc
+        && unsafe { &(*(&raw const SCHED)).tasks[i] }.state != TaskState::Empty)
 }
 
 /// A signal came for the running program, from another core. It is told before it goes on.
@@ -831,11 +912,12 @@ pub fn is_wanted() -> bool {
     smp::is_running() && task.state == TaskState::Running && (task.pending_signals & !task.signal_mask != 0 || is_stopped(task.leader))
 }
 
-/// Let the next program run, after `slice_is_over`. The interrupt controller must
+/// Let the next program run, after `interrupted`. The interrupt controller must
 /// have been told that the interrupt is dealt with: this does not return.
 pub unsafe fn preempt(ctx: TaskContext) -> ! {
     let sched = &raw mut SCHED;
     let cur   = current_task();
+    if is_wanted() { go_on_soon(); }
     (*sched).tasks[cur].ctx = ctx;
     crate::kernel::user_mode::exit_to_kernel(EXIT_PREEMPTED)
 }
@@ -851,27 +933,29 @@ pub unsafe fn signals_first(mut ctx: TaskContext) {
     preempt(ctx)
 }
 
-/// Called by the Sleep syscall.  Yields until `wake_tick`.
-pub unsafe fn sleep_task(wake_tick: u64, mut ctx: TaskContext) -> ! {
+/// Called by the Sleep syscall.  Yields until the time `until`.
+pub unsafe fn sleep_task(until: u64, mut ctx: TaskContext) -> ! {
     ctx.set_result(0);
     let sched = &raw mut SCHED;
     let cur   = current_task();
     (*sched).tasks[cur].ctx   = ctx;
-    (*sched).tasks[cur].state = TaskState::Sleeping(wake_tick);
+    (*sched).tasks[cur].state = TaskState::Sleeping(until);
+    due::at(until);
     crate::kernel::user_mode::exit_to_kernel(EXIT_SLEEPING)
 }
 
-/// Park the current task until `wake_tick`, then run the system call it is in
+/// Park the current task until the time `until`, then run the system call it is in
 /// the middle of again. `ctx` is the state at syscall entry, just past the
 /// instruction and with the call's number and arguments still in place. A signal wakes the task
 /// early; whether the call restarts after a handler is up to SA_RESTART.
-pub unsafe fn sleep_and_restart_syscall(wake_tick: u64, mut ctx: TaskContext) -> ! {
+pub unsafe fn sleep_and_restart_syscall(until: u64, mut ctx: TaskContext) -> ! {
     ctx.repeat_call();
     let sched = &raw mut SCHED;
     let cur   = current_task();
     (*sched).tasks[cur].restarting = true;
     (*sched).tasks[cur].ctx   = ctx;
-    (*sched).tasks[cur].state = TaskState::Sleeping(wake_tick);
+    (*sched).tasks[cur].state = TaskState::Sleeping(until);
+    due::at(until);
     crate::kernel::user_mode::exit_to_kernel(EXIT_SLEEPING)
 }
 
@@ -1095,7 +1179,7 @@ unsafe fn queue_signal(i: usize, signum: u8) {
         (*task).pending_signals |= bit(signum);
         BLOCKED_COUNT = BLOCKED_COUNT.wrapping_add(1);
         wake_event_waiters(); // one of them may read signals
-        if (*task).awaits & bit(signum) != 0 && matches!((*task).state, TaskState::Event(_)) { (*task).state = ready(); }
+        if (*task).awaits & bit(signum) != 0 && matches!((*task).state, TaskState::Event(_)) { hurry(i); }
         return;
     }
     let proc = (*task).leader;
@@ -1110,9 +1194,9 @@ unsafe fn queue_signal(i: usize, signum: u8) {
         TaskState::Running => smp::nudge(i),
         TaskState::Sleeping(_) => {
             if !(*task).restarting { (*task).ctx.set_result(EINTR); }
-            (*task).state = ready();
+            hurry(i);
         }
-        TaskState::Futex(..) => wake_futex_task(i, EINTR),
+        TaskState::Futex(..) => { wake_futex_task(i, EINTR); hurry(i); }
         TaskState::Event(_) => {
             // Calls that wait for a set of descriptors end; reads and the like
             // are made again.
@@ -1123,7 +1207,7 @@ unsafe fn queue_signal(i: usize, signum: u8) {
                 (*task).restarting = false;
                 (*task).awaits = 0;
             }
-            (*task).state = ready();
+            hurry(i);
         }
         _ => {}
     }
@@ -1164,13 +1248,13 @@ pub fn kill_tree(pid: Pid) {
 }
 
 /// The call a task was making when it began to wait, by where it returns to and
-/// the stack pointer, the tick at which the call gives up, and how many bytes
+/// the stack pointer, the time at which the call gives up, and how many bytes
 /// it has sent already.
 #[derive(Clone, Copy)]
 pub struct Resume { pub rip: u64, pub rsp: u64, pub deadline: u64, pub done: usize }
 
 /// Let the running task wait until something happens to a pipe or a kernel
-/// object, or until the tick `until`; then it makes its system call again.
+/// object, or until the time `until`; then it makes its system call again.
 /// `deadline` is when the whole call gives up, and `done` what it has sent, for
 /// the next attempt to know.
 pub unsafe fn wait_for_event(until: u64, deadline: u64, done: usize, mut ctx: TaskContext) -> ! {
@@ -1181,6 +1265,8 @@ pub unsafe fn wait_for_event(until: u64, deadline: u64, done: usize, mut ctx: Ta
     (*task).ctx    = ctx;
     (*task).interest = core::mem::replace(&mut *(&raw mut INTEREST), Interest::ALL);
     (*task).state  = TaskState::Event(until);
+    due::at(until);
+    for (a, b) in WAITED_FOR.iter().zip((*task).interest.0) { a.fetch_or(b, Relaxed); }
     crate::kernel::user_mode::exit_to_kernel(EXIT_SLEEPING)
 }
 
@@ -1261,6 +1347,7 @@ impl Interest {
     fn bit(n: u32) -> Self { let mut all = [0; 4]; all[n as usize / 64] = 1 << (n % 64); Self(all) }
     pub fn object(id: i32) -> Self { Self::bit(1 + id as u32 % 191) }
     pub fn pipe(index: usize) -> Self { Self::bit(192 + index as u32 % 64) }
+    pub fn is_none(&self) -> bool { self.0 == [0; 4] }
     pub fn add(&mut self, other: Self) { for (a, b) in self.0.iter_mut().zip(other.0) { *a |= b; } }
     fn meets(&self, other: Self) -> bool { self.0.iter().zip(other.0).any(|(a, b)| a & b != 0) }
 }
@@ -1275,11 +1362,22 @@ pub fn wake_event_waiters() { wake_waiting_for(Interest::ALL); }
 /// The same for those that wait for one of these things. A program like a browser has
 /// hundreds of threads that wait, and something changes many thousand times a second.
 pub fn wake_waiting_for(what: Interest) {
+    if !smp::held() {
+        // Whoever waits for something of a part looked at it with its lock, and so is here.
+        if WAITED_FOR.iter().zip(what.0).any(|(a, b)| a.load(Relaxed) & b != 0) { smp::wake_later(what); }
+        return;
+    }
+    let mut left = Interest::NONE;
     for i in slots() {
         let task = unsafe { &mut (*(&raw mut SCHED)).tasks[i] };
-        if matches!(task.state, TaskState::Event(_)) && task.interest.meets(what) { task.state = ready(); }
+        if !matches!(task.state, TaskState::Event(_)) { continue; }
+        if task.interest.meets(what) { task.state = ready(); } else { left.add(task.interest); }
     }
+    for (a, b) in WAITED_FOR.iter().zip(left.0) { a.store(b, Relaxed); }
 }
+
+/// All that tasks wait for, and maybe some that they did.
+static WAITED_FOR: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Create a child process that is a full copy of the process of the task at
 /// `parent_idx`. Of its threads only that one exists in the child.
@@ -1309,7 +1407,7 @@ pub unsafe fn fork_task(
     let parent_pid = (*sched).tasks[parent_idx].pid;
 
     // Copy all task fields from parent; override the child-specific ones.
-    let parent_fd       = (*sched).tasks[parent_idx].fd_table.clone();
+    let parent_fd       = FdTable::clone(&(*sched).tasks[parent_idx].fd_table);
     let parent_heap     = (*sched).tasks[parent_idx].heap_end;
     let parent_mmap     = (*sched).tasks[parent_idx].mmap.duplicate();
     let parent_entry   = (*sched).tasks[parent_idx].entry;
@@ -1334,12 +1432,12 @@ pub unsafe fn fork_task(
     (*child).pgid       = (*sched).tasks[parent_idx].pgid;
     (*child).sid        = (*sched).tasks[parent_idx].sid;
     (*child).heap_end   = parent_heap;
-    (*child).mmap       = parent_mmap;
+    *(*child).mmap      = parent_mmap;
     (*child).fs_base    = parent_fsbase; // same TLS block, at the same address
     (*child).gs_base    = (*sched).tasks[parent_idx].gs_base;
     // The parent is the running task, so its registers are still in the CPU.
     FpuState::save(&raw mut (*child).fpu);
-    (*child).fd_table   = parent_fd;
+    *(*child).fd_table  = parent_fd;
     (*child).cwd             = parent_cwd;
     (*child).cwd_len         = parent_cwdl;
     (*child).umask           = (*sched).tasks[parent_idx].umask;
@@ -1371,7 +1469,7 @@ pub unsafe fn fork_task(
     (*child).restarting        = false;
     (*child).shm_attaches    = [const { crate::kernel::shm::ShmAttach::empty() }; crate::kernel::shm::MAX_ATTACH];
     // The child holds every file and pipe end it inherited.
-    for e in (*child).fd_table.entries.iter().flatten() { e.addref(); }
+    for e in (&(*child).fd_table).entries.iter().flatten() { e.addref(); }
     (*child).name       = parent_name;
     (*child).name_len   = parent_nlen;
 
@@ -1536,7 +1634,7 @@ pub unsafe fn futex_key(addr: u64) -> FutexKey {
 }
 
 /// Block the running task until it is woken with one of `bits`, or until the
-/// tick `until`. The caller has compared the futex's value.
+/// time `until`. The caller has compared the futex's value.
 pub unsafe fn futex_wait(key: FutexKey, bits: u32, until: u64, mut ctx: TaskContext) -> ! {
     static mut ARRIVALS: u64 = 0;
     ARRIVALS += 1;
@@ -1546,6 +1644,7 @@ pub unsafe fn futex_wait(key: FutexKey, bits: u32, until: u64, mut ctx: TaskCont
     (*task).futex_seq  = ARRIVALS;
     (*task).futex_bits = bits;
     (*task).state      = TaskState::Futex(key, until);
+    due::at(until);
     crate::kernel::user_mode::exit_to_kernel(EXIT_SLEEPING)
 }
 

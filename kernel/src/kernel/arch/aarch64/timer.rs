@@ -7,7 +7,8 @@
 //!     reports, so shared code (GUI clock, uptime) works unchanged. This is
 //!     monotonic and cannot drift.
 //!   * **Tick event** — the virtual timer raises INTID 27 at `TIMER_HZ`, which wakes
-//!     `wfi` and ends the time of programs.
+//!     `wfi` and ends the time of programs, and in between when a wait is over
+//!     (`proc/due.rs`).
 //!
 //! It is the *virtual* counter and timer, not the physical ones: a hypervisor may catch
 //! each access to those. Reading the physical counter took 910 ns in QEMU on a Mac, the
@@ -62,9 +63,6 @@ pub fn nanos() -> u64 {
     now / frq * 1_000_000_000 + now % frq * 1_000_000_000 / frq
 }
 
-/// The first tick at which `ns` nanoseconds from now are over.
-pub fn tick_after(ns: u64) -> u64 { nanos().saturating_add(ns).div_ceil(1_000_000_000 / TIMER_HZ) }
-
 /// Silence the timer without needing the GIC.
 ///
 /// UEFI (AAVMF) uses the generic timer during firmware execution and can hand
@@ -88,7 +86,7 @@ pub unsafe fn mask() {
 /// `DAIF.I` afterwards.
 pub unsafe fn init_irq() {
     unsafe {
-        arm();
+        arm(u64::MAX);
         // CNTV_CTL_EL0: ENABLE (bit 0) set, IMASK (bit 1) clear.
         asm!(
             "mov {tmp}, #1",
@@ -124,23 +122,24 @@ fn next_deadline() -> u64 {
     (counter().saturating_sub(later) / interval + 1) * interval + later
 }
 
-/// Have the timer fire at the next tick. `CNTV_CVAL_EL0` takes an absolute time, so the
+/// Have the timer fire at `time`, in nanoseconds as `nanos` counts them, or at the next tick
+/// if that is earlier. `CNTV_CVAL_EL0` takes an absolute time, so the
 /// interrupts stay with the counter however late one is dealt with, and those that were
 /// missed, as in a halted guest, are not made up for.
-unsafe fn arm() {
+///
+/// Setting it is also what ends the interrupt: the timer's condition holds while
+/// `CNTVCT >= CNTV_CVAL`, and without this it would come again immediately after EOI.
+pub fn arm(time: u64) {
+    let time = (time as u128 * frequency() as u128).div_ceil(1_000_000_000).min(u64::MAX as u128) as u64;
     unsafe {
-        asm!("msr cntv_cval_el0, {}", "isb", in(reg) next_deadline(), options(nomem, nostack, preserves_flags));
+        asm!("msr cntv_cval_el0, {}", "isb", in(reg) next_deadline().min(time), options(nomem, nostack, preserves_flags));
     }
 }
 
 /// Timer IRQ handler, called from `exceptions::aarch64_irq_handler`.
-///
-/// Rewriting the comparator is also what deasserts the interrupt: the timer condition
-/// holds while `CNTVCT >= CNTV_CVAL`, so skipping this would re-enter the handler
-/// immediately after EOI.
-pub unsafe fn handle_irq() {
+pub fn handle_irq() {
     IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
-    unsafe { arm() };
+    crate::kernel::proc::due::timer_came();
 }
 
 /// True if timer interrupts arrive, so that `wfi` can be relied on to return.

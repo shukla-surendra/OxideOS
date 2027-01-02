@@ -23,6 +23,7 @@ use smoltcp::time::Instant;
 use smoltcp::wire::{EthernetAddress, IpAddress, IpCidr, Ipv4Address, Ipv4Cidr};
 
 use super::card;
+use crate::kernel::smp;
 
 // ── Resolved network configuration ────────────────────────────────────────
 
@@ -52,7 +53,10 @@ pub struct NetState {
     pub dhcp_handle: Option<SocketHandle>,
 }
 
-pub static mut NET: Option<NetState> = None;
+static mut NET: Option<NetState> = None;
+
+/// All that is here, and the card, belongs to `smp::NETWORK`.
+pub fn net() -> &'static mut Option<NetState> { smp::NETWORK.need(); unsafe { &mut *(&raw mut NET) } }
 
 // ── smoltcp Device implementation ──────────────────────────────────────────
 
@@ -191,7 +195,7 @@ pub unsafe fn init() {
 
     if !super::is_present() {
         set_address(&mut iface, None);
-        unsafe { *core::ptr::addr_of_mut!(NET) = Some(NetState { iface, sockets, dhcp_handle: None }); }
+        unsafe { *net() = Some(NetState { iface, sockets, dhcp_handle: None }); }
         return;
     }
 
@@ -235,7 +239,7 @@ pub unsafe fn init() {
     }
 
     unsafe {
-        let ptr = core::ptr::addr_of_mut!(NET);
+        let ptr = net();
         *ptr = Some(NetState { iface, sockets, dhcp_handle: Some(dhcp_handle) });
     }
 }
@@ -283,8 +287,8 @@ fn apply_dhcp_config(iface: &mut Interface, cfg: &dhcpv4::Config<'_>) {
 // ── Polling ────────────────────────────────────────────────────────────────
 
 pub unsafe fn poll() {
-    let ptr = core::ptr::addr_of_mut!(NET);
-    if let Some(state) = &mut *ptr {
+    let ptr = net();
+    if let Some(state) = ptr {
         let now = timestamp();
         let mut nic = NicDevice;
         introduce(now);
@@ -317,8 +321,8 @@ pub fn timestamp() -> Instant {
 
 pub unsafe fn tcp_socket_new() -> Option<SocketHandle> {
     unsafe {
-        let ptr = core::ptr::addr_of_mut!(NET);
-        let state = match &mut *ptr { Some(s) => s, None => return None };
+        let ptr = net();
+        let state = match ptr { Some(s) => s, None => return None };
 
         // The stack is only polled once per GUI frame / console tick, so the
         // receive window bounds throughput: with 4 KB a web page crawled in
@@ -332,8 +336,8 @@ pub unsafe fn tcp_socket_new() -> Option<SocketHandle> {
 
 pub unsafe fn udp_socket_new() -> Option<SocketHandle> {
     unsafe {
-        let ptr = core::ptr::addr_of_mut!(NET);
-        let state = match &mut *ptr { Some(s) => s, None => return None };
+        let ptr = net();
+        let state = match ptr { Some(s) => s, None => return None };
 
         let rx = udp::PacketBuffer::new(
             alloc::vec![udp::PacketMetadata::EMPTY; 64],
@@ -353,8 +357,8 @@ static mut CLOSING: alloc::vec::Vec<(SocketHandle, Instant)> = alloc::vec::Vec::
 
 pub unsafe fn socket_close(handle: SocketHandle) {
     unsafe {
-        let ptr = core::ptr::addr_of_mut!(NET);
-        let Some(state) = &mut *ptr else { return };
+        let ptr = net();
+        let Some(state) = ptr else { return };
         let is_tcp = state.sockets.iter().any(|(h, s)| h == handle && matches!(s, smoltcp::socket::Socket::Tcp(_)));
         if !is_tcp { state.sockets.remove(handle); return; }
         state.sockets.get_mut::<TcpSocket>(handle).close();
@@ -377,10 +381,12 @@ fn finish_closing(state: &mut NetState) {
 
 /// Returns the current IP address (from DHCP or static fallback).
 pub fn get_ip() -> [u8; 4] {
+    smp::NETWORK.need();
     unsafe { (*core::ptr::addr_of!(NET_CONFIG)).ip }
 }
 
 /// Returns the DNS server IP.
 pub fn get_dns() -> [u8; 4] {
+    smp::NETWORK.need();
     unsafe { (*core::ptr::addr_of!(NET_CONFIG)).dns }
 }

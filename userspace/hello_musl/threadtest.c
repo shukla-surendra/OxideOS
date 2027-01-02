@@ -127,7 +127,7 @@ static void *count_owned(void *arg) {
     for (int i = 0; i < 200; i++) {
         if (pthread_mutex_lock(&owned)) return (void *)1L;
         long was = owned_count;
-        if (i % 20 == 0) usleep(1000); /* so that the others have to wait */
+        if (i % 100 == 0) usleep(1000); /* so that the others have to wait */
         owned_count = was + 1;
         if (pthread_mutex_unlock(&owned)) return (void *)1L;
     }
@@ -277,9 +277,12 @@ int main(int argc, char **argv) {
     CHECK("a lock can have priority inheritance", pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT) == 0
           && pthread_mutex_init(&owned, &attr) == 0);
     long bad = 0;
-    for (int i = 0; i < N; i++) pthread_create(&t[i], NULL, count_owned, NULL);
-    for (int i = 0; i < N; i++) { pthread_join(t[i], &r); bad += (long)r; }
-    CHECK("such a lock lets in one at a time", bad == 0 && owned_count == N * 200);
+    /* Often: it could hang if one gave it up just when another began to wait. */
+    for (int round = 0; round < 10; round++) {
+        for (int i = 0; i < N; i++) pthread_create(&t[i], NULL, count_owned, NULL);
+        for (int i = 0; i < N; i++) { pthread_join(t[i], &r); bad += (long)r; }
+    }
+    CHECK("such a lock lets in one at a time", bad == 0 && owned_count == N * 2000);
     pthread_mutex_lock(&owned);
     pthread_create(&u, NULL, try_owned, NULL);
     pthread_join(u, &r);

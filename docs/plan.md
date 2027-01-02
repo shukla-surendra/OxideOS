@@ -8,12 +8,12 @@ Checked against the code on 1 January 2027. An item counts as done when a user c
 it work, not when there is code for it. Everything holds for x86-64 and ARM64, unless it
 says otherwise. Which desktop programs come next is in [software-plan.md](software-plan.md).
 
-## Where we stopped
+## Where to begin
 
-Development rests for a few weeks from 1 January 2027. Everything in `master` builds and
-passes its tests. To go on:
+What has to be true before version 1.0, security and updates included, and in which order,
+is in [production-plan.md](production-plan.md). The list below is about features.
 
-1. Read "Open" below; item 1 is the next one.
+1. Item 1 below is the next one; it is also stage 1 there.
 2. `make run` (or `make run-arm` on a Mac with Apple's processor) starts the desktop.
 3. The tests: `tools/smoke-headless.py`, `test-accounts.py`, `test-install.py`, `test-hardware.py`,
    `test-wayland.py`, `test-arm.py` and the others in `tools/`. Each says at its top how it
@@ -25,8 +25,10 @@ passes its tests. To go on:
 
 - the load test for 24 hours on four cores
 - tries on EC2, in VMware on x86-64 (whose machines are set to one core until then; on ARM four work), and on a computer without the old timer chip (PIT)
-- locks for each part of the kernel in place of the one for all of it, first so that
-  drawing the desktop does not hold up programs
+- network, files and memory have locks of their own for what is done most often (page faults, reading
+  files, sending and receiving); writing, `mmap`, `poll`, pipes and sockets between programs still need the one
+  for all of the kernel ([scheduler.md](scheduler.md#locks-for-a-part))
+- text, shadows and icons of the desktop are still drawn with that lock; pictures are not any more
 
 Programs run on all cores already ([scheduler.md](scheduler.md#several-cores)).
 
@@ -79,12 +81,14 @@ OxideOS builds one of its own programs on itself.
 - USB drives: after the start, OxideOS can't read the one it came from
 - touchpads that are neither PS/2 nor USB (I2C), as in most newer laptops
 - virtio disk and network cards for x86-64 clouds and virtual machines other than Amazon's
-- the first start asks for time zone and network, too
+- the first start asks for the network, too
 
 **Done when** a laptop made after 2015 starts from a USB drive, and keyboard, touchpad or
 mouse, and disk work.
 
 ### 5. Harder to attack
+
+All of it is in stages 2 to 5 of the [production plan](production-plan.md).
 
 - OxideOS's own programs at another address each time; those from packages are already
 - containers as a boundary: today they separate, but are not a protection against an attacker
@@ -92,7 +96,6 @@ mouse, and disk work.
 ### Smaller things
 
 - VMware on ARM starts with 2 GB of memory only: with 3 or 4 GB the boot loader (Limine) finds no configuration
-- waits more exact than the ticks of 10 ms
 - a time zone with summer time
 - One descriptor for both ends of a named pipe (`O_RDWR`)
 - `/proc`: names of mapped files in `maps`, `environ`, and descriptors 0 to 2 of programs in the console

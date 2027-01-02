@@ -587,8 +587,7 @@ pub trait SyscallRuntime {
     }
 
     fn sleep_until_tick(&mut self, target_tick: u64);
-    /// The tick at which `ns` nanoseconds from now are certainly over.
-    fn tick_after(&self, ns: u64) -> u64 { self.current_ticks().saturating_add(ns.div_ceil(1_000_000_000 / TIMER_HZ)).saturating_add(1) }
+    fn sleep_for(&mut self, ns: u64) { self.sleep_until_tick(self.current_ticks().saturating_add(ns / (1_000_000_000 / TIMER_HZ))); }
     fn exit(&mut self, code: i32) -> !;
 
     // ── stdin ──────────────────────────────────────────────────────────────
@@ -1084,10 +1083,7 @@ pub unsafe fn dispatch<R: SyscallRuntime>(
             let [secs, nanos] = unsafe { ptr::read_unaligned(request.arg1 as *const [u64; 2]) };
             if secs > i64::MAX as u64 || nanos >= 1_000_000_000 { return SyscallResult::err(EINVAL); }
             let ns = secs.saturating_mul(1_000_000_000).saturating_add(nanos);
-            if ns != 0 {
-                let target = runtime.tick_after(ns);
-                runtime.sleep_until_tick(target);
-            }
+            if ns != 0 { runtime.sleep_for(ns); }
             SyscallResult::ok(0)
         }
         Syscall::GetSystemInfo => unsafe { sys_get_system_info(runtime, request.arg1) },
@@ -1605,9 +1601,7 @@ unsafe fn sys_print<R: SyscallRuntime>(
 }
 
 fn sys_sleep<R: SyscallRuntime>(runtime: &mut R, ms: u64) -> SyscallResult {
-    let start = runtime.current_ticks();
-    let ticks = ms.saturating_mul(TIMER_HZ) / 1000;
-    runtime.sleep_until_tick(start.saturating_add(ticks));
+    runtime.sleep_for(ms.saturating_mul(1_000_000));
     SyscallResult::ok(0)
 }
 

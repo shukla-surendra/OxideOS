@@ -63,6 +63,8 @@ impl Entry {
     /// In an upper level: maps memory itself, no table follows.
     pub fn is_huge(self) -> bool { self.0 & HUGE != 0 }
     pub fn is_user(self) -> bool { self.0 & USER != 0 }
+    /// In an upper level: programs may pass.
+    pub fn is_user_table(self) -> bool { self.is_user() }
     pub fn is_writable(self) -> bool { self.0 & WRITABLE != 0 }
     /// The first write is to make a copy.
     pub fn is_cow(self) -> bool { self.0 & COW != 0 }

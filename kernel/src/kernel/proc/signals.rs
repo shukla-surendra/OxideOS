@@ -6,6 +6,7 @@
 //! and makes the task continue in the handler. When that returns, its return
 //! address leads to `rt_sigreturn`, which puts the registers back.
 
+use super::due;
 use crate::kernel::arch::signal_frame::{self, enter};
 use super::timers;
 use super::scheduler::{EXIT_SLEEPING, NSIG, SCHED, TaskState, Task};
@@ -151,6 +152,7 @@ unsafe fn yield_with(ctx: TaskContext, state: TaskState) -> ! {
         (*task).restarting = false;
         // It is no longer running if it was killed meanwhile.
         if (*task).state == TaskState::Running { (*task).state = state; }
+        if state == TaskState::Ready { super::scheduler::go_on_soon(); }
         exit_to_kernel(EXIT_SLEEPING)
     }
 }
@@ -255,11 +257,12 @@ pub unsafe fn call(c: &Call) -> Option<i64> {
                 let old = timer();
                 let [every_s, every_us, first_s, first_us] = if c.arg(1) != 0 { get::<[u64; 4]>(c.arg(1))? } else { [0; 4] };
                 if every_us >= 1_000_000 || first_us >= 1_000_000 { return Err(EINVAL); }
-                let ticks = |s: u64, us: u64| s.saturating_mul(100).saturating_add(us.div_ceil(10_000));
+                let ns = |s: u64, us: u64| s.saturating_mul(1_000_000_000).saturating_add(us * 1000);
                 let proc = &raw mut (*(&raw mut SCHED)).tasks[current_proc()];
-                let first = ticks(first_s, first_us);
-                (*proc).alarm_deadline = if first == 0 { 0 } else { crate::kernel::timer::get_ticks().saturating_add(first) };
-                (*proc).alarm_interval = ticks(every_s, every_us);
+                let first = ns(first_s, first_us);
+                (*proc).alarm_deadline = if first == 0 { 0 } else { due::after(first) };
+                (*proc).alarm_interval = ns(every_s, every_us);
+                if first != 0 { due::at((*proc).alarm_deadline); }
                 put(c.arg(2), old)
             })()),
             _ => None,
@@ -271,9 +274,9 @@ pub unsafe fn call(c: &Call) -> Option<i64> {
 unsafe fn timer() -> [u64; 4] {
     unsafe {
         let proc = &raw const (*(&raw const SCHED)).tasks[current_proc()];
-        let left = match (*proc).alarm_deadline { 0 => 0, t => t.saturating_sub(crate::kernel::timer::get_ticks()).max(1) };
+        let left = match (*proc).alarm_deadline { 0 => 0, t => t.saturating_sub(crate::kernel::timer::nanos()).max(1000) };
         let every = (*proc).alarm_interval;
-        [every / 100, every % 100 * 10_000, left / 100, left % 100 * 10_000]
+        [every / 1_000_000_000, every % 1_000_000_000 / 1000, left / 1_000_000_000, left % 1_000_000_000 / 1000]
     }
 }
 
@@ -303,11 +306,10 @@ unsafe fn timed_wait(c: &Call) -> Result<i64, i64> {
         (*task).awaits = 0;
         if c.arg(3) != 8 { return Err(EINVAL); }
         let set = get::<u64>(c.arg(0))? & !UNSTOPPABLE;
-        let ticks = if c.arg(2) != 0 {
+        let limit = if c.arg(2) != 0 {
             let [s, ns]: [i64; 2] = get(c.arg(2))?;
             if s < 0 || !(0..1_000_000_000).contains(&ns) { return Err(EINVAL); }
-            let ticks = (s as u64).saturating_mul(100).saturating_add((ns as u64).div_ceil(10_000_000));
-            Some(ticks.saturating_add((ticks > 0) as u64)) // part of this tick is over
+            Some((s as u64).saturating_mul(1_000_000_000).saturating_add(ns as u64))
         } else { None };
         let found = (*task).pending_signals & set;
         if found != 0 {
@@ -324,7 +326,7 @@ unsafe fn timed_wait(c: &Call) -> Result<i64, i64> {
             return Ok(signum as i64);
         }
         (*task).awaits = set;
-        crate::kernel::sys::linux::wait(ticks, u64::MAX, 0);
+        crate::kernel::sys::linux::wait(limit, u64::MAX, 0);
         (*task).awaits = 0;
         Err(-11) // EAGAIN: the time is over
     }
