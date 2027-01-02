@@ -8,6 +8,32 @@ Written on 1 January 2027, from reading the code, the documents and the history.
 security part comes from **reading only**: nothing was attacked. What it lists as missing
 has to be confirmed in the code when its turn comes.
 
+## Where we stopped
+
+On 2 January 2027, in stage 1. The first three rows of its table are done as far as the
+table says; stages 2 to 8 have not begun. Everything until then is in `master`, and all
+tests passed on a Mac. To go on, in this order:
+
+1. **Measure x86-64 speed once more.** Run `coretest kernel` with this kernel and with the
+   one from before the exact waits. Two comparisons showed no difference; the third, after a
+   small fix for network ports, was spoiled because the Mac went to sleep. Keep the lid open
+   and the power connected.
+2. **VMware on ARM with 3 GB and more** (stage 1, fourth row). With 2 GB it starts; with 3
+   or 4 GB Limine finds no configuration. The cause is not known. First see whether a newer
+   Limine does the same, and whether it depends on the disk or only on the memory. The
+   machine is `tools/vmware-arm.vmx`.
+3. **The other rows of stage 1** from top to bottom, then what is left of the first two.
+4. **The 24 hours under load**: `tools/soak.py`, which starts x86-64 machines only. For ARM
+   it has to be extended first.
+
+Small things that were noticed and not tried:
+
+- `sudo` that asks for a password. `tools/test-ssh.py` tries it only with a rule that asks
+  for none.
+- About 2 in 100 waits of 1 ms still take longer than 2 ms; on an idle emulated x86-64
+  machine about 1 in 7 when a signal ends the wait. See what a real x86-64 computer does
+  before working on it.
+
 ## What 1.0 promises
 
 | Promise | For 1.0 |

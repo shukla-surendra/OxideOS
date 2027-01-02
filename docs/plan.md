@@ -13,7 +13,8 @@ says otherwise. Which desktop programs come next is in [software-plan.md](softwa
 What has to be true before version 1.0, security and updates included, and in which order,
 is in [production-plan.md](production-plan.md). The list below is about features.
 
-1. Item 1 below is the next one; it is also stage 1 there.
+1. [Where we stopped](production-plan.md#where-we-stopped) there says what comes next. Item 1 below
+   is part of it.
 2. `make run` (or `make run-arm` on a Mac with Apple's processor) starts the desktop.
 3. The tests: `tools/smoke-headless.py`, `test-accounts.py`, `test-install.py`, `test-hardware.py`,
    `test-wayland.py`, `test-arm.py` and the others in `tools/`. Each says at its top how it
